@@ -1,0 +1,385 @@
+{
+  "type": "object",
+  "required": [
+    "candidates",
+    "table_definitions",
+    "rejected"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "severity",
+          "confidence",
+          "baseline_sql",
+          "params",
+          "tables",
+          "variants",
+          "origin",
+          "causes",
+          "assumptions"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "baseline_sql": {
+            "type": "string"
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "value"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "sql",
+                "setup_sql",
+                "same_results",
+                "change",
+                "tradeoffs"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "rewrite",
+                    "skip_index",
+                    "projection",
+                    "ordering_key",
+                    "materialized_view",
+                    "column_type",
+                    "index",
+                    "partitioning"
+                  ]
+                },
+                "sql": {
+                  "type": "string"
+                },
+                "setup_sql": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "same_results": {
+                  "type": "boolean"
+                },
+                "change": {
+                  "type": "string"
+                },
+                "tradeoffs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "extra_storage",
+                      "slower_inserts",
+                      "backfill",
+                      "code_change",
+                      "schema_migration",
+                      "changes_results",
+                      "needs_setting"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "origin": {
+            "type": "object",
+            "required": [
+              "role",
+              "kind",
+              "entry_points",
+              "frequency",
+              "path"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "app",
+                  "job",
+                  "script",
+                  "migration",
+                  "tooling",
+                  "test",
+                  "unknown"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "http",
+                  "workflow",
+                  "activity",
+                  "job",
+                  "consumer",
+                  "cli",
+                  "main",
+                  "test",
+                  "unknown"
+                ]
+              },
+              "entry_points": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "name",
+                    "file",
+                    "line"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "frequency": {
+                "type": "object",
+                "required": [
+                  "trigger",
+                  "every_seconds",
+                  "in_loop",
+                  "cache_seconds",
+                  "note"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "trigger": {
+                    "type": "string",
+                    "enum": [
+                      "per_request",
+                      "per_item",
+                      "scheduled",
+                      "on_event",
+                      "startup",
+                      "manual",
+                      "unknown"
+                    ]
+                  },
+                  "every_seconds": {
+                    "type": "integer"
+                  },
+                  "in_loop": {
+                    "type": "boolean"
+                  },
+                  "cache_seconds": {
+                    "type": "integer"
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "symbol",
+                    "file",
+                    "line"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "symbol": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "causes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "code",
+                "column",
+                "detail"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "key_not_used",
+                    "no_partition_pruning",
+                    "final_merge",
+                    "wide_read",
+                    "heavy_columns",
+                    "per_row_function",
+                    "full_sort",
+                    "offset_paging",
+                    "leading_wildcard",
+                    "in_loop",
+                    "unbounded_result",
+                    "repeated_read",
+                    "join_order",
+                    "skip_index_ineffective",
+                    "cross_tenant_scan",
+                    "seq_scan",
+                    "non_sargable",
+                    "missing_join_index",
+                    "partial_index_match",
+                    "not_covering",
+                    "or_conditions",
+                    "count_scan",
+                    "correlated_subquery",
+                    "no_gin_index",
+                    "other"
+                  ]
+                },
+                "column": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "table_definitions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "create_sql",
+          "inferred",
+          "basis"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "create_sql": {
+            "type": "string"
+          },
+          "inferred": {
+            "type": "boolean"
+          },
+          "basis": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "rejected": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "code",
+          "detail"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "small_table",
+              "already_cheap",
+              "duplicate",
+              "one_off",
+              "unresolved_sql",
+              "other_engine",
+              "cached",
+              "other"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

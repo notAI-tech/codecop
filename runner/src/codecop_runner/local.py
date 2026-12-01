@@ -1,0 +1,139 @@
+"""`codecop-runner local`: one job with no console. The same phases, containers, gateway and cleanup as a claimed job;
+the job document is built here, events and the log go to a directory, and the out dir is copied there at the end.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import secrets as pysecrets
+import sys
+import urllib.parse
+from pathlib import Path
+
+from . import docker as dk
+from .config import Config
+from .events import LocalSink
+from .job import Job, JobOptions, Limits
+from .redact import GLOBAL, Redactor, secret_values
+from .worker import Admission, resolve_io
+
+GIB = 2**30
+
+
+def repo_name(repo: str) -> str:
+    if re.match(r"^[a-z]+://", repo):
+        path = urllib.parse.urlsplit(repo).path
+    else:
+        path = str(Path(repo).resolve())
+    name = path.rstrip("/").rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".git") else name
+
+
+def build_prove_doc(bundle: bytes, command: list[str], engine: str, limits: Limits) -> dict:
+    """A `prove` job's document, as the console would send it (no repository, no git credential, no agent key)."""
+    import hashlib
+    job = {"id": "job_local_" + pysecrets.token_hex(6), "kind": "prove", "trigger": "cli", "attempt": 1, "lease_seconds": 0,
+           "heartbeat_seconds": 20, "org": {"id": 0, "slug": "local"}, "repo": None, "project": None, "ref": "", "head_sha": "",
+           "base_ref": "", "base_sha": "", "pr_number": None, "agent_mode": "free", "billing_source": "none", "budget_usd": None,
+           "engine": engine, "limits": limits.to_dict(), "pr": None, "db": {"connections": []},
+           "console": {"url": "", "job_url": ""},
+           "input": {"name": "input.tar.gz", "bytes": len(bundle), "sha256": hashlib.sha256(bundle).hexdigest(),
+                     "command": command, "max_output_bytes": 256 * 2**20}}
+    return {"schema_version": 1, "job": job, "secrets": {"git": None, "agent": None, "console": {"token": ""}, "db": []},
+            "images": {"job": "", "sandbox_allow": ["clickhouse/clickhouse-server", "postgres"]}}
+
+
+def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget: float | None, engine: str,
+              git_token: str = "", agent_key: str = "", limits: Limits | None = None) -> tuple[dict, str]:
+    """(job document, local source path or "")."""
+    local_source = ""
+    upstream = ""
+    if re.match(r"^https?://", repo):
+        upstream = repo if repo.endswith(".git") else repo.rstrip("/") + ".git"
+        full_name = urllib.parse.urlsplit(repo).path.strip("/").removesuffix(".git")
+    else:
+        local_source = str(Path(repo).resolve())
+        if not Path(local_source, ".git").exists():
+            raise SystemExit(f"{repo} is not a git repository")
+        full_name = "local/" + repo_name(repo)
+    name = repo_name(repo)
+    kind = "pr_scan" if pr else "scan"
+    job_id = "job_local_" + pysecrets.token_hex(6)
+    # the same shape as a claimed job (schemas/runner_job.schema.json); base_ref "@default": fetch resolves the
+    # remote's default branch
+    job = {
+        "id": job_id, "kind": kind, "trigger": "manual", "attempt": 1, "lease_seconds": 0, "heartbeat_seconds": 20,
+        "org": {"id": 0, "slug": "local"},
+        "repo": {"id": 0, "full_name": full_name, "name": name, "default_branch": "", "private": bool(git_token)},
+        "project": name, "ref": f"refs/pull/{pr}/head" if pr else (ref or "HEAD"), "head_sha": "",
+        "base_ref": "@default" if pr else "", "base_sha": "", "pr_number": pr,
+        "agent_mode": "free" if free else "agent", "billing_source": "none" if free else "runner_key",
+        "budget_usd": None if free else budget, "engine": engine, "limits": (limits or Limits()).to_dict(),
+        "pr": {"fail_on": "never", "suggest": True, "suggest_max": 20, "fork": False} if pr else None,
+        "db": {"connections": []}, "console": {"url": "", "job_url": ""}, "input": None,
+    }
+    sec: dict = {"git": None, "agent": None, "console": {"token": ""}, "db": []}
+    if upstream:
+        sec["git"] = {"upstream": upstream, "header": None, "expires_at": None}
+        if git_token:
+            basic = base64.b64encode(f"x-access-token:{git_token}".encode()).decode()
+            sec["git"]["header"] = f"Authorization: Basic {basic}"
+    if agent_key and not free:
+        sec["agent"] = {"source": "runner", "upstream": "https://api.anthropic.com", "key": agent_key}
+    images = {"job": "", "sandbox_allow": ["clickhouse/clickhouse-server", "postgres"]}
+    return {"schema_version": 1, "job": job, "secrets": sec, "images": images}, local_source
+
+
+def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None = None, free: bool = False,
+              budget: float | None = None, engine: str = "auto", out: str | None = None, audit_exec: bool = False,
+              git_credential_stdin: bool = False, agent_key_env: str = "ANTHROPIC_API_KEY",
+              prove_bundle: str | None = None, prove_command: list[str] | None = None) -> int:
+    git_token = sys.stdin.readline().strip() if git_credential_stdin else ""
+    agent_key = "" if free else os.environ.get(cfg.agent_key_env or agent_key_env, "")
+    if not free and not agent_key:
+        print(f"No agent key in ${cfg.agent_key_env or agent_key_env}: running in free mode.", file=sys.stderr)
+        free = True
+    adm = Admission(cfg)
+    limits = adm.fit(Limits(timeout_seconds=cfg.timeout_seconds))
+    bundle = Path(prove_bundle).read_bytes() if prove_bundle else b""
+    if prove_bundle:
+        doc, local_source = build_prove_doc(bundle, prove_command or ["codecop", "bench", "/work", "--out", "/out"], engine, limits), ""
+    else:
+        doc, local_source = build_doc(repo, pr=pr, ref=ref, free=free, budget=budget, engine=engine,
+                                      git_token=git_token, agent_key=agent_key, limits=limits)
+    del git_token, agent_key
+    jid = doc["job"]["id"]
+    out_dir = Path(out or (cfg.work_path / "local" / jid)).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    redactor = Redactor(secret_values(doc["secrets"]))
+    GLOBAL.add(*redactor.values)
+    sink = LocalSink(redactor, out_dir).start()
+    opts = JobOptions(job_image=cfg.job_image, runner_image=cfg.runner_image, runner_id=cfg.runner_id or "local",
+                      console_url="", docker_socket=cfg.docker_socket, sandbox_runtime=cfg.sandbox_runtime,
+                      sandbox_allow=cfg.sandbox_allow, sandbox_max_containers=cfg.sandbox_max_containers,
+                      pids_limit=cfg.pids_limit, stop_grace_seconds=cfg.stop_grace_seconds, audit_exec=audit_exec,
+                      local_source=local_source, artifacts_dir=out_dir, gateway_networks=cfg.gateway_networks,
+                      **resolve_io(cfg, dk.Docker(cfg.docker_bin)))
+    job = Job(doc, limits, opts, dk.Docker(cfg.docker_bin), sink, redactor)
+    if bundle:
+        job.ctx.input_bundle = lambda: bundle
+    import signal
+
+    def stop(signum, frame):
+        job.ctx.cancel("cancelled")
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    print(f"job {jid}: {doc['job']['kind']} of {(doc['job']['repo'] or {}).get('full_name', 'an input bundle')} ({doc['job']['agent_mode']}), "
+          f"limits job {limits.job_cpus:g} CPU / {limits.job_memory_bytes / GIB:.1f} GB, sandbox {limits.sandbox_cpus:g} CPU / "
+          f"{limits.sandbox_memory_bytes / GIB:.1f} GB; output in {out_dir}", flush=True)
+    try:
+        summary = job.run()
+    finally:
+        sink.close()
+    for name, data in job.artifacts.items():
+        (out_dir / name).write_bytes(data)
+    print(json.dumps({k: summary[k] for k in ("state", "state_reason", "spent_usd", "exit_code", "steps")}, indent=1))
+    return 0 if summary["state"] == "succeeded" else 1

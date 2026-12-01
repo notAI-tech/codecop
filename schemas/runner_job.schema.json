@@ -1,0 +1,524 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeCop runner job document",
+  "description": "The answer to `POST /api/v1/runner/claim` (the console's API, 'Hosted runner protocol'). Version 1. Secrets appear in `secrets` only, are sent over TLS, and are held in the worker's memory: the worker never logs this document, never writes it to disk, and never passes a secret into a job container (the gateway injects them). Everything outside `secrets` is safe to log. A runner must ignore fields it does not know: a newer server may send more.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "job",
+    "secrets",
+    "images"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "job": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "trigger",
+        "attempt",
+        "lease_seconds",
+        "heartbeat_seconds",
+        "org",
+        "repo",
+        "project",
+        "ref",
+        "head_sha",
+        "base_ref",
+        "base_sha",
+        "pr_number",
+        "agent_mode",
+        "billing_source",
+        "budget_usd",
+        "engine",
+        "limits",
+        "pr",
+        "db",
+        "console",
+        "input"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^job_[0-9A-Z]{26}$"
+        },
+        "kind": {
+          "enum": [
+            "scan",
+            "pr_scan",
+            "db_check",
+            "prove"
+          ]
+        },
+        "trigger": {
+          "enum": [
+            "manual",
+            "api",
+            "push",
+            "pull_request",
+            "schedule",
+            "base_for_pr",
+            "retry",
+            "cli"
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1 on the first claim; a job taken back from a lost runner is claimed again with the next attempt."
+        },
+        "lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The lease lasts this long after each job heartbeat (`runner.lease_seconds`)."
+        },
+        "heartbeat_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How often to post `/jobs/{id}/heartbeat` while the job runs."
+        },
+        "org": {
+          "type": "object",
+          "required": [
+            "id",
+            "slug"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "integer"
+            },
+            "slug": {
+              "type": "string"
+            }
+          }
+        },
+        "repo": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "null for a `db_check` or `prove` job.",
+          "required": [
+            "id",
+            "full_name",
+            "name",
+            "default_branch",
+            "private"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "integer"
+            },
+            "full_name": {
+              "type": "string",
+              "description": "owner/name"
+            },
+            "name": {
+              "type": "string",
+              "description": "The directory the scan uses (`/src/<name>`), which is also the project's name."
+            },
+            "default_branch": {
+              "type": "string"
+            },
+            "private": {
+              "type": "boolean"
+            }
+          }
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The console project: the CLI's `project` (the repository directory name). null for a `db_check` job."
+        },
+        "ref": {
+          "type": "string",
+          "description": "What to fetch: `refs/heads/main`, `refs/pull/7/head`. Empty for `db_check` and `prove` jobs."
+        },
+        "head_sha": {
+          "type": "string",
+          "description": "The commit to check out. Empty: the tip of `ref` at fetch time."
+        },
+        "base_ref": {
+          "type": "string",
+          "description": "pr_scan: the base branch name (`main`); fetched as `origin/<base_ref>`."
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "agent_mode": {
+          "enum": [
+            "agent",
+            "free"
+          ],
+          "description": "`free`: run every CLI command with `--no-agent`."
+        },
+        "billing_source": {
+          "enum": [
+            "qopt",
+            "org_key",
+            "runner_key",
+            "none"
+          ],
+          "description": "Whose Anthropic key pays. `runner_key`: the runner's own configured key (self-hosted runners only); `none`: free mode."
+        },
+        "budget_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Passed as `--budget`. null in free mode."
+        },
+        "engine": {
+          "type": "string",
+          "description": "Passed as `--engine`: `auto`, `clickhouse`, `postgres`."
+        },
+        "limits": {
+          "type": "object",
+          "required": [
+            "timeout_seconds",
+            "job_cpus",
+            "job_memory_bytes",
+            "sandbox_cpus",
+            "sandbox_memory_bytes"
+          ],
+          "additionalProperties": false,
+          "description": "From the organisation's hosted settings; the runner caps them by its own config.",
+          "properties": {
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "job_cpus": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "job_memory_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "sandbox_cpus": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "sandbox_memory_bytes": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "pr": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "pr_scan only: what `codecop ci compare` and `codecop ci suggest` need.",
+          "required": [
+            "fail_on",
+            "suggest",
+            "suggest_max",
+            "fork"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "fail_on": {
+              "enum": [
+                "never",
+                "new",
+                "worse",
+                "any",
+                "low",
+                "medium",
+                "high",
+                "critical"
+              ]
+            },
+            "suggest": {
+              "type": "boolean"
+            },
+            "suggest_max": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fork": {
+              "type": "boolean"
+            },
+            "head_ref": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Optional: the pull request's head branch name. The worker checks the head commit out under it (`git checkout -B <head_ref> <head_sha>`); absent or null: `pull/<pr_number>`."
+            }
+          }
+        },
+        "db": {
+          "type": "object",
+          "required": [
+            "connections"
+          ],
+          "additionalProperties": false,
+          "description": "Stored database connections the `pull` phase uses. Names and options only: the credentials are in `secrets.db`.",
+          "properties": {
+            "connections": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "engine",
+                  "tiers",
+                  "hours",
+                  "tls"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "engine": {
+                    "enum": [
+                      "clickhouse",
+                      "postgres"
+                    ]
+                  },
+                  "tiers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "hours": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "tls": {
+                    "enum": [
+                      "verify",
+                      "verify_ca",
+                      "no_verify"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "console": {
+          "type": "object",
+          "required": [
+            "url",
+            "job_url"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "The console's base URL: the upstream of the gateway's `/codecop/` route."
+            },
+            "job_url": {
+              "type": "string",
+              "description": "The job's page, for links in logs."
+            }
+          }
+        },
+        "input": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`prove` only: the input bundle the CLI uploaded (stage files bench needs: SQL candidates, table definitions, data profile, settings; never repository code). Download it with `GET /api/v1/runner/jobs/{id}/artifacts/input.tar.gz`, unpack it as the out dir, run `command`, upload the result files as `output.tar.gz`.",
+          "required": [
+            "name",
+            "bytes",
+            "sha256",
+            "command",
+            "max_output_bytes"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "const": "input.tar.gz"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The CodeCop command to run in the scan container, as argv (`[\"codecop\", \"bench\", \"--out\", \"/out\", ...]`), chosen by the server from what the CLI asked."
+            },
+            "max_output_bytes": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "required": [
+        "git",
+        "agent",
+        "console",
+        "db"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "git": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "null for `db_check` and `prove` jobs.",
+          "required": [
+            "upstream",
+            "header",
+            "expires_at"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "upstream": {
+              "type": "string",
+              "description": "The clone URL (https, no credentials in it)."
+            },
+            "header": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "A full HTTP header line the gateway adds to git requests, such as `Authorization: Basic …`. null: a public repository, no credential."
+            },
+            "expires_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            }
+          }
+        },
+        "agent": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "null in free mode, for `db_check` and `prove` jobs (never an agent key), and when `billing_source` is `runner_key` (the runner uses its own key).",
+          "required": [
+            "source",
+            "upstream",
+            "key"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "enum": [
+                "qopt",
+                "org"
+              ],
+              "description": "`qopt`: CodeCop's key, sent to shared runners only. `org`: the organisation's own key."
+            },
+            "upstream": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          }
+        },
+        "console": {
+          "type": "object",
+          "required": [
+            "token"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "token": {
+              "type": "string",
+              "pattern": "^codecop_j_",
+              "description": "The job token: `runs:write` and `runs:read` for this job's project, valid while the job is running. The gateway puts it in place of the placeholder."
+            }
+          }
+        },
+        "db": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "env"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "env": {
+                "type": "string",
+                "description": "The env-file text the CLI reads (`CH_HOST=…`). Written to a tmpfs file in the pull container, mode 0600."
+              },
+              "host": {
+                "type": "string"
+              },
+              "port": {
+                "type": "integer"
+              },
+              "ca_pem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "required": [
+        "job",
+        "sandbox_allow"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "job": {
+          "type": "string",
+          "description": "The job image, pinned by digest. Empty: the runner's own configured image."
+        },
+        "sandbox_allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Images the Docker API filter lets the scan container pull and start."
+        }
+      }
+    }
+  }
+}

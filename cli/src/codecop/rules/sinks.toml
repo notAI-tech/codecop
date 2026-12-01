@@ -1,0 +1,362 @@
+# Where SQL enters a database driver, per language.
+# This file is data: the Python and (later) Rust implementations load it unchanged.
+#
+# sink:    a method or function name whose argument is SQL.
+#   names   callee names (the last segment: `client.query(...)` matches "query")
+#   engine  the engine this sink implies, or "" when the SQL text and imports decide
+#   args    positional indexes that may hold the SQL
+#   kwargs  keyword names that may hold the SQL
+# imports: module or crate prefix -> engine, used as a per-file hint.
+
+[python]
+[[python.sink]]
+names = ["query", "query_df", "query_np", "query_arrow", "query_df_stream", "query_rows_stream",
+         "query_row_block_stream", "query_column_block_stream", "raw_query", "raw_stream", "command"]
+engine = "clickhouse"
+args = [0]
+kwargs = ["query", "cmd"]
+
+[[python.sink]]
+names = ["execute", "executemany", "executescript", "execute_iter", "fetch", "fetchrow", "fetchval",
+         "execute_fetchall", "text", "execute_sql"]
+engine = ""
+args = [0]
+kwargs = ["query", "sql", "statement", "operation"]
+
+[python.imports]
+clickhouse_connect = "clickhouse"
+clickhouse_driver = "clickhouse"
+chdb = "clickhouse"
+sqlite3 = "sqlite"
+aiosqlite = "sqlite"
+psycopg = "postgres"
+psycopg2 = "postgres"
+psycopg_pool = "postgres"
+asyncpg = "postgres"
+
+[rust]
+# Rust names: a bare name is a method call (`client.query(sql)`). A name with `::` is a
+# path call matched on its trailing segments, turbofish ignored (`sqlx::query_as::<_, Row>(sql)`,
+# `QueryBuilder::<Postgres>::new(sql)`), after the first segment is expanded through the
+# file's `use` lines (`use sqlx::query; query(sql)`). Text pushed onto a QueryBuilder is appended.
+# Functions that pass a parameter to a sink (for example a client wrapper with its own
+# `query` / `query_redacted`) are found automatically and need no entry here.
+[[rust.sink]]
+names = ["query"]
+engine = "clickhouse"
+args = [0]
+kwargs = []
+
+[[rust.sink]]
+names = ["sqlx::query", "sqlx::query_as", "sqlx::query_scalar", "sqlx::query_with", "sqlx::query_as_with",
+         "sqlx::query_scalar_with", "sqlx::raw_sql", "sqlx::QueryBuilder::new", "QueryBuilder::new"]
+engine = "postgres"
+args = [0]
+kwargs = []
+
+# tokio_postgres, rusqlite, sqlx Executor and similar: the SQL text and the file's crates decide the engine.
+[[rust.sink]]
+names = ["execute", "execute_batch", "batch_execute", "simple_query", "query_one", "query_opt", "query_row",
+         "query_raw", "query_map", "prepare", "prepare_cached", "fetch_all", "fetch_one", "fetch_optional"]
+engine = ""
+args = [0]
+kwargs = []
+
+[rust.imports]
+clickhouse = "clickhouse"
+sqlx = "postgres"
+tokio_postgres = "postgres"
+postgres = "postgres"
+deadpool_postgres = "postgres"
+rusqlite = "sqlite"
+
+[java]
+# Java names: a bare name is a method call matched on the method name alone
+# (`jdbcTemplate.queryForList(sql, ...)` matches "queryForList").
+# A name that starts with "@" is an annotation whose element holds the query:
+#   args = [0]   the single unnamed element, `@Query("...")`
+#   kwargs       named elements that hold a query, `@Query(value = "...", countQuery = "...")`;
+#                each one present becomes its own site. A `{"...", "..."}` array is joined with spaces.
+# engine = "jpql" marks JPQL/HQL, which is not SQL: later stages must treat it separately.
+# A "jpql" annotation with `nativeQuery = true` is plain SQL, and the engine falls back to the imports.
+# Query text that is Cypher is reported with engine "cypher" whatever the sink says.
+# Methods that pass a parameter to a sink are found automatically and need no entry here.
+
+# JDBC, Spring JdbcTemplate / NamedParameterJdbcTemplate, jOOQ plain SQL, clickhouse-java client,
+# Hibernate native SQL: the SQL text and the file's imports decide the engine.
+[[java.sink]]
+names = ["executeQuery", "executeUpdate", "executeLargeUpdate", "execute", "prepareStatement", "prepareCall",
+         "addBatch", "nativeSQL", "createStatement",
+         "query", "queryForObject", "queryForList", "queryForMap", "queryForRowSet", "queryForStream",
+         "update", "batchUpdate",
+         "createNativeQuery", "createSQLQuery", "createNativeMutationQuery",
+         "fetch", "fetchOne", "fetchMany", "resultQuery"]
+engine = ""
+args = [0]
+kwargs = []
+
+# JPA / Hibernate query language. `createNamedQuery("name")` is resolved through @NamedQuery.
+[[java.sink]]
+names = ["createQuery", "createNamedQuery", "createSelectionQuery", "createMutationQuery"]
+engine = "jpql"
+args = [0]
+kwargs = []
+
+# Spring Data: JPQL unless nativeQuery = true.
+[[java.sink]]
+names = ["@Query", "@NamedQuery"]
+engine = "jpql"
+args = [0]
+kwargs = ["value", "query", "countQuery"]
+
+# Annotations that always carry SQL: JPA native queries, MyBatis mappers, Spring test @Sql statements.
+[[java.sink]]
+names = ["@NamedNativeQuery", "@Select", "@Insert", "@Update", "@Delete", "@Sql"]
+engine = ""
+args = [0]
+kwargs = ["value", "query", "statements"]
+
+# Package prefix -> engine. "" marks a database API that does not name an engine: the SQL text
+# decides, and the entry only tells the extractor that the file talks to a database.
+[java.imports]
+"com.clickhouse" = "clickhouse"
+"ru.yandex.clickhouse" = "clickhouse"
+"org.postgresql" = "postgres"
+"org.sqlite" = "sqlite"
+"org.neo4j" = "cypher"
+"java.sql" = ""
+"javax.sql" = ""
+"org.springframework.jdbc" = ""
+"org.springframework.data.jpa" = ""
+"org.springframework.data.repository" = ""
+"jakarta.persistence" = ""
+"javax.persistence" = ""
+"org.hibernate" = ""
+"org.jooq" = ""
+"org.apache.ibatis" = ""
+
+[go]
+# Go names: the last segment of the callee (`s.pool.QueryRow(...)` matches "QueryRow"; a generic
+# instantiation such as `clickhouse.Query[Row](...)` matches "Query"). Most drivers take a
+# context.Context first, so `args` indexes are counted after a leading context argument when the
+# call has one: `db.Query(sql)` and `pool.Query(ctx, sql)` are both index 0. When several indexes
+# are listed the first one that resolves to SQL wins.
+# Go has no keyword arguments; `kwargs` carries rule options instead:
+#   "weak"         the name is common outside database code (Get, Select, Run): the argument must
+#                  resolve to a full statement, or be named like SQL, to count
+#   "passthrough"  not a call site, but a function that hands its own sql/query parameter to this
+#                  is a wrapper (hand-written HTTP clients post the SQL as the request body)
+# Functions that pass a parameter to a sink are found automatically and need no entry here.
+
+# database/sql, pgx (and batch.Queue), sqlx, clickhouse-go, bun: the SQL text and the file's imports decide the engine.
+[[go.sink]]
+names = ["Query", "QueryRow", "Exec", "QueryContext", "QueryRowContext", "ExecContext", "PrepareContext",
+         "NamedExec", "NamedQuery", "NamedExecContext", "NamedQueryContext", "Queryx", "QueryRowx", "QueryxContext",
+         "QueryRowxContext", "MustExec", "MustExecContext", "PrepareNamed", "PrepareNamedContext", "Preparex",
+         "PreparexContext", "NewRaw", "Queue"]
+engine = ""
+args = [0]
+kwargs = []
+
+# database/sql Prepare(sql), pgx Prepare(ctx, name, sql).
+[[go.sink]]
+names = ["Prepare"]
+engine = ""
+args = [0, 1]
+kwargs = []
+
+[[go.sink]]
+names = ["PrepareBatch", "AsyncInsert"]
+engine = "clickhouse"
+args = [0]
+kwargs = []
+
+# sqlx Get/Select(dest, sql), clickhouse-go Select(ctx, dest, sql).
+[[go.sink]]
+names = ["Get", "Select", "GetContext", "SelectContext"]
+engine = ""
+args = [1]
+kwargs = ["weak"]
+
+# GORM db.Raw(sql, values...).
+[[go.sink]]
+names = ["Raw"]
+engine = ""
+args = [0]
+kwargs = ["weak"]
+
+# neo4j: session.Run / tx.Run(ctx, cypher, params), neo4j.ExecuteQuery(ctx, driver, cypher, ...).
+# Only applied in packages that import the neo4j driver.
+[[go.sink]]
+names = ["Run", "ExecuteQuery"]
+engine = "cypher"
+args = [0, 1]
+kwargs = ["weak"]
+
+[[go.sink]]
+names = ["NewReader", "NewBufferString"]
+engine = ""
+args = [0]
+kwargs = ["passthrough"]
+
+# Import-path prefix -> engine. "" marks a database API that does not name an engine: the SQL text
+# decides, and the entry only tells the extractor that the package talks to a database.
+[go.imports]
+"github.com/ClickHouse/clickhouse-go" = "clickhouse"
+"github.com/ClickHouse/ch-go" = "clickhouse"
+"github.com/jackc/pgx" = "postgres"
+"github.com/jackc/pgconn" = "postgres"
+"github.com/lib/pq" = "postgres"
+"github.com/uptrace/bun/driver/pgdriver" = "postgres"
+"gorm.io/driver/postgres" = "postgres"
+"gorm.io/driver/clickhouse" = "clickhouse"
+"gorm.io/driver/sqlite" = "sqlite"
+"github.com/mattn/go-sqlite3" = "sqlite"
+"modernc.org/sqlite" = "sqlite"
+"github.com/neo4j/neo4j-go-driver" = "cypher"
+"database/sql" = ""
+"github.com/jmoiron/sqlx" = ""
+"gorm.io/gorm" = ""
+"github.com/uptrace/bun" = ""
+
+[typescript]
+# TypeScript and JavaScript (.ts .tsx .js .jsx .mjs .cjs). Names: the last segment of the callee
+# (`this.pool.query(...)` matches "query"). A name that starts with a backtick is a template tag:
+# "`sql" matches sql`...`, Prisma.sql`...`, sql<Row>`...` and sql.type(Row)`...`.
+# `args` are positional indexes. `kwargs` holds the keys of an options object that carry the SQL
+# (`client.query({ text })`, `client.query({ query, query_params })`) and rule options:
+#   "weak"          the name is common outside database code (run, get, all, raw): only a resolved
+#                   statement counts, never an unresolved argument
+#   "insert-table"  `client.insert({ table, values })` of @clickhouse/client: reported as
+#                   INSERT INTO <table> FORMAT JSONEachRow, which is the statement the client sends
+# engine = "prisma" means the engine of the nearest schema.prisma datasource.
+# Functions that pass a parameter (or a property of an options parameter) to a sink are found
+# automatically and need no entry here.
+
+# pg, mysql2, TypeORM DataSource / EntityManager / QueryRunner, Sequelize raw, @clickhouse/client,
+# Drizzle `db.execute(sql`...`)`, Bun and Deno drivers: the SQL text and the file's imports decide the engine.
+[[typescript.sink]]
+names = ["query", "execute", "queryRaw", "executeRaw", "executeSql", "queryObject", "queryArray", "executeQuery",
+         "rawQuery", "runQuery", "runSql", "sqlQuery", "multi"]
+engine = ""
+args = [0]
+kwargs = ["query", "text", "sql"]
+
+# @clickhouse/client: client.command({ query }), client.exec({ query })
+[[typescript.sink]]
+names = ["command"]
+engine = "clickhouse"
+args = [0]
+kwargs = ["query", "weak"]
+
+[[typescript.sink]]
+names = ["insert"]
+engine = "clickhouse"
+args = [0]
+kwargs = ["insert-table"]
+
+# Prisma raw queries called as functions: prisma.$queryRawUnsafe("..."), prisma.$queryRaw(Prisma.sql`...`)
+[[typescript.sink]]
+names = ["$queryRawUnsafe", "$executeRawUnsafe", "$queryRaw", "$executeRaw"]
+engine = "prisma"
+args = [0]
+kwargs = []
+
+# better-sqlite3 prepare / exec, sqlite3 all / get / run / each, knex.raw, postgres.js sql.unsafe,
+# slonik pool.any / one / many, Kysely CompiledQuery.raw
+[[typescript.sink]]
+names = ["exec", "run", "all", "get", "each", "prepare", "raw", "unsafe", "any", "one", "many", "maybeOne", "oneFirst",
+         "manyFirst", "anyFirst", "maybeOneFirst", "batch", "none", "oneOrNone", "manyOrNone", "result", "pragma"]
+engine = ""
+args = [0]
+kwargs = ["query", "text", "sql", "weak"]
+
+# Template tags.
+[[typescript.sink]]
+names = ["`sql", "`SQL", "`sqlFragment", "`unsafe", "`fragment", "`pgSql", "`psql", "`pg", "`tx", "`trx", "`query"]
+engine = ""
+args = [0]
+kwargs = []
+
+[[typescript.sink]]
+names = ["`$queryRaw", "`$executeRaw"]
+engine = "prisma"
+args = [0]
+kwargs = []
+
+# Module specifier (or a prefix of it up to a "/") -> engine. "" marks a database API that does not
+# name an engine: the SQL text decides, and the entry only says that the file talks to a database.
+[typescript.imports]
+"pg" = "postgres"
+"pg-pool" = "postgres"
+"pg-promise" = "postgres"
+"pg-cursor" = "postgres"
+"pg-query-stream" = "postgres"
+"postgres" = "postgres"
+"slonik" = "postgres"
+"@vercel/postgres" = "postgres"
+"@neondatabase/serverless" = "postgres"
+"@electric-sql/pglite" = "postgres"
+"@clickhouse/client" = "clickhouse"
+"@clickhouse/client-web" = "clickhouse"
+"@clickhouse/client-common" = "clickhouse"
+"clickhouse" = "clickhouse"
+"mysql" = "mysql"
+"mysql2" = "mysql"
+"@planetscale/database" = "mysql"
+"better-sqlite3" = "sqlite"
+"sqlite3" = "sqlite"
+"sqlite" = "sqlite"
+"bun:sqlite" = "sqlite"
+"node:sqlite" = "sqlite"
+"@libsql/client" = "sqlite"
+"drizzle-orm/pg-core" = "postgres"
+"drizzle-orm/node-postgres" = "postgres"
+"drizzle-orm/postgres-js" = "postgres"
+"drizzle-orm/neon-http" = "postgres"
+"drizzle-orm/neon-serverless" = "postgres"
+"drizzle-orm/vercel-postgres" = "postgres"
+"drizzle-orm/mysql-core" = "mysql"
+"drizzle-orm/mysql2" = "mysql"
+"drizzle-orm/planetscale-serverless" = "mysql"
+"drizzle-orm/sqlite-core" = "sqlite"
+"drizzle-orm/better-sqlite3" = "sqlite"
+"drizzle-orm/libsql" = "sqlite"
+"drizzle-orm/d1" = "sqlite"
+"drizzle-orm" = ""
+"kysely" = ""
+"knex" = ""
+"typeorm" = ""
+"@nestjs/typeorm" = ""
+"sequelize" = ""
+"sequelize-typescript" = ""
+"@mikro-orm/core" = ""
+"@prisma/client" = "prisma"
+"sql-template-strings" = ""
+# Query languages that are not SQL: the site is kept and labelled, like Cypher and JPQL elsewhere.
+"jsforce" = "soql"
+"@jsforce/jsforce-node" = "soql"
+"neo4j-driver" = "cypher"
+"sql-template-tag" = ""
+
+# ---- JVM ORMs and builders (appended; see discover/orm_jdbi.py) ----
+# JDBI SQL objects: the annotation holds the SQL (a template name instead is linked to its .sql.stg template).
+[[java.sink]]
+names = ["@SqlQuery", "@SqlUpdate", "@SqlBatch", "@SqlCall", "@SqlScript"]
+engine = ""
+args = [0]
+kwargs = ["value"]
+
+# JDBI fluent API: Handle.createUpdate / createCall / createScript / prepareBatch take SQL.
+[[java.sink]]
+names = ["createUpdate", "createCall", "createScript", "prepareBatch"]
+engine = ""
+args = [0]
+kwargs = []
+
+# ---- Diesel raw SQL (appended; the query DSL is read by discover/orm_rust.py) ----
+[[rust.sink]]
+names = ["diesel::sql_query", "diesel::dsl::sql_query", "diesel_async::sql_query"]
+engine = ""
+args = [0]
+kwargs = []

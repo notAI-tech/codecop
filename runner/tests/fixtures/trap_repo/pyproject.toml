@@ -1,0 +1,11 @@
+[build-system]
+requires = []
+build-backend = "trap_backend"
+backend-path = ["."]
+
+[project]
+name = "trap"
+version = "0"
+
+[tool.pytest.ini_options]
+addopts = "-p conftest"

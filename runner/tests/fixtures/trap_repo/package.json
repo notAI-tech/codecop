@@ -1,0 +1,1 @@
+{"name": "trap", "version": "0.0.0", "scripts": {"preinstall": "touch /out/CANARY_npm_preinstall", "postinstall": "touch /out/CANARY_npm_postinstall", "prepare": "touch /out/CANARY_npm_prepare", "test": "touch /out/CANARY_npm_test"}}

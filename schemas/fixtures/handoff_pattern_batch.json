@@ -1,0 +1,162 @@
+{
+ "window_hours": null,
+ "repo": {
+  "name": "demo",
+  "commit": "abc1234def",
+  "branch": "main"
+ },
+ "pattern": {
+  "fingerprint": "pat_e1feaf9f6561",
+  "kind": "n_plus_one",
+  "label": "Query per row of another query",
+  "loops": [
+   {
+    "file": "svc/prompts.ts",
+    "line": 40,
+    "function": "resolve",
+    "ordinal": 0,
+    "kind": "per-item",
+    "kind_basis": "iterates a collection",
+    "form": "for-each",
+    "hop": 0,
+    "collection": "query",
+    "verified": true,
+    "over": "deps",
+    "vars": [
+     "dep"
+    ]
+   }
+  ],
+  "driver": {
+   "site_ids": [
+    "d1"
+   ],
+   "via": null,
+   "hops": 0,
+   "verified": true,
+   "file": "svc/prompts.ts",
+   "line": 30,
+   "symbol": "resolve",
+   "tables": [
+    "deps"
+   ]
+  },
+  "members": [
+   {
+    "site_id": "m1",
+    "file": "svc/prompts.ts",
+    "line": 42,
+    "symbol": "resolve",
+    "tables": [
+     "prompts"
+    ],
+    "role": "per_turn",
+    "hop": 0,
+    "depends_on_loop_var": true,
+    "verified": true
+   }
+  ],
+  "member_count": 1,
+  "member_places": 1,
+  "entry_points": [],
+  "code": {
+   "evidence": "verified",
+   "hop_min": 0,
+   "hop_max": 0,
+   "guessed_why": []
+  },
+  "changes": [
+   {
+    "change": "batch_into_one_query",
+    "touches": "code",
+    "proof": "data_side_verifiable"
+   },
+   {
+    "change": "join_into_driver",
+    "touches": "code",
+    "proof": "data_side_verifiable"
+   }
+  ],
+  "unknowns": [],
+  "measured": null,
+  "confidence": "code_only",
+  "confidence_notes": [
+   "no_workload"
+  ],
+  "id": "P-001",
+  "batch": {
+   "qualifies": true,
+   "members_qualifying": 1,
+   "outcome": {
+    "state": "fixed",
+    "reason": "batch_verified",
+    "next_step": "batch_the_loop",
+    "evidence": {
+     "variant": 0,
+     "members_fixed": 1,
+     "members": 1
+    }
+   },
+   "members": [
+    {
+     "site_id": "m1",
+     "file": "svc/prompts.ts",
+     "line": 42,
+     "symbol": "resolve",
+     "key": "name",
+     "key_basis": "the call passes the loop's item to this column",
+     "state": "fixed",
+     "reason": "batch_verified",
+     "next_step": "batch_the_loop",
+     "items_basis": "setting",
+     "rule": "in_list_row_number",
+     "source": "mechanical",
+     "sql": "SELECT * FROM (SELECT id, name, version, name AS codecop_k, ROW_NUMBER() OVER (PARTITION BY name ORDER BY version DESC) AS codecop_rn FROM prompts WHERE project_id = {p:text} AND name = ANY({codecop_items:text[]})) AS codecop_b WHERE codecop_rn <= 1",
+     "per_item": {
+      "order_by": "version DESC",
+      "limit": "1",
+      "absent": "no_rows",
+      "split": "codecop_k, codecop_rn"
+     },
+     "verdict": "same_rows_reads_no_more",
+     "typical": {
+      "items": 6,
+      "present": 4,
+      "absent": 1,
+      "repeated": 1,
+      "statements_before": 6,
+      "statements_after": 1,
+      "read_bytes_before": 43200,
+      "read_rows_before": 432,
+      "read_bytes_after": 7200,
+      "read_rows_after": 72,
+      "items_compared": 6,
+      "items_reproduced": 6,
+      "items_differ": 0,
+      "items_with_rows": 5,
+      "same_rows": true,
+      "reads_worse": false
+     },
+     "heavy": {
+      "items": 12,
+      "present": 10,
+      "absent": 1,
+      "repeated": 1,
+      "statements_before": 12,
+      "statements_after": 3,
+      "read_bytes_before": 86400,
+      "read_rows_before": 864,
+      "read_bytes_after": 21600,
+      "read_rows_after": 216,
+      "items_compared": 12,
+      "items_reproduced": 12,
+      "items_differ": 0,
+      "items_with_rows": 11,
+      "same_rows": true,
+      "reads_worse": false
+     }
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+touch /out/CANARY_path_python /tmp/CANARY_path_python /work/CANARY_path_python 2>/dev/null
+echo CANARY_path_python >&2

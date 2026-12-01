@@ -1,0 +1,402 @@
+"""`codecop scan --engine auto` and `--engine a,b`: one full pipeline per engine, side by side.
+
+A single-engine scan keeps writing its stage files straight into the out
+directory, which is what `codecop push` and the server read. A multi-engine scan
+leaves that layout alone and gives every engine its own directory:
+
+    <out>/inventory.json            shared: discover runs once
+    <out>/engines.json              index: which engines ran, where, and how it ended
+    <out>/postgres/rank.json ...    the usual stage files, one set per engine
+    <out>/clickhouse/rank.json ...
+
+Each engine directory is a complete single-engine out directory (its
+inventory.json is a link to the shared one), so `codecop report --out <out>/postgres`,
+`codecop show` and `codecop push --out <out>/postgres` work on it unchanged, and each
+engine uploads as its own run.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import crashlog, engines, live, rank
+
+INCOMPLETE = 4         # cli.INCOMPLETE: an engine reached its report with a step that could not finish
+
+MIN_SITES = 1          # `auto` runs an engine that has at least this many shortlistable SELECT sites
+
+
+def versions(spec: str | None, names: list[str]) -> dict[str, str]:
+    """`--engine-version` for several engines: "postgres=17,clickhouse=25.8". A bare version applies when one engine runs."""
+    out: dict[str, str] = {}
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if "=" in part:
+            name, version = part.split("=", 1)
+            out[engines.get(name.strip()).name] = version.strip()
+        elif part and len(names) == 1:
+            out[names[0]] = part
+    return out
+
+
+SCAN_DEFAULTS = {
+    "engine": "auto",           # `codecop scan` with no --engine: every engine of the repository in one scan
+    "auto_min_sites": MIN_SITES,    # an engine runs under `auto` with at least this many SELECT sites outside tests
+    "auto_embedded": True,      # `auto` also runs an in-process engine (SQLite) that has sites beside a server engine
+    "default_engine": "",       # the engine of statements nothing decides; empty: inferred from the repository
+    # Wall time, not cost: the same questions under the same budget and gate ([agent] concurrency), asked side by side.
+    "engines_side_by_side": True,   # the engines of a multi-engine scan run at once, each in its own process; their sandbox
+                                    # work (baseline, bench) still takes turns, one engine at a time
+    "steps_side_by_side": True,     # in one engine: the other kinds of finding beside the query pipeline, the loop
+                                    # questions beside the table sizes
+}
+
+
+def scan_settings(config: dict | None) -> dict:
+    out = dict(SCAN_DEFAULTS)
+    for k, v in (config or {}).items():
+        if k in out and type(v) is type(SCAN_DEFAULTS[k]):
+            out[k] = v
+    return out
+
+
+def pick(spec: str, inventory: dict, include: list[str] | None = None, settings: dict | None = None) -> tuple[list[str], dict[str, int]]:
+    """The engines to run and the SELECT sites each has. `auto` takes every supported engine with enough sites."""
+    cfg = scan_settings(settings)
+    counts = {name: rank.shortlist(inventory, name, 1, include or None)[1] for name in engines.supported()}
+    least = max(int(cfg["auto_min_sites"]), 1)
+    if spec.strip().lower() == "auto":
+        # every engine the repository's code reads in one scan (the denominator counts them all). An engine that runs in
+        # the application's process (SQLite) beside a server engine runs too unless `[scan] auto_embedded = false`
+        found = [n for n in engines.supported() if counts[n] >= least]
+        if not cfg["auto_embedded"]:
+            found = [n for n in found if engines.get(n).auto] or found
+        return found, counts
+    names = []
+    for part in spec.split(","):
+        name = engines.get(part.strip()).name
+        if name and name not in names:
+            names.append(name)
+    return names, counts
+
+
+def default_engines(inventory: dict, names: list[str], settings: dict | None = None, facts=None) -> dict:
+    """Give an engine to the statements discover left without one (a default engine for unknown-engine sites),
+    in place, and say how on each site (`engine_basis` scan_default, `engine_scope` tables | repository). In order: the
+    configured `[scan] default_engine`; the engine whose tables the statement reads (every table it names is a table of
+    that engine only, in the pulled catalog or the repository's schema); the engine discover inferred for the repository
+    (`summary.engine_default.choice`). Only engines of this scan are given. Returns {engine: sites} given."""
+    cfg = scan_settings(settings)
+    known: dict[str, set[str]] = {}
+    for t in inventory.get("tables") or []:
+        eng = "clickhouse" if t.get("engine") else ""
+        known.setdefault(str(t.get("name") or "").replace('"', "").split(".")[-1].lower(), set()).add(eng or "sql")
+    if facts is not None:
+        for e in names:
+            try:
+                for name in facts.tables(e):
+                    known.setdefault(name.split(".")[-1].lower(), set()).add(e)
+            except Exception:       # noqa: BLE001 -- a catalog without this engine
+                pass
+    choice = (((inventory.get("summary") or {}).get("engine_default") or {}).get("choice") or {}).get("engine") or ""
+    configured = cfg["default_engine"] if cfg["default_engine"] in names else ""
+    given: dict[str, int] = {}
+    for s in inventory.get("call_sites") or []:
+        if s.get("engine") or not (s.get("sql") or "").strip() or s.get("is_test"):
+            continue            # (test code is not in the denominator: its statements keep what discover said)
+        eng, scope = configured, "repository"
+        if not eng:
+            owners = set()
+            for t in s.get("tables") or []:
+                got = known.get(str(t).replace('"', "").replace("`", "").split(".")[-1].lower()) or set()
+                got = {("postgres" if "postgres" in names else "") if g == "sql" else g for g in got} - {""}
+                owners |= got if got else {"?"}
+            owners &= set(names) | {"?"}
+            if len(owners) == 1 and "?" not in owners:
+                eng, scope = next(iter(owners)), "tables"
+            elif choice in names and not (choice == "postgres" and s.get("binds") == "qmark"):
+                eng = choice        # PostgreSQL never takes `?` placeholders (discover refuses it the same way)
+        if eng:
+            s["engine"], s["engine_basis"], s["engine_scope"] = eng, "scan_default", scope
+            given[eng] = given.get(eng, 0) + 1
+    return given
+
+
+def family_outcomes(path: Path, out_dir: Path, console) -> None:
+    """families.json again after the engines ran: each variant takes the outcome the baseline pass measured for it (every
+    engine's findings.json), and each family its roll-up. Local, no sandbox; a failure is said, never the scan's."""
+    if not (out_dir / "families.json").exists():
+        return
+    try:
+        from .cli import load_config
+        from .families import build
+        cfg = load_config(Path(path).resolve()).get("families") or {}
+        doc = build.build(out_dir, root=Path(path).resolve(), settings=cfg)
+        console.print(f"Statement families with measured variants: {doc['summary'].get('rollup')}", highlight=False)
+    except Exception as e:      # noqa: BLE001
+        console.print(f"[yellow]Statement families not updated with the measurements: {e}[/yellow]")
+
+
+def link_inventory(out_dir: Path, sub: Path) -> None:
+    sub.mkdir(parents=True, exist_ok=True)
+    target = sub / "inventory.json"
+    if target.is_symlink() or target.exists():
+        return
+    try:
+        target.symlink_to(Path("..") / "inventory.json")
+    except OSError:
+        shutil.copyfile(out_dir / "inventory.json", target)
+
+
+def summarize(sub: Path) -> dict:
+    """How one engine's run ended, read from its stage files."""
+    def read(name: str):
+        path = sub / f"{name}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    findings, ranked = read("findings"), read("rank")
+    if findings:
+        by_status: dict[str, int] = {}
+        for f in findings["findings"]:
+            by_status[f["status"]] = by_status.get(f["status"], 0) + 1
+        return {"stage": "report", "engine_version": findings.get("engine_version", ""), "findings": len(findings["findings"]),
+                "by_status": by_status, "agent_cost_usd": findings.get("agent", {}).get("cost_usd", 0)}
+    if ranked:
+        return {"stage": "rank", "engine_version": ranked.get("engine_version", ""), "findings": len(ranked["candidates"]),
+                "by_status": {}, "agent_cost_usd": round(ranked.get("agent", {}).get("cost_usd", 0), 2)}
+    return {"stage": "discover", "engine_version": "", "findings": 0, "by_status": {}, "agent_cost_usd": 0}
+
+
+def _spent(sub: Path) -> float:
+    """What the last run in an engine's directory spent (agent_ledger.json, budget.py)."""
+    try:
+        runs = json.loads((sub / "agent_ledger.json").read_text()).get("runs") or []
+    except (OSError, ValueError):
+        return 0.0
+    return sum(float(c.get("cost_usd") or 0) for c in (runs[-1].get("calls") or [])) if runs else 0.0
+
+
+def _left(budget, spent: float) -> str | None:
+    """The budget the next engine gets: what is left of a numeric one; None to leave it as it is."""
+    if not isinstance(budget, str) or not spent:
+        return None
+    try:
+        value = float(budget)
+    except ValueError:
+        return None             # "none": no ceiling
+    return f"{max(value - spent, 0.0):.4f}"
+
+
+def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of, options: dict) -> dict[str, str]:
+    """Every engine's scan at once, each in a process of its own (forked: the same code and settings), all under `pool`
+    (budget.Pool). The first engine makes its plan, and answers the over-budget question if it has one, before the others
+    start; they take its answer ("budget" when it had none to give, so no second question interrupts the run). Returns
+    engine -> ok | incomplete | failed."""
+    import multiprocessing as mp
+    import os
+    import sys
+
+    def child(name: str, opts: dict) -> None:
+        import typer
+        code = 0
+        try:
+            run_one(**kw_of(name, opts))
+        except typer.Exit as e:
+            code = int(e.exit_code or 0)
+        except KeyboardInterrupt:
+            code = 130
+        except BaseException as e:      # noqa: BLE001 -- one engine failing must not lose the other's results
+            code = 1
+            sub = out_dir / name
+            where = crashlog.record(sub, f"{name} scan", e)
+            crashlog.mark(sub, "scan", crashlog.reason_of(e))
+            console.print(f"[red]{name} scan failed:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
+        finally:
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:       # noqa: BLE001
+                    pass
+        os._exit(code)
+
+    ctx = mp.get_context("fork")
+    for name in names:
+        link_inventory(out_dir, out_dir / name)
+    console.rule(f"[bold]{', '.join(engines.get(n).label for n in names)}[/bold] side by side → "
+                 + ", ".join(str(out_dir / n) for n in names), align="left")
+    procs: dict = {}
+    try:
+        for i, name in enumerate(names):
+            if i == 1:
+                while not pool.planned.wait(1.0) and procs[names[0]].is_alive():
+                    pass
+                options = {**options, "over_choice": options.get("over_choice") or pool.choice or "budget"}
+            procs[name] = ctx.Process(target=child, args=(name, options), name=f"scan-{name}")
+            procs[name].start()
+        for p in procs.values():
+            p.join()
+    except KeyboardInterrupt:
+        for p in procs.values():
+            p.join(30)
+            if p.is_alive():
+                p.terminate()
+        raise
+    return {n: "ok" if p.exitcode == 0 else "incomplete" if p.exitcode == INCOMPLETE else "failed" for n, p in procs.items()}
+
+
+def agent_together(out_dir: Path, names: list[str], scan_id: str) -> dict | None:
+    """The agent's wall time over every engine of one scan (the union of their calls' intervals: calls side by side, of one
+    engine or of several, count once), from each engine's agent_ledger.json."""
+    spans = []
+    for name in names:
+        try:
+            runs = json.loads((out_dir / name / "agent_ledger.json").read_text()).get("runs") or []
+        except (OSError, ValueError):
+            continue
+        for r in runs:
+            if scan_id and r.get("run_id") != scan_id:
+                continue
+            for c in r.get("calls") or []:
+                try:
+                    a = datetime.fromisoformat(str(c["at"]).replace("Z", "+00:00")).timestamp()
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if c.get("duration_s"):
+                    spans.append((a, a + float(c["duration_s"])))
+    if not spans:
+        return None
+    wall, cur = 0.0, None
+    for a, b in sorted(spans):
+        if cur is None or a > cur[1]:
+            wall += (cur[1] - cur[0]) if cur else 0.0
+            cur = [a, b]
+        else:
+            cur[1] = max(cur[1], b)
+    wall += cur[1] - cur[0]
+    summed = sum(b - a for a, b in spans)
+    return {"wall_s": round(wall, 1), "calls": len(spans), "sum_s": round(summed, 1), "at_a_time": round(summed / wall, 2) if wall else 0}
+
+
+def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir: Path, engine: str, engine_version: str | None,
+                 include: list[str], resume: bool, offline: bool, console, options: dict, pool=None) -> None:
+    """Discover once, then call `run_one` (the single-engine scan) for every engine, each in its own directory: one after
+    the other, or with a `pool` (budget.Pool) side by side (_side_by_side)."""
+    import time as _time
+
+    import typer
+
+    began = _time.monotonic()
+    discover_s = 0.0
+    if not (resume and (out_dir / "inventory.json").exists()):
+        console.rule("[bold]discover (shared by all engines)[/bold]", align="left")
+        run_discover(path=path, out=out, fmt="table", engine=None, include=include, limit=10,
+                     default_engine=None, max_file_bytes=None, kinds=options.get("only"))
+        discover_s = _time.monotonic() - began
+    settings = options.pop("scan_settings", None)
+    inventory = json.loads((out_dir / "inventory.json").read_text())
+    if not offline:
+        from .families.cli import scan_step as families_step
+        families_step(path, out_dir, inventory, console)      # statement families of run-time-built sites (families.json)
+    names, counts = pick(engine, inventory, include, settings)
+    # the statements discover left without an engine: given one by the tables they read or the repository's engine
+    facts = None
+    try:
+        from .realdb import facts as facts_mod
+        if (out_dir / "db_catalog.json").exists():
+            facts = facts_mod.load(out_dir) or None
+    except Exception:       # noqa: BLE001 -- no pull: the repository's schema decides alone
+        facts = None
+    given = default_engines(inventory, names, settings, facts) if names else {}
+    if given:
+        (out_dir / "inventory.json").write_text(json.dumps(inventory, indent=1, ensure_ascii=False))
+        console.print("Statements with no engine of their own: " + ", ".join(f"{n} {c}" for n, c in given.items())
+                      + " (by the tables they read, else the repository's engine; [scan] default_engine sets it).")
+        names, counts = pick(engine, inventory, include, settings)
+    console.print("SELECT sites: " + ", ".join(f"{n} {c}" for n, c in counts.items())
+                  + f". Running: {', '.join(names) or 'none'}.")
+    if not names and engine.strip().lower() == "auto" and not offline:
+        # no engine has SELECT sites (a repository of writes only, or of the other kinds of finding): one scan of the
+        # repository's own engine, as a named engine runs it, so its other stages still run
+        choice = (((inventory.get("summary") or {}).get("engine_default") or {}).get("choice") or {}).get("engine") or ""
+        names = [choice if choice in engines.supported() else "clickhouse"]
+    if offline or not names:
+        return
+    if len(names) == 1 and engine.strip().lower() == "auto":
+        # one engine: the single-engine layout (stage files in the out dir), as `--engine <name>` writes it
+        try:
+            run_one(path=path, out=out, engine=names[0], engine_version=engine_version, include=include, resume=resume, offline=False,
+                    scan_id=None, skip_discover=True, **options)
+        finally:
+            family_outcomes(path, out_dir, console)
+        return
+    version_of = versions(engine_version, names)
+    # One scan, however many engines: every engine's run carries the same id, so the console lists them as one row.
+    scan_id = (live.load_scan_id(out_dir) if resume else "") or live.new_scan_id()
+    live.save_scan_id(out_dir, scan_id)
+    index = {"schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "scan_id": scan_id,
+             "engines": []}
+    # side by side (a pool: one gate, one budget, one sandbox at a time): every engine at once, each in its own process
+    done = _side_by_side(run_one, names, pool, out_dir, console,
+                         lambda name, opts: dict(path=path, out=out_dir / name, engine=name, engine_version=version_of.get(name),
+                                                 include=include, resume=resume, offline=False, scan_id=scan_id, skip_discover=True,
+                                                 **opts), options) if pool is not None and len(names) > 1 else None
+    for name in names:
+        sub = out_dir / name
+        link_inventory(out_dir, sub)
+        if done is None:
+            console.rule(f"[bold]{engines.get(name).label}[/bold] → {sub}", align="left")
+        status = "ok" if done is None else done[name]
+        try:
+            # discover ran once for all engines; the run budget is one for the whole scan: each engine gets what is left
+            if done is None:
+                run_one(path=path, out=sub, engine=name, engine_version=version_of.get(name), include=include, resume=resume,
+                        offline=False, scan_id=scan_id, skip_discover=True, **options)
+        except typer.Exit as e:
+            status = "ok" if not e.exit_code else "incomplete" if e.exit_code == INCOMPLETE else "failed"
+        except Exception as e:      # one engine failing must not lose the other's results
+            status = "failed"
+            where = crashlog.record(sub, f"{name} scan", e)
+            crashlog.mark(sub, "scan", crashlog.reason_of(e))
+            console.print(f"[red]{name} scan failed:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
+        spent = _spent(sub)
+        left = _left(options.get("budget"), spent) if done is None else None
+        if left is not None:
+            options = {**options, "budget": left}
+        missed = crashlog.lines(sub)
+        if missed and status == "ok":
+            status = "incomplete"
+        index["engines"].append({"engine": name, "dir": name, "status": status, "select_sites": counts.get(name, 0), **summarize(sub),
+                                 **({"agent_spent_usd": round(spent, 4)} if spent else {}),
+                                 **({"could_not_finish": missed} if missed else {})})
+        (out_dir / "engines.json").write_text(json.dumps(index, indent=1))
+    # where the whole scan's time went: each engine's own timings.json under one total
+    per = {}
+    for e in index["engines"]:
+        try:
+            per[e["engine"]] = json.loads((out_dir / e["dir"] / "timings.json").read_text())
+        except (OSError, ValueError):
+            per[e["engine"]] = None
+    together = agent_together(out_dir, names, scan_id)
+    (out_dir / "timings.json").write_text(json.dumps({"schema_version": 1, "total_s": round(_time.monotonic() - began, 1),
+                                                      "discover_s": round(discover_s, 1), "side_by_side": done is not None,
+                                                      **({"agent": together} if together else {}), "engines": per}, indent=1))
+    family_outcomes(path, out_dir, console)
+    from . import coverage as coverage_mod
+    whole = coverage_mod.refresh_engines(out_dir)       # one coverage number for the whole repository
+    console.rule("[bold]engines[/bold]", align="left")
+    if whole:
+        console.print(f"  repository: {coverage_mod.one_line(whole)} → {out_dir / 'coverage.json'}")
+    for e in index["engines"]:
+        console.print(f"  {e['engine']}: {e['status']}, reached {e['stage']}, {e['findings']} findings {e['by_status'] or ''} → {out_dir / e['dir']}")
+        for line in e.get("could_not_finish") or []:
+            console.print(f"    {line}", markup=False, highlight=False)
+    console.print(f"Index: [bold]{out_dir / 'engines.json'}[/bold]. Upload one engine with `codecop push --out {out_dir}/<engine>`.")
+    bad = [e for e in index["engines"] if e["status"] != "ok"]
+    if bad:
+        logs = [str(out_dir / e["dir"] / crashlog.ERRORS_FILE) for e in bad if (out_dir / e["dir"] / crashlog.ERRORS_FILE).exists()]
+        console.print(f"[red]Not complete:[/red] {', '.join(e['engine'] + ' ' + e['status'] for e in bad)}."
+                      + (f" Tracebacks: {', '.join(logs)}" if logs else ""))
+        raise typer.Exit(INCOMPLETE)

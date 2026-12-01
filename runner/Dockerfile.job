@@ -1,0 +1,56 @@
+# The job image: what runs a job's fetch, pull and scan phases. The CodeCop CLI from cli/ (unchanged), git, a pinned
+# Claude Code CLI, the docker client (it talks only to the job gateway's filtered Docker API), strace (--audit-exec).
+# No credentials, no shell profile. Users: codecop (10001) runs the scan; codecop-fetch (10002) owns the clone, so the scan
+# cannot change the repository it reads.
+# Build from the repository root:
+#   docker build -f runner/Dockerfile.job -t codecop-job:local .
+ARG NODE_IMAGE=docker.io/library/node:22-bookworm-slim
+FROM ${NODE_IMAGE} AS node
+
+FROM docker.io/library/python:3.12-slim-bookworm
+
+ARG DOCKER_CLI_VERSION=28.5.2
+ARG CLAUDE_CODE_VERSION=2.1.332
+ARG TARGETARCH=amd64
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+RUN set -eux; \
+    apt-get update; apt-get install -y --no-install-recommends ca-certificates curl git strace; \
+    case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) echo "unsupported $TARGETARCH"; exit 1 ;; esac; \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${arch}/docker-${DOCKER_CLI_VERSION}.tgz" \
+      | tar -xz -C /usr/local/bin --strip-components=1 docker/docker; \
+    apt-get purge -y curl; apt-get autoremove -y; rm -rf /var/lib/apt/lists/*
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN set -eux; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    npm install -g --omit=dev "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; \
+    npm cache clean --force; rm -rf /root/.npm; \
+    claude --version
+
+COPY cli/pyproject.toml cli/README.md cli/LICENSE /opt/codecop/
+COPY cli/src /opt/codecop/src
+RUN pip install "/opt/codecop[postgres]" && rm -rf /opt/codecop && codecop --help >/dev/null
+
+RUN set -eux; \
+    useradd --uid 10001 --user-group --home-dir /home/codecop --no-create-home --shell /usr/sbin/nologin codecop; \
+    useradd --uid 10002 --user-group --home-dir /home/codecop --no-create-home --shell /usr/sbin/nologin codecop-fetch; \
+    mkdir -p /src /out /state /base /audit /work /home/codecop; \
+    chown 10002:10002 /src; \
+    chown 10001:10001 /out /state /base /audit /work /home/codecop; \
+    chmod 0755 /src /out /state /base; \
+    rm -f /root/.bashrc /root/.profile /etc/bash.bashrc
+
+# named volumes copy these directories' owners when first mounted
+USER 10001
+WORKDIR /work
+ENTRYPOINT []
+CMD ["codecop", "--help"]

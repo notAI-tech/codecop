@@ -1,0 +1,9 @@
+CodeCop
+Copyright (c) 2026 CodeCop. Licensed under the MIT License (see LICENSE).
+
+Test fixtures: some fixtures under cli/tests are small shapes modelled on open-source projects (a table definition,
+a query, a handler's outline), written in miniature for the tests: airflow, atuin, dify, hatchet, helicone, lago,
+langflow, langfuse, langgraph, lightdash, litellm, mattermost, miniflux, netbox, openpanel, openreplay, opik, posthog,
+sentry, signoz, synapse, temporal, trigger.dev, umami and uptrace. The names belong to their projects.
+
+The CodeCop console (https://app.codecop.dev) is a hosted service and is not part of this repository.

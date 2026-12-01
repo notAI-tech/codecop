@@ -1,0 +1,1515 @@
+{
+ "schema_version": 1,
+ "tool_version": "0.0.0-fixture",
+ "kind": "scan",
+ "status": "completed",
+ "failed_stage": null,
+ "error": null,
+ "repo": {
+  "name": "acme-usage"
+ },
+ "engine": "clickhouse",
+ "started_at": "2026-11-29T10:00:00+00:00",
+ "finished_at": "2026-11-29T10:30:00+00:00",
+ "findings": {
+  "schema_version": 1,
+  "engine": "clickhouse",
+  "summary": {
+   "machine_factor": {
+    "candidates": 4,
+    "min_candidates": 3,
+    "used": true,
+    "median": 2.0,
+    "low": 1.7,
+    "high": 2.6
+   }
+  },
+  "findings": [
+   {
+    "finding": "Q-014",
+    "id": "svc/usage.go:212:a1",
+    "title": "Usage report reads the whole tenant",
+    "severity": "high",
+    "confidence": "high",
+    "status": "verified",
+    "summary": "rewrite: reads 2.1% of the bytes",
+    "causes": [],
+    "assumptions": [],
+    "origin": {
+     "role": "app",
+     "kind": "http",
+     "entry_points": [],
+     "verified": false,
+     "path": []
+    },
+    "access": [],
+    "scan": null,
+    "site": {
+     "file": "svc/usage.go",
+     "line": 212
+    },
+    "tables": [
+     "events"
+    ],
+    "params": {},
+    "baseline_sql": "SELECT 1",
+    "original_sql": "SELECT 1",
+    "evidence_tier": "real schema + real workload, synthetic data",
+    "real": {
+     "match": "exact",
+     "window_hours": 24,
+     "executions": 41200,
+     "executions_per_day": 41200.0,
+     "read_bytes": 17300000000000,
+     "read_rows": 9000000000,
+     "avg_read_bytes": 419902912,
+     "avg_ms": 1966.0,
+     "p95_ms": 1900.0,
+     "share_of_read_bytes": 0.221,
+     "rank_by_bytes": 1,
+     "cpu": {
+      "typical_ms": 412.0,
+      "p95_ms": 900.0,
+      "max_ms": 4100.0,
+      "mean_ms": 1398.0583,
+      "seconds_per_day": 57600.0,
+      "share": 0.173,
+      "cores": 0.6667,
+      "source": "profile_events"
+     },
+     "memory": {
+      "typical_bytes": 118000000,
+      "p95_bytes": 640000000,
+      "p99_bytes": 1900000000,
+      "max_bytes": 3800000000,
+      "mean_bytes": 210000000,
+      "held_gb_hours_per_day": 8.6111,
+      "held_share": 0.31,
+      "limit_stops": 7,
+      "source": "query_log"
+     },
+     "time": {
+      "total_ms": 81000000,
+      "typical_ms": 520.0,
+      "p95_ms": 1900.0,
+      "max_ms": 9000.0
+     },
+     "io": {
+      "wait_share": 0.0336,
+      "disk_read_bytes_per_day": 5000000000000.0
+     },
+     "spill": {
+      "runs_share": 0.01,
+      "bytes_per_day": 90000000000.0
+     },
+     "threads_avg": 4.1,
+     "max_ms": 9000.0,
+     "result": {
+      "bytes_per_run": 100000.0,
+      "bytes_per_day": 4120000000.0
+     }
+    },
+    "load": {
+     "match": "exact",
+     "window_hours": 24,
+     "executions": 41200,
+     "executions_per_day": 41200.0,
+     "read_bytes": 17300000000000,
+     "read_rows": 9000000000,
+     "avg_read_bytes": 419902912,
+     "avg_ms": 1966.0,
+     "p95_ms": 1900.0,
+     "share_of_read_bytes": 0.221,
+     "rank_by_bytes": 1,
+     "cpu": {
+      "typical_ms": 412.0,
+      "p95_ms": 900.0,
+      "max_ms": 4100.0,
+      "mean_ms": 1398.0583,
+      "seconds_per_day": 57600.0,
+      "share": 0.173,
+      "cores": 0.6667,
+      "source": "profile_events"
+     },
+     "memory": {
+      "typical_bytes": 118000000,
+      "p95_bytes": 640000000,
+      "p99_bytes": 1900000000,
+      "max_bytes": 3800000000,
+      "mean_bytes": 210000000,
+      "held_gb_hours_per_day": 8.6111,
+      "held_share": 0.31,
+      "limit_stops": 7,
+      "source": "query_log"
+     },
+     "time": {
+      "total_ms": 81000000,
+      "typical_ms": 520.0,
+      "p95_ms": 1900.0,
+      "max_ms": 9000.0
+     },
+     "io": {
+      "wait_share": 0.0336,
+      "disk_read_bytes_per_day": 5000000000000.0
+     },
+     "spill": {
+      "runs_share": 0.01,
+      "bytes_per_day": 90000000000.0
+     },
+     "threads_avg": 4.1,
+     "max_ms": 9000.0,
+     "result": {
+      "bytes_per_run": 100000.0,
+      "bytes_per_day": 4120000000.0
+     }
+    },
+    "fidelity": {
+     "grade": "close",
+     "graded_against": "median",
+     "ratios": {
+      "rows_read": 1.1,
+      "bytes_read": 1.2,
+      "rows_returned": 1.0,
+      "memory": 0.81,
+      "memory_heavy": 1.3,
+      "cpu_per_byte": 1.1
+     },
+     "resources": {
+      "cpu": "close",
+      "memory": "close"
+     },
+     "cpu_factor": 2.2,
+     "heavy": {
+      "built": true,
+      "grade": "close"
+     },
+     "production": {}
+    },
+    "variants": [
+     {
+      "kind": "rewrite",
+      "change": "filter on the key prefix",
+      "tradeoffs": [],
+      "delivery": "code patch",
+      "verdict": "win",
+      "reason": "reads 2.1% of the bytes",
+      "compared": "rows, ignoring order",
+      "results_match": true,
+      "same_results": true,
+      "storage_delta_bytes": 0,
+      "setup_notes": [],
+      "resources": {
+       "measured": true,
+       "runs": 5,
+       "interleaved": true,
+       "noisy": false,
+       "cpu_kind": "rusage",
+       "memory_kind": "tracker",
+       "cpu": {
+        "ratio": 0.3107,
+        "low": 0.2937,
+        "high": 0.3277,
+        "runs": 5,
+        "before": 412.0,
+        "after": 128.0,
+        "before_low": 400.0,
+        "before_high": 425.0
+       },
+       "memory": {
+        "ratio": 0.5104,
+        "low": 0.5104,
+        "high": 0.5104,
+        "runs": 5,
+        "before": 96000002.0,
+        "after": 49000002.0,
+        "before_low": 96000000.0,
+        "before_high": 96000004.0
+       },
+       "time": {
+        "ratio": 0.3438,
+        "low": 0.2812,
+        "high": 0.4062,
+        "runs": 5,
+        "before": 32.0,
+        "after": 11.0,
+        "before_low": 30.0,
+        "before_high": 34.0
+       },
+       "spill": {
+        "ratio": 1.0,
+        "low": 1.0,
+        "high": 1.0,
+        "runs": 5,
+        "before": 0.0,
+        "after": 0.0,
+        "before_low": 0.0,
+        "before_high": 0.0,
+        "spills_before": false,
+        "spills_after": false
+       },
+       "result": {
+        "ratio": 1.0,
+        "low": 1.0,
+        "high": 1.0,
+        "runs": 5,
+        "before": 120000.0,
+        "after": 120000.0,
+        "before_low": 120000.0,
+        "before_high": 120000.0
+       },
+       "threads": 5,
+       "heavy": {
+        "runs": 5,
+        "interleaved": true,
+        "noisy": false,
+        "cpu_kind": "rusage",
+        "memory_kind": "tracker",
+        "cpu": {
+         "ratio": 0.3107,
+         "low": 0.2937,
+         "high": 0.3277,
+         "runs": 5,
+         "before": 2472.0,
+         "after": 768.0,
+         "before_low": 2400.0,
+         "before_high": 2550.0
+        },
+        "memory": {
+         "ratio": 0.5104,
+         "low": 0.5104,
+         "high": 0.5104,
+         "runs": 5,
+         "before": 864000018.0,
+         "after": 441000018.0,
+         "before_low": 864000000.0,
+         "before_high": 864000036.0
+        },
+        "time": {
+         "ratio": 0.3438,
+         "low": 0.2812,
+         "high": 0.4062,
+         "runs": 5,
+         "before": 32.0,
+         "after": 11.0,
+         "before_low": 30.0,
+         "before_high": 34.0
+        },
+        "spill": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 0.0,
+         "after": 0.0,
+         "before_low": 0.0,
+         "before_high": 0.0,
+         "spills_before": false,
+         "spills_after": false
+        },
+        "result": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 120000.0,
+         "after": 120000.0,
+         "before_low": 120000.0,
+         "before_high": 120000.0
+        },
+        "threads": 5
+       },
+       "judged": {
+        "memory": "within",
+        "cpu": "within",
+        "thresholds": {
+         "memory_trade_off_ratio": 2.0,
+         "memory_trade_off_min_bytes": 64000000,
+         "cpu_trade_off_ratio": 1.5,
+         "cpu_trade_off_min_ms": 50.0
+        }
+       }
+      },
+      "resource_cost": {
+       "within": true,
+       "near_limit": false,
+       "reason": "",
+       "memory": "within",
+       "cpu": "within",
+       "thresholds": {
+        "memory_trade_off_ratio": 2.0,
+        "memory_trade_off_min_bytes": 64000000,
+        "cpu_trade_off_ratio": 1.5,
+        "cpu_trade_off_min_ms": 50.0
+       }
+      },
+      "heavy": {
+       "verdict": "win",
+       "reason": "reads 3% of the bytes",
+       "resources": {
+        "runs": 5,
+        "interleaved": true,
+        "noisy": false,
+        "cpu_kind": "rusage",
+        "memory_kind": "tracker",
+        "cpu": {
+         "ratio": 0.3107,
+         "low": 0.2937,
+         "high": 0.3277,
+         "runs": 5,
+         "before": 2472.0,
+         "after": 768.0,
+         "before_low": 2400.0,
+         "before_high": 2550.0
+        },
+        "memory": {
+         "ratio": 0.5104,
+         "low": 0.5104,
+         "high": 0.5104,
+         "runs": 5,
+         "before": 864000018.0,
+         "after": 441000018.0,
+         "before_low": 864000000.0,
+         "before_high": 864000036.0
+        },
+        "time": {
+         "ratio": 0.3438,
+         "low": 0.2812,
+         "high": 0.4062,
+         "runs": 5,
+         "before": 32.0,
+         "after": 11.0,
+         "before_low": 30.0,
+         "before_high": 34.0
+        },
+        "spill": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 0.0,
+         "after": 0.0,
+         "before_low": 0.0,
+         "before_high": 0.0,
+         "spills_before": false,
+         "spills_after": false
+        },
+        "result": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 120000.0,
+         "after": 120000.0,
+         "before_low": 120000.0,
+         "before_high": 120000.0
+        },
+        "threads": 5
+       }
+      },
+      "scales": [
+       {
+        "rows": 2000000,
+        "verdict": "win",
+        "baseline": {
+         "ok": true,
+         "error": "",
+         "read_rows": 2000000,
+         "read_bytes": 148000000,
+         "result_rows": 120,
+         "memory_bytes": 96000004,
+         "duration_ms": 30.0,
+         "selected_marks": 18,
+         "total_marks": 900,
+         "explain": "",
+         "cpu_ms": 412,
+         "cpu_user_ms": 100.0,
+         "cpu_system_ms": 28.0,
+         "cpu_kind": "rusage",
+         "io_wait_ms": null,
+         "threads": 5,
+         "result_bytes": 120000,
+         "spill_bytes": 0,
+         "memory_kind": "tracker",
+         "noisy": false,
+         "runs_detail": {
+          "cpu_ms": [
+           412,
+           400,
+           425,
+           409,
+           418
+          ],
+          "memory_bytes": [
+           96000000,
+           96000001,
+           96000002,
+           96000003,
+           96000004
+          ],
+          "duration_ms": [
+           30.0,
+           31.0,
+           32.0,
+           33.0,
+           34.0
+          ]
+         }
+        },
+        "variant": {
+         "ok": true,
+         "error": "",
+         "read_rows": 40000,
+         "read_bytes": 3100000,
+         "result_rows": 120,
+         "memory_bytes": 49000004,
+         "duration_ms": 9.0,
+         "selected_marks": 18,
+         "total_marks": 900,
+         "explain": "",
+         "cpu_ms": 128,
+         "cpu_user_ms": 100.0,
+         "cpu_system_ms": 28.0,
+         "cpu_kind": "rusage",
+         "io_wait_ms": null,
+         "threads": 5,
+         "result_bytes": 120000,
+         "spill_bytes": 0,
+         "memory_kind": "tracker",
+         "noisy": false,
+         "runs_detail": {
+          "cpu_ms": [
+           128,
+           121,
+           135,
+           126,
+           130
+          ],
+          "memory_bytes": [
+           49000000,
+           49000001,
+           49000002,
+           49000003,
+           49000004
+          ],
+          "duration_ms": [
+           9.0,
+           10.0,
+           11.0,
+           12.0,
+           13.0
+          ]
+         }
+        },
+        "resources": {
+         "measured": true,
+         "runs": 5,
+         "interleaved": true,
+         "noisy": false,
+         "cpu_kind": "rusage",
+         "memory_kind": "tracker",
+         "cpu": {
+          "ratio": 0.3107,
+          "low": 0.2937,
+          "high": 0.3277,
+          "runs": 5,
+          "before": 412.0,
+          "after": 128.0,
+          "before_low": 400.0,
+          "before_high": 425.0
+         },
+         "memory": {
+          "ratio": 0.5104,
+          "low": 0.5104,
+          "high": 0.5104,
+          "runs": 5,
+          "before": 96000002.0,
+          "after": 49000002.0,
+          "before_low": 96000000.0,
+          "before_high": 96000004.0
+         },
+         "time": {
+          "ratio": 0.3438,
+          "low": 0.2812,
+          "high": 0.4062,
+          "runs": 5,
+          "before": 32.0,
+          "after": 11.0,
+          "before_low": 30.0,
+          "before_high": 34.0
+         },
+         "spill": {
+          "ratio": 1.0,
+          "low": 1.0,
+          "high": 1.0,
+          "runs": 5,
+          "before": 0.0,
+          "after": 0.0,
+          "before_low": 0.0,
+          "before_high": 0.0,
+          "spills_before": false,
+          "spills_after": false
+         },
+         "result": {
+          "ratio": 1.0,
+          "low": 1.0,
+          "high": 1.0,
+          "runs": 5,
+          "before": 120000.0,
+          "after": 120000.0,
+          "before_low": 120000.0,
+          "before_high": 120000.0
+         },
+         "threads": 5,
+         "heavy": {
+          "runs": 5,
+          "interleaved": true,
+          "noisy": false,
+          "cpu_kind": "rusage",
+          "memory_kind": "tracker",
+          "cpu": {
+           "ratio": 0.3107,
+           "low": 0.2937,
+           "high": 0.3277,
+           "runs": 5,
+           "before": 2472.0,
+           "after": 768.0,
+           "before_low": 2400.0,
+           "before_high": 2550.0
+          },
+          "memory": {
+           "ratio": 0.5104,
+           "low": 0.5104,
+           "high": 0.5104,
+           "runs": 5,
+           "before": 864000018.0,
+           "after": 441000018.0,
+           "before_low": 864000000.0,
+           "before_high": 864000036.0
+          },
+          "time": {
+           "ratio": 0.3438,
+           "low": 0.2812,
+           "high": 0.4062,
+           "runs": 5,
+           "before": 32.0,
+           "after": 11.0,
+           "before_low": 30.0,
+           "before_high": 34.0
+          },
+          "spill": {
+           "ratio": 1.0,
+           "low": 1.0,
+           "high": 1.0,
+           "runs": 5,
+           "before": 0.0,
+           "after": 0.0,
+           "before_low": 0.0,
+           "before_high": 0.0,
+           "spills_before": false,
+           "spills_after": false
+          },
+          "result": {
+           "ratio": 1.0,
+           "low": 1.0,
+           "high": 1.0,
+           "runs": 5,
+           "before": 120000.0,
+           "after": 120000.0,
+           "before_low": 120000.0,
+           "before_high": 120000.0
+          },
+          "threads": 5
+         },
+         "judged": {
+          "memory": "within",
+          "cpu": "within",
+          "thresholds": {
+           "memory_trade_off_ratio": 2.0,
+           "memory_trade_off_min_bytes": 64000000,
+           "cpu_trade_off_ratio": 1.5,
+           "cpu_trade_off_min_ms": 50.0
+          }
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "outcome": {
+     "state": "fixed",
+     "reason": "verified",
+     "source": "sandbox",
+     "evidence": {
+      "read_rows": 2000000,
+      "read_bytes": 148000000,
+      "result_rows": 120,
+      "memory_bytes": 96000004,
+      "kind": "rewrite",
+      "rows_ratio": 0.02,
+      "bytes_ratio": 0.021,
+      "memory_ratio": 0.51,
+      "cpu_ratio": 0.3107
+     },
+     "blockers": []
+    },
+    "resource_estimate": {
+     "judged": true,
+     "basis": "production x sandbox ratio",
+     "change": "filter on the key prefix",
+     "grade": "close",
+     "read_bytes_per_day": {
+      "value": 362000000000,
+      "low": 362000000000,
+      "high": 362000000000
+     },
+     "cpu_seconds_per_day": {
+      "value": 17800.0,
+      "low": 16600.0,
+      "high": 19000.0
+     },
+     "memory_typical_bytes": {
+      "value": 60000000.0,
+      "low": 59000000.0,
+      "high": 61000000.0
+     },
+     "memory_max_bytes": {
+      "value": 1940000000.0,
+      "low": 1900000000.0,
+      "high": 1980000000.0
+     }
+    }
+   },
+   {
+    "finding": "Q-015",
+    "id": "svc/export.go:88:b2",
+    "title": "Export joins without a bound",
+    "severity": "high",
+    "confidence": "high",
+    "status": "verified",
+    "summary": "rewrite: reads 2.1% of the bytes",
+    "causes": [],
+    "assumptions": [],
+    "origin": {
+     "role": "app",
+     "kind": "http",
+     "entry_points": [],
+     "verified": false,
+     "path": []
+    },
+    "access": [],
+    "scan": null,
+    "site": {
+     "file": "svc/export.go",
+     "line": 88
+    },
+    "tables": [
+     "events"
+    ],
+    "params": {},
+    "baseline_sql": "SELECT 1",
+    "original_sql": "SELECT 1",
+    "evidence_tier": "real schema + real workload, synthetic data",
+    "real": {
+     "match": "exact",
+     "window_hours": 24,
+     "executions": 41200,
+     "executions_per_day": 41200.0,
+     "read_bytes": 17300000000000,
+     "read_rows": 9000000000,
+     "avg_read_bytes": 419902912,
+     "avg_ms": 1966.0,
+     "p95_ms": 1900.0,
+     "share_of_read_bytes": 0.221,
+     "rank_by_bytes": 1,
+     "cpu": {
+      "typical_ms": 412.0,
+      "p95_ms": 900.0,
+      "max_ms": 4100.0,
+      "mean_ms": 1398.0583,
+      "seconds_per_day": 57600.0,
+      "share": 0.173,
+      "cores": 0.6667,
+      "source": "profile_events"
+     },
+     "memory": {
+      "typical_bytes": 118000000,
+      "p95_bytes": 640000000,
+      "p99_bytes": 1900000000,
+      "max_bytes": 3800000000,
+      "mean_bytes": 210000000,
+      "held_gb_hours_per_day": 8.6111,
+      "held_share": 0.31,
+      "limit_stops": 7,
+      "source": "query_log"
+     },
+     "time": {
+      "total_ms": 81000000,
+      "typical_ms": 520.0,
+      "p95_ms": 1900.0,
+      "max_ms": 9000.0
+     },
+     "io": {
+      "wait_share": 0.0336,
+      "disk_read_bytes_per_day": 5000000000000.0
+     },
+     "spill": {
+      "runs_share": 0.01,
+      "bytes_per_day": 90000000000.0
+     },
+     "threads_avg": 4.1,
+     "max_ms": 9000.0,
+     "result": {
+      "bytes_per_run": 100000.0,
+      "bytes_per_day": 4120000000.0
+     }
+    },
+    "load": {
+     "match": "exact",
+     "window_hours": 24,
+     "executions": 41200,
+     "executions_per_day": 41200.0,
+     "read_bytes": 17300000000000,
+     "read_rows": 9000000000,
+     "avg_read_bytes": 419902912,
+     "avg_ms": 1966.0,
+     "p95_ms": 1900.0,
+     "share_of_read_bytes": 0.221,
+     "rank_by_bytes": 1,
+     "cpu": {
+      "typical_ms": 412.0,
+      "p95_ms": 900.0,
+      "max_ms": 4100.0,
+      "mean_ms": 1398.0583,
+      "seconds_per_day": 57600.0,
+      "share": 0.173,
+      "cores": 0.6667,
+      "source": "profile_events"
+     },
+     "memory": {
+      "typical_bytes": 118000000,
+      "p95_bytes": 640000000,
+      "p99_bytes": 1900000000,
+      "max_bytes": 3800000000,
+      "mean_bytes": 210000000,
+      "held_gb_hours_per_day": 8.6111,
+      "held_share": 0.31,
+      "limit_stops": 7,
+      "source": "query_log"
+     },
+     "time": {
+      "total_ms": 81000000,
+      "typical_ms": 520.0,
+      "p95_ms": 1900.0,
+      "max_ms": 9000.0
+     },
+     "io": {
+      "wait_share": 0.0336,
+      "disk_read_bytes_per_day": 5000000000000.0
+     },
+     "spill": {
+      "runs_share": 0.01,
+      "bytes_per_day": 90000000000.0
+     },
+     "threads_avg": 4.1,
+     "max_ms": 9000.0,
+     "result": {
+      "bytes_per_run": 100000.0,
+      "bytes_per_day": 4120000000.0
+     }
+    },
+    "fidelity": {
+     "grade": "off",
+     "graded_against": "median",
+     "ratios": {
+      "rows_read": 1.1,
+      "bytes_read": 1.2,
+      "rows_returned": 1.0,
+      "memory": 0.81,
+      "memory_heavy": 1.3,
+      "cpu_per_byte": 1.1
+     },
+     "resources": {
+      "cpu": "close",
+      "memory": "close"
+     },
+     "cpu_factor": 2.2,
+     "heavy": {
+      "built": true,
+      "grade": "close"
+     },
+     "production": {}
+    },
+    "variants": [
+     {
+      "kind": "rewrite",
+      "change": "filter on the key prefix",
+      "tradeoffs": [],
+      "delivery": "code patch",
+      "verdict": "win",
+      "reason": "reads 2.1% of the bytes",
+      "compared": "rows, ignoring order",
+      "results_match": true,
+      "same_results": true,
+      "storage_delta_bytes": 0,
+      "setup_notes": [],
+      "resources": {
+       "measured": true,
+       "runs": 5,
+       "interleaved": true,
+       "noisy": false,
+       "cpu_kind": "rusage",
+       "memory_kind": "tracker",
+       "cpu": {
+        "ratio": 0.3107,
+        "low": 0.2937,
+        "high": 0.3277,
+        "runs": 5,
+        "before": 412.0,
+        "after": 128.0,
+        "before_low": 400.0,
+        "before_high": 425.0
+       },
+       "memory": {
+        "ratio": 5.2,
+        "low": 5.0,
+        "high": 5.4,
+        "runs": 5,
+        "before": 96000000,
+        "after": 499200000
+       },
+       "time": {
+        "ratio": 0.3438,
+        "low": 0.2812,
+        "high": 0.4062,
+        "runs": 5,
+        "before": 32.0,
+        "after": 11.0,
+        "before_low": 30.0,
+        "before_high": 34.0
+       },
+       "spill": {
+        "ratio": 1.0,
+        "low": 1.0,
+        "high": 1.0,
+        "runs": 5,
+        "before": 0.0,
+        "after": 0.0,
+        "before_low": 0.0,
+        "before_high": 0.0,
+        "spills_before": false,
+        "spills_after": false
+       },
+       "result": {
+        "ratio": 1.0,
+        "low": 1.0,
+        "high": 1.0,
+        "runs": 5,
+        "before": 120000.0,
+        "after": 120000.0,
+        "before_low": 120000.0,
+        "before_high": 120000.0
+       },
+       "threads": 5,
+       "heavy": {
+        "runs": 5,
+        "interleaved": true,
+        "noisy": false,
+        "cpu_kind": "rusage",
+        "memory_kind": "tracker",
+        "cpu": {
+         "ratio": 0.3107,
+         "low": 0.2937,
+         "high": 0.3277,
+         "runs": 5,
+         "before": 2472.0,
+         "after": 768.0,
+         "before_low": 2400.0,
+         "before_high": 2550.0
+        },
+        "memory": {
+         "ratio": 0.5104,
+         "low": 0.5104,
+         "high": 0.5104,
+         "runs": 5,
+         "before": 864000018.0,
+         "after": 441000018.0,
+         "before_low": 864000000.0,
+         "before_high": 864000036.0
+        },
+        "time": {
+         "ratio": 0.3438,
+         "low": 0.2812,
+         "high": 0.4062,
+         "runs": 5,
+         "before": 32.0,
+         "after": 11.0,
+         "before_low": 30.0,
+         "before_high": 34.0
+        },
+        "spill": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 0.0,
+         "after": 0.0,
+         "before_low": 0.0,
+         "before_high": 0.0,
+         "spills_before": false,
+         "spills_after": false
+        },
+        "result": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 120000.0,
+         "after": 120000.0,
+         "before_low": 120000.0,
+         "before_high": 120000.0
+        },
+        "threads": 5
+       },
+       "judged": {
+        "memory": "over",
+        "cpu": "within",
+        "thresholds": {
+         "memory_trade_off_ratio": 2.0,
+         "memory_trade_off_min_bytes": 64000000,
+         "cpu_trade_off_ratio": 1.5,
+         "cpu_trade_off_min_ms": 50.0
+        }
+       }
+      },
+      "resource_cost": {
+       "within": false,
+       "near_limit": false,
+       "reason": "fix_costs_memory",
+       "memory": "over",
+       "cpu": "within",
+       "thresholds": {
+        "memory_trade_off_ratio": 2.0,
+        "memory_trade_off_min_bytes": 64000000,
+        "cpu_trade_off_ratio": 1.5,
+        "cpu_trade_off_min_ms": 50.0
+       }
+      },
+      "heavy": {
+       "verdict": "win",
+       "reason": "reads 3% of the bytes",
+       "resources": {
+        "runs": 5,
+        "interleaved": true,
+        "noisy": false,
+        "cpu_kind": "rusage",
+        "memory_kind": "tracker",
+        "cpu": {
+         "ratio": 0.3107,
+         "low": 0.2937,
+         "high": 0.3277,
+         "runs": 5,
+         "before": 2472.0,
+         "after": 768.0,
+         "before_low": 2400.0,
+         "before_high": 2550.0
+        },
+        "memory": {
+         "ratio": 0.5104,
+         "low": 0.5104,
+         "high": 0.5104,
+         "runs": 5,
+         "before": 864000018.0,
+         "after": 441000018.0,
+         "before_low": 864000000.0,
+         "before_high": 864000036.0
+        },
+        "time": {
+         "ratio": 0.3438,
+         "low": 0.2812,
+         "high": 0.4062,
+         "runs": 5,
+         "before": 32.0,
+         "after": 11.0,
+         "before_low": 30.0,
+         "before_high": 34.0
+        },
+        "spill": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 0.0,
+         "after": 0.0,
+         "before_low": 0.0,
+         "before_high": 0.0,
+         "spills_before": false,
+         "spills_after": false
+        },
+        "result": {
+         "ratio": 1.0,
+         "low": 1.0,
+         "high": 1.0,
+         "runs": 5,
+         "before": 120000.0,
+         "after": 120000.0,
+         "before_low": 120000.0,
+         "before_high": 120000.0
+        },
+        "threads": 5
+       }
+      },
+      "scales": [
+       {
+        "rows": 2000000,
+        "verdict": "win",
+        "baseline": {
+         "ok": true,
+         "error": "",
+         "read_rows": 2000000,
+         "read_bytes": 148000000,
+         "result_rows": 120,
+         "memory_bytes": 96000004,
+         "duration_ms": 30.0,
+         "selected_marks": 18,
+         "total_marks": 900,
+         "explain": "",
+         "cpu_ms": 412,
+         "cpu_user_ms": 100.0,
+         "cpu_system_ms": 28.0,
+         "cpu_kind": "rusage",
+         "io_wait_ms": null,
+         "threads": 5,
+         "result_bytes": 120000,
+         "spill_bytes": 0,
+         "memory_kind": "tracker",
+         "noisy": false,
+         "runs_detail": {
+          "cpu_ms": [
+           412,
+           400,
+           425,
+           409,
+           418
+          ],
+          "memory_bytes": [
+           96000000,
+           96000001,
+           96000002,
+           96000003,
+           96000004
+          ],
+          "duration_ms": [
+           30.0,
+           31.0,
+           32.0,
+           33.0,
+           34.0
+          ]
+         }
+        },
+        "variant": {
+         "ok": true,
+         "error": "",
+         "read_rows": 40000,
+         "read_bytes": 3100000,
+         "result_rows": 120,
+         "memory_bytes": 49000004,
+         "duration_ms": 9.0,
+         "selected_marks": 18,
+         "total_marks": 900,
+         "explain": "",
+         "cpu_ms": 128,
+         "cpu_user_ms": 100.0,
+         "cpu_system_ms": 28.0,
+         "cpu_kind": "rusage",
+         "io_wait_ms": null,
+         "threads": 5,
+         "result_bytes": 120000,
+         "spill_bytes": 0,
+         "memory_kind": "tracker",
+         "noisy": false,
+         "runs_detail": {
+          "cpu_ms": [
+           128,
+           121,
+           135,
+           126,
+           130
+          ],
+          "memory_bytes": [
+           49000000,
+           49000001,
+           49000002,
+           49000003,
+           49000004
+          ],
+          "duration_ms": [
+           9.0,
+           10.0,
+           11.0,
+           12.0,
+           13.0
+          ]
+         }
+        },
+        "resources": {
+         "measured": true,
+         "runs": 5,
+         "interleaved": true,
+         "noisy": false,
+         "cpu_kind": "rusage",
+         "memory_kind": "tracker",
+         "cpu": {
+          "ratio": 0.3107,
+          "low": 0.2937,
+          "high": 0.3277,
+          "runs": 5,
+          "before": 412.0,
+          "after": 128.0,
+          "before_low": 400.0,
+          "before_high": 425.0
+         },
+         "memory": {
+          "ratio": 0.5104,
+          "low": 0.5104,
+          "high": 0.5104,
+          "runs": 5,
+          "before": 96000002.0,
+          "after": 49000002.0,
+          "before_low": 96000000.0,
+          "before_high": 96000004.0
+         },
+         "time": {
+          "ratio": 0.3438,
+          "low": 0.2812,
+          "high": 0.4062,
+          "runs": 5,
+          "before": 32.0,
+          "after": 11.0,
+          "before_low": 30.0,
+          "before_high": 34.0
+         },
+         "spill": {
+          "ratio": 1.0,
+          "low": 1.0,
+          "high": 1.0,
+          "runs": 5,
+          "before": 0.0,
+          "after": 0.0,
+          "before_low": 0.0,
+          "before_high": 0.0,
+          "spills_before": false,
+          "spills_after": false
+         },
+         "result": {
+          "ratio": 1.0,
+          "low": 1.0,
+          "high": 1.0,
+          "runs": 5,
+          "before": 120000.0,
+          "after": 120000.0,
+          "before_low": 120000.0,
+          "before_high": 120000.0
+         },
+         "threads": 5,
+         "heavy": {
+          "runs": 5,
+          "interleaved": true,
+          "noisy": false,
+          "cpu_kind": "rusage",
+          "memory_kind": "tracker",
+          "cpu": {
+           "ratio": 0.3107,
+           "low": 0.2937,
+           "high": 0.3277,
+           "runs": 5,
+           "before": 2472.0,
+           "after": 768.0,
+           "before_low": 2400.0,
+           "before_high": 2550.0
+          },
+          "memory": {
+           "ratio": 0.5104,
+           "low": 0.5104,
+           "high": 0.5104,
+           "runs": 5,
+           "before": 864000018.0,
+           "after": 441000018.0,
+           "before_low": 864000000.0,
+           "before_high": 864000036.0
+          },
+          "time": {
+           "ratio": 0.3438,
+           "low": 0.2812,
+           "high": 0.4062,
+           "runs": 5,
+           "before": 32.0,
+           "after": 11.0,
+           "before_low": 30.0,
+           "before_high": 34.0
+          },
+          "spill": {
+           "ratio": 1.0,
+           "low": 1.0,
+           "high": 1.0,
+           "runs": 5,
+           "before": 0.0,
+           "after": 0.0,
+           "before_low": 0.0,
+           "before_high": 0.0,
+           "spills_before": false,
+           "spills_after": false
+          },
+          "result": {
+           "ratio": 1.0,
+           "low": 1.0,
+           "high": 1.0,
+           "runs": 5,
+           "before": 120000.0,
+           "after": 120000.0,
+           "before_low": 120000.0,
+           "before_high": 120000.0
+          },
+          "threads": 5
+         },
+         "judged": {
+          "memory": "within",
+          "cpu": "within",
+          "thresholds": {
+           "memory_trade_off_ratio": 2.0,
+           "memory_trade_off_min_bytes": 64000000,
+           "cpu_trade_off_ratio": 1.5,
+           "cpu_trade_off_min_ms": 50.0
+          }
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "outcome": {
+     "state": "blocked",
+     "reason": "fix_costs_memory",
+     "source": "sandbox",
+     "evidence": {
+      "read_rows": 2000000,
+      "read_bytes": 148000000,
+      "result_rows": 120,
+      "memory_bytes": 96000000,
+      "kind": "rewrite",
+      "rows_ratio": 0.02,
+      "bytes_ratio": 0.021,
+      "memory_ratio": 5.2,
+      "cpu_ratio": 0.31,
+      "resource_cost": {
+       "memory": "over",
+       "cpu": "within",
+       "memory_range": [
+        5.0,
+        5.4
+       ],
+       "cpu_range": [
+        0.29,
+        0.33
+       ]
+      },
+      "thresholds": {
+       "memory_trade_off_ratio": 2.0,
+       "memory_trade_off_min_bytes": 64000000,
+       "cpu_trade_off_ratio": 1.5,
+       "cpu_trade_off_min_ms": 50.0
+      },
+      "trade_off": true
+     },
+     "blockers": [
+      {
+       "code": "no_fix_found",
+       "table": null,
+       "read": {
+        "read_rows": 2000000,
+        "result_rows": 120
+       },
+       "from": "computed",
+       "removed_by": []
+      }
+     ]
+    },
+    "resource_estimate": {
+     "judged": false,
+     "why": "graded_off",
+     "grade": "off"
+    }
+   }
+  ]
+ },
+ "database": {
+  "schema_version": 1,
+  "connections": [],
+  "tables": [],
+  "workload": {
+   "clickhouse": {
+    "window_hours": 24,
+    "since": "",
+    "sites": {
+     "svc/usage.go:212:a1": {
+      "match": "exact",
+      "shapes": 1,
+      "executions": 41200,
+      "executions_per_day": 41200.0,
+      "read_bytes": 17300000000000,
+      "read_rows": 9000000000,
+      "total_ms": 81000000,
+      "avg_ms": 1966.0,
+      "p95_ms": 1900.0,
+      "avg_read_bytes": 419902912,
+      "share_of_read_bytes": 0.221,
+      "rank_by_bytes": 1,
+      "max_memory": 3800000000,
+      "avg_memory": 210000000,
+      "result_bytes": 4120000000,
+      "cpu": {
+       "typical_ms": 412.0,
+       "p95_ms": 900.0,
+       "max_ms": 4100.0,
+       "mean_ms": 1398.0583,
+       "seconds_per_day": 57600.0,
+       "share": 0.173,
+       "cores": 0.6667,
+       "source": "profile_events"
+      },
+      "memory": {
+       "typical_bytes": 118000000,
+       "p95_bytes": 640000000,
+       "p99_bytes": 1900000000,
+       "max_bytes": 3800000000,
+       "mean_bytes": 210000000,
+       "held_gb_hours_per_day": 8.6111,
+       "held_share": 0.31,
+       "limit_stops": 7,
+       "source": "query_log"
+      },
+      "time": {
+       "total_ms": 81000000,
+       "typical_ms": 520.0,
+       "p95_ms": 1900.0,
+       "max_ms": 9000.0
+      },
+      "io": {
+       "wait_share": 0.0336,
+       "disk_read_bytes_per_day": 5000000000000.0
+      },
+      "spill": {
+       "runs_share": 0.01,
+       "bytes_per_day": 90000000000.0
+      },
+      "threads_avg": 4.1,
+      "max_ms": 9000.0,
+      "result": {
+       "bytes_per_run": 100000.0,
+       "bytes_per_day": 4120000000.0
+      }
+     }
+    },
+    "resources": {
+     "window_hours": 24,
+     "shapes": 1,
+     "totals": {
+      "by_kind": [
+       {
+        "kind": "Select",
+        "runs": 900000,
+        "cpu_us": 313000000000,
+        "memory_byte_ms": 9e+16,
+        "max_memory": 3800000000
+       },
+       {
+        "kind": "Insert",
+        "runs": 80000,
+        "cpu_us": 20000000000,
+        "memory_byte_ms": 1e+16,
+        "max_memory": 500000000
+       }
+      ]
+     }
+    },
+    "pressure": {
+     "minutes": 1440,
+     "running_q50": 2.1,
+     "running_q95": 7.5,
+     "running_max": 31.0,
+     "held_bytes_q50": 600000000,
+     "held_bytes_q95": 2400000000,
+     "held_bytes_max": 9000000000,
+     "window_hours": 24
+    },
+    "capacity": {
+     "memory_total_bytes": 64000000000,
+     "memory_limit_bytes": 57600000000,
+     "cores": 16,
+     "max_concurrent_queries": 1000
+    },
+    "facts": {
+     "cpu": "profile_events",
+     "memory": "query_log",
+     "io_wait": true
+    },
+    "failures": {
+     "window_hours": 24,
+     "shapes": 1,
+     "other_shapes": {
+      "shapes": 2,
+      "runs": 5,
+      "memory_limit": 1,
+      "timeout": 0
+     }
+    }
+   },
+   "postgres": {
+    "window_hours": null,
+    "since": "2026-11-01",
+    "sites": {
+     "api/orders.py:40:c3": {
+      "match": "exact",
+      "executions": 5000,
+      "read_bytes": 4000000000,
+      "total_ms": 900000,
+      "max_ms": 3100.0,
+      "temp_blocks": 20000,
+      "cpu": {
+       "mean_ms": 112.0,
+       "source": "pg_stat_kcache"
+      },
+      "time": {
+       "total_ms": 900000,
+       "max_ms": 3100.0
+      },
+      "io": {
+       "wait_share": 0.2222
+      },
+      "busy_ms_per_run": 140.0,
+      "temp_bytes_per_run": 32768.0
+     }
+    },
+    "resources": {
+     "shapes": 1,
+     "since_reset": true,
+     "totals": {
+      "executions": 90000,
+      "total_ms": 9000000.0
+     }
+    },
+    "capacity": {
+     "work_mem_bytes": 4194304,
+     "hash_mem_multiplier": 2.0,
+     "track_io_timing": true,
+     "block_size": 8192
+    },
+    "facts": {
+     "cpu": "pg_stat_kcache",
+     "memory": "none",
+     "io_wait": true
+    }
+   }
+  }
+ }
+}

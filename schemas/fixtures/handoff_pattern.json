@@ -1,0 +1,37 @@
+{
+  "repo": {"name": "shop", "commit": "0123456789abcdef", "branch": "main"},
+  "window_hours": 12.5,
+  "pattern": {
+    "id": "P-003",
+    "fingerprint": "pat_0f1e2d3c4b5a",
+    "kind": "n_plus_one",
+    "label": "Query per row of another query",
+    "loops": [
+      {"file": "app/jobs/sync.py", "line": 40, "function": "sync_all", "kind": "per-item", "vars": ["tenant"], "over": "tenants", "collection": "query"},
+      {"file": "app/jobs/sync.py", "line": 44, "function": "sync_all", "kind": "time-window", "vars": ["day"], "bound": 7}
+    ],
+    "driver": {"file": "app/repo/tenants.py", "line": 12, "symbol": "list_tenants", "verified": true, "site_ids": ["drv1"]},
+    "entry_points": [{"kind": "job", "name": "nightly-sync"}],
+    "members": [
+      {"site_id": "s1", "file": "app/repo/orders.py", "line": 88, "symbol": "orders_for", "tables": ["orders"], "depends_on_loop_var": true,
+       "hop": 2, "verified": true, "measured": {"executions": 123456, "read_bytes": 4567000000}},
+      {"site_id": "s2", "file": "app/repo/prices.py", "line": 9, "symbol": "price_list", "tables": ["prices", "currencies"],
+       "depends_on_loop_var": false, "verified": false},
+      {"site_id": "s3", "file": "app/repo/notes.py", "line": 30, "symbol": "notes", "tables": [], "depends_on_loop_var": null}
+    ],
+    "member_count": 5,
+    "tables": ["orders", "prices", "currencies"],
+    "measured": {"window_hours": 12.5, "shapes": 3, "executions": 130000, "read_bytes": 4600000000, "share_of_read_bytes": 0.4321,
+                 "executions_per_driver_run": 38.5, "driver_executions": 3200, "driver_rows_per_run": 40, "expected_per_driver_run": 40,
+                 "no_result_share": 0.956},
+    "changes": [
+      {"change": "batch_into_one_query", "touches": "query", "proof": "data_side_verifiable"},
+      {"change": "move_out_of_loop", "touches": "code", "proof": "evidence_only"},
+      {"change": "cache_or_dictionary", "touches": "source", "proof": "trade_off"}
+    ],
+    "unknowns": ["items_per_turn", "senders"],
+    "code": {"evidence": "guessed", "guessed_why": ["guessed_call", "loop_variable_not_traced"]},
+    "confidence": "code_and_production",
+    "confidence_notes": ["inner_bound_not_in_code", "queries_shared_with_other_patterns"]
+  }
+}

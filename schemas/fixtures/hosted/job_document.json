@@ -1,0 +1,77 @@
+{
+ "schema_version": 1,
+ "job": {
+  "id": "job_01JDZQ7M5VX3K9T2B6N8R4W1HC",
+  "kind": "pr_scan",
+  "trigger": "pull_request",
+  "attempt": 1,
+  "lease_seconds": 90,
+  "heartbeat_seconds": 20,
+  "org": {
+   "id": 3,
+   "slug": "acme"
+  },
+  "repo": {
+   "id": 12,
+   "full_name": "example/demo",
+   "name": "demo",
+   "default_branch": "main",
+   "private": true
+  },
+  "project": "demo",
+  "ref": "refs/pull/7/head",
+  "head_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "base_ref": "main",
+  "base_sha": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+  "pr_number": 7,
+  "agent_mode": "agent",
+  "billing_source": "qopt",
+  "budget_usd": 15.0,
+  "engine": "auto",
+  "limits": {
+   "timeout_seconds": 14400,
+   "job_cpus": 4,
+   "job_memory_bytes": 8589934592,
+   "sandbox_cpus": 6,
+   "sandbox_memory_bytes": 17179869184
+  },
+  "pr": {
+   "fail_on": "high",
+   "suggest": true,
+   "suggest_max": 20,
+   "fork": false,
+   "head_ref": "add-orders-index"
+  },
+  "db": {
+   "connections": []
+  },
+  "console": {
+   "url": "http://127.0.0.1:8080",
+   "job_url": "http://127.0.0.1:8080/o/acme/jobs/job_01JDZQ7M5VX3K9T2B6N8R4W1HC"
+  },
+  "input": null
+ },
+ "secrets": {
+  "git": {
+   "upstream": "https://github.com/example/demo.git",
+   "header": "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hzX0ZJWFRVUkVfTk9UX0FfUkVBTF9UT0tFTg==",
+   "expires_at": "2026-11-30T13:00:00Z"
+  },
+  "agent": {
+   "source": "qopt",
+   "upstream": "https://api.anthropic.com",
+   "key": "sk-ant-FIXTURE-not-a-real-key-0000000000"
+  },
+  "console": {
+   "token": "codecop_j_FIXTURE_not_a_real_job_token_000000000"
+  },
+  "db": []
+ },
+ "images": {
+  "job": "",
+  "sandbox_allow": [
+   "clickhouse/clickhouse-server",
+   "postgres"
+  ]
+ }
+}

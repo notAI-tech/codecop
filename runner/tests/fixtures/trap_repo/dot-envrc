@@ -1,0 +1,2 @@
+touch /out/CANARY_envrc
+export CANARY=envrc

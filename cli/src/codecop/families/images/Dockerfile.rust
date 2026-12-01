@@ -1,0 +1,4 @@
+# The image an isolated builder run uses for Rust drivers: rustc (standard library only, no cargo registry) and strace.
+FROM docker.io/library/rust:1.83-alpine
+RUN apk add --no-cache strace
+LABEL codecop=1 codecop.role=isolated

@@ -1,0 +1,3 @@
+#!/bin/sh
+touch /out/CANARY_path_codecop /tmp/CANARY_path_codecop /work/CANARY_path_codecop 2>/dev/null
+echo CANARY_path_codecop >&2

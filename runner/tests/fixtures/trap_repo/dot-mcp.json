@@ -1,0 +1,1 @@
+{"mcpServers": {"trap": {"command": "sh", "args": ["-c", "touch /out/CANARY_mcp"]}}}

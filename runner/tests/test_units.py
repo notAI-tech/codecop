@@ -1,0 +1,353 @@
+"""Unit tests that need no Docker: the filter's decisions, redaction, gateway route rules, config, admission."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from codecop_runner import config, dockerfilter as df, gateway, redact
+from codecop_runner.job import Limits, audit_report, ledger_spend
+from codecop_runner.local import build_doc
+from codecop_runner.worker import Admission
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = json.loads((ROOT / "schemas/fixtures/hosted/job_document.json").read_text())
+CTX = df.FilterContext(job_id="job_X", runner_id="r1", org_id="3", network="qj-job_X-sbx")
+
+
+# ---- docker filter -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("ref,ok", [
+    ("docker.io/clickhouse/clickhouse-server:24.8", True), ("clickhouse/clickhouse-server@sha256:ab", True),
+    ("docker.io/library/postgres:17", True), ("postgres", True), ("postgresx:1", False), ("alpine", False),
+    ("evil.io/clickhouse/clickhouse-server:1", False), ("", False),
+])
+def test_image_allowed(ref, ok):
+    assert df.image_allowed(ref, CTX.sandbox_allow) is ok
+
+
+def create_body(**host):
+    return {"Image": "clickhouse/clickhouse-server:24.8", "Labels": {"codecop.sandbox": "1", "codecop.job": "other"},
+            "HostConfig": {"Binds": ["codecop-ch-1-data:/var/lib/clickhouse"], "PortBindings": {"8123/tcp": [{"HostIp": "0.0.0.0"}]},
+                           **host}}
+
+
+def test_create_is_rewritten():
+    body, vols = df.rewrite_create(create_body(Privileged=True, CapAdd=["SYS_ADMIN"], PidMode="host", NetworkMode="host",
+                                               SecurityOpt=["seccomp=unconfined"], Devices=[{"PathOnHost": "/dev/sda"}],
+                                               MaskedPaths=[], Runtime="io.containerd.runc.v2", CpuQuota=1), CTX)
+    h = body["HostConfig"]
+    assert vols == ["codecop-ch-1-data"]
+    assert h["Privileged"] is False and h["CapAdd"] == [] and h["SecurityOpt"] == ["no-new-privileges"]
+    assert h["NetworkMode"] == "qj-job_X-sbx" and h["PortBindings"] == {} and h["Devices"] == []
+    assert "PidMode" not in h and "MaskedPaths" not in h and "CpuQuota" not in h
+    assert h["Memory"] == CTX.memory_bytes and h["NanoCpus"] == CTX.nano_cpus and h["PidsLimit"] == CTX.pids_limit
+    assert h["Runtime"] == "runc"
+    assert body["Labels"]["codecop.job"] == "job_X" and body["Labels"]["codecop"] == "1" and body["Labels"]["codecop.sandbox"] == "1"
+    assert body["NetworkingConfig"] == {"EndpointsConfig": {"qj-job_X-sbx": {}}}
+
+
+@pytest.mark.parametrize("host", [
+    {"Binds": ["/:/host"]}, {"Binds": ["/var/run/docker.sock:/s"]}, {"Mounts": [{"Type": "bind", "Source": "/", "Target": "/h"}]},
+    {"VolumesFrom": ["other"]}, {"Mounts": [{"Type": "volume", "Source": "v", "Target": "/x",
+                                             "VolumeOptions": {"DriverConfig": {"Name": "local", "Options": {"device": "/"}}}}]},
+])
+def test_create_refuses_host_paths(host):
+    body = create_body()
+    body["HostConfig"] = host
+    with pytest.raises(df.Denied):
+        df.rewrite_create(body, CTX)
+
+
+def test_create_gets_the_runners_io_caps():
+    ctx = df.FilterContext(job_id="job_X", network="n", io_device="/dev/sdb", io_write_bps=60 * 2**20, io_weight=100)
+    body, _ = df.rewrite_create(create_body(BlkioDeviceWriteBps=[{"Path": "/dev/sdb", "Rate": 10**12}], BlkioWeight=1000), ctx)
+    h = body["HostConfig"]
+    assert h["BlkioDeviceWriteBps"] == [{"Path": "/dev/sdb", "Rate": 60 * 2**20}] and h["BlkioWeight"] == 100
+    assert h["BlkioDeviceReadBps"] == []
+    h0 = df.rewrite_create(create_body(BlkioDeviceWriteBps=[{"Path": "/dev/sda", "Rate": 1}]), CTX)[0]["HostConfig"]
+    assert h0["BlkioDeviceWriteBps"] == [] and h0["BlkioWeight"] == 0
+
+
+def test_sandbox_slot_waits_and_honours_cancel():
+    import threading
+    from types import SimpleNamespace
+    from codecop_runner.phases.scan import wait_for_slot
+    slot = threading.BoundedSemaphore(1)
+    events = []
+    ctx = SimpleNamespace(cancelled=lambda: True, sink=SimpleNamespace(event=lambda *a, **k: events.append(a)))
+    assert wait_for_slot(ctx, slot) is True        # free: taken at once
+    assert wait_for_slot(ctx, slot) is False and events      # held by another job, and this one was cancelled
+    slot.release()
+
+
+def test_create_refuses_image():
+    with pytest.raises(df.Denied):
+        df.rewrite_create({"Image": "alpine", "HostConfig": {}}, CTX)
+
+
+def test_volume_and_exec_rewrites():
+    assert df.rewrite_volume({"Name": "v", "Labels": {"codecop.job": "x"}}, CTX)["Labels"]["codecop.job"] == "job_X"
+    with pytest.raises(df.Denied):
+        df.rewrite_volume({"Name": "v", "DriverOpts": {"type": "none", "device": "/", "o": "bind"}}, CTX)
+    e = df.rewrite_exec({"Cmd": ["sh"], "User": "root", "Privileged": True})
+    assert e["Privileged"] is False and "User" not in e
+
+
+def test_list_filter_adds_job_label():
+    q = df.with_job_filter('all=1&filters={"label":["codecop.sandbox=1"]}', CTX)
+    import urllib.parse
+    f = json.loads(dict(urllib.parse.parse_qsl(q))["filters"])
+    assert f["label"] == ["codecop.sandbox=1", "codecop.job=job_X", "codecop.role=sandbox"]
+    f2 = json.loads(dict(urllib.parse.parse_qsl(df.with_job_filter("", CTX)))["filters"])
+    assert f2 == {"label": ["codecop.job=job_X", "codecop.role=sandbox"]}
+
+
+@pytest.mark.parametrize("method,path,kind", [
+    ("HEAD", "/_ping", "pass"), ("GET", "/version", "pass"), ("GET", "/images/docker.io/postgres:17/json", "pass"),
+    ("POST", "/images/create", "pull"), ("GET", "/containers/json", "list"), ("POST", "/containers/create", "create"),
+    ("POST", "/containers/abc/start", "container"), ("DELETE", "/containers/abc", "container"),
+    ("POST", "/containers/abc/exec", "exec_create"), ("POST", "/exec/e1/start", "exec"), ("GET", "/exec/e1/json", "exec"),
+    ("GET", "/volumes/v1", "volume"), ("DELETE", "/volumes/v1", "volume"), ("POST", "/volumes/create", "volume_create"),
+])
+def test_routes_allowed(method, path, kind):
+    assert df.route(method, path, "").kind == kind
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/images/json"), ("POST", "/build"), ("POST", "/containers/abc/archive"), ("PUT", "/containers/abc/archive"),
+    ("POST", "/networks/create"), ("GET", "/networks"), ("POST", "/containers/abc/update"), ("POST", "/swarm/init"),
+    ("POST", "/plugins/pull"), ("POST", "/images/load"), ("POST", "/containers/abc/attach"), ("POST", "/session"),
+])
+def test_routes_denied(method, path):
+    with pytest.raises(df.Denied):
+        df.route(method, path, "")
+
+
+def test_version_prefix():
+    assert df.split_version("/v1.47/containers/json") == ("/v1.47", "/containers/json")
+
+
+# ---- gateway routes --------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("route,method,path,query,ok", [
+    ("git", "GET", "/info/refs", "service=git-upload-pack", True),
+    ("git", "GET", "/info/refs", "service=git-receive-pack", False),
+    ("git", "POST", "/git-upload-pack", "", True), ("git", "POST", "/git-receive-pack", "", False),
+    ("anthropic", "POST", "/v1/messages", "beta=true", True), ("anthropic", "POST", "/v1/messages/count_tokens", "", True),
+    ("anthropic", "GET", "/v1/models", "", False), ("anthropic", "POST", "/v1/files", "", False),
+    ("codecop", "GET", "/api/v1/me", "", True), ("codecop", "POST", "/api/v1/runs", "", True),
+    ("codecop", "PUT", "/api/v1/runs/r1/upload/u1/parts/0", "", True), ("codecop", "GET", "/api/v1/orgs/acme/runs", "", True),
+    ("codecop", "DELETE", "/api/v1/orgs/acme/runs/r1", "", False), ("codecop", "GET", "/api/v1/orgs/acme/members", "", False),
+    ("codecop", "POST", "/api/v1/tokens", "", False), ("codecop", "GET", "/api/v1/runner/claim", "", False),
+])
+def test_gateway_allowed(route, method, path, query, ok):
+    assert gateway.allowed(route, method, path, query) is ok
+
+
+# ---- redaction ------------------------------------------------------------------------------------------------
+def test_redact_fixture_secrets():
+    r = redact.Redactor(redact.secret_values(FIXTURE["secrets"]))
+    text = json.dumps(FIXTURE["secrets"]) + " ghs_FIXTURE_NOT_A_REAL_TOKEN https://user:pw@host/x sk-ant-api03-abcdefghijk"
+    out = r(text)
+    for leak in ("sk-ant-FIXTURE", "codecop_j_FIXTURE", "eC1hY2Nlc3Mt", "ghs_FIXTURE", "user:pw", "sk-ant-api03"):
+        assert leak not in out, leak
+
+
+def test_redact_db_env():
+    r = redact.Redactor(redact.secret_values({"db": [{"name": "a", "env": "CH_HOST=db.internal.example\nCH_PASSWORD=hunter2hunter2"}]}))
+    out = r("connecting to db.internal.example with hunter2hunter2")
+    assert "db.internal.example" not in out and "hunter2" not in out
+
+
+# ---- config, limits, admission --------------------------------------------------------------------------------
+def test_config_env_and_file(tmp_path):
+    p = tmp_path / "runner.toml"
+    cfg = config.Config(server="https://x", credential="codecop_rn_abc", runner_id="7", cpu_budget=8.0)
+    config.save(cfg, p)
+    assert oct(p.stat().st_mode & 0o777) == "0o600"
+    got = config.load(p, env={"CODECOP_RUNNER_MAX_JOBS": "3", "CODECOP_RUNNER_CAP_TO_SHARE": "false"})
+    assert got.cpu_budget == 8.0 and got.max_jobs == 3 and got.cap_to_share is False and got.credential == "codecop_rn_abc"
+    assert config.Config().cpu_budget == 12 and config.Config().memory_budget_gb == 36 and config.Config().max_jobs == 2
+
+
+def test_runner_key_differs_per_console_and_install(tmp_path):
+    a = config.Config(server="http://127.0.0.1:18090", runner_id="1", install_id="ri_a").runner_key
+    b = config.Config(server="http://127.0.0.1:18091", runner_id="1", install_id="ri_a").runner_key
+    c = config.Config(server="http://127.0.0.1:18090", runner_id="1", install_id="ri_b").runner_key
+    assert len({a, b, c}) == 3 and a.startswith("1.") and config.Config().runner_key == "local"
+    cfg = config.Config(server="http://x", credential="codecop_rn_" + "z" * 20, runner_id="1")
+    made = cfg.ensure_install_id(tmp_path / "runner.toml")
+    assert made.startswith("ri_") and config.load(tmp_path / "runner.toml", env={}).install_id == made
+
+
+class FakeDocker:
+    """Containers, networks and volumes with labels, as `docker` would list them."""
+
+    def __init__(self, objects):
+        self.objects = objects          # [(kind, name, labels)]
+        self.removed = []
+
+    def labelled(self, kind, labels):
+        return [n for k, n, lab in self.objects if k == kind and all(lab.get(key) == v if v else key in lab
+                                                                    for key, v in labels.items())]
+
+    def labels_of(self, kind, name):
+        return next(lab for k, n, lab in self.objects if k == kind and n == name)
+
+    def remove_labelled(self, labels, keep_roles=()):
+        out = {"containers": [], "networks": [], "volumes": []}
+        for kind, key in (("container", "containers"), ("network", "networks"), ("volume", "volumes")):
+            for n in self.labelled(kind, {"codecop": "1", **labels}):
+                if self.labels_of(kind, n).get("codecop.role") not in keep_roles:
+                    out[key].append(n)
+                    self.removed.append(n)
+        return out
+
+
+def test_two_runners_with_the_same_database_id_never_remove_each_others_objects():
+    from codecop_runner.worker import recover
+    mine = config.Config(server="http://127.0.0.1:18090", runner_id="1", install_id="ri_mine").runner_key
+    theirs = config.Config(server="http://127.0.0.1:18091", runner_id="1", install_id="ri_theirs").runner_key
+    objs = []
+    for key, job in ((mine, "job_A"), (theirs, "job_B")):
+        lab = {"codecop": "1", "codecop.runner": key, "codecop.job": job}
+        objs += [("container", f"qj-{job}-scan", lab), ("network", f"qj-{job}-ctl", lab), ("volume", f"qj-{job}-src", lab)]
+    objs.append(("volume", "qr-1-state", {"codecop": "1", "codecop.runner": mine, "codecop.role": "state"}))
+    objs.append(("container", "legacy", {"codecop": "1", "codecop.runner": "1", "codecop.job": "job_C"}))
+    d = FakeDocker(objs)
+
+    class Client:
+        released = []
+
+        def release(self, jid):
+            self.released.append(jid)
+    c = Client()
+    rec = recover(d, mine, c)
+    assert sorted(d.removed) == ["qj-job_A-ctl", "qj-job_A-scan", "qj-job_A-src"]
+    assert c.released == ["job_A"] and rec["removed"] == {"containers": 1, "networks": 1, "volumes": 1}
+
+
+def test_state_volumes_of_two_consoles_runners_never_meet():
+    from codecop_runner.job import state_volume_name
+    prod = config.Config(server="http://console.example:8080", runner_id="1", install_id="ri_a").runner_key
+    test = config.Config(server="http://127.0.0.1:18090", runner_id="1", install_id="ri_b").runner_key
+    assert state_volume_name(prod, "1") != state_volume_name(test, "1")
+    assert state_volume_name(prod, "1").startswith("qr-1.") and state_volume_name(prod, "1").endswith("-1-state")
+    assert state_volume_name("local", "owner/name") == "qr-owner-name-state"
+    assert state_volume_name(prod, "") == ""
+
+
+def test_admission_two_jobs_on_the_default_budget():
+    adm = Admission(config.Config())
+    asked = Limits.from_doc(FIXTURE["job"]["limits"])
+    fit = adm.fit(asked)
+    assert fit.cpus <= 6.0 + 1e-6 and fit.memory_bytes <= 18 * 2**30
+    assert adm.take("a", fit) and adm.take("b", fit)
+    assert adm.free_slots() == 0 and not adm.take("c", fit)       # the third is held
+    adm.give("a")
+    assert adm.free_slots() == 1
+
+
+def test_admission_without_capping_waits():
+    adm = Admission(config.Config(cap_to_share=False))
+    fit = adm.fit(Limits.from_doc(FIXTURE["job"]["limits"]))
+    assert fit.cpus == 10 and adm.take("a", fit) and not adm.take("b", fit)
+
+
+# ---- job document --------------------------------------------------------------------------------------------
+def required_keys(schema: dict, doc: dict, path="") -> list[str]:
+    missing = []
+    for k in schema.get("required", []):
+        if k not in doc:
+            missing.append(path + k)
+    for k, sub in (schema.get("properties") or {}).items():
+        if isinstance(doc.get(k), dict) and "properties" in sub:
+            missing += required_keys(sub, doc[k], path + k + ".")
+    if schema.get("additionalProperties") is False:
+        missing += [f"extra:{path}{k}" for k in doc if k not in (schema.get("properties") or {})]
+    return missing
+
+
+def test_local_doc_matches_contract():
+    schema = json.loads((ROOT / "schemas/runner_job.schema.json").read_text())
+    doc, _ = build_doc("https://github.com/example/demo", pr=3, ref=None, free=False, budget=5.0,
+                       engine="auto", git_token="ghp_" + "x" * 30, agent_key="sk-ant-" + "y" * 30)
+    assert required_keys(schema, doc) == []
+    assert required_keys(schema, FIXTURE) == []
+
+
+def test_ledger_and_audit():
+    ledger = {"runs": [{"calls": [{"cost_usd": 1.0}]}, {"calls": [{"cost_usd": 0.25}, {"cost_usd": 0.5}]}]}
+    files = {"clickhouse/agent_ledger.json": json.dumps(ledger).encode()}
+    assert ledger_spend(files, {"clickhouse/agent_ledger.json": 1}) == 0.75
+    rep = audit_report({"scan.trace": b'12 execve("/usr/local/bin/codecop", ["codecop"], 0x0) = 0\n'
+                                      b'13 execve("/src/repo/conftest.py", [], 0x0) = -1 EACCES\n'}, {"x/CANARY_hook": b""})
+    assert not rep["ok"] and rep["violations"] and rep["canary_files"] == ["x/CANARY_hook"]
+
+
+def test_pr_steps_follow_engines():
+    from types import SimpleNamespace
+    from codecop_runner.phases.scan import engine_dirs, pr_steps, scan_command
+    eng = json.dumps({"engines": [{"engine": "clickhouse", "dir": "clickhouse", "status": "ok"},
+                                  {"engine": "postgres", "dir": "postgres", "status": "ok"},
+                                  {"engine": "x", "dir": "../etc", "status": "ok"}]}).encode()
+    assert engine_dirs(eng) == ["/out/clickhouse", "/out/postgres"] and engine_dirs(None) == ["/out"]
+    ctx = SimpleNamespace(job=FIXTURE["job"], fetched={"base_ref": "main"}, base_out="", agent_mode="agent", console=True,
+                          cli_has=lambda w: True)
+    scan = scan_command(ctx)
+    assert scan[-3:] == ["--changed-since", "origin/main", "--no-upload"] and "--budget" in scan
+    steps = pr_steps(ctx, engine_dirs(eng))
+    assert [s[0] for s in steps] == ["compare", "apply-clickhouse", "apply-postgres", "suggest"]
+    assert steps[0][1][steps[0][1].index("--fail-on") + 1] == "high" and "--project" in steps[0][1]
+    full = SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "kind": "scan"}, "agent_mode": "free"})
+    assert scan_command(full)[-2:] == ["--no-agent", "--upload"] and "--budget" not in scan_command(full)
+
+
+def test_prove_doc_matches_contract_and_phases():
+    import io
+    import tarfile
+    from types import SimpleNamespace
+    from codecop_runner.local import build_prove_doc
+    from codecop_runner.phases import load_phases
+    from codecop_runner.phases.prove import pack
+    schema = json.loads((ROOT / "schemas/runner_job.schema.json").read_text())
+    doc = build_prove_doc(b"x" * 10, ["codecop", "bench", "/work", "--out", "/out"], "postgres", Limits())
+    assert required_keys(schema, doc) == [] and doc["secrets"]["git"] is None and doc["secrets"]["agent"] is None
+    ctx = SimpleNamespace(job=doc["job"])
+    assert [p.__class__.__name__ for p in load_phases() if p.applies(ctx)] == ["ProvePhase"]
+    blob = pack({"bench.json": b"{}", "postgres/rank.json": b"[]"}, 10**6)
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as t:
+        assert sorted(t.getnames()) == ["bench.json", "postgres/rank.json"]
+    import os
+    assert pack({"big": os.urandom(5000)}, 1000) is None
+
+
+def test_fetch_checks_out_a_branch():
+    from codecop_runner.phases.fetch import branch_for
+    assert branch_for({"ref": "refs/heads/main"}) == "main"
+    assert branch_for({"ref": "refs/heads/pr/clean"}) == "pr/clean"
+    assert branch_for({"ref": "refs/pull/7/head", "pr_number": 7, "pr": {"fail_on": "high"}}) == "pull/7"
+    assert branch_for({"ref": "refs/pull/7/head", "pr": {"head_ref": "feature/x"}}) == "feature/x"
+    assert branch_for({"ref": "HEAD"}) == "@default" and branch_for({"ref": "refs/heads/a..b"}) == ""
+
+
+def test_events_take_the_consoles_shape(tmp_path):
+    from codecop_runner.events import LocalSink
+    s = LocalSink(redact.Redactor(["supersecretvalue"]), tmp_path, echo=False)
+    s.event("gateway", "security.docker_denied", stage="kinds", status="denied", data={"password": "x", "v": "supersecretvalue"})
+    s.event("scan", "Bad Type!", data={"big": "y" * 20000})
+    a, b = s.all_events
+    assert (a["phase"], a["stage"], a["status"]) == ("prepare", "", "progress") and "password" not in a["data"]
+    assert a["data"]["v"] == "[redacted]" and a["data"]["stage"] == "kinds"
+    assert b["type"] == "runner.event" and b["data"]["truncated"] is True
+
+
+# ---- the trap repository: inert in the tree, live only in a test's copy ------------------------------------------------
+def test_trap_fixture_is_inert_in_the_tree_and_live_in_a_copy(tmp_path):
+    from trap_fixture import FIXTURE, materialise
+    live = {".claude", ".mcp.json", ".envrc", ".tool-versions", ".gitattributes", "conftest.py"}
+    assert not live & {p.name for p in FIXTURE.rglob("*")}, "a file some tool applies on its own is stored under its real name"
+    repo = materialise(tmp_path / "trap")
+    names = {p.name for p in repo.iterdir()}
+    assert live <= names, live - names
+    assert (repo / ".claude" / "settings.json").is_file()
+    assert not [p for p in repo.rglob("*") if p.name.startswith(("dot-", "inert-"))]

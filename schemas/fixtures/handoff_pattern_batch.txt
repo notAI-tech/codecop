@@ -1,0 +1,39 @@
+CodeCop pattern P-001 (pat_e1feaf9f6561) · demo @ abc1234d · Query per row of another query
+
+Where
+  svc/prompts.ts:40  resolve  for each dep in deps (rows of a query)
+  the items are the rows of the query at svc/prompts.ts:30 resolve
+
+What happens (from the code)
+  Each turn of the loop runs 1 read(s):
+    svc/prompts.ts:42 resolve [prompts] · takes the item
+
+Suggested, not verified by CodeCop
+  1. Fetch for all items in one query (IN over the items' keys, or a join), then look each item up in memory
+     changes the code; the data side was benchmarked in the sandbox: see Batched statement below
+  2. Join the per-item table into the query that produces the items
+     changes the code; the data side can be verified: one query against the sandbox, same rows, less work (not run: the pattern benchmark is not built yet)
+
+Confidence
+  in code only; code verified
+  no query log was pulled
+
+Batched statement (codecop bench, sandbox)
+  State: Fixed. Fixed: one batched statement gives every item its own rows and reads no more than the per-item statements.
+  Round trips fall from N to 1 by construction; the reads are measured; fixed only when every item's rows are reproduced and the reads are no worse.
+  svc/prompts.ts:42 resolve · item: name (the call passes the loop's item to this column)
+    statements  6 → 1 (typical run, 6 items: N from the setting items_typical) · 12 → 3 (heavy run)
+    reads       43.2 KB → 7.2 KB (-83%) (typical) · 86.4 KB → 21.6 KB (-75%) (heavy)
+    per item    same rows: 6 of 6 items (1 hold no row, 1 listed twice) · same rows: 12 of 12 (heavy)
+    Run once per chunk of items (IN over the items, ROW_NUMBER per key):
+      SELECT * FROM (SELECT id, name, version, name AS codecop_k, ROW_NUMBER() OVER (PARTITION BY name ORDER BY version DESC) AS codecop_rn FROM prompts WHERE project_id = {p:text} AND name = ANY({codecop_items:text[]})) AS codecop_b WHERE codecop_rn <= 1
+    Split the result per item:
+      each item's rows are the rows whose codecop_k equals the item; drop codecop_k, codecop_rn
+      within an item, ordered by version DESC
+      at most 1 row(s) per item (the batched statement cuts per item)
+      an item no row holds: no rows
+      an item listed twice: the same rows again
+
+Check your change
+  codecop patterns . : pat_e1feaf9f6561 should no longer be listed, or list fewer members.
+  A pattern is a candidate with evidence, not a proven win.

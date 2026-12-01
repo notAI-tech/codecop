@@ -1,0 +1,30 @@
+# Publishes cli/ to PyPI as `codecop` by trusted publishing (no token stored anywhere).
+# Run: push a tag `cli-v<version>` matching cli/pyproject.toml, or start it by hand.
+name: publish-cli
+on:
+  push:
+    tags: ["cli-v*"]
+  workflow_dispatch:
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install build twine
+          python -m build cli --outdir dist
+          python -m twine check dist/*
+      - name: Tag matches the version
+        if: startsWith(github.ref, 'refs/tags/cli-v')
+        run: test "cli-v$(python -c 'import tomllib;print(tomllib.load(open("cli/pyproject.toml","rb"))["project"]["version"])')" = "${GITHUB_REF_NAME}"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

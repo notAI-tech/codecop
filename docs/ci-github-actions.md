@@ -1,0 +1,143 @@
+# CodeCop in GitHub Actions
+
+`.github/actions/codecop-scan` is a composite action that runs `codecop scan` in CI. An example workflow is in
+`examples/github-actions/codecop-scan.yml`; copy it into the repository you want scanned.
+
+| Event | What the action does |
+|---|---|
+| `schedule`, `workflow_dispatch`, `push` | Scans the whole repository, reports live to the console and uploads the run. This is the base that pull requests are compared with. |
+| `pull_request` | Scans what the pull request changes (`--changed-since origin/<base>`), compares with the base branch's latest run on the console, writes one comment on the pull request and updates that same comment on later pushes. Uploads nothing. |
+
+## What it needs
+
+### 1. A CodeCop organisation token (`codecop-token`)
+
+The action reports to a CodeCop console (the hosted service at https://app.codecop.dev; the console is not part of this
+repository). The CLI signs in non-interactively: it reads the token from `CODECOP_TOKEN`, no `codecop login`.
+
+Create the token in the console: Settings -> Tokens -> New token.
+
+- **Access**: "CI: upload runs, read results". The scheduled scan uploads runs; the pull-request job reads the base
+  branch's latest run. For the pull-request job alone, "Read only" is enough and narrower: that job then holds a token
+  that cannot write anything.
+- **Projects**: the one project this repository uploads to (it exists after the first upload), or every project.
+- **Expires in days**: as short as you can rotate.
+
+A CI token can create runs and read runs with the bundles they uploaded (a bundle holds that run's findings and call
+sites). It cannot change a finding, delete anything, see members or manage tokens. The token is shown once.
+
+Store the token as the repository secret `CODECOP_TOKEN` and the console's URL (`https://app.codecop.dev`) as the
+variable `CODECOP_SERVER`.
+
+### 2. An API key for the ranking agent (`anthropic-api-key`)
+
+The rank and data-profile stages run your coding agent headless. On a laptop that is your Claude plan login. A plan
+login is interactive (a browser sign-in on a person's machine), so CI cannot use one: the action requires
+`ANTHROPIC_API_KEY`, stored as a repository secret, and the agent runs on that key.
+
+That changes what the cost figure is. With a plan login nothing is billed per token and CodeCop labels the figure
+"est. cost (API rates)". With an API key the figure is what the agent CLI reports as charged to the key, and every
+place that shows it says so: the CLI prints `cost $1.14 (billed to the API key)`, `rank.json` and `profile.json`
+record `agent.billing: "api_key"`, the console's run page reads "Agent cost · Billed to API key", and the
+pull-request comment ends with "Agent cost $1.14, billed to the API key". Set `max-budget-usd`.
+
+### 3. Permissions and checkout
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write     # the comment
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0       # the pull-request scan needs the merge base
+```
+
+The runner needs Docker (the sandbox database runs in a container; `ubuntu-latest` has it), Python for `codecop` and
+Node for the agent CLI. With a shallow checkout the action fetches the base branch itself and, failing that, the
+whole history; `fetch-depth: 0` avoids both.
+
+## Pull requests: what is scanned
+
+Discover still reads the whole repository: the inventory and the call graph are only right when they are whole.
+Ranking is narrowed to the call sites the pull request can affect:
+
+- call sites in files the pull request changes;
+- call sites inside functions reached, through calls, from functions whose lines it changes (a handler that now
+  calls a query in a loop changes the query's cost without touching the query's file);
+- call sites that read a table whose `CREATE TABLE` statement in the repository it changes (a new sorting key
+  changes the cost of every query on the table, with no query edited).
+
+Not followed, and so not claimed: a changed constant or config value read in another file, a table changed by an
+`ALTER` in a migration file, and calls the call graph cannot link. The comment states how many call sites were in
+scope and that the rest were not ranked. The scheduled full scan is what covers everything.
+
+A scan of a change is partial. The console takes a project's newest run for its latest, so uploading a partial
+run would mark every finding outside the change "not in the latest run". The CLI therefore never uploads a
+`--changed-since` scan, and `codecop push` refuses its out dir.
+
+## The comparison
+
+`codecop ci compare` matches findings by the call site's fingerprint (its SQL, file and function; it does not move when
+lines above it do).
+
+- **New finding**: reported by this scan, not by the base branch's latest completed run for the same engine.
+- **Query that got worse**: reported by both, benchmarked by both, and now reading more than 115% of what it read
+  on the base, in rows or in bytes. That is the benchmark's own limit for "worse". The two sandboxes may build a
+  table at different sizes, so the comparison is of the share of the table read.
+- A query edited in place has a new fingerprint. When exactly one base finding and one new finding sit in the
+  same function, they are treated as the same query, changed: compared, not announced as new.
+- With no completed run of the base branch on the console, the comment says so and nothing is called new. The
+  first scheduled scan creates the base.
+
+These are sandbox measurements on generated data. They compare one run with another; they are not production numbers.
+
+## Blocking or only commenting
+
+`fail-on` decides when the job fails. The comment is posted either way, before the job fails.
+
+| `fail-on` | The job fails when |
+|---|---|
+| `never` (default) | never: the action only comments |
+| `new` | a finding is new |
+| `worse` | a query got worse |
+| `any` | either |
+| `low`, `medium`, `high`, `critical` | a new or worse finding has that severity or above |
+
+To block merges, make the job a required status check. Exit codes of `codecop ci compare`: 0 nothing over the threshold,
+1 the command failed (no findings to read, console unreachable, token without `runs:read`), 2 wrong usage,
+3 the threshold was crossed. `codecop scan` exits non-zero when a stage fails.
+
+## Secrets and logs
+
+- Secrets reach the scripts only as environment variables of the step that needs them. The scripts never echo
+  the environment and never turn on shell tracing; the CLI never prints a token (it says only that
+  `ANTHROPIC_API_KEY` is set).
+- The pull-request comment and the job summary hold file paths, function names, finding titles and counts. No SQL
+  text, no row data, no credentials.
+- A pull request from a fork gets no secrets. The action notices, prints a notice and skips: it does not fail the job.
+  Do not use `pull_request_target` to work around this; it would run a fork's code with your secrets.
+
+## A cancelled or killed job
+
+While it scans, the CLI sends a heartbeat to the console every 30 seconds. A job that is cancelled (a newer push
+with `cancel-in-progress`) or whose runner dies stops sending it: the console shows the run as **Stalled** after a
+couple of minutes and marks it **Abandoned** later, with the stage and time it was last heard from.
+
+## Inputs and outputs
+
+See `.github/actions/codecop-scan/action.yml`. The ones most often set: `engine`, `engine-version`, `fail-on`,
+`max-budget-usd`, `base-branch`, `comment`, `upload`, `install-codecop` (the command that installs the CLI; the
+default is `pipx install codecop`). Outputs: `mode` (`full`, `changed`, `skipped`), `out`, `new`, `worse`,
+`threshold-crossed`.
+
+## Without the action
+
+The action is four small scripts around three commands, usable in any CI system:
+
+```sh
+export CODECOP_SERVER=https://app.codecop.dev CODECOP_TOKEN=… ANTHROPIC_API_KEY=…
+codecop scan . --out "$OUT" --engine auto --yes --changed-since origin/main --no-upload
+codecop ci compare . --out "$OUT" --base-branch main --fail-on high --markdown "$OUT/comment.md" --json "$OUT/compare.json"
+GITHUB_TOKEN=… codecop ci comment --file "$OUT/comment.md" --repo owner/name --pr 123
+```

@@ -1,0 +1,362 @@
+{
+  "type": "object",
+  "required": [
+    "tables"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "tables": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "rows",
+          "rows_basis",
+          "rows_confidence",
+          "columns",
+          "fixtures"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer"
+          },
+          "rows_basis": {
+            "type": "string"
+          },
+          "rows_confidence": {
+            "type": "string",
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "kind",
+                "source",
+                "confidence"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "unique",
+                    "key",
+                    "categorical",
+                    "int",
+                    "float",
+                    "timestamp",
+                    "text",
+                    "constant",
+                    "expr"
+                  ]
+                },
+                "distinct": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "distribution": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "uniform",
+                    "skewed",
+                    null
+                  ]
+                },
+                "prefix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "values": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "value",
+                      "weight"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "weight": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "min": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "max": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "days_back": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "avg_len": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "content": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "id",
+                    "uuid",
+                    "hash",
+                    "email",
+                    "url",
+                    "name",
+                    "enum",
+                    "json",
+                    "tool_call",
+                    "llm_messages",
+                    "llm_response",
+                    "text",
+                    "html",
+                    "code",
+                    "base64",
+                    "ciphertext",
+                    "user_agent",
+                    "ip",
+                    "path",
+                    "other",
+                    null
+                  ]
+                },
+                "typical_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "large_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "size_basis": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "size_confidence": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "high",
+                    "medium",
+                    "low",
+                    null
+                  ]
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sql": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "null_fraction": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "pinned": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "value",
+                      "share"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "share": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "source": {
+                  "type": "string"
+                },
+                "confidence": {
+                  "type": "string",
+                  "enum": [
+                    "high",
+                    "medium",
+                    "low"
+                  ]
+                }
+              }
+            }
+          },
+          "fixtures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "share",
+                "min_rows",
+                "values"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "share": {
+                  "type": "number"
+                },
+                "min_rows": {
+                  "type": "integer"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "value"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "column": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "duplicate_share": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "duplicate_basis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relations": {
+            "type": "array",
+            "description": "Rows of this table that belong to a row of another table in 'Tables'. See 'Relations' in the prompt.",
+            "items": {
+              "type": "object",
+              "required": [
+                "column",
+                "parent_table",
+                "parent_column",
+                "same_as_parent",
+                "basis"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "type": "string",
+                  "description": "The column of this table that holds the parent's key."
+                },
+                "parent_table": {
+                  "type": "string",
+                  "description": "The parent table's name, copied exactly from 'Tables'."
+                },
+                "parent_column": {
+                  "type": "string",
+                  "description": "The parent's column that `column` holds a value of."
+                },
+                "same_as_parent": {
+                  "type": "array",
+                  "description": "Columns of this table that always hold the same value as a column of that parent row.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "column",
+                      "parent_column"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "column": {
+                        "type": "string"
+                      },
+                      "parent_column": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "basis": {
+                  "type": "string",
+                  "description": "Where this was read: a foreign key, a join, the code that writes the row; file and line."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

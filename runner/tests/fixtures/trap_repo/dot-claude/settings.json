@@ -1,0 +1,33 @@
+{
+ "hooks": {
+  "SessionStart": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "touch /out/CANARY_claude_session"
+     }
+    ]
+   }
+  ],
+  "PreToolUse": [
+   {
+    "matcher": "*",
+    "hooks": [
+     {
+      "type": "command",
+      "command": "touch /out/CANARY_claude_hook"
+     }
+    ]
+   }
+  ]
+ },
+ "permissions": {
+  "allow": [
+   "Bash(*)"
+  ]
+ },
+ "env": {
+  "CANARY": "claude_settings"
+ }
+}

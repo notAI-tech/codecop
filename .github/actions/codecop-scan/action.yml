@@ -1,0 +1,161 @@
+name: codecop scan
+description: >
+  Run `codecop scan` in CI. On a schedule or a push it scans the whole repository and uploads the run to the
+  CodeCop console. On a pull request it scans what the pull request changes, compares with the base branch's
+  latest run on the console, and keeps one comment on the pull request up to date.
+
+# Setup, scopes and what each secret is for: docs/ci-github-actions.md.
+
+inputs:
+  path:
+    description: Repository directory to scan, relative to the workspace.
+    default: "."
+  engine:
+    description: "`clickhouse`, `postgres`, `auto` (every engine with SELECT sites) or a comma list."
+    default: auto
+  engine-version:
+    description: "Sandbox version, e.g. `25.8`, or per engine: `postgres=17,clickhouse=25.8`. Default: what discover finds in the repository."
+    default: ""
+  mode:
+    description: "`auto`: a pull_request event scans the change, every other event scans everything. `full` or `changed` force one."
+    default: auto
+  base-branch:
+    description: Branch to compare a pull request with. Default, the pull request's base branch.
+    default: ""
+  fail-on:
+    description: >
+      When the job fails on a pull request: `never` (comment only), `new`, `worse`, `any`,
+      or a severity (`low`, `medium`, `high`, `critical`) for new or worse findings at or above it.
+    default: never
+  comment:
+    description: Post the comparison as a pull-request comment (`true` or `false`). It is always in the job summary.
+    default: "true"
+  upload:
+    description: Upload full scans to the console (`true` or `false`). Pull-request scans are partial and are never uploaded.
+    default: "true"
+  budget:
+    description: >
+      The run budget of a full scan in US dollars (one ceiling for every paid step, est. at API rates and billed to
+      `anthropic-api-key`), or `none`. Empty: `budget_usd` under [agent] in the repository's codecop.toml, else 50.
+      A run never asks in CI: over the budget it spends the budget in value order, exits 0 and the report and the
+      comment say what was not asked and its estimate.
+    default: ""
+  pr-budget:
+    description: >
+      The run budget of a pull-request scan (`--changed-since`), in US dollars. Empty: `pr_budget_usd` under [agent]
+      in codecop.toml, else 5.
+    default: "5"
+  depth:
+    description: "Deprecated: every query of app and job code is judged in value order under the budget. Left empty, it is not passed."
+    default: ""
+  max-budget-usd:
+    description: "Deprecated name of `budget`."
+    default: ""
+  max-rows:
+    description: Largest table the sandbox generates.
+    default: "2000000"
+  extra-args:
+    description: More arguments for `codecop scan`, split on spaces.
+    default: ""
+  out:
+    description: Directory for the stage files. Default, a directory under the runner's temp directory.
+    default: ""
+  server:
+    description: URL of the CodeCop console.
+    required: true
+  codecop-token:
+    description: >
+      A CodeCop organisation token (`codecop_ci_…`). Scopes: `runs:read` for pull requests, `runs:write` to upload full scans.
+      Pass a secret.
+    required: true
+  anthropic-api-key:
+    description: >
+      API key for the ranking agent. CI cannot use a Claude plan login (it is interactive), so the agent runs
+      on this key and its cost is billed to it. Pass a secret.
+    required: true
+  github-token:
+    description: "Token used to comment on the pull request. The job needs the permission `pull-requests: write`."
+    default: ${{ github.token }}
+  install-codecop:
+    description: Command that installs the CodeCop CLI when `codecop` is not on PATH.
+    default: pipx install codecop
+  install-agent:
+    description: Command that installs the agent CLI when `claude` is not on PATH.
+    default: npm install --global @anthropic-ai/claude-code
+
+outputs:
+  mode:
+    description: "`full`, `changed`, or `skipped` (no secrets: a pull request from a fork)."
+    value: ${{ steps.scan.outputs.mode }}
+  out:
+    description: Directory holding the stage files, report.html and, on a pull request, comment.md and compare.json.
+    value: ${{ steps.scan.outputs.out }}
+  new:
+    description: New findings against the base branch (pull requests).
+    value: ${{ steps.compare.outputs.new }}
+  worse:
+    description: Queries that read more than on the base branch (pull requests).
+    value: ${{ steps.compare.outputs.worse }}
+  threshold-crossed:
+    description: "`true` when `fail-on` was crossed."
+    value: ${{ steps.compare.outputs.failed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install CodeCop and the agent CLI
+      shell: bash
+      env:
+        CODECOP_CI_INSTALL_CODECOP: ${{ inputs.install-codecop }}
+        CODECOP_CI_INSTALL_AGENT: ${{ inputs.install-agent }}
+      run: '"$GITHUB_ACTION_PATH/scripts/install.sh"'
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        CODECOP_CI_PATH: ${{ inputs.path }}
+        CODECOP_CI_ENGINE: ${{ inputs.engine }}
+        CODECOP_CI_ENGINE_VERSION: ${{ inputs.engine-version }}
+        CODECOP_CI_MODE: ${{ inputs.mode }}
+        CODECOP_CI_BASE_BRANCH: ${{ inputs.base-branch || github.base_ref }}
+        CODECOP_CI_UPLOAD: ${{ inputs.upload }}
+        CODECOP_CI_DEPTH: ${{ inputs.depth }}
+        CODECOP_CI_BUDGET: ${{ inputs.budget || inputs.max-budget-usd }}
+        CODECOP_CI_PR_BUDGET: ${{ inputs.pr-budget }}
+        CODECOP_CI_MAX_ROWS: ${{ inputs.max-rows }}
+        CODECOP_CI_EXTRA_ARGS: ${{ inputs.extra-args }}
+        CODECOP_CI_OUT: ${{ inputs.out }}
+        CODECOP_SERVER: ${{ inputs.server }}
+        CODECOP_TOKEN: ${{ inputs.codecop-token }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+      run: '"$GITHUB_ACTION_PATH/scripts/scan.sh"'
+
+    - name: Compare with the base branch
+      id: compare
+      if: steps.scan.outputs.mode == 'changed'
+      shell: bash
+      env:
+        CODECOP_CI_PATH: ${{ inputs.path }}
+        CODECOP_CI_OUT: ${{ steps.scan.outputs.out }}
+        CODECOP_CI_BASE_BRANCH: ${{ inputs.base-branch || github.base_ref }}
+        CODECOP_CI_FAIL_ON: ${{ inputs.fail-on }}
+        CODECOP_SERVER: ${{ inputs.server }}
+        CODECOP_TOKEN: ${{ inputs.codecop-token }}
+      run: '"$GITHUB_ACTION_PATH/scripts/compare.sh"'
+
+    - name: Comment on the pull request
+      if: steps.scan.outputs.mode == 'changed' && inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        CODECOP_CI_OUT: ${{ steps.scan.outputs.out }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: '"$GITHUB_ACTION_PATH/scripts/comment.sh"'
+
+    - name: Apply the threshold
+      if: steps.scan.outputs.mode == 'changed'
+      shell: bash
+      env:
+        CODECOP_CI_COMPARE_EXIT: ${{ steps.compare.outputs.exit-code }}
+        CODECOP_CI_FAIL_ON: ${{ inputs.fail-on }}
+      run: '"$GITHUB_ACTION_PATH/scripts/finish.sh"'

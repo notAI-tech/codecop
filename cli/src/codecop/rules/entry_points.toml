@@ -1,0 +1,1013 @@
+# Where execution enters a codebase, per language, and what a directory name says
+# about the code in it. This file is data: adding a framework is a change here.
+#
+# Every rule has
+#   match   regex, searched in the dotted name of the thing matched:
+#             decorator / attribute / annotation name, or the callee of a call
+#             (`app.router.add_get`, `mux.HandleFunc`, `tokio::spawn`)
+#   kind    http | workflow | activity | job | consumer | cli | main | test
+#
+# Rules for http:
+#   method        "$1" = group 1 of `match`, upper-cased; "arg:N" = string argument N;
+#                 "kw:NAME" = keyword argument; any other text is used as is. Empty = ANY.
+#   path          index of the path argument (default 0)
+#   path_kwargs   keyword names that may hold the path
+#   path_regex    the rule only applies when the evaluated path matches (generic rules)
+# Rules that register a handler by reference (`[[<lang>.call]]`):
+#   handler         index of the handler argument; -1 = every argument after the path
+#   handler_kwargs  keyword names that may hold the handler
+#   name            index of a string argument that names the entry point (subject, topic)
+#   name_kwargs     keyword names that may hold the name
+#   loop_only       only when the function started contains an unbounded loop (background loops)
+#   structs         Go: a struct value registers every exported method of its type
+#   each_method     with `structs`: one entry point per method, named `<method> <group 1>/<Method>` (a gRPC service)
+#   each_interface  with `each_method`: suffix of the generated interface that lists the service's methods
+# Class rules (`on = "class"`): the entry points are the methods of the class whose
+# own decorator / annotation / name matches `via`.
+# Decorator rules of kind job / cli / consumer need a dotted name (`@app.task`) unless the bare
+# name is listed in the rule's `bare`.
+# `[[python.class]]` rules name entry points by method name:
+#   methods       regex on the method name; group 1 is the HTTP method when `method = "$1"`
+#   bases         optional regex: the class must have a base (direct, or through classes of the
+#                 repo, compared by name) that matches
+#   path_attrs    class attributes whose first string is the path (`PATH = "/x"`)
+#   name_attrs    class attributes whose first string names a non-http entry point
+# `views` on a `[[python.call]]` rule: the handler is a class, not a function.
+#   "class"    its HTTP verb methods, viewset actions and `@action` methods (see `[python.views]`),
+#              one entry point each. `X.as_view()` as the handler of any route rule means the same.
+#   "viewset"  the same, when the class has a base matching `[python.views] viewset_bases`
+#   path_literal  the path argument must be a string literal, else the rule does not apply
+#   "service"  every public method (a gRPC servicer), named `<method> <group 1>/<name>`;
+#              `each_class` is the suffix of the generated base class that lists the service's methods.
+
+[common]
+# Names too generic to resolve by name alone. A call to one of these is only
+# followed when the receiver or the import says which definition it is.
+ambiguous = [
+  "get", "set", "new", "run", "execute", "query", "handle", "init", "main", "start", "stop", "close", "open",
+  "call", "apply", "send", "recv", "receive", "read", "write", "load", "save", "create", "update", "delete", "remove",
+  "insert", "add", "put", "post", "patch", "list", "find", "fetch", "build", "parse", "format", "validate", "check",
+  "process", "do", "exec", "next", "poll", "len", "name", "id", "key", "value", "values", "keys", "items", "iter",
+  "map", "filter", "from", "into", "default", "clone", "fmt", "eq", "hash", "cmp", "drop", "as_str", "to_string",
+  "string", "error", "is_empty", "contains", "first", "last", "count", "push", "pop", "append", "extend", "clear",
+  "reset", "flush", "sync", "wait", "join", "spawn", "connect", "disconnect", "commit", "rollback", "begin", "ping",
+  "render", "serialize", "deserialize", "encode", "decode", "to_dict", "from_dict", "to_json", "from_json", "dump",
+  "dumps", "loads", "copy", "merge", "with", "then", "and", "or", "not", "is", "has", "len", "size", "type", "kind",
+  "status", "state", "config", "context", "client", "session", "request", "response", "result", "data", "info",
+  "debug", "warn", "warning", "log", "print", "test", "setup", "teardown", "setUp", "tearDown", "configure",
+  "register", "subscribe", "publish", "emit", "dispatch", "invoke", "submit", "schedule", "cancel", "shutdown",
+  "serve", "listen", "accept", "bind", "route", "router", "middleware", "wrap", "unwrap", "ok", "err", "some",
+  "equals", "hashCode", "toString", "compareTo", "getId", "getName", "builder", "of", "valueOf", "stream",
+  "String", "Error", "Close", "Run", "Get", "Set", "New", "Start", "Stop", "Do", "Execute", "Query", "Exec",
+  "Handle", "Read", "Write", "Len", "Name", "Init", "Next", "Scan", "Err", "Unwrap", "Validate", "Process",
+  "List", "Create", "Update", "Delete", "Insert", "Load", "Save", "Add", "Put", "Open", "Send", "Wait", "Reset",
+  "Parse", "Build", "Apply", "Call", "Check", "Find", "Fetch", "Count", "Sync", "Flush", "Ping", "Serve",
+  "ServeHTTP", "Register", "Finish", "Fail", "Step", "Value", "Key", "ID", "Type", "Kind", "Status", "State",
+  # standard-library and driver methods that repos also define
+  "acquire", "release", "lock", "unlock", "strip", "split", "lower", "upper", "replace", "sort", "index",
+  "setdefault", "result", "exception", "done", "cursor", "fetchall", "fetchone", "fetchmany", "json", "text",
+  "items", "total_seconds", "isoformat", "timestamp", "exists", "mkdir", "unlink", "rename", "seek", "tell",
+  "as_ref", "as_mut", "borrow", "to_owned", "to_vec", "into_iter", "collect", "unwrap_or", "ok_or", "and_then",
+  "map_err", "await", "take", "skip", "zip", "rev", "min", "max", "sum", "any", "all", "bind", "fetch_all",
+  "fetch_one", "fetch_optional", "transaction", "prepare", "finish", "abort", "elapsed", "duration", "sleep",
+  "Lock", "Unlock", "RLock", "RUnlock", "Done", "Cancel", "Commit", "Rollback", "Begin", "Prepare", "QueryRow",
+  "QueryContext", "ExecContext", "Marshal", "Unmarshal", "Encode", "Decode", "Format", "Before", "After", "Equal",
+  "size", "isEmpty", "contains", "containsKey", "forEach", "collect", "orElse", "isPresent", "length", "trim",
+]
+
+# ---------------------------------------------------------------------------------------
+[python]
+# unbounded loop in a function body (marks a spawned function as a background job)
+loop = '\bwhile\s+(True|1|not\s+\w+\.is_set\(\))\s*:|\bwhile\s+self\._?running\b'
+# a file with a `__main__` guard is a long-running service (origin kind "main") when it
+# contains one of these, else a command-line script (origin kind "cli")
+service_main = '\buvicorn\.run\b|\bserve_forever\(|\brun_forever\(|\bapp\.run\(|\bweb\.run_app\(|\bWorker\(|\.start_polling\(|\bhypercorn\b|\bgunicorn\b'
+
+# BlackSheep, FastAPI, Starlette, Flask 2 (`@app.get`), aiohttp RouteTableDef (`@routes.get`), Sanic, Quart
+[[python.decorator]]
+match = '(?:^|\.)(get|post|put|delete|patch|head|options)$'
+kind = "http"
+method = "$1"
+path_kwargs = ["path", "pattern", "rule"]
+
+[[python.decorator]]
+match = '(?:^|\.)(websocket|ws|websocket_route)$'
+kind = "http"
+method = "WS"
+
+# Flask / Quart / BlackSheep `@app.route("/x", methods=["GET"])`, FastAPI `@router.api_route`
+[[python.decorator]]
+match = '(?:^|\.)(route|api_route|custom_route)$'
+kind = "http"
+method = "kw:methods"
+path_kwargs = ["path", "rule"]
+
+# MCP servers (FastMCP): a tool, resource or prompt is called by a client request
+[[python.decorator]]
+match = '^(mcp|server|app)\.(tool|resource|prompt)$'
+kind = "http"
+method = "MCP"
+path = -1
+
+# Django REST framework `@api_view(["GET"])` (the path lives in urls.py)
+[[python.decorator]]
+match = '(?:^|\.)api_view$'
+kind = "http"
+method = "arg:0"
+path = -1
+
+# service lifecycle hooks: BlackSheep on_start, FastAPI on_event, Starlette lifespan, aiohttp on_startup
+[[python.decorator]]
+match = '(?:^|\.)(on_start|after_start|on_stop|on_event|on_startup|on_shutdown|lifespan|before_serving|before_server_start|after_server_start)$'
+kind = "main"
+
+# Temporal
+[[python.decorator]]
+match = '^workflow\.defn$'
+kind = "workflow"
+on = "class"
+via = '^workflow\.(run|signal|query|update)$'
+name_kwargs = ["name"]
+
+[[python.decorator]]
+match = '^activity\.defn$'
+kind = "activity"
+name_kwargs = ["name"]
+
+# Celery, RQ, Dramatiq, Huey, arq; Sentry's `@instrumented_task`; Airflow TaskFlow `@task`, `@task.python`, `@dag`
+[[python.decorator]]
+match = '(?:^|\.)(task|shared_task|periodic_task|actor|job|cron|db_task|db_periodic_task|instrumented_task|retry_task)$'
+kind = "job"
+name_kwargs = ["name"]
+bare = ["task", "shared_task", "job", "actor", "instrumented_task", "periodic_task"]
+
+[[python.decorator]]
+match = '^task\.(python|virtualenv|external_python|branch|short_circuit|sensor|docker|kubernetes|bash|branch_virtualenv|branch_external_python|skip_if|run_if|sensor)$|^(dag|task_group)$'
+kind = "job"
+bare = ["dag", "task_group"]
+
+# Twisted / Synapse: a function run as a named background process
+[[python.decorator]]
+match = '(?:^|\.)wrap_as_background_process$'
+kind = "job"
+name = 0
+bare = ["wrap_as_background_process"]
+
+# APScheduler `@scheduler.scheduled_job(...)`, FastAPI-utils `@repeat_every`
+[[python.decorator]]
+match = '(?:^|\.)(scheduled_job|repeat_every|repeat_at|interval_schedule)$'
+kind = "job"
+
+# FastStream / nats-py / aiokafka style subscriber decorators
+[[python.decorator]]
+match = '(?:^|\.)(subscriber|subscribe|consumer|on_message|kafka_listener|agent)$'
+kind = "consumer"
+name = 0
+
+# click / typer commands
+[[python.decorator]]
+match = '(?:^|\.)(command|callback)$'
+kind = "cli"
+
+# BlackSheep `app.router.add_get(path, handler)`, aiohttp `router.add_get(path, handler)`
+[[python.call]]
+match = '(?:^|\.)add_(get|post|put|delete|patch|head|options)$'
+kind = "http"
+method = "$1"
+path = 0
+handler = -1
+
+# aiohttp `web.get(path, handler)` in a route list
+[[python.call]]
+match = '^web\.(get|post|put|delete|patch|head|options)$'
+kind = "http"
+method = "$1"
+path = 0
+handler = -1
+
+# BlackSheep / aiohttp `add_route(method, path, handler)`, Starlette `add_route(path, endpoint, methods=[...])`
+[[python.call]]
+match = '(?:^|\.)(add_route|add_api_route|add_websocket_route|add_ws)$'
+kind = "http"
+method = "kw:methods"
+path = -2
+handler = -1
+handler_kwargs = ["endpoint", "handler", "route"]
+
+# Flask `app.add_url_rule(rule, endpoint, view_func)`
+[[python.call]]
+match = '(?:^|\.)add_url_rule$'
+kind = "http"
+method = "kw:methods"
+path = 0
+handler = -1
+handler_kwargs = ["view_func"]
+
+# Django REST framework `router.register(r"users", UserViewSet)`: the first argument is a string, the
+# second a class of the repo with viewset actions (anything else called `register` yields nothing)
+[[python.call]]
+match = '(?:^|\.)register$'
+kind = "http"
+path = 0
+path_literal = true
+handler = 1
+handler_kwargs = ["viewset"]
+views = "viewset"
+
+# gRPC: `add_FooServicer_to_server(FooService(), server)` generated by grpcio-tools
+[[python.call]]
+match = '(?:^|\.)add_(\w+)Servicer_to_server$'
+kind = "http"
+method = "GRPC"
+path = -1
+handler = 0
+views = "service"
+each_class = "Servicer"
+
+# Starlette `Route("/x", endpoint)`, Django `path("x/", view)` / `re_path` / `url`
+[[python.call]]
+match = '^(Route|WebSocketRoute|path|re_path|url)$'
+kind = "http"
+method = "kw:methods"
+path = 0
+handler = -1
+handler_kwargs = ["endpoint", "view"]
+
+# APScheduler `scheduler.add_job(fn, "interval", ...)`, `schedule.every().do(fn)`, RQ `queue.enqueue(fn)`
+[[python.call]]
+match = '(?:^|\.)(add_job|add_periodic_task|enqueue|enqueue_in|enqueue_at|add_cron_job|add_interval_job)$'
+kind = "job"
+handler = 0
+handler_kwargs = ["func"]
+
+[[python.call]]
+match = '\.do$'
+kind = "job"
+handler = 0
+requires = 'every\('
+
+# NATS `js.subscribe("subject", cb=handler)`, pub/sub style `subscribe(topic, callback)`
+[[python.call]]
+match = '(?:^|\.)(subscribe|pull_subscribe|queue_subscribe|add_consumer|add_handler|add_message_handler)$'
+kind = "consumer"
+name = 0
+handler = -1
+handler_kwargs = ["cb", "callback", "handler", "on_message"]
+
+# a named coroutine or thread target started in the background, when it loops forever
+[[python.call]]
+match = '(?:^|\.)(create_task|ensure_future|run_coroutine_threadsafe|start_soon)$|(?:^|\.)Thread$'
+kind = "job"
+handler = 0
+handler_kwargs = ["target"]
+loop_only = true
+
+# Twisted / Synapse background work: `register_background_update_handler("name", fn)`,
+# `run_as_background_process("desc", fn)`, `clock.looping_call(fn, ms)`, `clock.call_later(s, fn)`
+# `keep_edge`: the function also stays reachable from the code that schedules it.
+[[python.call]]
+match = '(?:^|\.)(register_background_update_handler|run_as_background_process)$'
+kind = "job"
+name = 0
+handler = 1
+keep_edge = true
+
+[[python.call]]
+match = '(?:^|\.)(looping_call|looping_call_now)$'
+kind = "job"
+handler = 0
+keep_edge = true
+
+[[python.call]]
+match = '(?:^|\.)(call_later|callLater|call_when_running|callWhenRunning)$'
+kind = "job"
+handler = 1
+keep_edge = true
+
+# Synapse federation: `registry.register_edu_handler(EduTypes.X, fn)`, `register_query_handler("profile", fn)`
+[[python.call]]
+match = '(?:^|\.)register_(edu|query)_handler$'
+kind = "consumer"
+name = 0
+handler = 1
+
+# A class decorator that registers the class as a view (NetBox `@register_model_view(Site, "edit", path="edit")`):
+# `views = "class"` makes the verb methods of the class, its own and those inherited from base views in the
+# repository, the entry points, named `<VERB> <Model>/<name or path>`.
+[[python.decorator]]
+match = '(?:^|\.)register_model_view$'
+kind = "http"
+on = "class"
+views = "class"
+path_kwargs = ["path"]
+
+# Class-based views: Django `View`, DRF `APIView` / `ViewSet`, Sentry `Endpoint`, Flask `MethodView`.
+# A class becomes entry points where it is registered: `path("x/", V.as_view())`, `router.register("x", V)`.
+[python.views]
+factory = ["as_view"]
+verbs = ["get", "post", "put", "patch", "delete", "head", "options"]
+action_decorator = '(?:^|\.)(action|detail_route|list_route)$'
+# `router.register("x", V)` only counts when V has a base named like one of these (through the repo's classes)
+viewset_bases = '(ViewSet|ViewSetMixin|APIView|GenericAPIView|ModelMixin)$'
+
+# Actions a framework base class serves when the class in the repository does not define them. The entry point
+# exists (PUT reaches `UpdateModelMixin.update`); the method has no source here.
+[python.views.provided]
+ModelViewSet = ["list", "retrieve", "create", "update", "partial_update", "destroy"]
+ReadOnlyModelViewSet = ["list", "retrieve"]
+ListModelMixin = ["list"]
+RetrieveModelMixin = ["retrieve"]
+CreateModelMixin = ["create"]
+UpdateModelMixin = ["update", "partial_update"]
+DestroyModelMixin = ["destroy"]
+ListAPIView = ["get"]
+RetrieveAPIView = ["get"]
+CreateAPIView = ["post"]
+UpdateAPIView = ["put", "patch"]
+DestroyAPIView = ["delete"]
+ListCreateAPIView = ["get", "post"]
+RetrieveUpdateAPIView = ["get", "put", "patch"]
+RetrieveDestroyAPIView = ["get", "delete"]
+RetrieveUpdateDestroyAPIView = ["get", "put", "patch", "delete"]
+
+[python.views.actions]
+list = "GET"
+retrieve = "GET"
+create = "POST"
+update = "PUT"
+partial_update = "PATCH"
+destroy = "DELETE"
+
+# Calls a framework makes that the source does not show. A view class names a helper class in `attrs` (or returns
+# it from one of `methods`); the framework runs the helper's methods inside the view's entry points: those matching
+# `reads` from every entry point, those matching `writes` from the ones named by `write_actions` and from `@action`
+# methods. The origin says so: `verified: false`, `via.kind: "framework"`.
+[[python.framework]]
+attrs = ["serializer_class"]
+methods = ["get_serializer_class"]
+reads = '^(to_representation|get_\w+)$'
+writes = '^(create|update|save|validate(_\w+)?|to_internal_value|run_validation|is_valid)$'
+write_actions = '^(create|update|partial_update|post|put|patch)$'
+never = '^(destroy|delete|head|options)$'          # entry points that do not run the helper at all
+label = "Django REST framework runs the view's serializer"
+
+# Twisted resources and Synapse servlets: `on_GET` / `render_GET` / `_async_render_GET`. The upper-case
+# verb in the method name is the signal; the path is the class's PATTERNS / PATH.
+[[python.class]]
+methods = '^(?:on|render|_async_render)_(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)$'
+kind = "http"
+method = "$1"
+path_attrs = ["PATTERNS", "PATH"]
+
+# Synapse replication endpoints: `class X(ReplicationEndpoint): NAME = "x"; async def _handle_request(...)`
+[[python.class]]
+methods = '^_handle_request$'
+bases = '^ReplicationEndpoint$'
+kind = "http"
+method = "POST"
+path_attrs = ["NAME"]
+
+# Graphene (GraphQL): the executor calls `resolve_<field>` of a type for every query that selects the field, and a
+# mutation's `mutate` / `perform_mutation`. Named `GRAPHQL <Type>.<field>` and `GRAPHQL <Mutation>`.
+[[python.class]]
+methods = '^resolve_(\w+)$'
+bases = '(ObjectType|Interface|Connection)$'
+kind = "http"
+method = "GRAPHQL"
+
+[[python.class]]
+methods = '^(?:mutate|mutate_and_get_payload|perform_mutation)$'
+bases = 'Mutation$'
+kind = "http"
+method = "GRAPHQL"
+
+# Falcon resources: `on_get(self, req, resp)`
+[[python.class]]
+methods = '^on_(get|post|put|delete|patch)$'
+bases = '(Resource|Controller|Handler|View|Endpoint)$'
+kind = "http"
+method = "$1"
+
+# Airflow: an operator's `execute`, a sensor's `poke`, a deferred operator's callback, a trigger's `run`
+[[python.class]]
+methods = '^(execute|execute_complete|poke)$'
+bases = '(Operator|Sensor|OperatorLink)$'
+kind = "job"
+
+[[python.class]]
+methods = '^run$'
+bases = '(^|\.)BaseTrigger$|Trigger$'
+kind = "job"
+
+# Django management commands: `class Command(BaseCommand): def handle(...)`
+[[python.class]]
+methods = '^handle$'
+bases = '^BaseCommand$'
+kind = "cli"
+
+# Celery class-based tasks: `class X(Task): def run(...)`
+[[python.class]]
+methods = '^run$'
+bases = '^(Task|PeriodicTask)$'
+kind = "job"
+name_attrs = ["name"]
+
+[python.tests]
+function = '^test'
+class = '^Test|Tests?$'
+
+# ---------------------------------------------------------------------------------------
+[rust]
+loop = '\bloop\s*\{|\.tick\(\)\s*\.await|\bwhile\s+let\s+Some\b[^{]*\b(recv|next)\(\)|\bwhile\s+true\b'
+
+# utoipa (axum + utoipa-axum `routes!`): `#[utoipa::path(get, path = "/x")]`
+[[rust.attribute]]
+match = '^utoipa::path$'
+kind = "http"
+method = "utoipa"
+
+# actix-web, rocket, poem, salvo: `#[get("/x")]`
+[[rust.attribute]]
+match = '^(?:\w+::)*(get|post|put|delete|patch|head|options)$'
+kind = "http"
+method = "$1"
+path = 0
+
+[[rust.attribute]]
+match = '^(?:\w+::)*route$'
+kind = "http"
+method = "kw:method"
+path = 0
+
+[[rust.attribute]]
+match = '^(tokio|actix_web|actix_rt|async_std|rocket|ntex)::main$|^(rocket::)?launch$'
+kind = "main"
+
+[[rust.attribute]]
+match = '(?:^|::)(test|rstest|test_case|proptest|bench|quickcheck)$'
+kind = "test"
+
+# axum `.route("/x", get(handler).post(other))`; `nest` and `merge` carry the prefix
+[rust.router]
+route = ["route", "route_service"]
+methods = ["get", "post", "put", "delete", "patch", "head", "options", "any", "trace", "connect",
+           "get_service", "post_service", "any_service", "on"]
+nest = ["nest", "nest_service", "scope"]
+merge = ["merge"]
+fallback = ["fallback", "fallback_service"]
+# utoipa-axum `routes!(handler, other)`: the handlers carry `#[utoipa::path]`
+macros = ["routes"]
+
+[[rust.call]]
+match = '^(tokio::(task::)?spawn|tokio::spawn_local|task::spawn|spawn|tokio::task::spawn_blocking|std::thread::spawn|thread::spawn|async_std::task::spawn)$'
+kind = "job"
+handler = 0
+loop_only = true
+
+# tokio-cron-scheduler `Job::new_async("0 * * * * *", |..| ...)`, apalis, clokwerk are closures: not covered
+
+# ---------------------------------------------------------------------------------------
+[go]
+loop = '\bfor\s*\{|\bfor\s+range\s+[\w.]+\.C\b|\bfor\s+(?:\w+\s*:?=\s*)?range\s+time\.Tick\(|\bfor\s+(?:\w+(?:\s*,\s*\w+)?\s*:?=\s*)?range\s+\w*[Cc]h(?:an)?\w*\s*\{'
+
+# net/http `mux.HandleFunc("GET /x", h)`, gorilla `r.HandleFunc("/x", h).Methods("GET")`
+[[go.call]]
+match = '(?:^|\.)(HandleFunc|Handle)$'
+kind = "http"
+method = "chain:Methods"
+path = 0
+handler = -1
+# `Handle` is a common name: the first argument must read as a path or a "METHOD /path" pattern
+path_regex = '^((GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?(/|…/)|^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) …'
+
+# chi `r.Get("/x", h)`, gin / echo `r.GET("/x", h)`, fiber `app.Get`
+[[go.call]]
+match = '\.(Get|Post|Put|Delete|Patch|Head|Options|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$'
+kind = "http"
+method = "$1"
+path = 0
+handler = -1
+# `.Get(ctx, key)` is also a cache or store read: the first argument must read as a path, or be the empty path a
+# gin / echo group's own route is written with (`orgs.GET("", h)` serves the group's prefix)
+path_regex = '^(/|…/)|^$'
+
+[[go.call]]
+match = '\.(Any|Method|MethodFunc|Match)$'
+kind = "http"
+method = ""
+path = -2
+handler = -1
+path_regex = '^/'
+
+# a local wrapper around the mux: any call whose first argument is a Go 1.22 pattern
+[[go.call]]
+match = ''
+kind = "http"
+path = 0
+handler = -1
+path_regex = '^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (/|…)'
+
+# Temporal
+[[go.call]]
+match = '\.RegisterWorkflow(WithOptions)?$'
+kind = "workflow"
+handler = 0
+name_option = "Name"
+
+[[go.call]]
+match = '\.RegisterActivity(WithOptions)?$'
+kind = "activity"
+handler = 0
+name_option = "Name"
+structs = true
+
+# gRPC (protoc-gen-go-grpc): `pb.RegisterFooServer(grpcServer, impl)`. Every method of the service is an
+# entry point of its own, `GRPC Foo/Method`: the methods of the generated `FooServer` interface when that is
+# in the repo, else the exported methods of the registered value that take one or two arguments.
+[[go.call]]
+match = '(?:^|\.)Register(\w+)Server$'
+kind = "http"
+method = "GRPC"
+path = -1
+handler = 1
+structs = true
+each_method = true
+each_interface = "Server"
+
+# robfig/cron `c.AddFunc("@every 1m", fn)`, gocron `s.Every(1).Minute().Do(fn)`
+[[go.call]]
+match = '\.(AddFunc|AddJob)$'
+kind = "job"
+handler = 1
+
+[[go.call]]
+match = '\.Do$'
+kind = "job"
+handler = 0
+requires = '\.Every\('
+
+# NATS `nc.Subscribe("subject", handler)`
+[[go.call]]
+match = '\.(Subscribe|QueueSubscribe|ChanSubscribe|SubscribeSync)$'
+kind = "consumer"
+name = 0
+handler = -1
+
+# `go loopFn()` where the function loops forever
+[[go.call]]
+match = '^go$'
+kind = "job"
+handler = 0
+loop_only = true
+
+[go.router]
+# `g := r.Group("/api")` (gin, echo), `r.Route("/api", func(r chi.Router) {...})`, gorilla `PathPrefix("/api").Subrouter()`
+group = ["Group", "Route", "PathPrefix"]
+# `m.Combo("/x").Get(list).Post(create)` (macaron, flamego, Gitea's router): the path is the Combo's, each verb names handlers
+combo = ["Combo"]
+
+[go.tests]
+function = '^(Test|Benchmark|Fuzz|Example)'
+
+# ---------------------------------------------------------------------------------------
+[java]
+loop = '\bwhile\s*\(\s*true\s*\)|\bfor\s*\(\s*;\s*;\s*\)'
+# class-level annotations whose value is a path prefix
+prefix_annotations = ["RequestMapping", "Path"]
+
+# Spring MVC / WebFlux
+[[java.annotation]]
+match = '^(Get|Post|Put|Delete|Patch)Mapping$'
+kind = "http"
+method = "$1"
+
+[[java.annotation]]
+match = '^RequestMapping$'
+kind = "http"
+method = "kw:method"
+
+# JAX-RS / Quarkus / Micronaut: `@GET @Path("/x")`
+[[java.annotation]]
+match = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$'
+kind = "http"
+method = "$1"
+path_annotation = "Path"
+
+[[java.annotation]]
+match = '^(Get|Post|Put|Delete|Patch)$'
+kind = "http"
+method = "$1"
+
+[[java.annotation]]
+match = '^(Scheduled|Schedules|SchedulerLock)$'
+kind = "job"
+
+# Spring GraphQL, Spring WebSocket / STOMP, Spring Cloud Stream function beans are not covered
+[[java.annotation]]
+match = '^(QueryMapping|MutationMapping|SubscriptionMapping|SchemaMapping)$'
+kind = "http"
+method = "GRAPHQL"
+
+[[java.annotation]]
+match = '^(SubscribeMapping|OnMessage|OnOpen)$'
+kind = "http"
+method = "WS"
+
+[[java.annotation]]
+match = '^(KafkaListener|RabbitListener|JmsListener|SqsListener|StreamListener|EventListener|TransactionalEventListener|MessageMapping|ServiceActivator|PulsarListener|RocketMQMessageListener|KafkaHandler|RabbitHandler|Incoming)$'
+kind = "consumer"
+name_kwargs = ["topics", "queues", "destination", "value", "topicPattern", "classes"]
+
+# Temporal Java SDK
+[[java.annotation]]
+match = '^(WorkflowMethod|SignalMethod|QueryMethod|UpdateMethod)$'
+kind = "workflow"
+
+[[java.annotation]]
+match = '^ActivityMethod$'
+kind = "activity"
+
+# runs once when the service starts
+[[java.annotation]]
+match = '^(PostConstruct|Bean)$'
+kind = "main"
+
+[[java.annotation]]
+match = '^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Property)$'
+kind = "test"
+
+# `class X implements ApplicationRunner { run(...) }` runs at startup
+[[java.interface]]
+match = '^(ApplicationRunner|CommandLineRunner|ApplicationListener|SmartLifecycle|InitializingBean)$'
+kind = "main"
+via = '^(run|onApplicationEvent|start|afterPropertiesSet)$'
+
+[[java.interface]]
+match = '^(Job|QuartzJobBean|Tasklet)$'
+kind = "job"
+via = '^(execute|executeInternal)$'
+
+# Servlet API: `class X extends HttpServlet { doGet(...) }`
+[[java.interface]]
+match = '^(HttpServlet|GenericServlet)$'
+kind = "http"
+via = '^do(Get|Post|Put|Delete|Patch|Head|Options)$'
+method = "$1"
+
+# gRPC: `class X extends FooGrpc.FooImplBase { @Override public void bar(Req r, StreamObserver<Res> o) }`
+# `override`: only methods marked @Override; `service`: the suffix cut from the base's name, `GRPC Foo/bar`
+[[java.interface]]
+match = '^\w+ImplBase$'
+kind = "http"
+via = '^\w+$'
+method = "GRPC"
+override = true
+service = "ImplBase"
+
+# Netty: `class X extends SimpleChannelInboundHandler<Msg> { channelRead0(...) }`
+[[java.interface]]
+match = '^(SimpleChannelInboundHandler|ChannelInboundHandlerAdapter|ChannelDuplexHandler|ChannelInboundHandler)$'
+kind = "consumer"
+via = '^(channelRead0?|messageReceived)$'
+
+# Workflow engines that hand work to `execute` of a class implementing `Activity` / `Workflow`
+# (Dependency-Track's durable execution engine, and others that name them so)
+[[java.interface]]
+match = '^Activity$'
+kind = "activity"
+via = '^execute$'
+
+[[java.interface]]
+match = '^Workflow$'
+kind = "workflow"
+via = '^execute$'
+
+# Alpine event framework: `class X implements Subscriber { inform(Event e) }`
+[[java.interface]]
+match = '^(Subscriber|LoggableSubscriber|LoggableUncaughtExceptionHandler)$'
+kind = "consumer"
+via = '^inform$'
+
+# ThingsBoard: actors (`doProcess` / `process` of a `TbActor`), rule nodes (`onMsg` of a `TbNode`)
+[[java.interface]]
+match = '^(TbActor|AbstractTbActor|ContextAwareActor|ComponentActor|RuleEngineComponentActor)$'
+kind = "consumer"
+via = '^(doProcess|process)$'
+
+[[java.interface]]
+match = '^(TbNode|TbAbstractExternalNode|TbAbstractRelationActionNode|TbAbstractAlarmNode)$'
+kind = "consumer"
+via = '^onMsg$'
+
+# ---------------------------------------------------------------------------------------
+# What a path says about the code in it. Checked on every directory name of the path
+# (lower-cased): `dirs` match the whole name, `tokens` match one word of a name split on
+# `-`, `_`, `.` and spaces. `files` are regexes on the file name. Order: the deepest
+# directory wins; test paths are decided by the extractors (`is_test`).
+[roles.migration]
+dirs = ["migrations", "migration", "migrate", "alembic", "flyway", "liquibase", "db_migrations", "ddl",
+        "sqlx-migrations", "changelog", "changelogs"]
+tokens = ["migrations", "migration"]
+files = ['^V\d+__.*\.sql$', '^\d{3,}[_-].*\.sql$', '^\d{8,}.*\.sql$']
+
+[roles.script]
+dirs = ["scripts", "script", "examples", "example", "demo", "demos", "samples", "sample", "playground", "scratch",
+        "notebooks", "oneoff", "one_off", "adhoc", "ad_hoc", "legacy", "archive", "archived", "deprecated",
+        "attic", "old", "experiments", "poc", "sandbox"]
+tokens = ["scripts", "script", "dryrun", "scratch", "legacy", "unused", "deprecated", "examples", "oneoff"]
+files = ['^\.', '^tmp[_-]', '^scratch[_-]', '_scratch\.', '^manage\.py$']
+
+[roles.tooling]
+dirs = ["tools", "tool", "tooling", "ci", "deploy", "deployment", "deployments", "devops", "infra", "ops",
+        "docker", "benches", "bench", "benchmarks", "benchmark", "hack", "packaging", "devtools",
+        "xtask", "codegen", ".github", ".circleci", "k8s", "helm", "terraform", "smoke",
+        "loadtest", "load_tests", "docs", "doc"]
+tokens = ["tools", "tooling", "bench", "benchmark", "smoke", "loadtest", "codegen"]
+files = ['^build\.rs$', '^setup\.py$', '^noxfile\.py$', '^fabfile\.py$', '^tasks\.py$']
+
+# ---------------------------------------------------------------------------------------
+[typescript]
+# TypeScript and JavaScript. Rules for calls and constructors also take
+#   names       the last segment of the callee, for a fast first check (`app.get` -> "get")
+#   match       regex on the callee chain with arguments dropped: `protectedProcedure.input().query`
+#   name_from   "key": the entry is named after the property or variable it is assigned to
+#   join        how a router prefix joins the name: "/" for paths (default), "." for tRPC
+#   exports_of_kwargs   the options that name a module or object: each exported function is an entry
+# Options objects are read as keyword arguments: `fastify.route({ method, url, handler })`.
+# unbounded loop in a function body
+loop = '\bwhile\s*\(\s*(?:true|1|!\s*[\w.]+)\s*\)|\bfor\s*\(\s*;\s*;\s*\)'
+# a program (a package.json script or bin, a shebang, a main guard) is a long-running service
+# (origin kind "main") when it contains one of these, else a command-line script (kind "cli")
+service_main = '\.listen\s*\(|\bcreateServer\s*\(|\bNestFactory\.create|\bnew\s+Worker\s*\(|\bserve\s*\(|\bWorker\.create\s*\(|\.start(?:Polling)?\s*\('
+# a file directly in one of these directories is taken to be a program; listed only when it reaches a query
+program_dirs = '(?:^|/)(?:scripts?|bin|cli|commands?|seeds?|seeders?|cron|crons|jobs|tasks|migrations?|backgroundMigrations)/[^/]+$'
+
+# calls whose callee may be a function of the repo that registers a handler it is given
+# (`WorkerManager.register(queue, processor)` around `new Worker(queue, processor)`): such a function is
+# found from its body; this only limits which calls are remembered while files are read
+registration_like = '^(?:register|add|define|schedule|subscribe|consume|process|create|on|handle|listen|start|run|use|mount|route|get|post|put|patch|delete|cron|job|task|worker|queue|every)'
+
+[typescript.router]
+# `app.use("/prefix", router)`, Hono `app.route("/prefix", sub)`, Fastify `app.register(plugin, { prefix })`
+mount = ["use", "route", "register", "mount", "basePath"]
+# decorators whose argument is the path prefix of a class
+class_prefix = ["Controller"]
+# calls that build a router from an object: `createTRPCRouter({ traces: traceRouter })`
+factory = ["router", "createTRPCRouter", "createRouter", "mergeRouters", "createCallerFactory"]
+
+# Express, Koa router, Fastify, Hono, Elysia, itty-router, Polka: `app.get("/path", ...handlers)`.
+# Only a call with a handler argument that is a function counts, so `axios.get("/x")` does not.
+[[typescript.call]]
+names = ["get", "post", "put", "delete", "patch", "head", "options", "all", "del"]
+match = '(?:^|\.|\(\)\.)(get|post|put|delete|patch|head|options|all|del)$'
+kind = "http"
+method = "$1"
+path = 0
+path_regex = '^(?:/|\*|…/|\$\{)'
+handler = -1
+
+# AT Protocol XRPC (`@atproto/xrpc-server`): `server.add(com.atproto.server.getSession, { auth, handler })`.
+# Named `XRPC <nsid>`: the first argument's dotted name is the route (`path_text`).
+[[typescript.call]]
+names = ["add"]
+match = '(?:^|\.)add$'
+kind = "http"
+method = "XRPC"
+path = 0
+path_text = true
+path_regex = '^(?:[a-z][\w-]*\.){2,}[A-Za-z]\w*$'
+handler_kwargs = ["handler"]
+
+# Fastify `app.route({ method, url, handler })`, Hapi `server.route({ method, path, handler })`
+[[typescript.call]]
+names = ["route"]
+match = '(?:^|\.)route$'
+kind = "http"
+method = "kw:method"
+path = -1
+path_kwargs = ["url", "path"]
+handler_kwargs = ["handler"]
+
+# tRPC: `list: protectedProcedure.input(schema).query(async ({ ctx, input }) => ...)`
+[[typescript.call]]
+names = ["query", "mutation", "subscription"]
+match = '[pP]rocedure\b.*\.(query|mutation|subscription)$'
+kind = "http"
+method = "TRPC"
+path = -1
+handler = 0
+name_from = "key"
+join = "."
+
+# Bull `queue.process("name", fn)`, pg-boss `boss.work("queue", fn)`, Agenda `agenda.define("name", fn)`,
+# graphile-worker / custom `registerWorker(name, fn)`
+[[typescript.call]]
+names = ["process", "work", "define", "registerWorker", "addWorker", "registerJob", "registerProcessor"]
+match = '(?:[qQ]ueue\w*|[bB]oss\w*|agenda|worker\w*|Worker\w*|[jJ]obs?\w*)\.(?:process|work|define)$|(?:^|\.)(?:registerWorker|addWorker|registerJob|registerProcessor)$'
+kind = "job"
+name = 0
+handler = -1
+
+# node-cron `cron.schedule("* * * * *", fn)`, node-schedule `schedule.scheduleJob(spec, fn)`, croner `Cron(spec, fn)`
+[[typescript.call]]
+names = ["schedule", "scheduleJob", "Cron"]
+match = '(?:^|\.)(?:cron\.schedule|schedule|scheduleJob|Cron)$'
+kind = "job"
+name = 0
+handler = -1
+
+# timers: listed only when the callback reaches a query
+[[typescript.call]]
+names = ["setInterval"]
+match = '^setInterval$'
+kind = "job"
+handler = 0
+tag = "loop"
+
+# Inngest `inngest.createFunction({ id }, { event }, handler)`
+[[typescript.call]]
+names = ["createFunction"]
+match = '(?:^|\.)createFunction$'
+kind = "job"
+name_kwargs = ["id", "name"]
+handler = -1
+
+# Trigger.dev `task({ id, run })`, `schedules.task({ id, cron, run })`
+[[typescript.call]]
+names = ["task", "schemaTask"]
+match = '^(?:task|schemaTask|schedules\.task)$'
+kind = "job"
+name_kwargs = ["id"]
+handler_kwargs = ["run"]
+
+# kafkajs `consumer.run({ eachMessage })`, sqs-consumer `Consumer.create({ handleMessage })`
+[[typescript.call]]
+names = ["run", "create"]
+match = '(?:[cC]onsumer\w*)\.(?:run|create)$'
+kind = "consumer"
+name_kwargs = ["queueUrl", "topic"]
+handler_kwargs = ["eachMessage", "eachBatch", "handleMessage", "handleMessageBatch"]
+
+# amqplib `channel.consume("queue", fn)`
+[[typescript.call]]
+names = ["consume"]
+match = '(?:^|\.)consume$'
+kind = "consumer"
+name = 0
+handler = 1
+
+# Temporal: `Worker.create({ activities, workflowsPath: require.resolve("./workflows") })`
+[[typescript.call]]
+names = ["create"]
+match = '(?:^|\.)Worker\.create$'
+kind = "activity"
+exports_of_kwargs = ["activities"]
+
+[[typescript.call]]
+names = ["create"]
+match = '(?:^|\.)Worker\.create$'
+kind = "workflow"
+exports_of_kwargs = ["workflowsPath"]
+
+# commander `program.command("x").action(fn)`
+[[typescript.call]]
+names = ["action"]
+match = '\.action$'
+kind = "cli"
+handler = 0
+
+# BullMQ `new Worker("queue", processor, opts)`, cron `new CronJob(spec, fn)`
+[[typescript.new]]
+names = ["Worker"]
+match = '^Worker$'
+kind = "job"
+name = 0
+handler = 1
+
+[[typescript.new]]
+names = ["CronJob", "Cron"]
+match = '^(?:CronJob|Cron)$'
+kind = "job"
+name = 0
+handler = 1
+
+# NestJS controllers; the class's `@Controller("prefix")` is joined in front
+[[typescript.decorator]]
+match = '^(Get|Post|Put|Delete|Patch|Head|Options|All)$'
+kind = "http"
+method = "$1"
+
+# NestJS GraphQL resolvers, type-graphql
+[[typescript.decorator]]
+match = '^(Query|Mutation|Subscription|ResolveField|FieldResolver|ResolveReference)$'
+kind = "http"
+method = "GRAPHQL"
+path = -1
+
+[[typescript.decorator]]
+match = '^(SubscribeMessage|GrpcMethod|GrpcStreamMethod)$'
+kind = "http"
+method = "RPC"
+path = -1
+
+[[typescript.decorator]]
+match = '^(MessagePattern|EventPattern|OnEvent|OnQueueEvent|RabbitSubscribe|RabbitRPC|SqsMessageHandler|OnWorkerEvent|EventsHandler|Subscribe|OnDatabaseBatchEvent|OnCustomBatchEvent)$'
+kind = "consumer"
+name = 0
+
+[[typescript.decorator]]
+match = '^(Cron|Interval|Timeout)$'
+kind = "job"
+name = 0
+
+# Bull `@Process("name")` methods of a `@Processor("queue")` class
+[[typescript.decorator]]
+match = '^Process$'
+kind = "job"
+name = 0
+
+# BullMQ: `@Processor("queue") class X extends WorkerHost { process(job) }`
+[[typescript.decorator]]
+match = '^Processor$'
+kind = "job"
+on = "class"
+via = '^process$'
+name = 0
+
+# nest-commander: `@Command({ name }) class X extends CommandRunner { run() }`, and a project's own
+# `@...Command(...)` class decorators (upgrade and maintenance commands with `up` / `down` / `execute`)
+[[typescript.decorator]]
+match = 'Command$'
+kind = "cli"
+on = "class"
+via = '^(run|up|down|execute)$'
+name_kwargs = ["name"]
+
+# TypeORM migrations: `class X implements MigrationInterface { up(queryRunner) {} }` run from the migration CLI
+[[typescript.decorator]]
+match = '^MigrationInterface$'
+kind = "cli"
+on = "extends"
+via = '^(up|down)$'
+
+# Temporal with decorators (nestjs-temporal)
+[[typescript.decorator]]
+match = '^(Activity|ActivityMethod)$'
+kind = "activity"
+
+[[typescript.decorator]]
+match = '^(WorkflowMethod|SignalMethod|QueryMethod)$'
+kind = "workflow"
+
+# Next.js App Router: `app/**/route.ts` exports one function per verb; the directory is the path
+[[typescript.file]]
+match = '(?:^|/)app/(?:(.*)/)?route\.[cm]?[jt]sx?$'
+kind = "http"
+exports = '^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$'
+method = "$export"
+
+# Next.js Pages Router API routes: the default export handles every verb
+[[typescript.file]]
+match = '(?:^|/)pages/(api(?:/.*)?)\.[cm]?[jt]sx?$'
+kind = "http"
+exports = '^default$'
+method = "ANY"
+
+# Next.js pages and layouts rendered on the server
+[[typescript.file]]
+match = '(?:^|/)app/(?:(.*)/)?(?:page|layout)\.[jt]sx?$'
+kind = "http"
+exports = '^(default|generateMetadata|generateStaticParams)$'
+method = "GET"
+
+[[typescript.file]]
+match = '(?:^|/)pages/((?!api/).*)\.[jt]sx?$'
+kind = "http"
+exports = '^(getServerSideProps|getStaticProps|getStaticPaths|getInitialProps)$'
+method = "GET"
+
+# SvelteKit endpoints and server load functions, Remix / React Router loaders and actions
+[[typescript.file]]
+match = '(?:^|/)routes/(?:(.*)/)?\+server\.[jt]s$'
+kind = "http"
+exports = '^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|fallback)$'
+method = "$export"
+
+[[typescript.file]]
+match = '(?:^|/)routes/(?:(.*)/)?\+(?:page|layout)\.server\.[jt]s$'
+kind = "http"
+exports = '^(load|actions)$'
+method = "GET"
+
+[[typescript.file]]
+match = '(?:^|/)app/routes/(.*)\.[jt]sx?$'
+kind = "http"
+exports = '^(loader|action)$'
+method = "$export"
+
+# a module that starts with "use server": every export is a server action
+[[typescript.directive]]
+match = 'use server'
+kind = "http"
+exports = '^(?!default$).+'
+method = "ACTION"

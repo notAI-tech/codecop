@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "required": ["areas"],
+  "additionalProperties": false,
+  "properties": {
+    "areas": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "role", "description", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+          "path": {"type": "string"},
+          "role": {"type": "string", "enum": ["app", "job", "script", "migration", "tooling", "test", "unknown"]},
+          "description": {"type": "string"},
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+        }
+      }
+    }
+  }
+}

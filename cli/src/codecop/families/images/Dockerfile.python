@@ -1,0 +1,4 @@
+# The image an isolated builder run uses for Python drivers: the interpreter and strace.
+FROM docker.io/library/python:3.12-alpine
+RUN apk add --no-cache strace
+LABEL codecop=1 codecop.role=isolated

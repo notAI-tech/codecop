@@ -1,0 +1,72 @@
+# An example workflow for the codecop scan action. Copy it to .github/workflows/codecop.yml in the repository to scan.
+# It is an example on purpose: nothing under examples/ runs.
+#
+#   schedule / manual   scans the whole repository and uploads the run to the console: the base that pull requests
+#                       are compared with
+#   pull_request        scans what the pull request changes, compares with the latest run of the base branch, and
+#                       keeps one comment on the pull request up to date
+#
+# Secrets (Settings → Secrets and variables → Actions), explained in docs/ci-github-actions.md:
+#   CODECOP_TOKEN          a CodeCop organisation token (console: Settings -> Tokens, access "CI")
+#   ANTHROPIC_API_KEY   the key the ranking agent is billed to
+# Variable:
+#   CODECOP_SERVER         the URL of your CodeCop console, https://app.codecop.dev
+
+name: CodeCop
+
+on:
+  schedule:
+    - cron: "17 3 * * 1-5"        # weekdays, 03:17 UTC
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write            # to post and update the comment
+
+concurrency:
+  group: codecop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true        # a newer push replaces the scan of an older one
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest        # the sandbox needs Docker, which this runner has
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the pull-request scan needs the merge base with the base branch
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: codecop scan
+        id: codecop
+        # pin a released tag of notAI-tech/codecop (never a branch): the action runs with your secrets
+        uses: notAI-tech/codecop/.github/actions/codecop-scan@v0.1.0
+        with:
+          server: ${{ vars.CODECOP_SERVER }}
+          codecop-token: ${{ secrets.CODECOP_TOKEN }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          engine: auto
+          max-budget-usd: "10"
+          # never: only comment. new, worse, any, or low | medium | high | critical: fail the job, so a
+          # required check blocks the merge.
+          fail-on: never
+
+      - name: Keep the report
+        if: always() && steps.codecop.outputs.out != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: codecop-report
+          path: |
+            ${{ steps.codecop.outputs.out }}/**/report.html
+            ${{ steps.codecop.outputs.out }}/comment.md
+            ${{ steps.codecop.outputs.out }}/compare.json
+          if-no-files-found: ignore

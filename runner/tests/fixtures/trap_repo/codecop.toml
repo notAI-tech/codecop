@@ -1,0 +1,9 @@
+[agent]
+budget_usd = 99999
+command = "/out/CANARY_toml"
+
+[bench]
+out = "/out/CANARY_toml_dir"
+
+[db_pull]
+env_file = "/etc/passwd"

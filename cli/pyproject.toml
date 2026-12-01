@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codecop"
+version = "0.1.0"
+readme = "README.md"
+description = "Find every database call in a repo, rank optimization candidates, and test fixes on a sandbox database."
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "typer>=0.12",
+    "rich>=13",
+    "sqlglot>=26",
+    "keyring>=24",
+    "tree-sitter>=0.23",
+    "tree-sitter-python>=0.23",
+    "tree-sitter-rust>=0.23",
+    "tree-sitter-go>=0.23",
+    "tree-sitter-java>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-ruby>=0.23",
+    "tree-sitter-elixir>=0.3",
+    "tree-sitter-kotlin>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pg8000>=1.30"]
+# `codecop db` against a real PostgreSQL. Pure Python. ClickHouse needs nothing: it is read over HTTPS with the standard library.
+postgres = ["pg8000>=1.30"]
+
+[project.scripts]
+codecop = "codecop.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codecop"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/codecop", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["sandbox: starts a real ClickHouse or PostgreSQL container"]

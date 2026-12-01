@@ -1,0 +1,39 @@
+CodeCop pattern P-003 (pat_0f1e2d3c4b5a) · shop @ 01234567 · Query per row of another query
+
+Where
+  app/jobs/sync.py:40  sync_all  for each tenant in tenants (rows of a query)
+    app/jobs/sync.py:44  sync_all  for each time step (day), 7 in the code
+  the items are the rows of the query at app/repo/tenants.py:12 list_tenants
+  reached from job nightly-sync
+
+What happens (from the code)
+  Each turn of the loop runs 5 read(s):
+    app/repo/orders.py:88 orders_for [orders] · takes the item · 2 call(s) below the loop · 123,456 runs, 4.6 GB
+    app/repo/prices.py:9 price_list [prices, currencies] · does not take the item (guessed)
+    app/repo/notes.py:30 notes [] · not traced
+    and 2 more
+
+Measured in production (query log, 12.5 h, read-only; runs of these statements from any caller)
+  3 statement shape(s), 130,000 runs, 4.6 GB read (43.2% of all bytes read)
+  38.5 runs of the heaviest member per run of the driver query (3,200 driver runs, 40 rows each); the code says 40
+  the heaviest member returned no rows in 95.6% of its runs
+
+Suggested, not verified by CodeCop
+  1. Fetch for all items in one query (IN over the items' keys, or a join), then look each item up in memory
+     changes the query; the data side can be verified: one query against the sandbox, same rows, less work (not run: the pattern benchmark is not built yet)
+  2. Run the query once before the loop: it takes nothing from the item
+     changes the code; evidence only: the same work fewer times, nothing to benchmark
+  3. Keep the answer in memory or a dictionary, with a stated staleness
+     changes where the answer comes from; a trade-off against freshness: never a verified win
+
+Not known
+  how many items a run iterates: not in the code
+  how many processes run this loop
+
+Confidence
+  seen in code and in production; code guessed: a call on the way was guessed; whether the item reaches the query was not traced
+  the inner loop's bound is not in the code; a member query is in other patterns too
+
+Check your change
+  codecop patterns . : pat_0f1e2d3c4b5a should no longer be listed, or list fewer members.
+  A pattern is a candidate with evidence, not a proven win.

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeCop run event",
+  "description": "One step of a run, posted by the CLI while it works. Version 1. `started`, `finished` and `failed` open and close a stage (or, with stage `run`, the whole run); `progress` is a step inside a running stage. Events carry short labels and counts: never SQL text, never an absolute path, never row data. A post with no events at all is the heartbeat (the console's API, 'Heartbeat'): it stores nothing and has no shape of its own. `run.started` and `run.resumed` carry `data.scan_id`, the `codecop scan` invocation the run belongs to.",
+  "type": "object",
+  "required": ["seq", "stage", "status", "at"],
+  "additionalProperties": false,
+  "properties": {
+    "seq": {"type": "integer", "minimum": 0, "description": "Order within the run, starting at 0. A run continued with `codecop scan --resume` goes on from its last seq."},
+    "stage": {"type": "string", "enum": ["discover", "rank", "profile", "bench", "report", "run"]},
+    "status": {"type": "string", "enum": ["started", "progress", "finished", "failed"]},
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}(\\.[a-z][a-z0-9_]{0,31}){0,2}$",
+      "description": "What the event reports, as `<stage>.<name>`. The types the CLI sends and the keys of their `data` are listed in the console's API under 'Live status'. Optional: an event without it is a plain stage step. The server stores any well-formed type, so a newer CLI may send more."
+    },
+    "at": {"type": "string", "format": "date-time"},
+    "message": {"type": "string", "description": "A short label for the run page, for example '1,200 SQL sites in 3,000 files' or 'Q-003 projection: win'. At most 200 characters from the CLI; the server cuts at 500."},
+    "data": {"type": "object", "description": "A small object of counts for the event's type: files, sites, cost, duration, a verdict. At most 16 KB. Never row data or connection strings; a `dsn` or `password` key is refused."}
+  }
+}
