@@ -336,3 +336,49 @@ def test_a_follow_up_proof_keeps_every_member_it_did_not_measure(tmp_path, monke
     doc = cli._loops_after_bench(tmp_path, tmp_path, {"patterns": []}, [{"engine": "postgres"}], None, None, only_sites={"a", "b"})
     got = {(e["fingerprint"], m["site_id"]): m["outcome"]["reason"] for e in doc["patterns"] for m in e["members"]}
     assert got == {("f1", "a"): "batch_verified", ("f1", "b"): "batch_reads_more", ("f2", "c"): "batch_verified"}
+
+
+def test_a_proof_at_a_larger_scale_than_the_baseline_pass_is_kept(tmp_path):
+    """The free baseline pass measures at 0.1, the proof of the agent's answers at 0.1 and 1: the larger scale is kept for
+    the statements the proof answered (a rewrite that wins only on the larger table), and the others are carried, marked."""
+    from codecop import cli
+    rec = lambda f, verdict, rows: {"finding": f, "baseline": {"ok": True, "read_rows": rows},  # noqa: E731
+                                    "variants": [{"verdict": verdict, "reason": verdict, "measurement": {"read_rows": rows}}]}
+    previous = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 50_000}], "findings": [rec("Q-1", "no_change", 50_000), rec("Q-2", "win", 10)]}]
+    new = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 200_000}], "findings": [rec("Q-1", "no_change", 200_000)]},
+           {"fraction": 1.0, "tables": [{"name": "t", "rows": 2_000_000}], "findings": [rec("Q-1", "win", 280_000)]}]
+    merged = cli._merge_follow_up_scales(previous, new, {"Q-1"})
+    assert [s["fraction"] for s in merged] == [0.1, 1.0]
+    assert merged[0]["findings"][0]["baseline"]["read_rows"] == 200_000            # the answered statement's new record
+    top = {f["finding"]: f for f in merged[1]["findings"]}
+    assert top["Q-1"]["variants"][0]["verdict"] == "win" and "carried_from" not in top["Q-1"]
+    assert top["Q-2"]["carried_from"] == 0.1 and top["Q-2"]["variants"][0]["verdict"] == "win"
+    # nothing answered at the larger scale, or no larger scale: as before
+    assert len(cli._merge_follow_up_scales(previous, new, set())) == 1
+    assert len(cli._merge_follow_up_scales(previous, new[:1], {"Q-1"})) == 1
+
+
+def test_the_insert_side_measured_at_the_kept_scale_decides_the_index():
+    """The proof measures an index's insert side at its largest scale (1), a scale the free pass did not have: kept by the
+    merge, so the finding ends a trade-off (measured over the limit), not "insert side not measured" from the 0.1 record."""
+    from codecop import blockers, cli
+
+    def rec(f, read, ic=None):
+        var = {"index": 0, "kind": "index", "verdict": "win", "reason": "reads less", "results_match": True, "compared": "rows",
+               "measurement": {"ok": True, "read_rows": 10, "read_bytes": 8192, "result_rows": 5}}
+        if ic is not None:
+            var["insert_cost"] = ic
+        return {"finding": f, "baseline": {"ok": True, "read_rows": read, "read_bytes": read * 100, "result_rows": 5}, "variants": [var]}
+    over = {"measured": True, "insert_time_ratio": 1.9, "storage_ratio": 1.2, "within": False, "near_limit": False}
+    previous = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 10_000}], "findings": [rec("Q-9", 10_000)]}]
+    new = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 10_000}], "findings": [rec("Q-9", 10_000)]},
+           {"fraction": 1.0, "tables": [{"name": "t", "rows": 100_000}], "findings": [rec("Q-9", 100_000, over)]}]
+    merged = cli._merge_follow_up_scales(previous, new, {"Q-9"})
+    rank = {"engine": "postgres", "table_definitions": [],
+            "candidates": [{"finding": "Q-9", "tables": ["t"], "baseline_sql": "SELECT a FROM t WHERE b = 1",
+                            "variants": [{"kind": "index", "setup_sql": ["CREATE INDEX ix ON t (b)"]}]}]}
+    got = blockers.for_bench(rank, {"engine": "postgres", "scales": merged})["Q-9"]
+    assert (got["state"], got["reason"]) == ("blocked", "fix_costs_inserts")
+    # without the kept scale (the 0.1 record alone): the insert side was never measured
+    alone = blockers.for_bench(rank, {"engine": "postgres", "scales": previous})["Q-9"]
+    assert alone["reason"] == "insert_cost_not_measured"

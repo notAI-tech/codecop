@@ -271,7 +271,7 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         per_scale = []
         for s in scales:
             f = next((x for x in s["findings"] if x["finding"] == cand["finding"]), None)
-            if f:
+            if f and "carried_from" not in f:       # carried to a scale it was not measured at (cli.bench, follow-up)
                 per_scale.append({"fraction": s["fraction"], "rows": max((t.get("rows", 0) for t in s["tables"]), default=0), **f})
         largest = per_scale[-1] if per_scale else None
         records[cand["finding"]] = (largest, cand)
@@ -705,7 +705,12 @@ def describe_data(rank: dict, profile: dict | None, bench: dict | None, database
 
 def status_label(f: dict) -> str:
     """The status as shown: a finding whose tables were not built is "Not benchmarked", not a failed test."""
-    return "Not benchmarked" if f.get("not_benchmarked") else STATUS_LABEL[f["status"]]
+    if f.get("not_benchmarked"):
+        return "Not benchmarked"
+    if f["status"] == "verified" and fixgroups.proof_state(f) in ("trade_off", "write_cost_unknown"):
+        # read less in the sandbox, but not a proven fix: said as the finding's outcome says it
+        return fixgroups.PROOF_WORDS[fixgroups.proof_state(f)]
+    return STATUS_LABEL[f["status"]]
 
 
 MEASUREMENT_RESOURCES = ("cpu_ms", "cpu_user_ms", "cpu_system_ms", "cpu_kind", "io_wait_ms", "threads", "result_bytes", "spill_bytes",

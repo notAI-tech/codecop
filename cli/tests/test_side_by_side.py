@@ -212,3 +212,46 @@ def test_a_scan_with_steps_side_by_side_writes_what_one_after_the_other_writes(t
     one = _scan(tmp_path, "sequential", False, monkeypatch)
     two = _scan(tmp_path, "beside", True, monkeypatch)
     assert one == two
+
+
+def test_the_shared_inventory_is_replaced_whole_through_the_engine_link(tmp_path):
+    # engines side by side read <out>/inventory.json through their own link while another engine rewrites it: never empty
+    top = tmp_path / "out"
+    (top / "postgres").mkdir(parents=True)
+    (top / "inventory.json").write_text(json.dumps({"call_sites": []}))
+    multi.link_inventory(top, top / "postgres")
+    link = top / "postgres" / "inventory.json"
+    seen, stop = [], threading.Event()
+
+    def read():
+        while not stop.is_set():
+            seen.append(link.read_text())
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    for i in range(200):
+        cli._write_inventory(link, {"call_sites": [{"id": str(i)}] * 50})
+    stop.set()
+    reader.join()
+    assert seen and all(json.loads(text) for text in seen)
+    assert link.is_symlink(), "the engine's link stays a link to the shared inventory"
+    assert json.loads((top / "inventory.json").read_text())["call_sites"][0]["id"] == "199"
+    assert [p.name for p in top.iterdir() if p.name.startswith(".inventory.")] == []
+
+
+def test_discover_runs_in_a_process_of_its_own_and_its_exit_code_comes_back(tmp_path):
+    """Discover's parser memory stays with its own process: the scan reads what it wrote, and its exit code is kept."""
+    import os
+    parent = os.getpid()
+
+    def writes(out):
+        (out / "inventory.json").write_text(json.dumps({"pid": os.getpid()}))
+
+    multi._in_own_process(writes, out=tmp_path)
+    assert json.loads((tmp_path / "inventory.json").read_text())["pid"] != parent
+
+    def stops(**_):
+        raise typer.Exit(2)
+    with pytest.raises(typer.Exit) as e:
+        multi._in_own_process(stops)
+    assert e.value.exit_code == 2

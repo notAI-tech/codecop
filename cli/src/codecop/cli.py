@@ -569,6 +569,25 @@ def _plan_gate_hook(out_dir: Path):
     return hook
 
 
+def _write_inventory(inv_path: Path, inv: dict) -> None:
+    """inventory.json written whole or not at all. In a multi-engine scan each engine's inventory.json links to the shared
+    one and the engines run side by side: a plain write_text truncates the file another engine may be reading then
+    (JSONDecodeError on an empty file). Written beside the link's target and renamed over it, so the link stays."""
+    import os
+    import tempfile
+    target = inv_path.resolve()
+    fd, tmp = tempfile.mkstemp(prefix=".inventory.", suffix=".json", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(inv, indent=1, ensure_ascii=False))
+        if target.exists():
+            os.chmod(tmp, target.stat().st_mode & 0o777)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def _mark_plans(out_dir: Path, doc: dict) -> None:
     """`plan` on each call site of the baseline pass: {ok, reason, class} (coverage.py's plan-gate hook). Written to the
     inventory this out dir reads (the shared one of a multi-engine scan)."""
@@ -588,7 +607,7 @@ def _mark_plans(out_dir: Path, doc: dict) -> None:
             s["plan"] = m
             changed += 1
     if changed:
-        target.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
+        _write_inventory(target, inv)
 
 
 def _limit_text(max_budget: Optional[float]) -> str:
@@ -2062,7 +2081,7 @@ def rank(
                 _event("rank", "progress", "areas_finished", "Code areas not classified", {"ok": False})
             else:
                 spent = float(areas["cost_usd"] or 0)
-                inv_path.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
+                _write_inventory(inv_path, inv)
                 table = Table(title="Code areas, as classified by the agent", title_justify="left")
                 for col in ("path", "role", "sites", "what it is"):
                     table.add_column(col, overflow="fold")
@@ -2903,24 +2922,13 @@ def bench(
         if result.get("loops"):
             merged["loops"] = result["loops"]
         again = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
-        scales_new = []
-        # by fraction: a follow-up measures the largest scale only (follow_up_scales), the pass before measured them all
-        by_fraction = {round(float(s.get("fraction") or 0), 6): s for s in result.get("scales") or []}
-        for i, sc in enumerate(previous_bench.get("scales") or []):
-            new_sc = by_fraction.get(round(float(sc.get("fraction") or 0), 6)) or {}
-            # the statements answered in this run take their new records; the ones run only for a loop or a group keep theirs
-            fresh_recs = {f["finding"]: f for f in new_sc.get("findings") or [] if f.get("finding") in again}
-            recs = [fresh_recs.pop(f.get("finding"), f) for f in sc.get("findings") or []] + list(fresh_recs.values())
-            tables = {t.get("name"): t for t in sc.get("tables") or []}
-            tables.update({t.get("name"): t for t in new_sc.get("tables") or [] if t.get("name") not in tables})
-            groups_now = sc.get("groups")
-            if new_sc.get("groups"):
-                ids = {g.get("id") for g in new_sc["groups"]}
-                groups_now = [g for g in groups_now or [] if g.get("id") not in ids] + new_sc["groups"]
-            scales_new.append({**sc, "findings": recs, "tables": list(tables.values()),
-                               **({"groups": groups_now} if groups_now is not None else {})})
+        scales_new = _merge_follow_up_scales(previous_bench.get("scales") or [], result.get("scales") or [], again)
         merged["scales"] = scales_new or result.get("scales") or []
         merged["summary"] = bench_mod.summary(merged)
+        if isinstance(result.get("insert_cost"), dict):
+            # the insert sides this proof measured (at its largest scale, kept by _merge_follow_up_scales) count too
+            merged["insert_cost"] = {**result["insert_cost"], "measured": int((previous_bench.get("insert_cost") or {}).get("measured") or 0)
+                                     + int(result["insert_cost"].get("measured") or 0)}
         merged["outcomes"] = {**(previous_bench.get("outcomes") or {}),
                               **{f: o for f, o in (result.get("outcomes") or {}).items() if f in again}}
         merged["passes"] = list(previous_bench.get("passes") or [{"generated_at": previous_bench.get("generated_at"), "kind": "bench",
@@ -2954,6 +2962,45 @@ def bench(
         err.print("[red]Nothing could be benchmarked:[/red] not one baseline ran. bench.json has the error of every table and query.")
         if fail_empty is not False:
             raise typer.Exit(NOTHING_BENCHMARKED)
+
+
+def _merge_follow_up_scales(previous: list[dict], new: list[dict], again: set[str]) -> list[dict]:
+    """bench.json's scales after a follow-up proof: the statements answered in this run (`again`) take their new records;
+    the ones run only for a loop or a group keep theirs; the group records of the new pass replace theirs.
+
+    A scale the pass before did not measure (the free baseline pass runs at 0.1, the proof of the agent's answers at 0.1
+    and 1) is kept, larger than every scale before: dropping it reported a rewrite that wins only on the larger table at
+    the smaller one, where it did not win. Its other statements are carried from the largest scale before, marked
+    `carried_from`, so every reader of the largest scale still finds every statement; the report does not take a carried
+    record as measured at that scale."""
+    out = []
+    # by fraction: a follow-up measures the largest scale only (follow_up_scales), the pass before measured them all
+    by_fraction = {round(float(s.get("fraction") or 0), 6): s for s in new}
+    for sc in previous:
+        new_sc = by_fraction.get(round(float(sc.get("fraction") or 0), 6)) or {}
+        fresh_recs = {f["finding"]: f for f in new_sc.get("findings") or [] if f.get("finding") in again}
+        recs = [fresh_recs.pop(f.get("finding"), f) for f in sc.get("findings") or []] + list(fresh_recs.values())
+        tables = {t.get("name"): t for t in sc.get("tables") or []}
+        tables.update({t.get("name"): t for t in new_sc.get("tables") or [] if t.get("name") not in tables})
+        groups_now = sc.get("groups")
+        if new_sc.get("groups"):
+            ids = {g.get("id") for g in new_sc["groups"]}
+            groups_now = [g for g in groups_now or [] if g.get("id") not in ids] + new_sc["groups"]
+        out.append({**sc, "findings": recs, "tables": list(tables.values()),
+                    **({"groups": groups_now} if groups_now is not None else {})})
+    if not previous:
+        return out
+    largest = previous[-1]
+    top = max(round(float(s.get("fraction") or 0), 6) for s in previous)
+    for fraction, new_sc in sorted(by_fraction.items()):
+        fresh_recs = {f["finding"]: f for f in new_sc.get("findings") or [] if f.get("finding") in again}
+        if fraction <= top or not fresh_recs:
+            continue
+        carried = [{**f, "carried_from": largest.get("fraction")} for f in largest.get("findings") or [] if f.get("finding") not in fresh_recs]
+        tables = {t.get("name"): t for t in largest.get("tables") or []}
+        tables.update({t.get("name"): t for t in new_sc.get("tables") or []})
+        out.append({**new_sc, "findings": list(fresh_recs.values()) + carried, "tables": list(tables.values())})
+    return out
 
 
 FOLLOW_UP_PENDING = "follow_up_pending.json"
@@ -3361,9 +3408,10 @@ def report(
     from . import fixgroups
     fx = fixgroups.summary([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("engine") or "")
     if fx["fixes"]:
-        # findings that share one fix count once (the same index, key, layout or rewrite); a trade-off never counts
-        console.print(f"[green]Verified: {fixgroups.words(fx['fixes'], fx['call_sites'])}[/green] ({fx['findings']} verified "
-                      f"finding{'s' if fx['findings'] != 1 else ''}, trade-offs not counted).")
+        # findings that share one fix count once (the same index, key, layout or rewrite); only proven findings count
+        # (fixgroups.proof_state): a trade-off or reads verified with the insert side not measured never do
+        console.print(f"[green]Verified: {fixgroups.words(fx['fixes'], fx['call_sites'])}[/green] ({fx['findings']} proven "
+                      f"finding{'s' if fx['findings'] != 1 else ''}; trade-offs and unmeasured insert sides not counted).")
         for g in fx["shared"][:5]:
             console.print(f"  {g['label']}: {g['text'][:120]}  ·  {len(g['sites'])} call sites", markup=False, highlight=False)
     _print_kinds(data)
@@ -4412,6 +4460,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             if not changed_findings and not asked_lg["loops"] and not asked_lg["groups"]:
                 console.print("Prove: nothing new to measure since the free measurements.", markup=False, highlight=False)
             else:
+                # at 0.1 and 1 whatever the free pass measured at: a rewrite can win only on the larger table, and the
+                # insert side of an index is measured at the largest scale; _merge_follow_up_scales keeps that scale
                 run_stage("bench", "5/7 prove on the sandbox (what the agent answered)", "bench",
                           lambda: (bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
                                          fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(changed_findings or ())),

@@ -217,14 +217,17 @@ PG_INDEX = re.compile(r'^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:
 
 def pg_variant_setup(setup_sql: list[str], table: str, target: str) -> list[str] | None:
     """The variant's CREATE INDEX statements on `table`, rewritten onto `target` (unnamed, so the server names them).
-    None when the setup holds anything else: it can not be replayed on an empty copy."""
+    ANALYZE, CREATE STATISTICS and CREATE EXTENSION are left out (nothing to replay on a copy). None when the setup holds
+    anything else: it can not be replayed on an empty copy."""
     from .engines.pg_ddl import split_statements, unquote
     out = []
     for script in setup_sql or []:
         for stmt in split_statements(script):
             m = PG_INDEX.match(stmt)
             if not m:
-                if re.match(r"^\s*(ANALYZE|CREATE\s+STATISTICS)\b", stmt, re.I):
+                # statistics, and an extension the index needs (pg_trgm, btree_gin): the variant's own setup made it in
+                # this database already, so the copies have it too
+                if re.match(r"^\s*(ANALYZE|CREATE\s+STATISTICS|CREATE\s+EXTENSION)\b", stmt, re.I):
                     continue
                 return None
             if unquote(m.group(3)).split(".")[-1].lower() != table.split(".")[-1].lower():

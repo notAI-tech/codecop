@@ -280,6 +280,47 @@ def agent_together(out_dir: Path, names: list[str], scan_id: str) -> dict | None
     return {"wall_s": round(wall, 1), "calls": len(spans), "sum_s": round(summed, 1), "at_a_time": round(summed / wall, 2) if wall else 0}
 
 
+def _in_own_process(fn, **kw) -> None:
+    """`fn(**kw)` in a forked process of its own, waited for; its typer.Exit code is raised here again. Discover parses
+    every source file: the parsers' native memory stays with the process that parsed (on a large repository well over a
+    gigabyte that freeing and malloc_trim do not give back), and every later stage and engine process would carry it.
+    The scan reads discover's result from inventory.json, so nothing is lost. In-process where fork is not available."""
+    import os
+    import sys
+
+    import typer
+    if not hasattr(os, "fork"):
+        fn(**kw)
+        return
+    import multiprocessing as mp
+
+    def child() -> None:
+        code = 0
+        try:
+            fn(**kw)
+        except typer.Exit as e:
+            code = int(e.exit_code or 0)
+        except KeyboardInterrupt:
+            code = 130
+        except BaseException:       # noqa: BLE001 -- said on stderr, the parent stops with the code
+            import traceback
+            traceback.print_exc()
+            code = 1
+        finally:
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:       # noqa: BLE001
+                    pass
+        os._exit(code)
+
+    p = mp.get_context("fork").Process(target=child, name="discover")
+    p.start()
+    p.join()
+    if p.exitcode:
+        raise typer.Exit(p.exitcode if p.exitcode > 0 else 1)
+
+
 def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir: Path, engine: str, engine_version: str | None,
                  include: list[str], resume: bool, offline: bool, console, options: dict, pool=None) -> None:
     """Discover once, then call `run_one` (the single-engine scan) for every engine, each in its own directory: one after
@@ -292,8 +333,8 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
     discover_s = 0.0
     if not (resume and (out_dir / "inventory.json").exists()):
         console.rule("[bold]discover (shared by all engines)[/bold]", align="left")
-        run_discover(path=path, out=out, fmt="table", engine=None, include=include, limit=10,
-                     default_engine=None, max_file_bytes=None, kinds=options.get("only"))
+        _in_own_process(run_discover, path=path, out=out, fmt="table", engine=None, include=include, limit=10,
+                        default_engine=None, max_file_bytes=None, kinds=options.get("only"))
         discover_s = _time.monotonic() - began
     settings = options.pop("scan_settings", None)
     inventory = json.loads((out_dir / "inventory.json").read_text())

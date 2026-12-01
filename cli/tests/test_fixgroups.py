@@ -35,3 +35,23 @@ def test_layout_and_rewrite_keys():
     assert a["key"] == b["key"]
     r = {"status": "verified", "variants": [{"kind": "rewrite", "verdict": "win", "sql": "SELECT a\n  FROM t"}]}
     assert fixgroups.fix_of(r)["key"] == fixgroups.fix_of({**r, "variants": [{**r["variants"][0], "sql": "SELECT a FROM t"}]})["key"]
+
+
+def test_reads_verified_with_the_insert_side_not_measured_is_not_a_verified_fix():
+    from codecop import cicmd, report
+    member = "CREATE INDEX {} ON member (organization_id, user_id)"
+    unmeasured = {"state": "not_judged", "reason": "insert_cost_not_measured"}
+    findings = [_f(1, member.format("qopt_member_org_user"), file="a.ts", outcome={"state": "fixed", "reason": "verified"}),
+                _f(2, member.format("codecop_member_org_user_idx"), file="b.ts"),
+                _f(3, member.format("ix_3"), file="c.ts", outcome=unmeasured)]
+    assert [fixgroups.proof_state(f) for f in findings] == ["proven", "proven", "write_cost_unknown"]
+    s = fixgroups.summary(findings, "postgres")
+    # an old-name and a new-name index are one fix; the unmeasured one is not a proven call site
+    assert (s["fixes"], s["call_sites"], s["findings"]) == (1, 2, 2)
+    assert report.status_label(findings[2]) == "Reads less, write cost not measured"
+    assert report.status_label(findings[0]) == report.STATUS_LABEL["verified"]
+    rows = [cicmd._row(f, "postgres") for f in findings]
+    assert cicmd.verified_fixes([{"new": rows, "worse": []}]) == 1
+    assert cicmd.verified_sites([{"new": rows, "worse": []}]) == 2
+    assert "1 verified fix · 2 call sites" in cicmd.headline([{"new": rows, "worse": []}])
+

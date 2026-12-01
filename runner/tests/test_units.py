@@ -302,6 +302,24 @@ def test_pr_steps_follow_engines():
     assert scan_command(full)[-2:] == ["--no-agent", "--upload"] and "--budget" not in scan_command(full)
 
 
+def test_a_scan_stopped_for_memory_is_retried_only_from_a_kept_out_volume():
+    from types import SimpleNamespace
+    from codecop_runner.phases.scan import oom_resumable
+    kept = SimpleNamespace(oom_roles=["scan-scan"], out_is_state=True)
+    assert oom_resumable(kept, "scan", "scan_failed")
+    assert not oom_resumable(SimpleNamespace(oom_roles=["scan-scan"], out_is_state=False), "scan", "scan_failed")
+    assert not oom_resumable(SimpleNamespace(oom_roles=[], out_is_state=True), "scan", "scan_failed")
+    assert not oom_resumable(kept, "scan", "timeout") and not oom_resumable(kept, "compare", "scan_failed")
+
+
+def test_the_scan_is_told_whose_key_pays():
+    from types import SimpleNamespace
+    from codecop_runner.phases.scan import scan_env
+    ctx = SimpleNamespace(job={**FIXTURE["job"], "billing_source": "qopt"}, networks={"sbx": "n"}, console=False,
+                          agent_mode="agent", limits=SimpleNamespace(sandbox_cpus=2, sandbox_memory_bytes=2**30))
+    assert scan_env(ctx)["CODECOP_BILLING_SOURCE"] == "qopt"
+
+
 def test_prove_doc_matches_contract_and_phases():
     import io
     import tarfile

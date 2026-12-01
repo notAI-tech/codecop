@@ -71,10 +71,12 @@ def test_only_verified_rewrites_inside_the_diff_are_suggested(tmp_path):
     assert (s["path"], s["start_line"], s["line"], s["fingerprint"]) == ("app/orders.py", 12, 12, "fp0")
     assert s["replacement"] == "        \"SELECT id FROM orders WHERE created_at >= %(day)s::date AND created_at < %(day)s::date + 1\",\n"
     assert s["proof"] == {"metric": "rows read", "before": 100000, "after": 410} and len(s["variant_hash"]) == 8
-    assert doc["skipped"] == {"not_verified": 1, "trade_off": 0, "no_exact_location": 0, "outside_diff": 1, "schema_change": 2}
+    # Q-003's index and the advisor's table suggestion are not on the diff: whole-scan schema changes, not this PR's
+    assert doc["skipped"] == {"not_verified": 1, "trade_off": 0, "no_exact_location": 0, "outside_diff": 1, "schema_change": 0}
     assert doc["not_suggested"] == [{"finding_id": "Q-002", "engine": "postgres", "why": "outside_diff",
                                      "reason": "app/orders.py:3-3 is not in the pull request's diff"}]
-    assert "Suggested on the diff: 1 · Schema changes: 2 (open in CodeCop)\n\n<sub>" in (out / "comment.md").read_text()
+    assert "Suggested on the diff: 1\n\n<sub>" in (out / "comment.md").read_text()
+    assert "Schema changes" not in (out / "comment.md").read_text()
     assert suggest(root, out).exit_code == 0
     assert (out / "comment.md").read_text().count("Suggested on the diff") == 1, "running it again replaces the line"
 
@@ -101,7 +103,8 @@ def test_a_verified_rewrite_is_suggested_when_apply_planned_a_schema_change(tmp_
     got = json.loads((out / "suggestions.json").read_text())
     assert [(s["finding_id"], s["line"]) for s in got["suggestions"]] == [("Q-001", 12)]
     assert "created_at >= %(day)s::date AND created_at < %(day)s::date + 1" in got["suggestions"][0]["replacement"]
-    assert got["skipped"]["schema_change"] == 3, "Q-001's index, Q-003, the advisor's: still counted and linked"
+    assert got["skipped"]["schema_change"] == 1, "Q-001's index (its call site is on the diff); not Q-003 or the advisor's"
+    assert "Schema changes: 1 (open in CodeCop)" in (out / "comment.md").read_text()
 
 
 def test_a_trade_off_is_not_suggested(tmp_path):

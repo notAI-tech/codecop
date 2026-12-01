@@ -50,6 +50,8 @@ def scan_env(ctx) -> dict[str, str]:
         "NO_COLOR": "1",
         "COLUMNS": "160",
         "CODECOP_HOSTED": "1",                # hosted defaults: families evaluate builders (pure slice) in isolation
+        # whose key the gateway puts on the agent calls (org, runner_key, or CodeCop's own): the comment says who paid
+        "CODECOP_BILLING_SOURCE": str(ctx.job.get("billing_source") or ""),
     }
     if ctx.console:
         env.update({"CODECOP_SERVER": "http://gateway:8080/codecop", "CODECOP_TOKEN": "job"})
@@ -109,6 +111,14 @@ def pr_steps(ctx, dirs: list[str]) -> list[tuple[str, list[str], bool]]:
     return steps
 
 
+def oom_resumable(ctx, step: str, reason: str) -> bool:
+    """A scan the kernel stopped for memory, whose out dir is the repository's state volume: `codecop scan` on the same
+    out dir resumes (a bench checkpoint, the finished stages) and asks the agent nothing it answered before, so a retry
+    pays for no answer twice. A job-only out volume is removed with the job: nothing to resume from."""
+    return (step == "scan" and reason == "scan_failed" and f"scan-{step}" in (getattr(ctx, "oom_roles", None) or [])
+            and bool(getattr(ctx, "out_is_state", False)))
+
+
 def wait_for_slot(ctx, slot) -> bool:
     """The runner's sandbox-load slot (max_sandbox_loads): one job's scan loads sandbox databases at a time, so the
     host's disk is not shared by several data loads. False when the job was cancelled while waiting."""
@@ -161,6 +171,11 @@ class ScanPhase(Phase):
                     continue        # threshold crossed: a result
                 if code != 0 and required:
                     reason = "timeout" if ctx.timed_out else ("cancelled" if ctx.cancelled() else "scan_failed")
+                    if oom_resumable(ctx, step, reason):
+                        # what the scan paid for (agent answers, finished stages, a bench checkpoint) is on the state
+                        # volume, and the scan resumes from it: the server may try the job again
+                        return PhaseResult(False, code, f"{step} ran out of memory; a retry resumes from the out volume",
+                                           state_reason=reason, retry=True)
                     return PhaseResult(False, code, f"{step} exited {code}", state_reason=reason)
                 if step == "scan" and ctx.job.get("kind") == "pr_scan":
                     dirs = engine_dirs(ctx.docker.read_file(ctx.reader(), "/out/engines.json"))

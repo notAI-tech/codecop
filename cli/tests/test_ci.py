@@ -365,6 +365,14 @@ def test_compare_finds_new_and_worse_and_nothing_else():
     assert (calmer["new"], calmer["worse"], calmer["unchanged"]) == ([], [], 1)
     two = [{**finding(i, "Q-00x"), "site": {"file": "app/store.py", "line": 12, "symbol": "fn_a"}} for i in ("a2", "a3")]
     assert len(cicmd.compare(two, base)["new"]) == 2
+    # A --changed-since scan: the same SQL on a table the change did not touch, measured on a table of another size (one
+    # whole ClickHouse granule of a 5x larger table), is not worse; on a table whose definition changed, or at the same
+    # size, it still is.
+    granule = [finding("a", "Q-001", read_rows=8192, table_rows=500_000)]
+    assert cicmd.compare(granule, base)["worse"] != []
+    assert cicmd.compare(granule, base, tables_changed=set())["worse"] == []
+    assert cicmd.compare(granule, base, tables_changed={"public.logs"})["worse"] != []
+    assert cicmd.compare([finding("a", "Q-001", read_rows=8192)], base, tables_changed=set())["worse"] != []
     # No base run: nothing is called new, nothing worse.
     none = cicmd.compare(head, None, "clickhouse")
     assert (none["compared"], none["new"], none["worse"]) == (False, [], [])
@@ -472,6 +480,23 @@ def http():
     for s in servers:
         s.shutdown()
         s.server_close()
+
+
+def test_coverage_line_compares_with_the_base_only_for_a_full_scan(tmp_path, monkeypatch):
+    # a scan scoped to the change judges only what it touches: no drop against the base's full scan
+    repo, head, base = tmp_path / "shop", tmp_path / "head", tmp_path / "base"
+    repo.mkdir()
+    write_findings(base, [finding("a", "Q-001")], commit="base000111222")
+    write_findings(head, [finding("a", "Q-001")])
+    share = {str(base): 37.5, str(head): 12.5}
+    monkeypatch.setattr(coverage, "from_out_dir", lambda out, *a, **k: {"judged_share": share[str(out)], "judged_measured_share": 12.5, "sites": 8})
+    md = tmp_path / "comment.md"
+    assert run_compare(repo, "--out", head, "--base-out", base, "--markdown", md, "--quiet").exit_code == 0
+    assert "coverage 12.5% of 8 query and write sites (12.5% measured), -25.0" in md.read_text()
+    (head / "rank.json").write_text(json.dumps({"scope": {"mode": "changed_since", "ref": "origin/main", "sites": 0, "sites_total": 8,
+                                                          "site_ids": []}}))
+    assert run_compare(repo, "--out", head, "--base-out", base, "--markdown", md, "--quiet").exit_code == 0
+    assert "coverage 12.5% of 8 query and write sites (12.5% measured)\n" in md.read_text()
 
 
 def test_ci_compare_reads_the_base_branch_from_the_console(tmp_path, monkeypatch, http):
@@ -609,6 +634,25 @@ def test_the_report_says_billed_when_an_api_key_paid(tmp_path):
     assert "est. cost" in report.render_html({**data, "billing": "plan"}) and "est. cost" in report.render_html({**data, "billing": ""})
     assert cli._cost({"cost_usd": 2, "billing": "api_key"}) == "cost $2.00 (billed to the API key)"
     assert cli._cost({"cost_usd": 2, "billing": "plan"}).startswith("est. cost $2.00")
+
+
+def test_the_comment_says_whose_key_paid_on_a_hosted_runner(tmp_path, monkeypatch):
+    """The agent CLI sees a placeholder key on a hosted runner: the job's billing source says whose key paid. CodeCop's
+    own key ("qopt", its stored code) bills nobody: an estimate, no "billed to"."""
+    repo, head, base = tmp_path / "shop", tmp_path / "head", tmp_path / "base"
+    repo.mkdir()
+    write_findings(base, [finding("a", "Q-001")], commit="base000111222")
+    write_findings(head, [finding("a", "Q-001")])
+    for source, words in (("qopt", "Agent est. cost $1.25 at API rates."), ("org", "Agent cost $1.25, billed to your API key."),
+                          ("", "Agent cost $1.25, billed to the API key.")):
+        monkeypatch.setenv("CODECOP_BILLING_SOURCE", source)
+        md = tmp_path / f"c-{source or 'none'}.md"
+        done = run_compare(repo, "--out", head, "--base-out", base, "--markdown", md, "--quiet")
+        assert done.exit_code == 0, done.output
+        body = md.read_text()
+        assert words in body, (source, body)
+        if source == "qopt":
+            assert "billed" not in body and "est. cost $1.25" in body
 
 
 # ---- the GitHub Action: what can be checked without a runner -------------------------------

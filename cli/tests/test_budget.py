@@ -296,6 +296,9 @@ def _patch(monkeypatch, out, inv, runner, calls):
 
     for name, fn in (("discover", discover), ("profile", profile), ("bench", bench), ("report", report)):
         monkeypatch.setattr(cli, name, fn)
+    # the fake discover records its call in this process (the real one runs in a forked process of its own)
+    from codecop import multi
+    monkeypatch.setattr(multi, "_in_own_process", lambda fn, **kw: fn(**kw))
 
 
 def test_scan_plan_spends_nothing(tmp_path, monkeypatch):

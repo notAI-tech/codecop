@@ -38,9 +38,9 @@ GIB = 2**30
 @dataclass
 class Limits:
     job_cpus: float = 4.0
-    job_memory_bytes: int = 8 * GIB
+    job_memory_bytes: int = 10 * GIB
     sandbox_cpus: float = 6.0
-    sandbox_memory_bytes: int = 16 * GIB
+    sandbox_memory_bytes: int = 10 * GIB
     timeout_seconds: int = 14400
 
     @classmethod
@@ -239,6 +239,8 @@ class JobContext:
         self.deadline = time.monotonic() + limits.timeout_seconds
         self.containers: list[str] = []
         self.step_exits: dict = {}
+        self.oom_roles: list[str] = []      # phase containers the kernel stopped for memory (State.OOMKilled)
+        self.out_is_state = False           # /out is the repository's state volume: it outlives the job
         self.input_bundle = None            # prove: a callable returning input.tar.gz (the worker downloads it)
         self._cli_help: dict[str, bool] = {}
 
@@ -361,6 +363,7 @@ class JobContext:
             tail.stop()
         state = (self.docker.inspect(name) or {}).get("State") or {}
         if state.get("OOMKilled"):
+            self.oom_roles.append(role)
             self.sink.event(self.phase, "phase.oom", message=f"{role} ran out of memory ({lim.job_memory_bytes // 2**20} MB)")
         code = state.get("ExitCode")
         return int(code) if isinstance(code, int) else (proc.returncode if proc.returncode is not None else -1)
@@ -395,6 +398,7 @@ class JobContext:
                                                   dk.REPO_LABEL: str(repo.get("id") or repo.get("full_name") or ""),
                                                   dk.ROLE_LABEL: "state"})
             self.volumes["out"] = state
+            self.out_is_state = True
         else:
             self.volumes["out"] = f"qj-{jid}-out"
             self.docker.volume_create(self.volumes["out"], {**vlabels, dk.ROLE_LABEL: "out"})

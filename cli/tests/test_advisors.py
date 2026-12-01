@@ -158,3 +158,16 @@ def test_the_clickhouse_hook_reports_each_table_as_it_is_proved(monkeypatch):
     hook, results = CH.hook(doc, rank, 1, None, (1.0,), on_record=lambda r: calls.append(sum(len(v) for v in r.values())))
     hook(None, [{"name": "calls", "ok": True}], {}, 1.0)
     assert calls and calls[-1] == len([s for s in doc["table_suggestions"] if s["table"] == plan["table"]])
+
+
+def test_every_index_name_an_advisor_proposes_starts_with_codecop():
+    from codecop import writes as W
+    names = [PG.index_name("public.member", PG.Key(cols=(("user_id", False), ("org_id", False)))),
+             PG.index_name("entries", PG.Key(cols=(("expr:lower(status)", False),), include=("id",), where=("status = 'x'",))),
+             CH._idx_name("lower(topic)", "bloom_filter(0.01)")]
+    write = W.index_variant(W.analyse("UPDATE w_import SET done = $1 WHERE status = $2 AND site_id = $3", "postgres"),
+                            {"name": "w_import", "create_sql": "CREATE TABLE w_import (id bigint, status text, site_id bigint, done bool)"},
+                            "postgres", "UPDATE ...")
+    names.append(write["setup_sql"][0].split()[2])
+    assert names[0] == "codecop_member_user_id_org_id_idx"
+    assert all(n.startswith("codecop_") and "qopt" not in n for n in names), names

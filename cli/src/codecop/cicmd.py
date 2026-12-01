@@ -80,18 +80,25 @@ def _row(f: dict, engine: str) -> dict:
     return {"finding": f.get("finding", ""), "id": f.get("id", ""), "title": f.get("title", ""), "severity": f.get("severity", ""),
             "status": f.get("status", ""), "summary": f.get("summary", ""), "engine": engine,
             "file": site.get("file", ""), "line": site.get("line"), "symbol": site.get("symbol", ""),
-            # the fix it shares with other findings, if any (fixgroups.py); a trade-off is never a verified fix
-            "fix": {k: fix[k] for k in ("key", "label", "text")} if fix else None, "trade_off": fixgroups.is_trade_off(f)}
+            # the fix it shares with other findings, if any (fixgroups.py); only a proven finding is a verified fix (a
+            # trade-off, or reads verified with the insert side not measured, is not)
+            "fix": {k: fix[k] for k in ("key", "label", "text")} if fix else None, "trade_off": fixgroups.is_trade_off(f),
+            "proof": fixgroups.proof_state(f)}
 
 
-def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_ids: set[str] | None = None) -> dict:
+def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_ids: set[str] | None = None,
+            tables_changed: set[str] | None = None) -> dict:
     """New findings and queries that got worse, for one engine. Findings are matched by `id`: the call site's
     fingerprint (its SQL, file and function), which does not move when lines above it do.
 
     `base` None: there is nothing to compare with, so nothing is called new or worse.
     A query "got worse" when both runs benchmarked it and it now reads more than WORSE_RATIO times what it read
     on the base, in rows or in bytes. The two sandboxes may have built the table at different sizes, so when
-    both know the table's size the comparison is of the share of the table read."""
+    both know the table's size the comparison is of the share of the table read.
+    `tables_changed` (a --changed-since scan: the tables whose definition the change touched): a query whose SQL is the
+    same, on tables the change did not touch, measured on tables built at another size, is not called worse. Nothing in
+    the change can make it read more; the share of a small table read does not scale (ClickHouse reads whole granules)."""
+    touched = {str(t).replace('"', "").split(".")[-1].lower() for t in tables_changed or ()}
     result = {"engine": engine, "compared": base is not None, "new": [], "worse": [], "gone": [], "unchanged": 0}
     if base is None:
         return result
@@ -126,6 +133,12 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
             continue
         now_cost, old_cost = _cost(f), _cost(old)
         ratio, metric = None, ""
+        resized = bool(now_cost and old_cost and now_cost["table_rows"] and old_cost["table_rows"]
+                       and now_cost["table_rows"] != old_cost["table_rows"])
+        if tables_changed is not None and not edited and resized \
+                and not touched & {str(t).replace('"', "").split(".")[-1].lower() for t in f.get("tables") or []}:
+            result["unchanged"] += 1
+            continue
         if now_cost and old_cost:
             scale = 1.0
             if now_cost["table_rows"] and old_cost["table_rows"]:
@@ -282,11 +295,12 @@ STATUS_WORDS = {"verified": "Verified win", "unverified": "Unverified", "no_chan
 
 def _fix_groups(results: list[dict]) -> dict[str, dict]:
     """The verified fixes of the new or worse findings: findings that share one fix (fixgroups.py) are one, with the call
-    sites it was verified at. A trade-off is never a verified fix."""
+    sites it was verified at. Only a proven finding (`fixgroups.proof_state`) is a verified fix; a compare.json written
+    before `proof` existed falls back to verified and not a trade-off."""
     groups: dict[str, dict] = {}
     for r in results:
         for f in r["new"] + r["worse"]:
-            if f.get("status") != "verified" or f.get("trade_off"):
+            if f.get("proof", "proven" if f.get("status") == "verified" and not f.get("trade_off") else "") != "proven":
                 continue
             fix = f.get("fix") or {}
             g = groups.setdefault(fix.get("key") or f"#{r.get('engine')}#{f.get('id') or f.get('finding')}",
@@ -343,7 +357,8 @@ def context_line(head_commit: str, base_branch: str, behind: dict | None, scope:
         n = (scope or {}).get("sites")
         bits.append("Free look: rules and advisor" + (f", {n:,} call site{'s' if n != 1 else ''} not judged by the agent" if n else ", no agent"))
     elif agent.get("cost_usd") is not None:
-        bits.append(("cost" if agent.get("billing") == "api_key" else "est. cost") + f" ${agent['cost_usd']:.2f}")
+        billed = agent.get("billing") == "api_key" and agent.get("key_of") != "codecop"
+        bits.append(("cost" if billed else "est. cost") + f" ${agent['cost_usd']:.2f}")
     return " · ".join(bits)
 
 
@@ -421,8 +436,13 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     notes = ["Sandbox figures are measured on generated data: they compare runs, they are not production numbers."]
     if agent.get("cost_usd") is not None:
         amount = f"${agent['cost_usd']:.2f}"
-        notes.append(f"Agent cost {amount}, billed to the API key." if agent.get("billing") == "api_key"
-                     else f"Agent est. cost {amount} at API rates (not billed per token).")
+        key_of = agent.get("key_of") or ""
+        if agent.get("billing") == "api_key" and key_of == "codecop":
+            notes.append(f"Agent est. cost {amount} at API rates.")        # CodeCop's own key paid: nothing billed to you
+        elif agent.get("billing") == "api_key":
+            notes.append(f"Agent cost {amount}, billed to {key_of or 'the API key'}.")
+        else:
+            notes.append(f"Agent est. cost {amount} at API rates (not billed per token).")
     if fail_on != "never":
         notes.append(f"`--fail-on {fail_on}`: " + ("**failed** (" + "; ".join(reasons) + ")." if reasons else "passed."))
     if head_commit:
@@ -432,6 +452,10 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n(cut: the comment was too long)\n"
     return body
+
+
+# a hosted job's billing source -> whose key paid ("qopt" is the stored code of CodeCop's own key)
+KEY_OF = {"org": "your API key", "runner_key": "the runner's API key", "qopt": "codecop", "codecop": "codecop"}
 
 
 def _agent(runs: list[dict]) -> dict:
@@ -444,6 +468,12 @@ def _agent(runs: list[dict]) -> dict:
         costs = [float(b.get("spent_usd") or 0) for b in budgets]
     modes = {(r["findings"].get("agent_budget") or {}).get("billing") or r["findings"].get("billing") or "" for r in runs}
     out = {"cost_usd": round(sum(costs), 4) if costs else None, "billing": "api_key" if modes == {"api_key"} else "plan" if modes == {"plan"} else ""}
+    if out["billing"] == "api_key":
+        # on a hosted runner the agent CLI sees a placeholder key; whose key the gateway puts on the calls is the job's
+        # billing source (CODECOP_BILLING_SOURCE): the organisation's, the runner's, or CodeCop's own
+        key_of = KEY_OF.get(os.environ.get("CODECOP_BILLING_SOURCE", "").strip(), "")
+        if key_of:
+            out["key_of"] = key_of
     if budgets:
         by_kind: dict[str, dict] = {}
         limited = 0
@@ -576,7 +606,8 @@ def compare_cmd(
 
     results = []
     for r in runs:
-        res = compare(r["findings"].get("findings") or [], base_findings[r["engine"]], r["engine"], scope_ids)
+        res = compare(r["findings"].get("findings") or [], base_findings[r["engine"]], r["engine"], scope_ids,
+                      set(scope.get("tables_changed") or ()) if scope else None)
         res["head_findings"] = len(r["findings"].get("findings") or [])
         res["base_run"] = (bases[r["engine"]] or {}).get("id")
         results.append(res)
@@ -587,7 +618,10 @@ def compare_cmd(
                   project=name, head_commit=head_commit, behind=behind)
     head_cov = coverage_mod.from_out_dir(scan_dir)
     if head_cov:
-        body = coverage_line(body, coverage_mod.one_line(head_cov, {"judged_share": base_share} if base_share is not None else None))
+        # a scan scoped to the change judges only what it touches: its share is not comparable with the base's full scan,
+        # so no "-25.0" on a pull request that changed no query
+        comparable = base_share is not None and not scope
+        body = coverage_line(body, coverage_mod.one_line(head_cov, {"judged_share": base_share} if comparable else None))
     summary = {"schema_version": 1, "tool_version": __version__, "project": name, "base_branch": base_branch, "fail_on": fail_on,
                "failed": bool(reasons), "reasons": reasons, "exit_code": EXIT_THRESHOLD if reasons else 0,
                "new": sum(len(r["new"]) for r in results), "worse": sum(len(r["worse"]) for r in results),
@@ -759,13 +793,22 @@ def _rewrite_patch(findings_doc: dict, finding: dict, root: Path) -> dict | None
     return patch if patch.get("diff") else None
 
 
+def _site_in_diff(finding: dict, hunks: dict) -> bool:
+    """Whether the finding's call site is on a line of the pull request's diff (a hunk of its file)."""
+    site = finding.get("site") if isinstance(finding.get("site"), dict) else {}
+    line = site.get("line")
+    return isinstance(line, int) and any(lo <= line <= hi for lo, hi in hunks.get(str(site.get("file") or ""), []))
+
+
 def suggestions(root: Path, out_dir: Path, ref: str) -> dict:
     """suggestions.json for a scan whose `codecop apply` ran: one entry per sandbox-verified rewrite whose code change
     replaces lines that are all inside one hunk of the pull request's diff. The code change is apply's
     code.diff; when apply chose a schema change for a finding that also has a verified rewrite, the rewrite's change is
     made with apply's own planner. Everything not suggested is counted in `skipped` by why: not verified (or a
     trade-off), not located exactly in the code, outside the diff; `schema_change` counts the schema changes (linked in
-    the comment, never inline), whether or not a rewrite of the same finding was suggested."""
+    the comment, never inline) of findings whose call site is on a line of the pull request's diff, whether or not a
+    rewrite of the same finding was suggested. An advisor's table suggestion (no finding of its own) and a finding
+    elsewhere in the repository come from the whole scan, not from the pull request: never counted here."""
     import hashlib
     hunks = pr_hunks(root, ref)
     entries: list[dict] = []
@@ -781,10 +824,6 @@ def suggestions(root: Path, out_dir: Path, ref: str) -> dict:
         findings = {f.get("finding"): f for f in doc.get("findings") or []}
         plan_path = run["dir"] / "apply" / "plan.json"
         plans = {p.get("finding"): p for p in (json.loads(plan_path.read_text()).get("plans") or [])} if plan_path.exists() else {}
-        for plan in plans.values():
-            if plan.get("finding") not in findings and "migration" in (plan.get("delivery") or "") \
-                    and (plan.get("variant") or {}).get("verdict") == "win":
-                skipped["schema_change"] += 1          # an advisor's table suggestion: no finding of its own
         for fid, finding in findings.items():
             if (finding.get("kind") or "query") != "query":
                 continue
@@ -794,7 +833,7 @@ def suggestions(root: Path, out_dir: Path, ref: str) -> dict:
             plan = plans.get(fid) or {}
             variant = plan.get("variant") or {}
             migration = "migration" in (plan.get("delivery") or "") and variant.get("verdict") == "win"
-            if migration:
+            if migration and _site_in_diff(finding, hunks):
                 skipped["schema_change"] += 1
             patch = None
             diff_file = run["dir"] / "apply" / plan.get("dir", "") / "code.diff"

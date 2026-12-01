@@ -3,8 +3,8 @@
 The same rule the console uses: a finding's fix is its verified variant (else its first);
 two findings share it only when it is the same text-defined change: the same index (engine, table, method, columns and
 their order, include, predicate, uniqueness), the same new sorting key of the same table, the same layout statements
-(the object's own name aside) or the same rewritten statement (spacing aside). Never by similarity. Only a verified
-finding that is not a trade-off counts as a proven call site.
+(the object's own name aside) or the same rewritten statement (spacing aside). Never by similarity. Only a proven
+finding counts as a proven call site (`proof_state`: verified, and its outcome says Fixed).
 """
 
 from __future__ import annotations
@@ -77,6 +77,29 @@ def is_trade_off(f: dict) -> bool:
     return o.get("reason") in TRADE_OFF_REASONS or ev.get("trade_off") is True
 
 
+WRITE_COST_UNKNOWN_REASONS = {"insert_cost_not_measured"}
+PROOF_WORDS = {"proven": "Verified win", "trade_off": "Trade-off", "write_cost_unknown": "Reads less, write cost not measured",
+               "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain",
+               "unverified": "Not verified"}
+
+
+def proof_state(f: dict) -> str:
+    """proven, trade_off, write_cost_unknown, blocked, not_judged, nothing_to_gain or unverified: the one rule every
+    "verified fix" count of the CLI uses (the summary, report.html, the pull-request comment). A finding is proven only
+    when the sandbox verified its best variant (status verified) and its own outcome says Fixed (or it has none); a
+    trade-off is never proven; reads verified with the insert side not measured is its own state."""
+    o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
+    state = o.get("state") if isinstance(o.get("state"), str) else ""
+    if f.get("status") == "verified":
+        if is_trade_off(f):
+            return "trade_off"
+        if not state or state == "fixed":
+            return "proven"
+        if o.get("reason") in WRITE_COST_UNKNOWN_REASONS:
+            return "write_cost_unknown"
+    return state if state in ("blocked", "not_judged", "nothing_to_gain") else "unverified"
+
+
 def place(f: dict) -> tuple:
     site = f.get("site") if isinstance(f.get("site"), dict) else {}
     file, line = site.get("file") or f.get("file"), site.get("line") if site else f.get("line")
@@ -84,12 +107,12 @@ def place(f: dict) -> tuple:
 
 
 def summary(findings: list[dict], engine: str = "") -> dict:
-    """{fixes, call_sites, findings, shared}: the proven fixes (verified, not a trade-off), the distinct call sites they
+    """{fixes, call_sites, findings, shared}: the proven fixes (`proof_state` proven), the distinct call sites they
     were proven at, the proven findings behind them, and each fix proven at two call sites or more
     ({label, text, sites: [(file, line)]}), most call sites first."""
     groups: dict[str, dict] = {}
     for f in findings:
-        if f.get("status") != "verified" or is_trade_off(f):
+        if proof_state(f) != "proven":
             continue
         fix = fix_of(f, engine)
         key = fix["key"] if fix else f"#{id(f)}"

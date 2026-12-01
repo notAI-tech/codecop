@@ -306,6 +306,10 @@ def test_pg_variant_setup_replays_only_create_index_on_the_table():
     assert got == ['CREATE INDEX ON codecop_wc_var_1 ("tenantId", "createdAt" DESC) WHERE "deletedAt" IS NULL']
     assert writecost.pg_variant_setup(["CREATE TABLE x (a int)"], "x", "t") is None
     assert writecost.pg_variant_setup(["CREATE INDEX i ON other (a)"], "entries", "t") is None
+    trgm = ["CREATE EXTENSION IF NOT EXISTS pg_trgm", "CREATE EXTENSION IF NOT EXISTS btree_gin",
+            "CREATE INDEX codecop_up_trgm ON user_profiles USING gin (site_id, (traits->>'username') gin_trgm_ops)"]
+    assert writecost.pg_variant_setup(trgm, "user_profiles", "t") == [
+        "CREATE INDEX ON t USING gin (site_id, (traits->>'username') gin_trgm_ops)"]
 
 
 def test_within_reads_the_wal_ratio_only_when_its_threshold_is_set():
