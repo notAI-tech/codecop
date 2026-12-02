@@ -192,6 +192,25 @@ def _conditional_between(node: Node, stop: Node | None) -> bool:
     return False
 
 
+def conditional_spread(f, node: Node, at: Node | None, depth: int = 0) -> list[tuple[str, Node]] | None:
+    """The entries an object spread adds only under a condition: `c ? { k: v } : {}` (or the reverse), `c && { k: v }`.
+    None when the spread is not of that shape."""
+    if node.type == "ternary_expression":
+        a = as_object(f, node.child_by_field_name("consequence"), at, depth + 1)
+        b = as_object(f, node.child_by_field_name("alternative"), at, depth + 1)
+        if a is None or b is None or a.extra or b.extra:
+            return None
+        if not b.entries:
+            return a.entries
+        if not a.entries:
+            return b.entries
+        return None
+    if node.type == "binary_expression" and txt(node.child_by_field_name("operator")) == "&&":
+        a = as_object(f, node.child_by_field_name("right"), at, depth + 1)
+        return a.entries if a is not None and not a.extra else None
+    return None
+
+
 def as_object(f, node: Node | None, at: Node | None, depth: int = 0) -> Obj | None:
     """The object literal an expression stands for: a literal, or a `const` bound to one (with the properties
     assigned to it before `at`). None when it is not an object literal that can be read here."""
@@ -457,7 +476,7 @@ class Scan:
         self.wanted: dict[str, set[str]] = {}
         self.libs = []
         self.errors = 0
-        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex"):
+        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex", "supabase"):
             try:
                 mod = importlib.import_module(f"{__package__}.orm_ts_{name}")
                 lib = mod.Library(ctx, root, files, self.stats)

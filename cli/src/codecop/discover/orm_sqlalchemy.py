@@ -658,6 +658,18 @@ class TupV:
         self.items = items
 
 
+class CondL:
+    """A Python list of conditions built up before it is unpacked into `.where(*conds)` / `and_(*conds)`: each item is
+    (Ex, optional); an item appended under an `if` (or in a loop) is optional, as a `.where()` added there would be."""
+    __slots__ = ("items",)
+
+    def __init__(self, items: tuple = ()):
+        self.items = items
+
+    def exs(self) -> list:
+        return [Ex(marker("optional: " + unmark(e.sql)), e.froms, e.agg) if opt else e for e, opt in self.items]
+
+
 class NS:
     """`func`, `sa`, `sqlalchemy`, `orm`: a namespace whose attributes are SQLAlchemy names."""
     __slots__ = ("kind",)
@@ -836,6 +848,15 @@ class SAWalker:
             if isinstance(va, InstV) and isinstance(vb, InstV) and va.table is vb.table:
                 out[name] = va
                 continue
+            if isinstance(va, CondL) and isinstance(vb, CondL):
+                # what both paths appended stays; what only one path appended is optional
+                k = 0
+                while k < len(va.items) and k < len(vb.items) and va.items[k] is vb.items[k]:
+                    k += 1
+                rest = [(e, True) for e, _o in va.items[k:]] + [(e, True) for e, _o in vb.items[k:]
+                                                                 if not any(e is x for x, _p in va.items[k:])]
+                out[name] = CondL(va.items[:k] + tuple(rest))
+                continue
             if va is None or vb is None:
                 keep = va if va is not None else vb
                 if isinstance(keep, (Ent, InstV, ResV, Sub, NS, RelV)):
@@ -940,7 +961,7 @@ class SAWalker:
 
     def bind(self, target: ast.AST, v, value_node) -> None:
         if isinstance(target, ast.Name):
-            if isinstance(v, (Sel, Ent, Ex, RelV, Sub, InstV, ResV, NS, TupV)):
+            if isinstance(v, (Sel, Ent, Ex, RelV, Sub, InstV, ResV, NS, TupV, CondL)):
                 if isinstance(v, InstV) and not v.name:
                     v.name = target.id
                 self.env[target.id] = v
@@ -1050,6 +1071,14 @@ class SAWalker:
             return self.ev(node.value)
         if t is ast.Lambda:
             self.use(node.body)
+            return None
+        if t is ast.List and all(isinstance(e, (ast.Compare, ast.BinOp, ast.UnaryOp, ast.Call)) for e in node.elts):
+            # `conds = [M.a == x, ...]` (or `[]`): a list of conditions, unpacked later into .where(*conds)
+            vals = [self.sxv(e) for e in node.elts]
+            if all(isinstance(v, Ex) for v in vals):
+                return CondL(tuple((v, False) for v in vals))
+            for e, v in zip(node.elts, vals):
+                self.consume(e, v)
             return None
         if t is ast.Tuple:
             vals = [self.ev(e) for e in node.elts]
@@ -1285,6 +1314,15 @@ class SAWalker:
         if isinstance(fn, ast.Attribute):
             method = fn.attr
             recv = self.ev(fn.value)
+            if isinstance(recv, CondL) and isinstance(fn.value, ast.Name):
+                return self.cond_list_call(call, fn.value.id, recv, method)
+            if recv is None and isinstance(fn.value, ast.Name) and fn.value.id in ("self", "cls") and self.cls is not None:
+                # a method of this class that is handed a statement and returns it refined (`stmt = self._filters(stmt, ...)`):
+                # read like a module-level helper, so the filters it adds under conditions stay as optional filters
+                fn_def = self.cls.methods.get(method)
+                if fn_def is not None and any(isinstance(a, ast.Name) and isinstance(self.env.get(a.id), Sel)
+                                              for a in list(call.args) + [k.value for k in call.keywords]):
+                    return self.call_function(call, self.cls.mod, fn_def, self.cls)
             if isinstance(recv, NS) and recv.kind == "func":
                 return self.func_call(call, method)
             if isinstance(recv, NS):
@@ -1347,6 +1385,22 @@ class SAWalker:
             return self.args_use(call, f"passed to {nm}()")
         self.use(fn)
         self.args_use(call)
+        return None
+
+    def cond_list_call(self, call: ast.Call, name: str, lst: "CondL", method: str):
+        """`conds.append(M.a == x)` / `conds.extend([...])`: the list with the condition added (rebound to its name).
+        Anything else done to the list, or an item that is not a condition, makes it unknown."""
+        items = None
+        if method == "append" and len(call.args) == 1:
+            items = [call.args[0]]
+        elif method == "extend" and len(call.args) == 1 and isinstance(call.args[0], (ast.List, ast.Tuple)):
+            items = list(call.args[0].elts)
+        got = [self.sx(i) for i in items] if items is not None else None
+        if got is not None and all(isinstance(e, Ex) for e in got):
+            self.env[name] = CondL(lst.items + tuple((e, False) for e in got))
+        else:
+            self.args_use(call)
+            self.env.pop(name, None)
         return None
 
     def args_use(self, call: ast.Call, how: str = ""):
@@ -1437,7 +1491,16 @@ class SAWalker:
                 self.cx.root_reason.setdefault(id(call), f"{name}() of a table that is not a model or Table() found in the repository")
             return None
         if name in ("and_", "or_"):
-            parts = [self.arg_sql(a) for a in args]
+            parts = []
+            for a in args:
+                lst = self.ev(a.value) if isinstance(a, ast.Starred) and name == "and_" else None
+                if isinstance(lst, CondL):
+                    parts += [(e.sql, e.froms, e.agg) for e in lst.exs()]
+                elif isinstance(a, ast.Starred) and name == "and_":
+                    self.consume(a.value, lst)
+                    parts.append((marker(src(a)), (), False))
+                else:
+                    parts.append(self.arg_sql(a))
             parts = [p for p in parts if p[0]]
             if not parts:
                 return Ex("TRUE" if name == "and_" else "FALSE", ())
@@ -1619,6 +1682,8 @@ class SAWalker:
             return Ex(f"{e.sql} OVER ({' '.join(parts)})", e.froms, False)
         if m in ("op", "bool_op") and args and str_const(args[0]):
             return Ex(e.sql + " " + str_const(args[0]), e.froms, e.agg)     # the next call supplies the right side
+        if m in ("overlap", "contained_by") and args:     # PostgreSQL ARRAY / range operators
+            return Ex(f"{e.sql} {'&&' if m == 'overlap' else '<@'} {one()[0]}", e.froms, e.agg)
         if m in ("any_", "all_"):
             return Ex(f"{m[:-1].upper()}({e.sql})", e.froms, e.agg)
         if m in ("__eq__", "__ne__") and args:
@@ -1681,7 +1746,11 @@ class SAWalker:
         out = []
         for a in call.args:
             if isinstance(a, ast.Starred):
-                self.use(a.value)
+                lst = self.ev(a.value)
+                if isinstance(lst, CondL):
+                    out += lst.exs()
+                    continue
+                self.consume(a.value, lst)
                 out.append(Ex(marker(src(a)), ()))
                 continue
             s, f, agg = self.arg_sql(a)

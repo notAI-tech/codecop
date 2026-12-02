@@ -869,6 +869,17 @@ match = '(?:^|\.)Worker\.create$'
 kind = "workflow"
 exports_of_kwargs = ["workflowsPath"]
 
+# TanStack Start server functions `export const f = createServerFn({ method: "GET" }).validator(...).handler(fn)`:
+# an RPC endpoint the client calls by name
+[[typescript.call]]
+names = ["handler"]
+match = '(?:^|\.)createServerFn\(\)(?:\.\w+\(\))*\.handler$'
+kind = "http"
+method = "RPC"
+path = -1
+handler = 0
+name_from = "key"
+
 # commander `program.command("x").action(fn)`
 [[typescript.call]]
 names = ["action"]

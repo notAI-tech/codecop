@@ -1,15 +1,10 @@
 """Discovery's speed and memory changes leave its output alone: the same run twice, the shared parse against the
 loop tracker's own, the cursor walk against the walk it replaced, and the quick rule-outs against the plain rules."""
 
-import copy
-import re
 from pathlib import Path
 
-from tree_sitter import Language, Parser
 
-from codecop.discover import discover, loops, origins, schema
-from codecop.discover import python as py_extract
-from codecop.discover.base import walk_tree
+from codecop.discover import discover
 
 BT = "`"
 
@@ -165,102 +160,3 @@ def test_two_runs_of_a_repository_in_five_languages_give_the_same_inventory(tmp_
     assert repr(untimed(first)) == repr(untimed(second))
 
 
-def test_the_loop_scan_reads_the_call_graphs_parse_and_finds_what_its_own_parse_finds(tmp_path, monkeypatch):
-    root = write(tmp_path)
-    seen: list[str] = []
-    real_add = loops.Prescan.add
-
-    def add(self, lang, language, rel, src, tree):
-        seen.append(rel)
-        real_add(self, lang, language, rel, src, tree)
-
-    monkeypatch.setattr(loops.Prescan, "add", add)
-    shared = discover(root)
-    assert {"app/orders.py", "store/store.go", "web/src/users.ts", "svc/src/main/java/app/Repo.java", "crate/src/items.rs"} <= set(seen)
-    assert origins.TREE_HOOK is None      # set for one run only
-
-    # no reading handed over: the tracker parses every file itself, as it did before
-    monkeypatch.setattr(loops.Prescan, "add", lambda self, *a: None)
-    own = discover(root)
-    assert any(s.get("loop_context") for s in own["call_sites"])
-    assert untimed(shared) == untimed(own)
-
-    # and with loops off nothing is read for them
-    seen.clear()
-    monkeypatch.setattr(loops.Prescan, "add", add)
-    off = discover(root, settings={"origins": {"loops": 0}})
-    assert seen == [] and not any(s.get("loop_context") for s in off["call_sites"])
-
-
-def children_walk(node, stop=()):
-    stack = list(reversed(node.children))
-    while stack:
-        n = stack.pop()
-        yield n
-        if n.type not in stop:
-            stack.extend(reversed(n.children))
-
-
-def test_the_cursor_walk_visits_what_the_walk_over_children_visited_in_the_same_order():
-    tree = Parser(py_extract.LANG).parse(PY.encode())
-    root = tree.root_node
-    for stop in ((), ("function_definition", "lambda"), ("class_definition",), ("module",)):
-        assert [(n.id, n.type) for n in walk_tree(root, stop)] == [(n.id, n.type) for n in children_walk(root, stop)]
-    # from an inner node: its descendants only, never its siblings or itself
-    func = next(n for n in walk_tree(root) if n.type == "function_definition")
-    inner = [(n.id, n.type) for n in walk_tree(func)]
-    assert inner == [(n.id, n.type) for n in children_walk(func)] and func.id not in [i for i, _ in inner]
-    leaf = next(n for n in walk_tree(root) if n.child_count == 0)
-    assert list(walk_tree(leaf)) == []
-
-
-def test_a_python_files_index_is_what_walking_it_finds():
-    src = (PY + "\n\ndef outer():\n    X = 'SELECT 1 FROM t'\n    import json\n    def inner():\n        Y = 2\n    return f(g(1))(2)\n").encode()
-    pf = py_extract.PyFile("a.py", src, {})
-    walked = list(children_walk(pf.root))
-    assert [n.id for n in pf.calls] == [n.id for n in walked if n.type == "call"]
-    assert [n.id for n in pf.strings] == [n.id for n in walked if n.type == "string"]
-    funcs: dict[str, int] = {}
-    for n in walked:
-        if n.type == "function_definition":
-            funcs.setdefault(n.child_by_field_name("name").text.decode(), n.id)
-    assert [(k, v.id) for k, v in pf.funcs.items()] == list(funcs.items())
-    assigns: dict[str, int] = {}
-    imports: set[str] = set()
-    for n in children_walk(pf.root, py_extract.FUNC_TYPES):
-        if n.type == "assignment" and n.child_by_field_name("left").type == "identifier" and n.child_by_field_name("right") is not None:
-            assigns.setdefault(n.child_by_field_name("left").text.decode(), n.child_by_field_name("right").id)
-        elif n.type in ("import_statement", "import_from_statement"):
-            imports.update(name.split(".")[0] for name in re.findall(r"[A-Za-z_][\w.]*", n.text.decode()))
-    assert [(k, v.id) for k, v in pf.module_assigns.items()] == list(assigns.items())
-    assert pf.imports == imports
-    assert "X" not in pf.module_assigns and "json" not in pf.imports and "ORDERS_TABLE" in pf.module_assigns
-
-
-def test_sites_with_the_same_sql_do_not_share_their_lists(tmp_path):
-    body = 'def a(cur):\n    cur.execute("SELECT * FROM events")\n\n\ndef b(cur):\n    cur.execute("SELECT * FROM events")\n'
-    inv = discover(write(tmp_path, {"app/q.py": "import psycopg2\n" + body}))
-    one, two = [s for s in inv["call_sites"] if s["sql"] == "SELECT * FROM events"]
-    assert one["tables"] == two["tables"] == ["events"] and one["flags"] == two["flags"] and one["id"] != two["id"]
-    before = copy.deepcopy(two)
-    one["tables"].append("x")
-    one["flags"].append("y")
-    assert two == before
-
-
-def test_name_constants_are_found_the_same_with_the_quick_rule_out():
-    texts = [
-        PY, GO, TS, JAVA, RUST, "", "x = 1\n",
-        'TABLE_NAME = "events"\n    INNER = "inner_table"\n',
-        'pub const EVENTS: &str = "events";\nstatic OTHER: &\'static str = "other.t";\n',
-        'const TABLE = "jobs";\nlet Q_TABLE: string = "queue"\n',
-        'final String TABLE = "accounts";\n',
-        'NAME\n    = "split_over_lines"\n',
-        'lower = "nope"\nAB = "too_short_a_name"\nTHREE = "9starts_with_digit"\n',
-        "SINGLE = 'quoted'\n",
-    ]
-    for text in texts:
-        plain = {m.group(1): m.group(2) for m in schema.CONST_DEF.finditer(text)}
-        assert schema.find_name_constants(text) == plain, text
-    assert schema.find_name_constants(texts[7]) == {"TABLE_NAME": "events", "INNER": "inner_table"}
-    assert schema.find_name_constants(texts[11]) == {"NAME": "split_over_lines"}

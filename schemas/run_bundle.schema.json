@@ -36,9 +36,18 @@
       "type": "string",
       "enum": [
         "completed",
-        "failed"
+        "failed",
+        "running"
       ],
-      "description": "`completed` or `failed`. A run that took the inventory only is `completed`, with `findings` null and `engine` empty: see \"Inventory-only runs\" in the console's API."
+      "description": "`completed` or `failed`. A run that took the inventory only is `completed`, with `findings` null and `engine` empty: see \"Inventory-only runs\" in the console's API. `running`: the results so far of a scan that is still measuring (its time budget was reached), with `results_so_far`; the final bundle replaces them (\"Results so far\" in the console's API)."
+    },
+    "results_so_far": {
+      "type": "object",
+      "properties": {
+        "not_measured_yet": {"type": "integer", "minimum": 0, "description": "Statements the scan is still measuring."},
+        "elapsed_s": {"type": ["number", "null"], "description": "Seconds since the scan started when these results were sent."}
+      },
+      "description": "Only with `status: running`."
     },
     "failed_stage": {
       "type": [
@@ -1146,9 +1155,205 @@
         }
       ],
       "description": "Optional. The advisors' summaries per engine; see $defs.table_advice."
+    },
+    "questions": {
+      "type": "object",
+      "description": "Optional. Open questions of the scan: a size the loop or setup kind had to assume (a stated default), the findings (site ids) that depend on it. Answered by an expect learning with source.ask (docs/learnings.md).",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "key"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^Q-[0-9a-f]{4}$"
+              },
+              "key": {
+                "type": "string"
+              },
+              "about": {
+                "type": "string",
+                "maxLength": 300
+              },
+              "default": {
+                "type": "number"
+              },
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "why_code": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "learnings": {
+      "type": "object",
+      "description": "Optional. The repository's learnings (.codecop-learnings/, docs/learnings.md): active and stale entries, and those retired in the last 30 days, history cut to the last 5 lines. Absent with [push] learnings = false. The server checks every field again and drops refused entries.",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/learning"
+          }
+        }
+      }
     }
   },
   "$defs": {
+    "learning": {
+      "type": "object",
+      "description": "One learning (docs/learnings.md): the fields of a .codecop-learnings/ file.",
+      "required": [
+        "id",
+        "kind",
+        "about",
+        "text",
+        "basis",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^L-[0-9a-f]{8}$"
+        },
+        "kind": {
+          "enum": [
+            "where",
+            "caveat",
+            "decision",
+            "expect",
+            "gap",
+            "ruled_out"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "data",
+            "code"
+          ],
+          "description": "code: about a file:, dir:, symbol:<file>#<name> or area:; data otherwise (derived from about when absent)."
+        },
+        "title": {
+          "type": "string",
+          "description": "One line, at most 80 characters; required for code entries."
+        },
+        "about": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          }
+        },
+        "text": {
+          "type": "string",
+          "description": "One paragraph, cleaned; never a secret, a connection string or rows (refused on the server too)."
+        },
+        "value": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "expect only: one number {<key>: n} with key rows, calls_per_day, body_bytes, text_chars, file_bytes, items, concurrency, workers or load_ms, and optionally max (the largest, at least n)"
+        },
+        "basis": {
+          "enum": [
+            "production",
+            "sandbox",
+            "user",
+            "claimed",
+            "code"
+          ],
+          "description": "code: read from a line of the code by a rule (source.line), not measured."
+        },
+        "status": {
+          "enum": [
+            "active",
+            "stale",
+            "retired"
+          ]
+        },
+        "stale_why": {
+          "type": "string"
+        },
+        "superseded_by": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string",
+          "description": "codecop | user:<label> | agent:<client> | upkeep | upkeep-agent"
+        },
+        "source": {
+          "type": "object",
+          "description": "scan, commit, rule, ask, run, engine (the engine of the run that wrote it: only that engine's runs judge it not observed): all optional"
+        },
+        "created": {
+          "type": "string",
+          "description": "YYYY-MM-DDTHH:MM:SSZ (UTC); a date alone from older CLIs"
+        },
+        "updated": {
+          "type": "string",
+          "description": "YYYY-MM-DDTHH:MM:SSZ (UTC); a date alone from older CLIs"
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              },
+              "action": {
+                "enum": [
+                  "created",
+                  "edited",
+                  "superseded",
+                  "retired",
+                  "restored",
+                  "kept",
+                  "accepted",
+                  "stale",
+                  "merged"
+                ]
+              },
+              "why": {
+                "type": "string"
+              },
+              "was": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "content_hash": {
+          "type": "string"
+        }
+      }
+    },
     "finding": {
       "type": "object",
       "required": [
@@ -2212,6 +2417,9 @@
         },
         "heat": {
           "$ref": "#/$defs/heat"
+        },
+        "authored_by": {
+          "$ref": "#/$defs/authored_by"
         },
         "fix": {
           "type": "object",
@@ -3463,7 +3671,7 @@
         },
         "reason": {
           "type": "string",
-          "description": "One code per state: verified | no_variant_reads_less | fix_changes_results | fix_results_differ | no_variant_proposed | heavy_by_count | assembled_needs_pull | assembled_not_seen | assembled_shape_rejected | sql_from_outside_code | sql_too_long_for_agent (these five replace sql_assembled_at_run_time, which older bundles carry; evidence.next_step names what to do next) | variants_not_asked (a statement production ran, measured as it ran; no agent was asked for a variant: next_step ask_agent_for_variants) | join_not_asked (a join statement CodeCop flagged with no variant it could prove; no agent asked about the join: next_step ask_agent_for_join_variants, evidence.signals) | other_engine | agent_no_answer | agent_failed | budget_reached | bench_not_run | sandbox_table_not_loaded | sandbox_could_not_run | parameters_match_no_rows | sameness_not_shown | sandbox_unlike_production | small_table | already_cheap | same_as_another | one_off | cached | already_cheap_measured | rejected_other | fix_costs_inserts (a table-level variant read less and its measured insert side is over a threshold: a trade-off, never fixed) | insert_cost_near_limit (a trade-off: the insert-time limit lies inside the measured spread of repeated rounds) | fix_costs_memory (a trade-off: a read-side win whose variant holds more memory per run than [bench] memory_trade_off_ratio AND at least memory_trade_off_min_bytes more, on the typical or the heavy run; never fixed) | fix_costs_cpu (the same for CPU: cpu_trade_off_ratio and cpu_trade_off_min_ms; never judged beside other containers) | resource_cost_near_limit (a trade-off: a memory or CPU limit lies inside the range of the repeated runs) | insert_cost_not_measured | evidence_only (a scenario whose change is outside one statement) | not_a_candidate (a scenario with no runnable statement) | engine_not_benchmarkable (its statements run on an engine CodeCop has no sandbox for, SQLite inside the process) | definition_incomplete (found before the sandbox was built: the baseline reads a column no table definition and no schema of the repository has; evidence.detail names it) | baseline_timed_out (the baseline hit the statement time limit at every scale; evidence.timed_out says the scale and rows) | sandbox_lost (the sandbox was lost before the candidate was measured; the run kept what it had). An unknown code is shown as its own text."
+          "description": "One code per state: verified | no_variant_reads_less | fix_changes_results | fix_results_differ | no_variant_proposed | heavy_by_count | assembled_needs_pull | assembled_not_seen | assembled_shape_rejected | sql_from_outside_code | sql_too_long_for_agent (these five replace sql_assembled_at_run_time, which older bundles carry; evidence.next_step names what to do next) | variants_not_asked (a statement production ran, measured as it ran; no agent was asked for a variant: next_step ask_agent_for_variants) | join_not_asked (a join statement CodeCop flagged with no variant it could prove; no agent asked about the join: next_step ask_agent_for_join_variants, evidence.signals) | other_engine | agent_no_answer | agent_failed | budget_reached | bench_not_run | index_ignores_other_filters (doubtful: an index of one table's range columns while the narrowing filter is on a joined table; never fixed) | sandbox_table_not_loaded | sandbox_could_not_run | parameters_match_no_rows | sameness_not_shown | sandbox_unlike_production | small_table | already_cheap | same_as_another | one_off | cached | already_cheap_measured | rejected_other | fix_costs_inserts (a table-level variant read less and its measured insert side is over a threshold: a trade-off, never fixed) | insert_cost_near_limit (a trade-off: the insert-time limit lies inside the measured spread of repeated rounds) | fix_costs_memory (a trade-off: a read-side win whose variant holds more memory per run than [bench] memory_trade_off_ratio AND at least memory_trade_off_min_bytes more, on the typical or the heavy run; never fixed) | fix_costs_cpu (the same for CPU: cpu_trade_off_ratio and cpu_trade_off_min_ms; never judged beside other containers) | resource_cost_near_limit (a trade-off: a memory or CPU limit lies inside the range of the repeated runs) | insert_cost_not_measured | evidence_only (a scenario whose change is outside one statement) | not_a_candidate (a scenario with no runnable statement) | engine_not_benchmarkable (its statements run on an engine CodeCop has no sandbox for, SQLite inside the process) | definition_incomplete (found before the sandbox was built: the baseline reads a column no table definition and no schema of the repository has; evidence.detail names it) | baseline_timed_out (the baseline hit the statement time limit at every scale; evidence.timed_out says the scale and rows) | sandbox_lost (the sandbox was lost before the candidate was measured; the run kept what it had) | time_budget (not measured yet: the scan's time budget was reached before it; evidence.next_step says how to continue) | negligible_gain (nothing_to_gain: verified in the sandbox, but it saves less than [blockers] negligible_saved_ms per run at the size the table plausibly reaches, or keeps most of the baseline's rows and time, or runs on a schedule and saves under negligible_scheduled_s_per_day; evidence.worth has the numbers: saved_ms, rows_read, growth between the scales, plausible_rows, projected_saved_ms. Shown as Verified, negligible at this size) | already_indexed (nothing_to_gain: the proposed index's key columns lead an index the repository's migrations or schema already define; evidence.existing_index). An unknown code is shown as its own text."
         },
         "from": {
           "type": "string",
@@ -3873,13 +4081,14 @@
             "per_item",
             "same_input",
             "poll",
+            "per_item_write",
             "fires_together",
             "hot_small",
             "heavy_aggregate",
             "large_result",
             "offset_paging"
           ],
-          "description": "Static: n_plus_one, fan_out, per_item, same_input, poll. Measured: fires_together, hot_small, heavy_aggregate, large_result, offset_paging. See patterns.py."
+          "description": "Static: n_plus_one, fan_out, per_item, same_input, poll, per_item_write (a write per item: loopwrites.py). Measured: fires_together, hot_small, heavy_aggregate, large_result, offset_paging. See patterns.py."
         },
         "label": {
           "type": "string"
@@ -6744,6 +6953,16 @@
         }
       }
     },
+    "authored_by": {
+      "type": ["object", "null"],
+      "description": "Optional, best effort (cli/src/codecop/attribution.py): which coding agent wrote the line, read from git history. `agent` is a name (Claude, Codex, Cursor, Copilot, Devin, ..., or a bot account's login), `none` (the commit carries no agent signal) or `unknown` (no history: no git, a shallow clone's cut, an uncommitted line). `evidence` names the signal: co-author trailer, commit account, commit message, or branch name. Never an email or a person's name. Also on inventory call_sites[] and kinds.*.sites[]; inventory summary.attribution {state read|shallow|skipped, why, sites, files, by_agent}.",
+      "properties": {
+        "agent": {"type": "string", "maxLength": 40},
+        "evidence": {"type": "string"},
+        "commit": {"type": "string"},
+        "date": {"type": "string"}
+      }
+    },
     "heat": {
       "type": "object",
       "description": "How hot the code path of a finding is (docs/kinds.md \"Heat\", cli/src/codecop/heat.py): measured in production (the pulled workload's executions, propagated along the call graph), given by the user (codecop.toml [heat.entries], imported counts, console marks), inferred from the code (entry point kind, schedule, loops, cache-miss branches) or the agent's cited answer. Only a measured rate, a user's figure or a schedule the code declares makes a finding hot. A per-day effect is always an estimate.",
@@ -6844,6 +7063,22 @@
               "type": "string",
               "maxLength": 120,
               "description": "What was compared, in a few words."
+            },
+            "mode": {
+              "enum": [
+                "exact",
+                "tolerance"
+              ],
+              "description": "exact, or within a tolerance (rtol, atol, max_diff kept): a tolerance is never worded exact."
+            },
+            "rtol": {
+              "type": "number"
+            },
+            "atol": {
+              "type": "number"
+            },
+            "max_diff": {
+              "type": "number"
             }
           }
         },
@@ -6918,6 +7153,64 @@
         "inputs": {
           "type": "object",
           "description": "Where the inputs came from, as short labels: {family, typical, observed}."
+        },
+        "level": {
+          "enum": [
+            "replay",
+            "snippet",
+            "function"
+          ],
+          "description": "How it was proven: replay (CodeCop's own harness calls the library on generated inputs; no line of the repository runs), snippet (lines lifted from the repository, run in the exec container), function (later)."
+        },
+        "ran": {
+          "type": "object",
+          "description": "Level snippet or function: what ran in the exec container. spans {file: [[first, last]]} of the lifted lines, sha256 of the snippet, the image, libs {distribution: version} installed (wheels only), audit {network_calls, writes_outside, programs}.",
+          "properties": {
+            "what": {"enum": ["snippet", "function"]},
+            "file": {"type": "string"},
+            "lines": {"type": "array", "items": {"type": "integer"}, "maxItems": 2},
+            "spans": {"type": "object"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "image": {"type": "string"},
+            "libs": {"type": "object"},
+            "missing": {"type": "array", "items": {"type": "string"}},
+            "audit": {"type": "object"},
+            "runtime": {"type": "string"}
+          }
+        },
+        "sized_by": {
+          "type": "object",
+          "description": "The size the proof was judged at and where it came from: a learning (note, ref its id), a line of the code (code, ref file:line) or a stated default (default: sized by assumption, with the open question).",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "typical": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            },
+            "judged_at": {
+              "type": "number"
+            },
+            "source": {
+              "enum": [
+                "note",
+                "code",
+                "default"
+              ]
+            },
+            "ref": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "about": {
+              "type": "string"
+            }
+          }
         }
       }
     },

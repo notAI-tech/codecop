@@ -30,15 +30,17 @@ each scale records its groups with their peak memory (`scales[].groups`).
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
+import os
 import re
 import time
 from datetime import datetime, timezone
 
 from . import __version__
 from . import blockers as blockers_mod, datagen, engines, fidelity, parts as parts_mod, relations as relations_mod, sizes
-from . import resources as resources_mod
+from . import benchorder, resources as resources_mod, testdata
 from .access import query_filters
 from .datagen import REALISM, ProfileError, base_type, place_fixtures
 from .engines.base import Measurement, QueryError, SandboxError, split_limit
@@ -182,6 +184,12 @@ def sandbox_rows(real_rows: int, max_rows: int, fraction: float, least: int = MI
     would make a query that reads it whole read far more than production reads."""
     real = max(int(real_rows or 0), 1)
     return max(int(min(real, max_rows) * fraction), min(int(least), real), 1)
+
+
+def capped_max_rows(sb, name: str, max_rows: int) -> int:
+    """`max_rows` for this table: lower when the byte budget caps it (sizecap.py; `sb.row_caps`, set by run)."""
+    cap = (getattr(sb, "row_caps", None) or {}).get(name)
+    return min(int(max_rows), int(cap["max_rows"])) if cap else max_rows
 
 
 def scaled_columns(columns: list[dict], rows: int, real_rows: int) -> list[dict]:
@@ -348,7 +356,8 @@ def drop_released(sb, names: list[str]) -> None:
 def sizing(sb, rank: dict, by_name: dict, max_rows: int, fraction: float, least: int, row_bytes: dict, realism: tuple,
            free: int) -> tuple[dict[str, float], dict[str, int]]:
     """(factor per table from share_disk, rows per table as planned) for a scale, against `free` bytes of disk."""
-    wanted = {d["name"]: sandbox_rows(by_name[d["name"]]["rows"], max_rows, fraction, least) for d in rank["table_definitions"] if d["name"] in by_name}
+    wanted = {d["name"]: sandbox_rows(by_name[d["name"]]["rows"], capped_max_rows(sb, d["name"], max_rows), fraction, least)
+              for d in rank["table_definitions"] if d["name"] in by_name}
     needs = {n: w * (row_bytes.get(n) or estimated_row_bytes(by_name[n]["columns"], realism, by_name[n].get("fixtures"))) * copies_of(sb, rank, n)
              for n, w in wanted.items()}
     factors = share_disk(needs, free) if needs else {}
@@ -569,19 +578,26 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
         sb.releasable = set(sb.releasable) - set(order)        # loaded again now: no longer kept for later
     spare_names = [n for n in sorted(getattr(sb, "releasable", None) or ()) if n not in order]
     spare = released_bytes(sb, spare_names)
-    factors, planned_now = sizing(sb, rank, by_name, max_rows, fraction, least, row_bytes, realism, sb.free_bytes() + sum(old.values()) + spare)
+    # the free disk is read once (a `df` in the container is a round trip of its own, a large part of loading a small table);
+    # each table loaded after it is taken off as its size on disk
+    disk_free = sb.free_bytes()
+    written = 0
+    factors, planned_now = sizing(sb, rank, by_name, max_rows, fraction, least, row_bytes, realism, disk_free + sum(old.values()) + spare)
     if spare_names:
         need = sum(r * (row_bytes.get(n) or estimated_row_bytes(by_name[n]["columns"], realism, by_name[n].get("fixtures"))) * copies_of(sb, rank, n)
                    for n, r in planned_now.items() if n in order)
-        if need > DISK_SHARE * (sb.free_bytes() + sum(old.values())):
+        if need > DISK_SHARE * (disk_free + sum(old.values())):
             drop_released(sb, spare_names)
             log(f"{len(spare_names)} table(s) kept from earlier groups dropped: this load needs their disk")
             spare = 0
+            disk_free = sb.free_bytes()
     cache = getattr(sb, "loaded", None)         # a kept sandbox (keep_sandbox): what is loaded from an earlier run
     for at, name in enumerate(order):
         definition = definitions[name]
         short = name.split(".")[-1]
-        entry = {"name": name, "inferred": bool(definition.get("inferred")), "source": definition.get("source", ""), "ok": False, "error": ""}
+        entry = {"name": name, "inferred": bool(definition.get("inferred")), "source": definition.get("source", ""), "ok": False, "error": "",
+                 **({"inferred_from": definition["inferred_from"], "from_usage": bool(definition.get("from_usage"))}
+                    if definition.get("inferred_from") else {})}
         key = None
         reader = getattr(sb, "unread_reader", None)
         if isinstance(cache, dict) and by_name.get(name) is not None:
@@ -589,15 +605,26 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
             # which of its columns the run's statements name decides which are filled: part of what the table depends on
             named = None if reader is None else [reader.reads_all(name)] + sorted(c["name"] for c in p0.get("columns") or []
                                                                                 if c["name"].lower() in reader.tokens)
-            key = load_key(definition, p0, sandbox_rows(p0["rows"], max_rows, fraction, least), factors.get(name, 1.0), row_factor,
-                           part_size_ratio, realism, (keep_rows or {}).get(name), (real_tables or {}).get(name),
-                           [(cache.get(r["parent"]) or ("",))[0] for r in following.get(name) or []], named)
+            key = load_key(definition, p0, testdata.target_rows(sb, name, sandbox_rows(p0["rows"], capped_max_rows(sb, name, max_rows), fraction, least)),
+                           factors.get(name, 1.0), row_factor, part_size_ratio, realism, (keep_rows or {}).get(name),
+                           (real_tables or {}).get(name), [(cache.get(r["parent"]) or ("",))[0] for r in following.get(name) or []],
+                           named, testdata.key_extra(sb))
+            if only is None and (cache.get(name) or ("",))[0] != key:
+                # saved test data: a version of this table with this key moved aside earlier (another size) comes back
+                testdata.swap_in(sb, name, key, cache, definition)
             held = cache.get(name)
             if only is None and held is not None and held[0] == key and held[1].get("ok"):
-                # loaded by an earlier bench of this run with the same definition, profile and rows: measured as it is
+                # loaded by an earlier bench of this run, or held by the saved test data this run's sandbox was copied
+                # from (testdata.py), with the same definition, profile and rows: measured as it is
+                saved = key not in getattr(sb, "_loaded_keys", set())
                 entry = {**copy.deepcopy(held[1]), "reused_from_earlier_run": True}
+                if saved:
+                    # built by an earlier run: no load time in this one (load_s of that build kept apart)
+                    entry.update(reused_from_saved=True, load_s=0.0, load_s_when_built=held[1].get("load_s"))
+                testdata.adopt(sb, name, definition)
                 sb.stripped = list(getattr(sb, "stripped", []) or []) + [f"{name}: {x}" for x in entry.get("stripped") or []]
-                log(f"{name}: still loaded from the earlier bench of this run (same definition, profile and rows): not loaded again")
+                log(f"{name}: still loaded from " + ("the saved test data" if saved else "the earlier bench of this run")
+                    + " (same definition, profile and rows): not loaded again")
                 loaded.append(entry)
                 on_event("table_loaded", f"{name}: {entry.get('rows', 0):,} rows (loaded before)",
                          {"fraction": fraction, "table": name, "ok": True, "rows": entry.get("rows", 0), "bytes_on_disk": entry.get("bytes_on_disk", 0),
@@ -607,8 +634,10 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
             real_rpm = ((real_tables or {}).get(name) or {}).get("rows_per_mark")
             if hasattr(sb, "scale_granularity") and real_rpm and (by_name.get(name) or {}).get("rows"):
                 # granules scaled to production's, so re-keys and projections select as many marks as there
-                planned = sandbox_rows(by_name[name]["rows"], max_rows, fraction, least) * min(factors.get(name, 1.0), 1.0)
+                planned = sandbox_rows(by_name[name]["rows"], capped_max_rows(sb, name, max_rows), fraction, least) * min(factors.get(name, 1.0), 1.0)
                 definition = sb.scale_granularity(definition, real_rpm, planned / max(by_name[name]["rows"], 1))
+            if only is None and key is not None:
+                testdata.park(sb, name, cache)      # saved test data: the version held now is moved aside, not dropped
             stripped = sb.create_table(definition)
             if getattr(sb, "granularity_plan", {}).get(name):
                 entry["granularity"] = sb.granularity_plan[name]
@@ -634,10 +663,12 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 loaded.append(entry)
                 continue
             types = sb.column_types(name)
-            wanted = sandbox_rows(prof["rows"], max_rows, fraction, least)
+            wanted = testdata.target_rows(sb, name, sandbox_rows(prof["rows"], capped_max_rows(sb, name, max_rows), fraction, least))
+            if (getattr(sb, "row_caps", None) or {}).get(name):
+                entry["byte_capped"] = dict(sb.row_caps[name])
             copies = copies_of(sb, rank, name)
             shared = max(int(wanted * factors.get(name, 1.0)), min(wanted, 1000))
-            free = sb.free_bytes() + sum(old.get(n, 0) for n in order[at + 1:]) + spare
+            free = max(disk_free - written, 0) + sum(old.get(n, 0) for n in order if n != name) + spare
             rows = fit_rows(shared, prof["columns"], free, copies, realism, prof.get("fixtures"), row_bytes.get(name))
             if keep_rows and keep_rows.get(name):
                 rows = min(keep_rows[name], rows) if only is None else keep_rows[name]
@@ -688,13 +719,35 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 if reader is not None and hasattr(sb, "full_width_sample") and {"sizes", "content"} <= set(realism) else []
             fill = {"filler": set(filled)} if filled else {}
 
+            table_fixtures = prof.get("fixtures")
+
             def build(n: int) -> list[str]:
-                statements[:] = sb.insert_statements(name, n, scaled_columns(columns, n, prof["rows"]), types,
-                                                     fixtures=prof.get("fixtures"), placed=placed, **more, **fill)
+                statements[:] = testdata.at_clock(sb, sb.insert_statements(name, n, scaled_columns(columns, n, prof["rows"]), types,
+                                                                           fixtures=table_fixtures, placed=placed, **more, **fill))
                 return statements
 
-            rows, attempts = _load_within_memory(sb, definition, name, rows, least, run_all, log, build,
-                                                 MEMORY_RETRIES if memory_retries is None else max(int(memory_retries), 0))
+            for degrade_round in range(LOAD_DEGRADE_ROUNDS + 1):
+                try:
+                    rows, attempts = _load_within_memory(sb, definition, name, rows, least, run_all, log, build,
+                                                         MEMORY_RETRIES if memory_retries is None else max(int(memory_retries), 0))
+                    break
+                except QueryError as e:
+                    # one column's values the server refuses: that column from its type alone, and the table once more
+                    from . import loadfit
+                    picked = [] if memory_error(e) or degrade_round == LOAD_DEGRADE_ROUNDS else \
+                        [n for n in loadfit.suspects(str(e), columns, table_fixtures, types)
+                         if n not in {d["column"] for d in entry.get("degraded_columns") or []}]
+                    if not picked:
+                        raise
+                    columns, table_fixtures, replaced = loadfit.degrade(columns, table_fixtures, picked, types)
+                    if more.get("relations"):
+                        # a relation sets the column from its parent's keys: it goes with the column's own values
+                        more["relations"] = [p for p in more["relations"] if p["column"] not in picked]
+                        applied[:] = more["relations"]
+                    entry.setdefault("degraded_columns", []).extend({**r, "error": str(e)[:200]} for r in replaced)
+                    log(f"[yellow]{name}: the load failed on {', '.join(picked[:6])} ({str(e)[:120]}); "
+                        f"loading it again with {'that column' if len(picked) == 1 else 'those columns'} generated from the type alone[/yellow]")
+                    sb.create_table(definition)
             if attempts:
                 entry["memory_retries"] = attempts
             if filled:
@@ -703,8 +756,8 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 ws = writecost_settings(getattr(sb, "insert_settings", None))
                 n_sample = max(min(rows, int(ws["insert_rows"]), int(ws["insert_sample_bytes"] / max(estimated_row_bytes(columns, ("sizes",)), 1))), 1)
                 try:
-                    sb.full_width_sample(name, sb.insert_statements(name, n_sample, scaled_columns(columns, rows, prof["rows"]), types,
-                                                                    fixtures=prof.get("fixtures"), placed=placed, **more))
+                    sb.full_width_sample(name, testdata.at_clock(sb, sb.insert_statements(
+                        name, n_sample, scaled_columns(columns, rows, prof["rows"]), types, fixtures=table_fixtures, placed=placed, **more)))
                     sample_note = f"a sample of {n_sample:,} rows with full content is kept for the insert-side measurements"
                 except QueryError as e:
                     sample_note = f"no sample with full content could be made ({str(e)[:120]}): an insert side is measured on the filled rows"
@@ -802,9 +855,13 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 log(f"[red]could not build {name}:[/red] {entry['error'][:200]}")
         if not entry["ok"]:
             not_built[name] = entry["error"]
+        if not entry.get("reused_from_earlier_run"):
+            written += int(entry.get("bytes_on_disk") or 0)
         if isinstance(cache, dict):
             if entry.get("ok") and key is not None:
                 cache[name] = (key, copy.deepcopy(entry))
+                sb._loaded_here = set(getattr(sb, "_loaded_here", set())) | {name}
+                sb._loaded_keys = set(getattr(sb, "_loaded_keys", set())) | {key}
             else:
                 cache.pop(name, None)
         loaded.append(entry)
@@ -848,6 +905,7 @@ def disk_check(sb, settings: dict, log) -> dict:
     return out
 
 
+LOAD_DEGRADE_ROUNDS = 2   # a load that fails on a column's values: columns generated from their type alone, up to this many times (loadfit)
 MEMORY_RETRIES = 4        # setting memory_retries under [bench]: loads again after code 241 (restart, smaller blocks, then half the rows)
 
 
@@ -1462,8 +1520,16 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
         realism: tuple = REALISM, production: dict[str, dict] | None = None, real_tables: dict[str, dict] | None = None,
         fit_rounds: int = 1, sandbox: dict | None = None, settings: dict | None = None, blocker_settings: dict | None = None,
         after_scale=None, on_checkpoint=None, production_settings: dict | None = None, statement_docs: list | None = None,
-        before_load=None) -> dict:
-    """`on_checkpoint(partial)`: called after each load group with the result so far (`partial: true`), so a run lost
+        before_load=None, deadline=None, on_budget=None, heat: dict[str, float] | None = None,
+        row_bytes: dict[str, float] | None = None) -> dict:
+    """`deadline` (benchorder.Deadline): the scan's time budget. When it is reached, `on_budget(partial)` gets the result so far
+    (the candidates not measured yet recorded as "not measured yet: time budget"); then the run goes on (mode "continue") or
+    ends there with those records (mode "stop", the result `partial`, for `codecop scan --continue`). `heat`: finding -> heat
+    score; load groups and the candidates in them are measured hottest first (benchorder.py). `row_bytes`: table -> bytes
+    a row took in an earlier pass of the scan (its first look), so a proof that measures the largest scale only sizes it
+    as a run of every scale would (each scale sizes the next by what a row really took).
+
+    `on_checkpoint(partial)`: called after each load group with the result so far (`partial: true`), so a run lost
     later keeps what it measured (the CLI writes it to bench.json).
 
     `on_event(name, label, counts)` reports each table, baseline and verdict as it lands (labels and numbers only).
@@ -1486,6 +1552,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
     A candidate one of whose tables was not built is never measured: it is recorded with `not_benchmarked` and the
     build error, so an empty table can not pass for "the baseline read nothing"."""
     started = time.monotonic()
+    benchorder.HEAT = dict(heat or {})        # the hooks take their items hottest first too
     timer = PhaseTimer()
     production = production or {}
     settings = settings or {}
@@ -1528,7 +1595,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
         if built:
             log(f"{len(built)} baseline(s) get a heavy run beside the typical one (production's 99th percentile): {', '.join(built)}")
     related = relations_mod.resolve(rank, profile)
-    measured_row_bytes: dict[str, float] = {}
+    measured_row_bytes: dict[str, float] = dict(row_bytes or {})
     from .engines import base as engines_base
     engines_base.set_limits(settings.get("sandbox_cpus"), settings.get("sandbox_memory"), settings.get("sandbox_blkio_weight"),
                             settings.get("sandbox_write_bps"))
@@ -1579,6 +1646,10 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                                                        statement_docs),
                                        int(settings.get("fill_unread_min_bytes") or FILL_UNREAD_MIN_BYTES)) \
             if settings.get("fill_unread_columns") is not False and hasattr(sb, "full_width_sample") else None
+        def read_columns(rank_now: dict):
+            return ReadColumns(statement_texts(rank_now.get("candidates"), (heavy or {}).get("candidates"), profile.get("param_overrides"),
+                                               statement_docs),
+                               int(settings.get("fill_unread_min_bytes") or FILL_UNREAD_MIN_BYTES))
         if sb.unread_reader is not None:
             result["filled_columns_rule"] = (
                 "Wide text columns that no statement, variant, index, projection, key or relation of the run names hold filler "
@@ -1600,6 +1671,17 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             sb.resource_cfg = None
             if hasattr(sb, "resource_threads") and not res_cfg["resources"]:
                 sb.resource_threads = None          # off: the runs keep the server's own thread count, as before
+        # the byte budget per table and per scale (sizecap.py): wide tables get fewer rows, at every scale by the same factor
+        from . import sizecap
+        prof_by_name = {t["name"]: t for t in profile.get("tables") or []}
+        cap_names = {d["name"] for d in rank["table_definitions"] if d["name"] in prof_by_name}
+        sb.row_caps = sizecap.caps({n: prof_by_name[n] for n in cap_names}, max_rows, max(scales) if scales else 1.0,
+                                   {n: estimated_row_bytes(prof_by_name[n].get("columns") or [], tuple(realism), prof_by_name[n].get("fixtures"))
+                                    for n in cap_names}, settings)
+        if sb.row_caps:
+            result["byte_caps"] = {"settings": sizecap.settings_of(settings), "tables": sb.row_caps}
+            for n, cap in sorted(sb.row_caps.items()):
+                log(f"[yellow]{sizecap.note(n, cap)}[/yellow]")
         ratio_setting = float(settings["part_size_ratio"]) if settings.get("part_size_ratio") is not None else None
         growth = float(settings.get("min_scale_growth") or MIN_SCALE_GROWTH)
         previous_rows: dict[str, int] = {}
@@ -1613,12 +1695,30 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
         if before_load is not None:
             # the plan gate (plangate.py): every statement planned on the empty schema first; what does not plan is not loaded for
             t_gate = time.monotonic()
+            asked = {c.get("finding") for c in rank.get("candidates") or []}
             rank, result["plan_gate"] = before_load(sb, rank)
             timer.add("plan_gate", time.monotonic() - t_gate)
+            gone = asked - {c.get("finding") for c in rank.get("candidates") or []}
+            if gone:
+                # the rows placed for a statement the gate refused (a fixture of its parameter values) are not placed: it
+                # never runs, and the next scan's baseline pass leaves it out before the bench, so its tables keep their key
+                profile = {**profile, "tables": [{**t, "fixtures": [x for x in t["fixtures"] if x.get("id") not in gone]}
+                                                 if t.get("fixtures") else t for t in profile.get("tables") or []]}
+            if sb.unread_reader is not None:
+                # the columns named by the statements that plan, not by those the gate refused (they never run): the same
+                # set the next scan has, whose baseline pass leaves the refused ones out before the bench. Counted with
+                # them, the load key of a table they name changed between the first scan and the next, and saved test
+                # data was loaded again once
+                sb.unread_reader = read_columns(rank)
         on_event("sandbox_ready", f"{engine.label} {result['server_version']}",
                  {"server_version": result["server_version"], "scales": list(scales), "candidates": len(rank["candidates"]),
                   "engine_version_requested": result["engine_version_requested"], "engine_version": version})
+        stopped = False                 # the time budget ended the run (mode "stop"): the scales after it are not loaded
         for n, fraction in enumerate(scales):
+            if stopped:
+                result["scales"].append({"fraction": fraction, "tables": [], "findings": [benchorder.not_measured(c["finding"]) for c in rank["candidates"]],
+                                         "partial": True})
+                continue
             if previous_rows and growth > 1:
                 most, planned = scale_growth(sb, rank, profile, max_rows, fraction, previous_rows, measured_row_bytes,
                                              settings.get("min_table_rows"))
@@ -1656,7 +1756,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                 _, planned_rows = sizing(sb, rank, by_name_now, max_rows, fraction, least_now, measured_row_bytes, tuple(realism),
                                          sb.free_bytes() + sum(held_bytes(sb, list(by_name_now)).values()))
             else:
-                planned_rows = {n: sandbox_rows(t["rows"], max_rows, fraction, least_now) for n, t in by_name_now.items()}
+                planned_rows = {n: sandbox_rows(t["rows"], capped_max_rows(sb, n, max_rows), fraction, least_now) for n, t in by_name_now.items()}
             profile, share_notes = target_shares(profile, planned_rows)
             groups = plan_groups(rank, related, planned_rows, by_name_now, measured_row_bytes, tuple(realism), settings,
                                  together=getattr(after_scale, "together", None)) if len(rank["candidates"]) else \
@@ -1669,7 +1769,8 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                 # of a table whose real size is known. Its fit gets this scale's round at the largest scale instead.
                 keep_g = []
                 for g in groups:
-                    why = settled_why(g, by_name_now, planned_rows, real_tables, max_rows, scales[-1], least_now, growth)
+                    why = settled_why(g, by_name_now, planned_rows, real_tables, max_rows, scales[-1], least_now, growth,
+                                      getattr(sb, "row_caps", None))
                     if why:
                         result.setdefault("scales_skipped_groups", []).append({"fraction": fraction, "findings": sorted(g["findings"]),
                                                                                "tables": sorted(g["tables"]), "reason": why})
@@ -1681,6 +1782,8 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                     log(f"scale {fraction:g}: {len(groups) - len(keep_g)} of {len(groups)} load group(s) measured at the largest scale only "
                         "(their tables have the same rows there, or the real catalog's; setting skip_scales_that_add_nothing in the bench table of codecop.toml)")
                 groups = keep_g
+            if heat:
+                groups = benchorder.order_groups(groups, heat)      # hottest first: a run reported early has measured what matters most
             if len(groups) > 1:
                 log(f"scale {fraction:g}: {len(groups)} groups of tables that no candidate reads together, loaded and measured one after "
                     "another (memory; setting group_loads in the bench table of codecop.toml)")
@@ -1696,12 +1799,53 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             g_index = 0
             kept: dict[str, dict] = {}          # tables of the previous group the next one reads too: left loaded
             fresh = int(getattr(sb, "fresh_resident", 0) or 0)
+
+            def so_far(current: list[dict], current_tables: list[dict]) -> dict:
+                """The result as it stands, the candidates not measured yet recorded as such (the time budget's report)."""
+                done = {f["finding"] for f in findings} | {f["finding"] for f in current}
+                left = [benchorder.not_measured(c["finding"]) for c in rank["candidates"] if c["finding"] not in done]
+                seen_t = {t["name"] for t in current_tables}
+                sc = {"fraction": fraction, "tables": [t for t in tables if t["name"] not in seen_t] + list(current_tables),
+                      "findings": list(findings) + list(current) + left, "partial": True}
+                later = [{"fraction": f2, "tables": [], "findings": [benchorder.not_measured(c["finding"]) for c in rank["candidates"]],
+                          "partial": True} for f2 in scales[n + 1:]]
+                part = {**result, "partial": True, "scales": result["scales"] + [sc] + later,
+                        "time_budget": {"reached": True, "mode": deadline.mode, "not_measured_yet": len(left),
+                                        "elapsed_s": round(time.monotonic() - started, 1)}}
+                part["summary"] = summary(part)
+                part["outcomes"] = blockers_mod.for_bench(rank, part, blocker_settings)
+                return part
+
+            def budget_check(current: list[dict], current_tables: list[dict]) -> bool:
+                """True when the run stops here (the time budget is reached and its mode is "stop")."""
+                if deadline is None or not deadline.due():
+                    return False
+                if not deadline.fired:
+                    deadline.fired = True
+                    part = so_far(current, current_tables)
+                    log(f"[yellow]time budget reached after {part['time_budget']['elapsed_s'] / 60:.1f} min: the report so far is written; "
+                        f"{part['time_budget']['not_measured_yet']} statement(s) not measured yet"
+                        + (" are measured now, hottest first" if deadline.mode == "continue" else "; `codecop scan --continue` measures them")
+                        + " (settings time_budget_min, after_time_budget in the scan table of codecop.toml)[/yellow]")
+                    if on_budget is not None:
+                        try:
+                            on_budget(part)
+                        except Exception as e:      # noqa: BLE001 -- the report so far is a convenience: the run goes on
+                            log(f"[yellow]the report so far could not be written: {type(e).__name__}: {e}[/yellow]")
+                return deadline.mode == "stop"
             while pending:
+                if budget_check([], []):
+                    findings += [benchorder.not_measured(f) for g in pending for f in sorted(g["findings"])]
+                    pending, stopped = [], True
+                    result["partial"] = True
+                    result["time_budget"] = {"reached": True, "mode": "stop", "elapsed_s": round(time.monotonic() - started, 1)}
+                    break
                 group, pending, budget = take_group(pending, ratio_seen, sb, planned_rows, by_name_now, measured_row_bytes, tuple(realism), settings)
                 g_index += 1
                 for g_attempt in (1, 2):
                     try:
-                        g_rank = {**rank, "candidates": [c for c in rank["candidates"] if c["finding"] in group["findings"]],
+                        g_rank = {**rank, "candidates": [c for c in (benchorder.order_candidates(rank["candidates"], heat) if heat else rank["candidates"])
+                                                         if c["finding"] in group["findings"]],
                                   "table_definitions": [d for d in rank["table_definitions"] if d["name"] in group["tables"]]}
                         restarts_before = len(getattr(sb, "restarts", []) or [])
                         if group.get("split") and len(groups) >= 1:
@@ -1793,7 +1937,12 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                             fit_history += [{**h, "group": g_index} for h in g_fit] if len(groups) > 1 else g_fit
                         with timer.time("measure", len(g_rank["candidates"])):
                             g_findings = measure_group(sb, g_rank, g_tables, profile, production, heavy, runs, log, at_scale, result,
-                                                       [c["finding"] for c in rank["candidates"]])
+                                                       [c["finding"] for c in rank["candidates"]],
+                                                       stop=None if deadline is None else (lambda done, gt=g_tables: budget_check(done, gt)))
+                        if any((f.get("not_benchmarked") or {}).get("reason") == benchorder.TIME_BUDGET for f in g_findings):
+                            stopped = True          # the time budget ended the run inside this group (mode "stop")
+                            result["partial"] = True
+                            result["time_budget"] = {"reached": True, "mode": "stop", "elapsed_s": round(time.monotonic() - started, 1)}
                         if n == len(scales) - 1:
                             # the write side of every table-level variant that read less, beside its read verdict (writecost.py);
                             # measured per group, while the group's tables are still loaded
@@ -1823,6 +1972,9 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                             # the group benchmark, on this load group's tables while they are loaded: a scan group's members
                             # share its table, so they are in one load group (plan_groups); the hook runs the groups whose
                             # members are all among this group's findings
+                            if deadline is not None:
+                                # the hooks check the time budget between their items (benchorder.checkpoint)
+                                benchorder.CHECK = lambda gf=g_findings, gt=g_tables: budget_check(gf, gt)
                             try:
                                 with timer.time("groups_loops_advisor"):
                                     part = after_scale(sb, g_tables, profile, fraction, findings=set(group["findings"]))
@@ -1835,6 +1987,8 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                                     {"step": "groups, loops and advisor", "group": g_index, "fraction": fraction,
                                      "reason": f"{type(e).__name__}: {e}"[:300]})
                                 part = None
+                            finally:
+                                benchorder.CHECK = None
                             if part is not None:
                                 grouped = (grouped or []) + list(part)
                         if getattr(sb, "engine", "") == "postgres":
@@ -1932,6 +2086,10 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             log(f"[yellow]{len(sb.filled_reads)} measured statement(s) named a column that held filler: see filled_reads in bench.json[/yellow]")
         if getattr(sb, "stripped", None):
             result["stripped"] = sorted(set(sb.stripped))
+        td = testdata.summary(sb)
+        if td:
+            # the data this run was measured on: a copy of the saved test data, or loaded from empty (testdata.py)
+            result["test_data"] = td
         if getattr(sb, "restarts", None):
             # restarts that gave back memory the server held (engines/clickhouse.bound_memory): events, not failures
             result["memory"]["server_restarts"] = list(sb.restarts)
@@ -2013,7 +2171,7 @@ class PhaseTimer:
 
 
 def settled_why(group: dict, by_name: dict, planned_rows: dict[str, int], real_tables: dict | None, max_rows: int, largest: float,
-                least: int, growth: float) -> str:
+                least: int, growth: float, caps: dict | None = None) -> str:
     """Why a load group adds nothing at this (smaller) scale, or "": every table it loads either has here the rows the
     largest scale gives it (it cannot grow by `growth`: the same measurement twice), or is loaded at the largest scale at
     its real row count from the pulled catalog (this scale would measure a cut-down copy of a table whose size is known)."""
@@ -2024,8 +2182,9 @@ def settled_why(group: dict, by_name: dict, planned_rows: dict[str, int], real_t
         t = by_name.get(name)
         if t is None:
             return ""
-        last = sandbox_rows(int(t.get("rows") or 0), max_rows, largest, least)
-        now = int(planned_rows.get(name) or sandbox_rows(int(t.get("rows") or 0), max_rows, largest, least))
+        mr = min(int(max_rows), int(((caps or {}).get(name) or {}).get("max_rows") or max_rows))     # a byte cap (sizecap.py)
+        last = sandbox_rows(int(t.get("rows") or 0), mr, largest, least)
+        now = int(planned_rows.get(name) or sandbox_rows(int(t.get("rows") or 0), mr, largest, least))
         real = int(((real_tables or {}).get(name) or {}).get("rows") or 0)
         if now and last < now * growth:
             reasons.add("same_rows")
@@ -2040,6 +2199,8 @@ def settled_why(group: dict, by_name: dict, planned_rows: dict[str, int], real_t
 # kept running between them, so a table loaded with the same definition, profile and rows is not loaded again
 # (load_tables, `sb.loaded`). Off unless a caller turns it on (keep_sandbox); close_kept() stops it.
 KEPT: dict = {"on": False, "sb": None, "key": None}
+# The scan's time budget (benchorder.Deadline), set by `codecop scan` for every bench of the scan; None: no budget.
+DEADLINE = None
 
 
 def keep_sandbox(on: bool = True) -> None:
@@ -2048,13 +2209,23 @@ def keep_sandbox(on: bool = True) -> None:
         close_kept()
 
 
-def close_kept() -> None:
+def close_kept(seal: bool = True, switching: bool = False) -> None:
+    """`switching`: another sandbox replaces this one in the middle of the scan: its copy of the saved test data is let go
+    unsealed, and the next sandbox of the engine starts on its own copy (testdata.detach)."""
     sb, KEPT["sb"], KEPT["key"] = KEPT.get("sb"), None, None
     if sb is not None:
+        if seal and not switching:
+            try:
+                testdata.finish(sb, log=KEPT.get("log") or (lambda msg: None))      # saved test data: sealed, record written
+            except Exception as e:      # noqa: BLE001 -- the scan's results stand without it
+                (KEPT.get("log") or (lambda msg: None))(f"[yellow]saved test data not kept: {type(e).__name__}: {str(e)[:200]}[/yellow]")
         try:
             sb.__exit__(None, None, None)
         except Exception:       # noqa: BLE001 -- stopping a sandbox that is already gone
             pass
+        testdata.discard(sb)
+        if switching:
+            testdata.detach(sb)
 
 
 class _Kept:
@@ -2071,17 +2242,32 @@ class _Kept:
                     return sb
             except Exception:       # noqa: BLE001
                 pass
-            close_kept()
+            close_kept(seal=False, switching=True)
         elif sb is not None:
-            close_kept()
-        sb = self.engine.sandbox(self.version, runtime=self.runtime).__enter__()
+            (KEPT.get("log") or (lambda msg: None))(f"[dim]another sandbox for this bench ({KEPT.get('key')} -> {key})[/dim]")
+            close_kept(seal=False, switching=True)
+        made = self.engine.sandbox(self.version, runtime=self.runtime)
+        # saved test data (testdata.py): the sandbox starts on a copy of the saved database, or on an empty volume
+        att = testdata.attach(self.engine.name, self.version, getattr(made, "runtime", None) or self.runtime or "",
+                              log=KEPT.get("log") or (lambda msg: None))
+        try:
+            sb = made.__enter__()
+        except BaseException:
+            from .engines import base as _base
+            _base.GIVEN_VOLUME.clear()
+            if att is not None:
+                testdata.ATTACHED.pop(self.engine.name, None)
+                testdata.discard(type("_Gone", (), {"testdata": att})())
+            raise
         sb.loaded = {}              # table -> (load key, entry): what is loaded now, for the next run of this process
+        if att is not None:
+            testdata.started(sb, att)
         KEPT["sb"], KEPT["key"] = sb, key
         return sb
 
     def __exit__(self, *exc):
         if exc and exc[0] is not None and issubclass(exc[0], (SandboxError, KeyboardInterrupt)):
-            close_kept()            # a lost or interrupted sandbox is not kept
+            close_kept(seal=False)  # a lost or interrupted sandbox is not kept, nor saved
         return False
 
 
@@ -2093,13 +2279,20 @@ def sandbox_of(engine, version: str, runtime: str | None):
 
 
 def load_key(definition: dict, prof: dict | None, wanted: int, factor: float, row_factor, part_size_ratio, realism: tuple,
-             keep: int | None, real: dict | None, parents: list, named: list | None = None) -> str:
+             keep: int | None, real: dict | None, parents: list, named: list | None = None, extra: list | None = None) -> str:
     """What a loaded table depends on: its definition, its profile (columns, fixtures), the rows planned, the realism,
-    the tables it follows and, when unread columns are filled, which columns the run's statements name. The same key
-    twice in one kept sandbox: the table is not loaded again."""
-    return json.dumps([definition.get("create_sql"), definition.get("name"), prof, wanted, round(float(factor or 1.0), 6),
-                       row_factor, part_size_ratio, list(realism), keep, real, parents] + ([named] if named is not None else []),
-                      sort_keys=True, default=str)
+    the tables it follows and, when unread columns are filled, which columns the run's statements name; with saved test
+    data (`extra`, testdata.key_extra) also the generator version, the server image and the data clock. The same key
+    twice in one kept sandbox, or in the saved copy it started from: the table is not loaded again. A digest (sha256)."""
+    text = json.dumps([definition.get("create_sql"), definition.get("name"), prof, wanted, round(float(factor or 1.0), 6),
+                       row_factor, part_size_ratio, list(realism), keep, real, parents] + ([named] if named is not None else [])
+                      + ([extra] if extra else []), sort_keys=True, default=str)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    log_to = os.environ.get("CODECOP_TESTDATA_KEYLOG")
+    if log_to:      # what each key was made of, to see why two runs' keys differ
+        with open(log_to, "a") as fh:
+            fh.write(json.dumps({"name": definition.get("name"), "key": digest, "parts": json.loads(text)}, default=str) + "\n")
+    return digest
 
 
 def lost_record(finding: str, why: str) -> dict:
@@ -2155,12 +2348,16 @@ def runtime_parts(c: dict, profile: dict | None) -> list[str]:
 
 
 def measure_group(sb, rank: dict, tables: list[dict], profile: dict, production: dict, heavy: dict | None, runs: int, log, at_scale,
-                  result: dict, everyone: list[str] | None = None) -> list[dict]:
+                  result: dict, everyone: list[str] | None = None, stop=None) -> list[dict]:
     """Every candidate of `rank` measured on the loaded `tables`: its baseline, heavy run and variants (bench_candidate).
-    `everyone`: the findings of the whole run, in order, so the progress counts are the run's and not the group's."""
+    `everyone`: the findings of the whole run, in order, so the progress counts are the run's and not the group's.
+    `stop(findings so far) -> bool`: asked before each candidate (the time budget); True records the rest as not measured yet."""
     findings = []
     everyone = everyone or [c["finding"] for c in rank["candidates"]]
-    for c in rank["candidates"]:
+    for at_c, c in enumerate(rank["candidates"]):
+        if stop is not None and stop(findings):
+            findings += [benchorder.not_measured(r["finding"]) for r in rank["candidates"][at_c:]]
+            break
         i = everyone.index(c["finding"]) if c["finding"] in everyone else 0
 
         def tell(name: str, label: str, counts: dict, i=i) -> None:
@@ -2206,6 +2403,9 @@ def measure_group(sb, rank: dict, tables: list[dict], profile: dict, production:
             notes = sandbox_notes(c, tables)
             if notes:
                 measured["sandbox_notes"] = notes
+            grow = capped_factor(c, tables)
+            if grow > 1.0:
+                measured["byte_capped_factor"] = grow       # the floor is judged at the uncapped size (blockers.py)
             for key in ("time_window",):
                 if c.get(key):
                     measured[key] = c[key]
@@ -2431,6 +2631,17 @@ def blocked_by(cand: dict, tables: list[dict]) -> dict | None:
     return {"reason": "table_not_built", "tables": bad, "detail": "Not benchmarked: " + detail}
 
 
+def capped_factor(cand: dict, tables: list[dict]) -> float:
+    """How many times larger the most cut of this candidate's tables would have been without the byte cap (1.0: none)."""
+    wanted = {n.replace('"', "").lower() for n in cand.get("tables") or []}
+    out = 1.0
+    for t in tables:
+        cap = t.get("byte_capped") or {}
+        if t["name"].replace('"', "").lower() in wanted and cap.get("capped_rows"):
+            out = max(out, float(cap.get("uncapped_rows") or 0) / max(float(cap["capped_rows"]), 1.0))
+    return round(out, 4)
+
+
 def sandbox_notes(cand: dict, tables: list[dict]) -> list[str]:
     """What about the sandbox's copy of this candidate's tables differs from the definition in a way that can move a
     verdict: an index that could not be built (a variant that adds it back would "win"), an invariant that was not kept."""
@@ -2440,6 +2651,9 @@ def sandbox_notes(cand: dict, tables: list[dict]) -> list[str]:
         if t["name"].replace('"', "").lower() not in wanted:
             continue
         out += [f"{t['name']}: {x}" for x in t.get("indexes_left_out") or []]
+        if t.get("byte_capped"):
+            from .sizecap import note as cap_note
+            out.append(cap_note(t["name"], t["byte_capped"]))
         out += [f"{t['name']}.{r['column']} was not made to follow {r['parent']}: {r['reason']}" for r in t.get("relations") or []
                 if not r.get("enforced")]
         out += [f"{t['name']}.{r['column']}: {r['orphans'] + r['mismatched']:,} rows do not agree with {r['parent']}"

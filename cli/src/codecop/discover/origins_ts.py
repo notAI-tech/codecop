@@ -60,7 +60,12 @@ SCAN_QUERY = """
     (pair value: (member_expression) @ref)
     (array (identifier) @ref)
     (shorthand_property_identifier) @ref
+    (variable_declarator name: (identifier) value: (yield_expression)) @yieldvar
+    (pair value: (call_expression)) @callpair
 """
+# Effect: `Layer.effect(Tag, Effect.gen(function* () { ... return { method, ... } }))` and `Layer.succeed(Tag, { ... })`
+# provide a service; `const repo = yield* Tag` takes it, so `repo.method()` runs the layer's `method`.
+EFFECT_LAYER_CALLS = {"effect", "succeed", "scoped", "sync"}
 # Names that may be functions, as a cheap first filter on the calls kept for the graph (a superset is fine).
 FN_NAME_RES = (
     re.compile(rb"\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)"),
@@ -212,6 +217,8 @@ class TypeScript(Lang):
         self.reg_wrappers: dict[int, list[tuple[str, tuple[int, ...], int, str]]] = defaultdict(list)
         self.wrapper_names: dict[str, list[Fn]] = defaultdict(list)
         self.argcalls: dict[str, list[tuple]] = defaultdict(list)
+        # Effect service tag name -> [(file, is test, {method name: [Fn]})]: the layers that implement it
+        self.layers: dict[str, list[tuple[str, bool, dict[str, list[Fn]]]]] = defaultdict(list)
 
     # ---- per file ---------------------------------------------------------------------
     def prescan(self, rel, src):
@@ -417,6 +424,26 @@ class TypeScript(Lang):
             if container:
                 self.members[(rel, container)][name].append(fn)
                 self.fn_class[fn.id] = (rel, container)
+        # a member of an object written as a wrapped function: `export const repo = { count: withSpan("count", async (id) => ...) }`
+        for node in caps.get("callpair", []):
+            value, key = node.child_by_field_name("value"), node.child_by_field_name("key")
+            if value is None or key is None or value.id in node_fn or not self._wraps_function(value, local_names, 0):
+                continue
+            callee = _unwrap(value.child_by_field_name("function"))
+            last = _t(callee.child_by_field_name("property")) if callee is not None and callee.type == "member_expression" else _t(callee)
+            if last in self.reg_names or last in self.mount_names or last in self.factory_names:
+                continue        # a registration (`list: procedure.query(fn)`): the entry-point rules read it
+            name = _t(key).strip("'\"`")
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+                continue
+            container = self._object_name(node.parent) if node.parent is not None else ""
+            fn = self.add_fn(Fn(rel, self.name, name, f"{container}.{name}" if container else name, container, value,
+                                method=bool(container), test=is_test))
+            fn.extra = {}
+            node_fn[value.id] = fn
+            if container:
+                self.members[(rel, container)][name].append(fn)
+        self._effect_layers(rel, caps.get("call", []), node_fn, is_test)
         self.link(rel, src)
         for fn in self.ix.by_file[rel]:
             if fn.lex is mod and not fn.container:
@@ -514,6 +541,14 @@ class TypeScript(Lang):
                 self.modvars[(rel, _t(nm))] = tt
             else:
                 self._extra(owner)[_t(nm)] = tt
+        for node in caps.get("yieldvar", []):               # const repo = yield* SomeRepository (an Effect service)
+            nm, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+            inner = value.named_children[-1] if value is not None and value.named_children else None
+            if inner is None or inner.type != "identifier" or b"*" not in value.text[:7]:
+                continue
+            owner = at(rel, node.start_byte)
+            if owner is not None and not owner.module:
+                self._extra(owner).setdefault(_t(nm), "tag:" + _t(inner))
         for node in caps.get("destruct", []):               # const { rawQuery, parseFilters } = clickhouse
             pattern, value = node.child_by_field_name("name"), node.child_by_field_name("value")
             owner = at(rel, node.start_byte)
@@ -612,11 +647,97 @@ class TypeScript(Lang):
                 if owner is not None:
                     owner.calls.append(("c", "constructor", "new:" + _t(ctor), node.start_point[0] + 1, -1))
 
+    # ---- Effect layers ----------------------------------------------------------------
+    def _effect_layers(self, rel: str, calls: list[Node], node_fn: dict[int, Fn], is_test: bool) -> None:
+        """`Layer.effect(Tag, ...)` / `Layer.succeed(Tag, {...})`: the functions of the object the layer builds, by key,
+        recorded as the implementation of the service `Tag`. A member written as a wrapped function
+        (`save: Effect.fn("x")(function* (...) {...})`) becomes a function of its own, named by its key."""
+        for node in calls:
+            f = _unwrap(node.child_by_field_name("function"))
+            if f is None or f.type != "member_expression" or _t(f.child_by_field_name("object")) != "Layer" \
+                    or _t(f.child_by_field_name("property")) not in EFFECT_LAYER_CALLS:
+                continue
+            args = [_unwrap(a) for a in call_args(node)]
+            if len(args) < 2 or args[0] is None or args[1] is None or args[0].type not in ("identifier", "member_expression"):
+                continue
+            methods: dict[str, list[Fn]] = defaultdict(list)
+            for obj in self._layer_objects(args[1], 0):
+                for key, v in object_pairs(obj).items():
+                    got = self._layer_member(rel, key, _unwrap(v), node_fn, args[1], is_test)
+                    if got is not None:
+                        methods[key].append(got)
+            if methods:
+                self.layers[_t(args[0]).split(".")[-1]].append((rel, is_test, dict(methods)))
+
+    def _layer_objects(self, impl: Node | None, depth: int) -> list[Node]:
+        """The object literals a layer's implementation builds: the object itself, `Tag.of({...})`, or what the
+        generator or function given to `Effect.gen(...)` returns."""
+        impl = _unwrap(impl)
+        if impl is None or depth > 3:
+            return []
+        if impl.type == "object":
+            return [impl]
+        if impl.type == "call_expression":
+            out = []
+            for a in call_args(impl):
+                out += self._layer_objects(a, depth + 1)
+            return out
+        if impl.type in INLINE_FUNCS or impl.type == "generator_function":
+            body = impl.child_by_field_name("body")
+            if body is None:
+                return []
+            if body.type != "statement_block":
+                return self._layer_objects(body, depth + 1)
+            out = []
+            todo = list(body.named_children)
+            while todo:
+                st = todo.pop()
+                if st.type == "return_statement":
+                    for v in st.named_children:
+                        out += self._layer_objects(v, depth + 1)
+                elif st.type in ("if_statement", "statement_block", "else_clause", "try_statement"):
+                    todo.extend(st.named_children)
+            return out
+        return []
+
+    def _layer_member(self, rel: str, key: str, v: Node | None, node_fn: dict[int, Fn], scope: Node, is_test: bool) -> Fn | None:
+        if v is None:
+            return None
+        if v.id in node_fn:
+            return node_fn[v.id]
+        if v.type in ("identifier", "shorthand_property_identifier"):
+            name = _t(v)
+            near = [f for f in node_fn.values() if f.name == name and scope.start_byte <= f.sb < scope.end_byte]
+            return near[0] if near else next((f for f in node_fn.values() if f.name == name and not f.container), None)
+        if v.type == "call_expression" and any(_unwrap(a) is not None and (_unwrap(a).type in INLINE_FUNCS or _unwrap(a).type == "generator_function")
+                                               for a in call_args(v)):
+            fn = self.add_fn(Fn(rel, self.name, key, key, "", v, test=is_test))
+            fn.extra = {}
+            node_fn[v.id] = fn
+            return fn
+        return None
+
+    def _layer_method(self, fn: Fn, tag: str, name: str) -> list[Fn]:
+        """`name` on the Effect service `tag`: the layers' members of that name (test layers only for test code)."""
+        impls = self.layers.get(tag) or []
+        if not fn.test:
+            impls = [i for i in impls if not i[1]]
+        found: list[Fn] = []
+        for _, _, methods in impls:
+            found += [f for f in methods.get(name, []) if f not in found]
+        if len(found) > 1:
+            self.ix.fanout[(fn.id, name)] = len(found)      # several layers provide it: each edge is a guess
+        return found
+
     def _wraps_function(self, call: Node, local_names: set[str], depth: int) -> bool:
         """Does a call take a function: `cache(async () => ...)`, `withAuth(handler)`, `wrap(this._impl.bind(this))`?"""
         f = _unwrap(call.child_by_field_name("function"))
         if f is None or depth > 2:
             return False
+        if f.type == "call_expression":      # a curried wrapper: `Effect.fn("name")(function* () {...})`
+            f = _unwrap(f.child_by_field_name("function"))
+            if f is None:
+                return False
         last = _t(f.child_by_field_name("property")) if f.type == "member_expression" else _t(f) if f.type == "identifier" else ""
         if not last or last in IMMEDIATE:
             return False
@@ -1520,6 +1641,8 @@ class TypeScript(Lang):
                 extra = f.extra if isinstance(f.extra, dict) else None
                 if extra:
                     tt = extra.get(qual)
+                    if isinstance(tt, str) and tt.startswith("tag:"):
+                        return self._layer_method(fn, tt[4:], name)
                     if isinstance(tt, str) and tt.startswith("call:"):
                         got = self._via_call(f, tt[5:], name, depth)
                         if got:

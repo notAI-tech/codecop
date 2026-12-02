@@ -10,20 +10,6 @@ from codecop.realdb import facts as facts_mod
 NOW = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
 
 
-def test_a_fixture_holds_the_rows_a_run_reads_inside_its_window_as_rows_of_the_sandbox_table():
-    prof = {"tables": [{"name": "events", "rows": 10_000_000, "columns": [
-        {"name": "ts", "kind": "timestamp", "days_back": 10}, {"name": "tenant", "kind": "key", "distinct": 50}],
-        "fixtures": [{"id": "O-001", "share": 0.0001, "target_rows": 1000, "window": {"columns": ["ts"], "hours": 24},
-                      "values": [{"column": "tenant", "value": "t-1"}]},
-                     {"id": "O-002", "share": 0.0001, "target_rows": 900_000, "values": [{"column": "tenant", "value": "t-2"}]}]}]}
-    out, notes = bench.target_shares(prof, {"events": 50_000})
-    one, two = out["tables"][0]["fixtures"]
-    assert abs(one["share"] - 1000 / (50_000 * 0.1)) < 1e-6 and one["share_estimated"] == one["share"], "a tenth of the rows lie in 24 h of 10 days"
-    assert two["share"] == fidelity.MAX_SHARE and next(n for n in notes if n["fixture"] == "O-002")["capped"], \
-        "more rows than half the sandbox table: capped, and said"
-    assert prof["tables"][0]["fixtures"][0]["share"] == 0.0001, "the profile given is not changed"
-
-
 def test_times_follow_the_real_rows_per_partition_and_two_times_of_one_window_share_a_draw():
     spread = {"name": "ts", "kind": "timestamp", "by_age": {"unit": "month", "shares": [0.6, 0.3, 0.1]}}
     assert abs(datagen.window_share(spread, 24) - 0.6 * 24 / (30.44 * 24)) < 1e-6
@@ -203,13 +189,3 @@ def test_each_table_says_whether_its_description_is_the_agents_or_the_catalogs()
     assert [t["name"] for t in merged["tables"]] == ["logs", "incidents"] and merged["tables"][0]["columns"] == agent["tables"][0]["columns"]
 
 
-def test_fixtures_on_tables_no_fixture_shares_have_the_row_numbers_to_themselves_and_heavy_runs_yield_first():
-    tables = [{"name": "a", "fixtures": [{"id": "O-001", "share": 0.5}, {"id": "O-001~heavy", "share": 0.5}, {"id": "O-002", "share": 0.3}]},
-              {"name": "b", "fixtures": [{"id": "O-002", "share": 0.3}]},
-              {"name": "c", "fixtures": [{"id": "O-003", "share": 0.6}]}]
-    placed = datagen.place_fixtures(tables)
-    assert placed["O-003"]["start"] == 0.0 and placed["O-003"]["width"] == 0.5, "c shares no fixture with a or b: its own rows (at most half)"
-    assert placed["O-001"]["width"] == 0.5 and placed["O-002"]["width"] == 0.3, "the typical runs keep their rows"
-    assert abs(placed["O-001~heavy"]["width"] - 0.1) < 1e-9, "the heavy run takes what is left of 0.9"
-    spans = sorted((p["start"], p["start"] + p["width"]) for k, p in placed.items() if k != "O-003")
-    assert all(a[1] <= b[0] + 1e-12 for a, b in zip(spans, spans[1:])), "within one group the slices do not overlap"

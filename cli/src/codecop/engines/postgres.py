@@ -137,6 +137,21 @@ def open_quote(script: str) -> bool:
 _SPECIAL = re.compile(r"[-/'\"$]")
 
 
+SESSION_ERROR = re.compile(r"^(?:psql:<stdin>:\d+:\s*)?ERROR:", re.M)
+SET_STATEMENT = re.compile(r"^\s*SET\s", re.I)
+
+
+def one_statement(script: str) -> bool:
+    """One statement, after SET statements, and no psql command: its error can be read without ending the session."""
+    if len(script) > 20_000 or "\\" in script:
+        return False
+    try:
+        parts = [p for p in split_statements(script) if p.strip()]
+    except Exception:       # noqa: BLE001 -- not sure what it is: a session of its own, as before
+        return False
+    return bool(parts) and all(SET_STATEMENT.match(p) for p in parts[:-1])
+
+
 def render_params(sql: str, params: dict | None) -> str:
     """{name:type} -> CAST('value' AS type). A parameter with no value is left as written, so the server names it in its error."""
     params = params or {}
@@ -379,7 +394,9 @@ class PostgresSandbox:
             except Exception:       # noqa: BLE001
                 pass
 
-    def _session_run(self, script: str, timeout: int) -> tuple[str, str]:
+    def _session_run(self, script: str, timeout: int, keep_on_error: bool = False) -> tuple[str, str]:
+        """`keep_on_error`: the script is one statement (after SETs): it runs with ON_ERROR_STOP off, and its error is read
+        from the server's message, so the session is kept instead of ended (a new session is a `podman exec` of its own)."""
         import queue
         lock = getattr(self, "_sess_lock", None)
         if lock is None:
@@ -393,13 +410,14 @@ class PostgresSandbox:
             token = f"codecop-end-{uuid.uuid4().hex}"
             # `;` first: a script whose last statement has no semicolon runs it, as psql does at the end of its input
             tail = (f"\n;\n\\set ON_ERROR_STOP 0\nROLLBACK;\nDISCARD ALL;\n\\set ON_ERROR_STOP 1\n\\o\n\\echo {token}\n\\warn {token}\n")
+            head = "\\set ON_ERROR_STOP 0\n" if keep_on_error else ""
             try:
-                proc.stdin.write(script.rstrip("\n") + tail)
+                proc.stdin.write(head + script.rstrip("\n") + tail)
                 proc.stdin.flush()
             except (BrokenPipeError, OSError):
                 self._session_close()           # the server or the container went away between scripts: a new session
                 proc, qo, qe = self._session_start()
-                proc.stdin.write(script.rstrip("\n") + tail)
+                proc.stdin.write(head + script.rstrip("\n") + tail)
                 proc.stdin.flush()
             deadline = time.monotonic() + timeout
             out: list[str] = []
@@ -442,6 +460,9 @@ class PostgresSandbox:
                 raise SandboxError(f"Sandbox not reachable: {message[:400]}")
             text = "".join(err)
             text = re.sub(r"^(?:psql:<stdin>:\d+:\s*)?WARNING:\s+there is no transaction in progress\n?", "", text, flags=re.M)
+            if keep_on_error and SESSION_ERROR.search(text):
+                # the statement failed and the session goes on: the same error a session of its own would have raised
+                raise QueryError(re.sub(r"^psql:<stdin>:\d+:\s*", "", text.strip(), flags=re.M)[:1500])
             return "".join(out), text
 
     def _psql_both(self, script: str, timeout: int = 1800) -> tuple[str, str]:
@@ -463,7 +484,7 @@ class PostgresSandbox:
         if self.persistent and not open_quote(script):
             # (a script that leaves a quote open would swallow the session's end marker: psql waits for the rest of the
             # string until the timeout, 30 minutes. Run on its own, psql reaches the end of its input and says so.)
-            return self._session_run(script, timeout)
+            return self._session_run(script, timeout, keep_on_error=one_statement(script))
         cmd = [self.runtime, "exec", "-i", self.name, "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", self.database]
         try:
             proc = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
@@ -846,6 +867,16 @@ class PostgresSandbox:
         return {k: int(v) for k, v in r[0].items()} if r else {}
 
     def free_bytes(self) -> int:
+        if self.persistent:
+            # through the kept session (a `podman exec` costs a round trip of its own, about half a second, on every table
+            # loaded): the server runs df itself, as the superuser the sandbox connects as
+            try:
+                text = self._psql("CREATE TEMP TABLE codecop_df (line text);\n"
+                                  "COPY codecop_df FROM PROGRAM 'df -Pk /var/lib/postgresql';\n"
+                                  "SELECT line FROM codecop_df;\nDROP TABLE codecop_df;")
+                return int(text.strip().splitlines()[-1].split()[3]) * 1024
+            except (QueryError, IndexError, ValueError):
+                pass
         df = subprocess.run([self.runtime, "exec", self.name, "df", "-Pk", "/var/lib/postgresql"], capture_output=True, text=True)
         try:
             return int(df.stdout.strip().splitlines()[-1].split()[3]) * 1024
@@ -883,10 +914,15 @@ class PostgresSandbox:
                     raise QueryError(error)
         new = self._relations() - self._before
         fresh = [n for k, n in new if k in ("r", "m")]
-        # tables that got a new index or new statistics need ANALYZE (expression statistics), new tables a visibility map too
+        # tables that got a new expression index or new statistics need ANALYZE (statistics on the expression), new tables a
+        # visibility map too. A plain column index adds no statistics: ANALYZE again only drew a new random sample, so the
+        # variant was planned on other statistics than its baseline (and on a large table it took seconds per index).
         touched = self._psql(
             "SELECT DISTINCT i.indrelid::regclass::text FROM pg_index i WHERE i.indexrelid::regclass::text = ANY(%s) "
-            "UNION SELECT DISTINCT s.stxrelid::regclass::text FROM pg_statistic_ext s;" % self._array([n for k, n in new if k in ("i", "I")])
+            "AND i.indexprs IS NOT NULL "
+            "UNION SELECT DISTINCT s.stxrelid::regclass::text FROM pg_statistic_ext s "
+            "WHERE s.stxnamespace::regnamespace::text || '.' || quote_ident(s.stxname) = ANY(%s);"
+            % (self._array([n for k, n in new if k in ("i", "I")]), self._array([n for k, n in new if k == "X"]))
         ).split("\n") if new else []
         script = "".join(f"VACUUM (ANALYZE) {n};\n" for n in sorted(fresh))
         script += "".join(f"ANALYZE {n};\n" for n in sorted(set(t for t in touched if t.strip()) - set(fresh)))
@@ -992,7 +1028,9 @@ class PostgresSandbox:
         sees a window that has moved, a few rows fall out of it, and an index that can not change a result is
         reported as changing it. The data is generated relative to the load's own now(), so the instant is taken
         after the load."""
-        self.clock = self._psql("SELECT now()::text;").strip()
+        data_clock = getattr(self, "data_clock", "")
+        # saved test data (testdata.py): the data was generated against a stored instant; measured statements read it too
+        self.clock = f"{data_clock}+00" if data_clock else self._psql("SELECT now()::text;").strip()
         return self.clock
 
     def frozen(self, sql: str) -> str:

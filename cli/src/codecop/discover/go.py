@@ -1195,6 +1195,12 @@ class GoFile:
                 text = trim(through.text.replace("«", "‹").replace("»", "›"), MARKER_CHARS)
                 return Res("«if(" + trim(_txt(node), 40).replace(")", "]").replace("(", "[") + "): " + text + "»", dynamic=True)
             return None
+        # scope.SQLFragment() on an interface or struct value: the constant text(s) its implementations return
+        if ret_index == 0 and recv is not None:
+            from .go_methods import method_text
+            text = method_text(self, node, name, recv, args, at, depth)
+            if text is not None:
+                return text
         # rebind(sql), dedent(sql), ...: a call whose only argument is SQL passes it on
         if ret_index == 0 and len(args) == 1 and self._find_fn(name, recv) is None:
             inner = self.resolve(args[0], at, depth + 1)

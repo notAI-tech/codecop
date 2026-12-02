@@ -27,6 +27,9 @@ worker (trusted: Docker socket, the job's secrets in memory only)
   fetch     job image, user 10002: git clone through the gateway (hooks off, no submodules, no LFS, no symlinks), chmod a-x
   pull      the repository's stored database connections, read-only, when it has any
   scan      job image, user 10001: /src read-only, /out, tmpfs /tmp $HOME /work; the CLI commands above
+            learnings: the job document's `learnings` (the console's notes: text, about, basis; never rows or connection
+            details) written to /out/learnings/seed.json; CODECOP_LEARNINGS_DIR=/out/learnings, so the scan never reads
+            the checkout's .codecop-learnings/ (a pull request could add one); the upload brings the scan's notes back
   publish   artifacts read from the out volume through the archive API (nothing runs), the job summary
   cleanup   every container, network and volume labelled codecop.job=<id>; the state volume stays
 ```
@@ -61,8 +64,10 @@ The CLI starts its sandbox database as a sibling container on the host's daemon,
 - image pulls only of `clickhouse/clickhouse-server` and `postgres` (the job document's `images.sandbox_allow`);
 - container create with the body rewritten: labels forced, network = the job's sandbox network, no ports, not
   privileged, no added capabilities, `no-new-privileges`, no host paths (named volumes of this job only), no pid/ipc/
-  user namespace sharing, no devices, the job's sandbox CPU, memory and pids limits, the runner's sandbox runtime;
-- start, stop, kill, wait, exec, delete only of the job's own sandboxes (never its gateway or phase containers);
+  user namespace sharing, no devices, the job's sandbox CPU, memory and pids limits (a smaller memory limit the CLI
+  asked for is kept), the runner's sandbox runtime;
+- start, stop, kill, wait, exec, delete only of the job's own sandboxes (never its gateway or phase containers); no
+  attach, so the CLI runs a throwaway container detached (`run -d`, `wait`, `logs`);
 - everything else: 403, job event `security.docker_denied`. Another job's object answers 404, as if it did not exist.
 
 The sandbox network holds only the scan container and the sandbox database: SQL in the sandbox (ClickHouse `url()`,
@@ -128,7 +133,7 @@ The runner appears under Settings -> Runners, and the organisation's jobs go to 
 | `job_image`, `runner_image` | `codecop-job:local`, `codecop-runner:local` | the job document's pinned image wins |
 | `sandbox_runtime` | `runc` | `runsc` when gVisor is installed |
 | `sandbox_allow` | clickhouse/clickhouse-server, postgres | images the filter lets a job pull and start |
-| `sandbox_max_containers` | 2 | sandbox containers one job may have at once |
+| `sandbox_max_containers` | 4 | sandbox containers one job may have at once: each engine's of a multi-engine scan, the transaction or connection sandbox (512 MB / 256 MB), a throwaway run |
 | `agent_key_env` | | the name of a variable holding the runner's own Anthropic key (`billing_source = runner_key`) |
 | `docker_bin` | `docker` | or `podman` |
 | `docker_socket` | `/var/run/docker.sock` | the host path the gateway's filter forwards to |
@@ -138,10 +143,22 @@ The runner appears under Settings -> Runners, and the organisation's jobs go to 
 | `max_sandbox_loads` | 1 | jobs whose scan (the phase that loads sandbox databases) may run at once; the others wait after fetch |
 | `io_write_mbps`, `io_read_mbps`, `io_device` | 0, 0, auto | hard byte-rate caps per container. **Off by default; leave them off** (below) |
 | `heartbeat_seconds`, `claim_wait_seconds`, `stop_grace_seconds`, `timeout_seconds`, `pids_limit` | 20, 25, 30, 14400, 4096 | |
+| `testdata` | true | keep each repository's generated sandbox databases between jobs (below) |
+| `testdata_budget_gb` | 80 | all saved test data on this runner; over it the least recently used goes first. 0: no runner cap |
 
 Every container a job starts has CPU, memory and pids caps: the phase containers from the job's limits, the sandbox
-databases from the job's sandbox limits (forced by the Docker filter, whatever the CLI asked), the gateway 1 CPU /
+databases from the job's sandbox limits (forced by the Docker filter; only a smaller memory limit the CLI asked for
+is kept), the gateway 1 CPU /
 512 MB, the events sidecar 0.25 CPU / 64 MB.
+
+**The exec container** (docs/kinds.md section 11): the only container that runs a line of the repository (a lifted
+snippet). The CLI in the scan container asks the Docker filter for it with the labels `codecop.isolated=1` and
+`codecop.exec=1`; the filter allows only the stock `python` image (pulled through the filter on first use), and forces no
+network, a read-only root, no capabilities, user 65534 and the job's limits (a smaller pids cap the CLI asks for is kept).
+Its install step (`codecop.install=1`: pip, wheels only, one requirement, CodeCop's own program and nothing else) runs on
+the job's install network `qj-<job>-pip`, created only for a scan whose `job.exec.level` is `snippets` or `functions` and
+that is not a fork; it mounts only the job's cache volume `qj-<job>-pip`. The level and the exec limits come from
+`job.exec` (the console's Code execution settings); a fork pull request is `replay` and gets no install network.
 
 **Why there are no byte-rate I/O caps by default.** On some block devices a write throttle such as
 `--device-write-bps` can stall writeback for the whole disk and with it the Docker daemon. The runner therefore
@@ -156,9 +173,40 @@ The defaults (12 cores, 36 GB, 2 jobs) are a starting point: set the budgets to 
 use. A job asks for job 4 CPU / 8 GB + sandbox 6 CPU / 16 GB by default; with `cap_to_share` two such jobs are each scaled to 6 CPU / 18 GB in total, and a
 third waits.
 
+### Saved test data
+
+A scan generates the rows of its sandbox databases from the schema and a data profile; loading them is most of the time
+of a repeat scan. The runner keeps them: one saved copy per repository and engine (a volume labelled
+`codecop.role=testdata`, and its record under `work_dir/testdata/`). It holds generated rows only, never rows from a
+real database.
+
+- Before a scan or pull-request scan the worker copies the saved copy into a new volume of the job (`cp -a`, in a
+  container with no network, while the job holds the load slot) and tells the CLI (`CODECOP_TESTDATA=hosted`, the
+  volume, the record). The CLI starts its sandbox on that copy and uses a table as it is when its load key (definition,
+  data profile, rows, generator version, server image, data clock) is the one the record holds; any other table is
+  generated in the copy. Other sizes of a table (the free pass and the proof load the same table with different row
+  counts) are kept beside it under another name and moved back when a load asks for them.
+- Time columns are generated against the record's data clock, and measured statements read that instant as `now()`:
+  every run on the saved copy sees the same rows.
+- After a full scan of the default branch that ended normally, the CLI seals its copy (only the loaded tables,
+  statistics, a checkpoint, a clean stop). When a table changed, the worker copies it into a new saved volume, the
+  record names it, and the old one is removed. A pull request's job never changes the saved copy, and neither does a
+  job that fails or is stopped: its copy goes with the job's cleanup.
+- Budgets: the organisation's and the repository's (console settings `testdata.org_budget_gb`,
+  `testdata.repo_budget_gb`, sent with each job) and the runner's own `testdata_budget_gb`. A copy over a budget is not
+  kept; the job does not fail.
+- The sweep (at start, every ten minutes, and on `codecop-runner gc --yes`) removes copies idle past
+  `testdata.max_idle_days`, over their repository budget, over the runner budget (least recently used first), those
+  deleted in the console, and volumes no record names. Recovery and `gc` never remove a saved copy any other way.
+- The console lists every saved copy (Test data page) from the job results and each heartbeat's inventory: metadata
+  only (table names, row counts, sizes, keys as hashes, how and when it was made).
+
+On a laptop `codecop scan` does the same with the container runtime it uses: the saved copy and its record live
+with the out dir (`<out>/testdata/`), and `codecop data list | refresh | grow | rm` manage it.
+
 ### Recovery, cancel, timeout
 
-- On start the worker removes every container, network and volume labelled `codecop.runner=<runner key>` (never a state volume)
+- On start the worker removes every container, network and volume labelled `codecop.runner=<runner key>` (never a state volume or saved test data)
   and releases each job it finds there to the queue. No work survives a worker restart; there is one recovery path.
 - Cancel arrives on the next job heartbeat: the scan container gets SIGTERM, then a kill after `stop_grace_seconds`;
   cleanup runs and the job completes as `cancelled` (or `superseded`).

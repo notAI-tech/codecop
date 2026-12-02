@@ -2045,7 +2045,9 @@ class RsFile:
                 kind=kind, sink=trim(sink_text, 80), symbol=self.symbol(node),
                 sql=res.text if res is not None else None,
                 resolution=resolution or (res.resolution if res is not None else "unresolved"),
-                expr=trim(expr), in_loop=self.in_loop(node), engine_hint=self.sqlx_engine(node, engine or file_engine),
+                expr=trim(expr), in_loop=self.in_loop(node),
+                # a generic method name (`conn.query`) in a file whose crates name one other engine is that engine's
+                engine_hint=self.sqlx_engine(node, (file_engine if engine == "clickhouse" and file_engine else engine) or file_engine),
                 is_test=file_test or self.is_test_node(node), known_sink=known,
             ))
 
@@ -2196,6 +2198,10 @@ class RsFile:
         if inner.type in ("array_expression", "tuple_expression", "integer_literal", "boolean_literal", "closure_expression",
                           "struct_expression", "float_literal", "unit_expression", "string_literal", "raw_string_literal"):
             return False
+        if inner.type == "call_expression":
+            ic = callee_of(inner)
+            if ic is not None and self.match_sink(ic) is not None:
+                return False                   # `.execute(Statement::with_args(sql, ..))`: the inner call is the site
         if inner.type == "identifier":
             func = self._enclosing(inner, FUNC_STOP)
             if func is not None:               # a local that is plainly a list of pairs, not text
@@ -2203,6 +2209,9 @@ class RsFile:
                     v = d.child_by_field_name("value") if d.type == "let_declaration" else None
                     if v is not None and d.end_byte <= inner.start_byte and re.match(r"(vec\s*!|\[|HashMap|BTreeMap|Vec::)", _txt(v)[:12]):
                         return False
+                    vc = callee_of(v) if v is not None and v.type == "call_expression" else None
+                    if vc is not None and self.match_sink(vc) is not None:
+                        return False           # `let stmt = Statement::with_args(sql, ..)`: reported there
         if rule_path:
             return True
         text = _txt(arg)

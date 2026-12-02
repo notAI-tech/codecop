@@ -37,8 +37,9 @@ def cache_dir() -> Path:
 
 def certificate() -> tuple[str, str, str] | None:
     """(leaf cert.pem, leaf key.pem, ca.pem) for 127.0.0.1 in the cache, made once with openssl: a small CA and a leaf it
-    signs (rustls and webpki refuse a self-signed CA certificate used as the server's own)."""
-    d = cache_dir() / "standin-tls2"
+    signs (rustls and webpki refuse a self-signed CA certificate used as the server's own). The CA carries a critical key
+    usage: Python 3.13+ verifies with VERIFY_X509_STRICT and refuses a CA without one ("CA cert does not include key usage")."""
+    d = cache_dir() / "standin-tls3"
     cert, key, ca, cakey = d / "cert.pem", d / "key.pem", d / "ca.pem", d / "ca.key"
     if cert.exists() and key.exists() and ca.exists():
         return str(cert), str(key), str(ca)
@@ -51,7 +52,8 @@ def certificate() -> tuple[str, str, str] | None:
                    "subjectAltName=IP:127.0.0.1,DNS:localhost\n")
     steps = [
         [exe, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(cakey), "-out", str(ca), "-days", "3650",
-         "-subj", "/CN=codecop stand-in CA"],
+         "-subj", "/CN=codecop stand-in CA", "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
         [exe, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(d / "leaf.csr"), "-subj", "/CN=127.0.0.1"],
         [exe, "x509", "-req", "-in", str(d / "leaf.csr"), "-CA", str(ca), "-CAkey", str(cakey), "-CAcreateserial", "-out", str(cert),
          "-days", "3650", "-extfile", str(ext)],
@@ -73,13 +75,32 @@ def body_for(path: str, n: int) -> bytes:
     return json.dumps({"path": path, "received": n, "tag": hashlib.sha256(f"{path}|{n}".encode()).hexdigest()[:16]}).encode()
 
 
+def embedding_of(text: str, dims: int = 8) -> list[float]:
+    """A deterministic stand-in vector for one input text (the same text gives the same vector in any batch)."""
+    h = hashlib.sha256(text.encode()).digest()
+    return [round(b / 255, 4) for b in h[:dims]]
+
+
+def embeddings_body(data: bytes) -> tuple[bytes, int]:
+    """An embeddings API's answer (the OpenAI wire shape): one vector per input, in input order; and the input count."""
+    try:
+        req = json.loads(data or b"{}")
+    except ValueError:
+        req = {}
+    inp = req.get("input")
+    items = inp if isinstance(inp, list) else [inp if isinstance(inp, str) else ""]
+    out = {"object": "list", "model": str(req.get("model") or ""), "data": [
+        {"object": "embedding", "index": i, "embedding": embedding_of(str(t))} for i, t in enumerate(items)]}
+    return json.dumps(out).encode(), len(items)
+
+
 class StandIn:
     """One stand-in per measurement session, served from its own thread and event loop. Use as a context manager."""
 
     def __init__(self, tls: bool = True):
         self.counts_lock = threading.Lock()
         self._counts = {"connections": 0, "tls_handshakes": 0, "requests": 0, "hang_connections": 0, "redis_connections": 0,
-                        "redis_commands": 0, "relay_connections": 0}
+                        "redis_commands": 0, "relay_connections": 0, "embedding_inputs": 0}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
         self.servers: list = []
@@ -208,26 +229,42 @@ class StandIn:
                         k, v = ln.split(":", 1)
                         headers[k.strip().lower()] = v.strip()
                 n = 0
+                data = b""
                 if headers.get("transfer-encoding", "").lower() == "chunked":
                     while True:
                         size = int((await reader.readuntil(b"\r\n")).strip().split(b";")[0] or b"0", 16)
                         if size == 0:
                             await reader.readuntil(b"\r\n")
                             break
-                        n += len(await reader.readexactly(size))
+                        chunk = await reader.readexactly(size)
+                        n += len(chunk)
+                        if len(data) < 4 << 20:
+                            data += chunk
                         await reader.readexactly(2)
                 elif headers.get("content-length"):
-                    n = len(await reader.readexactly(int(headers["content-length"])))
+                    data = await reader.readexactly(int(headers["content-length"]))
+                    n = len(data)
                 self._bump("requests")
-                seg = path.split("/")
+                seg = path.split("?")[0].split("/")
+                wait = 0.0
                 if len(seg) > 2 and seg[1] == "d":
                     try:
                         wait = float(seg[2])
                     except ValueError:
                         wait = 0.0
-                    if wait > 0:
-                        await asyncio.sleep(wait / 1000)
-                body = body_for(path, n)
+                if "embeddings" in seg:
+                    # /d/<server_ms>/e/<item_ms>/embeddings: the server's time grows with the inputs of the request
+                    body, items = embeddings_body(data)
+                    self._bump("embedding_inputs", items)
+                    try:
+                        item_ms = float(seg[seg.index("e") + 1]) if "e" in seg else 0.0
+                    except (ValueError, IndexError):
+                        item_ms = 0.0
+                    wait += item_ms * items
+                else:
+                    body = body_for(path, n)
+                if wait > 0:
+                    await asyncio.sleep(wait / 1000)
                 close = headers.get("connection", "").lower() == "close" or parts[-1].upper() == "HTTP/1.0"
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
                              + (b"\r\nConnection: close" if close else b"\r\nConnection: keep-alive") + b"\r\n\r\n" + body)

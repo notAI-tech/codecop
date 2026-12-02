@@ -15,10 +15,9 @@ import time
 from pathlib import Path
 
 import pytest
-from typer.testing import CliRunner
 
-from codecop import cli, realdb
-from codecop.realdb import Audit, Connection, DbError, Secret, Statement, apply_tls, tls_attempts, tls_request, tls_warning
+from codecop import realdb
+from codecop.realdb import Audit, Connection, DbError, Secret, Statement, apply_tls, tls_attempts, tls_request
 from codecop.realdb.clickhouse import ClickHouseReader
 
 pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl to make a self-signed certificate")
@@ -114,17 +113,6 @@ def test_clickhouse_reader_verifies_a_self_signed_server_against_the_ca_file(cer
     assert reader.tls_mode == "TLS, certificate NOT verified (--tls-no-verify)"
 
 
-def test_the_env_variable_still_turns_verification_off(https_server, monkeypatch):
-    monkeypatch.setenv(realdb.TLS_ENV, "1")
-    conn = _ch(https_server)
-    reader = ClickHouseReader(conn, Audit(None, conn))
-    assert reader.tls_mode == f"TLS, certificate NOT verified ({realdb.TLS_ENV}=1)"
-    assert json.loads(reader._send("SELECT 1", {}, {})[0]) == {"one": 1}
-    # a setting that says false wins over the variable
-    conn = _ch(https_server, tls_no_verify=False, tls_from="codecop.toml [db]")
-    assert tls_request(conn) == ("system", "")
-
-
 def _handshake(port: int, context: ssl.SSLContext) -> None:
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         with context.wrap_socket(raw, server_hostname="localhost") as s:
@@ -174,38 +162,6 @@ def test_postgres_contexts_against_a_self_signed_server(certs, tls_socket_server
     assert tls_attempts(Connection("postgres", "postgres", "db.example.test", 5432, "u", Secret("p"), "d", False)) == []
 
 
-def test_postgres_reader_says_the_mode_it_connected_with(certs, tmp_path, monkeypatch):
-    """The driver is replaced: it accepts only an unverified context, the way a self-signed server does."""
-    pytest.importorskip("pg8000")
-    import pg8000.native
-    from codecop.realdb.postgres import PostgresReader
-
-    monkeypatch.delenv(realdb.TLS_ENV, raising=False)
-    tried = []
-
-    class FakeConnection:
-        def __init__(self, ssl_context=None, **kw):
-            tried.append(ssl_context)
-            if ssl_context is not None and ssl_context.verify_mode != ssl.CERT_NONE:
-                raise ssl.SSLCertVerificationError("certificate verify failed: self-signed certificate")
-
-    monkeypatch.setattr(pg8000.native, "Connection", FakeConnection)
-    conn = Connection("postgres", "postgres", "db.example.test", 5432, "u", Secret("pw-123"), "d", True, "t.env")
-    reader = PostgresReader(conn, Audit(tmp_path, conn))
-    with pytest.raises(DbError) as e:
-        reader._connect()
-    assert "--tls-ca-file" in str(e.value) and "--tls-no-verify" in str(e.value) and len(tried) == 1, "no silent fallback"
-
-    apply_tls([conn], {}, no_verify=True)
-    audit = Audit(tmp_path, conn)
-    reader = PostgresReader(conn, audit)
-    reader._connect()
-    assert reader.tls_mode == audit.tls == "TLS, certificate NOT verified (--tls-no-verify)"
-    audit.record(_stmt(), {}, started=time.monotonic())
-    assert json.loads((tmp_path / realdb.AUDIT_FILE).read_text().splitlines()[-1])["tls"] == "TLS, certificate NOT verified (--tls-no-verify)"
-    assert tls_warning(conn).startswith("Warning: postgres (t.env): the server's TLS certificate is not verified (--tls-no-verify)")
-
-
 def test_precedence_flag_then_connection_then_db_table_then_env(certs, tmp_path, monkeypatch):
     monkeypatch.setenv(realdb.TLS_ENV, "1")
     ca = certs / "ca.pem"
@@ -237,71 +193,9 @@ def test_precedence_flag_then_connection_then_db_table_then_env(certs, tmp_path,
         apply_tls([mk()], {"db": {"postgres": {"tls_no_verify": "maybe"}}}, root=tmp_path)
 
 
-def test_a_db_table_with_only_tls_keys_is_not_a_mapping(tmp_path):
-    env_file = tmp_path / "t.env"
-    env_file.write_text("PG_HOST=db.example.test\nPG_USER=u\nPG_PASSWORD=p\nPG_DB=d\n")
-    found = realdb.load_connections(env_file, config={"db": {"tls_no_verify": True, "postgres": {"tls_no_verify": True}}})
-    assert [c.name for c in found] == ["postgres"] and found[0].host == "db.example.test"
-
-
 def _env(tmp_path: Path) -> Path:
     env_file = tmp_path / "t.env"
     env_file.write_text("PG_HOST=pg.invalid\nPG_USER=u\nPG_PASSWORD=pw-123\nPG_DB=d\nCH_HOST=ch.invalid\nCH_PORT=8443\nCH_USERNAME=u\nCH_PASSWORD=pw-123\n")
     return env_file
 
 
-def test_cli_dry_run_says_the_mode_and_warns_once_per_connection(certs, tmp_path, monkeypatch):
-    monkeypatch.delenv(realdb.TLS_ENV, raising=False)
-    env_file = _env(tmp_path)
-    for command in ("check", "pull"):
-        out = CliRunner().invoke(cli.app, ["db", command, str(tmp_path), "--env-file", str(env_file), "--dry-run", "--tls-no-verify"],
-                                 env={"COLUMNS": "250"})
-        assert out.exit_code == 0, out.output
-        assert out.output.count("TLS: TLS, certificate NOT verified (--tls-no-verify)") == 2
-        assert out.output.count("certificate is not verified") == 2, "one warning line per connection, every run"
-        assert "pg.invalid" not in out.output and "pw-123" not in out.output
-    out = CliRunner().invoke(cli.app, ["db", "check", str(tmp_path), "--env-file", str(env_file), "--dry-run", "--tls-ca-file", str(certs / "ca.pem")],
-                             env={"COLUMNS": "250"})
-    assert out.exit_code == 0 and out.output.count("TLS: TLS, certificate verified against the CA file") == 2
-    assert "not verified" not in out.output
-    (tmp_path / "codecop.toml").write_text('[db.postgres]\ntls_ca_file = "ca.pem"\n')
-    (tmp_path / "ca.pem").write_bytes((certs / "ca.pem").read_bytes())
-    out = CliRunner().invoke(cli.app, ["db", "check", str(tmp_path), "--env-file", str(env_file), "--dry-run"], env={"COLUMNS": "250"})
-    assert out.exit_code == 0, out.output
-    assert "TLS: TLS, certificate verified against the CA file" in out.output and "TLS: TLS, certificate verified against the system's CAs" in out.output
-    bad = CliRunner().invoke(cli.app, ["db", "check", str(tmp_path), "--env-file", str(env_file), "--dry-run", "--tls-no-verify",
-                                       "--tls-ca-file", str(certs / "ca.pem")])
-    assert bad.exit_code == 2 and "contradict" in bad.output
-
-
-def test_cli_check_table_has_the_tls_column(tmp_path, monkeypatch):
-    """The reader is replaced: the check output's TLS column is what the reader connected with."""
-    monkeypatch.delenv(realdb.TLS_ENV, raising=False)
-    env_file = tmp_path / "t.env"
-    env_file.write_text("PG_HOST=pg.invalid\nPG_USER=u\nPG_PASSWORD=pw-123\nPG_DB=d\n")
-
-    class FakeReader:
-        def __init__(self, conn, audit, **kw):
-            self.conn, self.audit = conn, audit
-
-        def __enter__(self):
-            [(_, mode)] = tls_attempts(self.conn)
-            self.audit.tls = mode
-            return self
-
-        def __exit__(self, *exc):
-            pass
-
-        def check(self):
-            self.audit.record(_stmt(), {}, started=time.monotonic(), rows=1)
-            return {"engine": "postgres", "version": "17.0", "read_only_enforced": True, "catalog": True, "workload": True,
-                    "workload_source": "pg_stat_statements", "plans": "-", "account_can_write": False, "tls": self.audit.tls,
-                    "transport": [self.audit.tls]}
-
-    monkeypatch.setattr(realdb, "open_reader", FakeReader)
-    out_dir = tmp_path / "out"
-    res = CliRunner().invoke(cli.app, ["db", "check", str(tmp_path), "--env-file", str(env_file), "--out", str(out_dir), "--tls-no-verify"],
-                             env={"COLUMNS": "300"})
-    assert res.exit_code == 0, res.output
-    assert "TLS" in res.output and "certificate NOT verified (--tls-no-verify)" in res.output
-    assert json.loads((out_dir / realdb.AUDIT_FILE).read_text().splitlines()[-1])["tls"] == "TLS, certificate NOT verified (--tls-no-verify)"

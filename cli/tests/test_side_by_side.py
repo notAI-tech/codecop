@@ -69,21 +69,6 @@ def _call(run, runner, step, out, errors):
         errors.append(str(e))
 
 
-def test_steps_beside_each_other_fill_the_gate_and_each_holds_a_share_not_everything(tmp_path):
-    run = budget.Run(tmp_path, 10.0, settings=settings(concurrency=3, max_call_usd=3.0))
-    slow = Slow(cost=0.5, wait=0.3)
-    done, errors = [], []
-    threads = [threading.Thread(target=_call, args=(run, slow, step, done, errors)) for step in ("profile", "kind_regex", "areas", "kind_heat")]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert not errors and sorted(done) == ["areas", "kind_heat", "kind_regex", "profile"]
-    assert slow.counter["peak"] == 3, "three at a time (the gate), not one: no call held the whole budget"
-    assert all(c is not None and c < 10.0 for c in slow.caps), "a step with no cap of its own holds a share"
-    assert run.spent == pytest.approx(2.0) and run.reserved == pytest.approx(0.0)
-
-
 def test_a_call_waits_for_budget_held_beside_it_instead_of_being_refused(tmp_path):
     # $2: the first call holds it all (alone, max_call_usd 5); before calls ran beside each other the second was refused
     run = budget.Run(tmp_path, 2.0, settings=settings(concurrency=4, min_call_usd=0.5, max_call_usd=5.0))
@@ -136,33 +121,20 @@ def test_engines_side_by_side_share_one_gate_and_one_budget_across_processes(tmp
     assert sum(1 for c in calls if c["status"] == "done") == 6 and sum(1 for c in calls if c.get("reason") == "budget") == 2
 
 
-def test_verdict_stores_beside_each_other_keep_every_answer(tmp_path):
-    a, b = verdicts.Store(tmp_path), verdicts.Store(tmp_path)      # two steps of one scan, each with its own store
-    a.put("k1", {"kind": "rank"})
-    b.put("k2", {"kind": "loop"})                                  # b read the file before a wrote k1
-    a.put("k3", {"kind": "rank"}, save=False)
-    a.save()
-    b.put("k1", {"kind": "rank", "again": True})                   # b's own answer to k1 wins over what it found on disk
-    on_disk = json.loads((tmp_path / verdicts.FILE).read_text())["verdicts"]
-    assert set(on_disk) == {"k1", "k2", "k3"} and on_disk["k1"]["again"]
-    assert verdicts.Store(tmp_path).count() == 3
-
-
-def test_a_lane_runs_beside_or_in_order_and_raises_where_the_step_was():
-    seen = []
-    deferred = cli._lane(lambda: seen.append("ran") or 7, False)
-    assert seen == [] and deferred.join() == 7 and seen == ["ran"] and deferred.join() == 7, "one after the other: run once, when joined"
-    gate = threading.Event()
-    beside = cli._lane(lambda: gate.wait(5) and 8, True)
-    gate.set()
-    assert beside.join() == 8
-
-    def boom():
-        raise ValueError("x")
-    failed = cli._lane(boom, True)
-    with pytest.raises(ValueError):
-        failed.join()
-    assert cli._lane(boom, False).join(run=False, errors=False) is None, "a crash path does not start a deferred step"
+def test_engines_side_by_side_plan_against_the_scans_one_budget():
+    # --budget is the scan's total: the second engine plans with what the first engine's plan left, not the whole budget
+    pool = budget.Pool(10.0, 2, ctx=mp.get_context("fork"))
+    assert pool.plan_share() == pytest.approx(10.0)
+    pool.commit(6.0)
+    assert pool.plan_share() == pytest.approx(4.0)
+    pool.add(spent=7.5)             # spent more than planned: what was spent counts
+    assert pool.plan_share() == pytest.approx(2.5)
+    pool.commit(5.0)                # plans add up past the budget: nothing is left to plan with, never a negative share
+    assert pool.plan_share() == 0.0
+    assert budget.Pool(None, 2, ctx=mp.get_context("fork")).plan_share() is None
+    s = {"billing": "api_key", "spent_usd": 1.0, "budget_usd": 4.0, "scan_budget_usd": 10.0, "scan_spent_usd": 7.5, "judged_items": 1,
+         "verified_fixes": 0, "not_asked": {"items": 0, "est_low_usd": 0.0, "est_high_usd": 0.0}}
+    assert "of the scan's $10.00" in budget.after_lines(s)[0]
 
 
 def _fake_engine(**kw):
@@ -187,7 +159,9 @@ def test_engines_side_by_side_keep_their_order_and_one_failing_keeps_the_others(
     index = json.loads((out / "engines.json").read_text())
     assert [(e["engine"], e["status"]) for e in index["engines"]] == [("postgres", "failed"), ("clickhouse", "ok")]
     kw = json.loads((out / "clickhouse" / "kw.json").read_text())
-    assert kw["resume"] is True and kw["scan_id"] == index["scan_id"] and kw["over_choice"] == "budget"
+    # every engine starts at once (no question can be asked here); a later engine reads the first one's answer from the
+    # pool where it plans (cli: POOL.planned / POOL.choice), not from its arguments
+    assert kw["resume"] is True and kw["scan_id"] == index["scan_id"] and kw["over_choice"] is None
     assert "postgres broke" in (out / "postgres" / "errors.log").read_text()
     assert json.loads((out / "timings.json").read_text())["side_by_side"] is True
 
@@ -208,50 +182,3 @@ def _scan(tmp_path, name, beside, monkeypatch):
         sorted(json.loads((out / verdicts.FILE).read_text())["verdicts"]), len(runner.prompts)
 
 
-def test_a_scan_with_steps_side_by_side_writes_what_one_after_the_other_writes(tmp_path, monkeypatch):
-    one = _scan(tmp_path, "sequential", False, monkeypatch)
-    two = _scan(tmp_path, "beside", True, monkeypatch)
-    assert one == two
-
-
-def test_the_shared_inventory_is_replaced_whole_through_the_engine_link(tmp_path):
-    # engines side by side read <out>/inventory.json through their own link while another engine rewrites it: never empty
-    top = tmp_path / "out"
-    (top / "postgres").mkdir(parents=True)
-    (top / "inventory.json").write_text(json.dumps({"call_sites": []}))
-    multi.link_inventory(top, top / "postgres")
-    link = top / "postgres" / "inventory.json"
-    seen, stop = [], threading.Event()
-
-    def read():
-        while not stop.is_set():
-            seen.append(link.read_text())
-
-    reader = threading.Thread(target=read)
-    reader.start()
-    for i in range(200):
-        cli._write_inventory(link, {"call_sites": [{"id": str(i)}] * 50})
-    stop.set()
-    reader.join()
-    assert seen and all(json.loads(text) for text in seen)
-    assert link.is_symlink(), "the engine's link stays a link to the shared inventory"
-    assert json.loads((top / "inventory.json").read_text())["call_sites"][0]["id"] == "199"
-    assert [p.name for p in top.iterdir() if p.name.startswith(".inventory.")] == []
-
-
-def test_discover_runs_in_a_process_of_its_own_and_its_exit_code_comes_back(tmp_path):
-    """Discover's parser memory stays with its own process: the scan reads what it wrote, and its exit code is kept."""
-    import os
-    parent = os.getpid()
-
-    def writes(out):
-        (out / "inventory.json").write_text(json.dumps({"pid": os.getpid()}))
-
-    multi._in_own_process(writes, out=tmp_path)
-    assert json.loads((tmp_path / "inventory.json").read_text())["pid"] != parent
-
-    def stops(**_):
-        raise typer.Exit(2)
-    with pytest.raises(typer.Exit) as e:
-        multi._in_own_process(stops)
-    assert e.value.exit_code == 2

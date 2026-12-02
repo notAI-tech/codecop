@@ -1675,10 +1675,26 @@ def link_profile(cand: dict, profile: dict, book: Book, engine: str, settings: d
 
 def repository_definition(inventory: dict, name: str, engine: str) -> dict | None:
     """A CREATE TABLE the sandbox can build, written from the repository's own definition (its columns, engine and keys)."""
-    t = next((x for x in inventory.get("tables") or [] if _short(x["name"]) == _short(name) and not x.get("test_only")
-              and (bool(x.get("engine")) == (engine == "clickhouse"))), None)
-    if t is None or not t.get("columns"):
+    found = [x for x in inventory.get("tables") or [] if _short(x["name"]) == _short(name) and not x.get("test_only")
+             and (bool(x.get("engine")) == (engine == "clickhouse")) and x.get("columns")]
+    if not found:
         return None
+    # several files define it (a migration, a test fixture, a doc): the one with a sort key first (a ReplacingMergeTree
+    # built with ORDER BY tuple() keeps one row per partition), then the one outside test-looking paths, then the widest
+    from .discover.base import is_test_path
+    found.sort(key=lambda x: (not x.get("order_by"), any(is_test_path(f.split(":")[0]) for f in x.get("defined_at") or []),
+                              -len(x.get("columns") or [])))
+    t = found[0]
+    if engine == "clickhouse" and not t.get("order_by"):
+        keyed = next((x for x in found if x.get("order_by") and {c.strip("`\" ").lower() for c in re.split(r"[,()\s]+", x["order_by"]) if c.strip()}
+                      <= {c["name"].lower() for c in t["columns"]} | {""}), None)
+        if keyed is not None:
+            t = {**t, "order_by": keyed["order_by"], "primary_key": keyed.get("primary_key") or ""}
+        elif re.search(r"Replacing|Collapsing|Aggregating|Summing", t.get("engine") or ""):
+            # no definition says its key: ORDER BY tuple() would keep one generated row per partition
+            plain = [f"`{c['name']}`" for c in t["columns"] if c.get("type") and not re.match(r"(?:Nullable|JSON|Array|Map|Tuple|Object|Dynamic|Variant)", c["type"])]
+            if plain:
+                t = {**t, "order_by": "(" + ", ".join(plain[:4]) + ")"}
     if engine == "clickhouse":
         cols = ",\n  ".join(f"`{c['name']}` {c['type']}" for c in t["columns"] if c.get("type"))
         eng = t["engine"] if t["engine"] and "MergeTree" in t["engine"] else "MergeTree"

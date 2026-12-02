@@ -32,12 +32,16 @@ class Config:
     # When the job document asks for more than budget / max_jobs, the job's limits are scaled down to that share, so
     # max_jobs jobs always fit. False: limits are taken as asked and admission waits until a job fits.
     cap_to_share: bool = True
+    # The CPUs the jobs' sandboxes are pinned to, split into max_jobs blocks: a job's sandboxes use its block only (and
+    # within it, the engines of a scan measuring at the same time each take CPUs of their own). "" : the CPUs this
+    # process may run on; "none": no pinning (CPU quota only).
+    sandbox_cpus_list: str = ""
     work_dir: str = "~/.local/share/codecop-runner"
     job_image: str = "codecop-job:local"   # the job document's image wins when it names one
     runner_image: str = "codecop-runner:local"   # the gateway runs from it
     sandbox_runtime: str = "runc"       # runsc when gVisor is installed on the host
     sandbox_allow: list[str] = field(default_factory=lambda: ["clickhouse/clickhouse-server", "postgres"])
-    sandbox_max_containers: int = 2     # sandbox containers one job may have at once
+    sandbox_max_containers: int = 4     # sandbox containers one job may have at once (every engine of a multi-engine scan, the transaction or connection sandbox, a throwaway run)
     agent_key_env: str = ""             # a self-hosted runner's own Anthropic key: the NAME of the variable holding it
     docker_bin: str = "docker"          # or podman
     docker_socket: str = "/var/run/docker.sock"   # what the gateway's Docker filter forwards to
@@ -64,6 +68,14 @@ class Config:
     # Jobs whose scan (the phase that loads sandbox databases) may run at the same time on this runner. Other jobs
     # wait at the start of their scan, after fetch.
     max_sandbox_loads: int = 1
+    # Saved test data (testdata.py): the sandbox databases scans generated, kept per repository and engine and copied
+    # into each job. All of them together on this runner; over it the least recently used go first. 0: no runner cap
+    # (the console's organisation and repository budgets still apply). testdata = false turns the saving off here.
+    testdata_budget_gb: float = 80.0
+    testdata: bool = True
+    # Commits fetched for "which coding agent wrote this line" (attribution, best effort). 0: the whole history (the
+    # default); a number: a shallow fetch of that many commits, older lines read as not known.
+    attribution_depth: int = 0
 
     @property
     def runner_key(self) -> str:

@@ -41,7 +41,16 @@ SETTINGS = {
     "min_gain": 1.2,            # a speed gain below this ratio is not a gain, even beyond the spread
     "parents": 4000, "children": 60000,  # foreign-key schedule: parent and child rows
     "lock_rows": 6,             # rows two transactions lock in opposite orders
+    "list_size": 10,            # keys in one list a write locks (row_lock_order): many, never one
+    "lock_rows_many": 100,      # hot rows those lists are drawn from (10 of 40 stalled every session for the whole run)
     "timeout_s": 120,           # one run's limit
+    "max_seconds": 600,         # the kind's schedules in all, at most (0: no bound); a schedule not started by then is not
+                                # judged ("not run"); schedules that can be judged run first, modelled ones after them
+    "modelled_seconds": 45,     # the modelled schedules' share, after the others (shown, never judged; 0: not run): their
+                                # runs are cut at it and shown as made, and the next scan of the out dir shows them again
+    # its own small PostgreSQL measures beside the engines' benches instead of waiting for their sandbox turn (a scan
+    # that asks nothing also starts it before the first look); false: after the benches, in their turn, as before
+    "beside_bench": True,
     "sample_ms": 20,            # PostgreSQL wait sampler interval inside the sandbox
     "pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "deadlock_timeout": "1s",
     "max_sites": 5000,
@@ -56,9 +65,10 @@ TITLES = {
     "lock_order": "{t}: rows locked in different orders by two code paths",
     "sqlite_deferred_begin": "SQLite transaction reads, then writes, under a deferred BEGIN",
     "sqlite_no_wal_timeout": "SQLite opened {how}",
+    "row_lock_order": "{t}: many rows locked in the caller's list order",
     "unknown": "Transaction shape the rules could not classify",
 }
-PG_ONLY = {"queue_claim", "fk_without_index", "lock_order"}
+PG_ONLY = {"queue_claim", "fk_without_index", "lock_order", "row_lock_order"}
 SQLITE_ONLY = {"sqlite_deferred_begin", "sqlite_no_wal_timeout"}
 ANSWER_SCHEMA = {"type": "object", "properties": {"answers": {"type": "array", "items": {"type": "object", "properties": {
     "id": {"type": "string"},
@@ -85,7 +95,7 @@ class Transaction(Kind):
         "transaction.engine_not_supported": ("not_judged", "no contention sandbox for this engine"),
         "transaction.not_replayable": ("not_judged", "its statements could not be replayed"),
         "transaction.claimed": ("not_judged", "proposed, not measured"),
-        "transaction.not_run": ("not_judged", "not run: over the scan's schedule limit (max_scenarios)"),
+        "transaction.not_run": ("not_judged", "not run: over the scan's schedule limit (max_scenarios) or time bound (max_seconds)"),
     }
     measures = {"throughput": ("operations per second", "ops/s"), "duplicates": ("duplicates", "count"), "lost_updates": ("updates lost", "count"),
                 "deadlocks": ("deadlocks", "count"), "busy_errors": ("busy errors", "count"), "failed_writes": ("writes failed", "count"),
@@ -97,6 +107,10 @@ class Transaction(Kind):
 
     def cfg(self, ctx) -> dict:
         return {**SETTINGS, **(ctx.settings or {})}
+
+    def beside_bench(self, ctx) -> bool:
+        """Its sandbox is its own (a 512 MB PostgreSQL; counts and ratios of its own runs): no bench turn (cli._MeasuredKind)."""
+        return bool(self.cfg(ctx).get("beside_bench"))
 
     # --- discover ----------------------------------------------------------------------------------------------------
     def discover(self, ctx):

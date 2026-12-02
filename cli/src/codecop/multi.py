@@ -22,7 +22,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import crashlog, engines, live, rank
+from . import crashlog, engines, enginesplit, live, rank, sharedkinds
 
 INCOMPLETE = 4         # cli.INCOMPLETE: an engine reached its report with a step that could not finish
 
@@ -50,8 +50,27 @@ SCAN_DEFAULTS = {
     # Wall time, not cost: the same questions under the same budget and gate ([agent] concurrency), asked side by side.
     "engines_side_by_side": True,   # the engines of a multi-engine scan run at once, each in its own process; their sandbox
                                     # work (baseline, bench) still takes turns, one engine at a time
+    # the engines' sandbox work at the same time instead of one engine at a time (enginesplit.py), each sandbox on CPUs of
+    # its own with its share of the CPU (and memory) budget, when that share is at least min_cpus_per_engine cores
+    "engines_measure_together": True,
+    "min_cpus_per_engine": 2.0,
     "steps_side_by_side": True,     # in one engine: the other kinds of finding beside the query pipeline, the loop
                                     # questions beside the table sizes
+    # The time budget (benchorder.py): minutes from the start of the scan after which the report is written with what is
+    # measured so far, hottest statements first (0: none). "continue": the rest is measured after it and the report written
+    # again at the end; "stop": the scan ends there and `codecop scan --continue` measures the rest.
+    "time_budget_min": 10.0,
+    "after_time_budget": "continue",
+    # when the time budget is reached in a scan that reports to a console (--upload; a hosted job always does): upload the
+    # results so far as a running run, which the final upload replaces. A scan that
+    # reports nowhere uploads nothing. The live event `results_so_far` is sent either way.
+    "upload_results_so_far": True,
+    # after the first look at the small scale: the statements it showed something on (a variant that won, or one that did
+    # not win yet) are proven again at the scan's largest scale, that scale only (provelarge.py)
+    "prove_at_larger_scale": True,
+    # when a proof follows the first look: its results are written (and, with upload_results_so_far, uploaded) as the
+    # results so far right away, before the proof
+    "results_after_first_look": True,
 }
 
 
@@ -60,6 +79,8 @@ def scan_settings(config: dict | None) -> dict:
     for k, v in (config or {}).items():
         if k in out and type(v) is type(SCAN_DEFAULTS[k]):
             out[k] = v
+        elif k in out and isinstance(SCAN_DEFAULTS[k], float) and isinstance(v, int) and not isinstance(v, bool):
+            out[k] = float(v)
     return out
 
 
@@ -202,6 +223,8 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
     def child(name: str, opts: dict) -> None:
         import typer
         code = 0
+        sharedkinds.role(name)
+        enginesplit.enter(name)     # measuring at the same time: this engine's sandboxes take its share (enginesplit.py)
         try:
             run_one(**kw_of(name, opts))
         except typer.Exit as e:
@@ -215,6 +238,7 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
             crashlog.mark(sub, "scan", crashlog.reason_of(e))
             console.print(f"[red]{name} scan failed:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
         finally:
+            sharedkinds.finished()      # the owner ending without its kinds: the others run them themselves
             for stream in (sys.stdout, sys.stderr):
                 try:
                     stream.flush()
@@ -225,25 +249,39 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
     ctx = mp.get_context("fork")
     for name in names:
         link_inventory(out_dir, out_dir / name)
+    # the engine-independent kinds run once, in the first engine; the others copy its results (sharedkinds.py)
+    shared_done = ctx.Event()
+    sharedkinds.begin(names[0], out_dir / names[0], shared_done)
     console.rule(f"[bold]{', '.join(engines.get(n).label for n in names)}[/bold] side by side → "
                  + ", ".join(str(out_dir / n) for n in names), align="left")
     procs: dict = {}
     try:
+        from .budget import interactive
+        # the over-budget question is asked on a terminal: the other engines start after the first engine's answer, so
+        # nothing they print runs through it. Otherwise (no question possible) every engine starts now, its baseline pass
+        # needing nothing from the others; an engine after the first waits for the first engine's plan only where it plans
+        # itself (cli.scan, POOL.planned)
+        asks = not (options.get("no_agent") or options.get("yes") or options.get("over_choice")) and interactive()
         for i, name in enumerate(names):
-            if i == 1:
+            if i == 1 and asks:
                 while not pool.planned.wait(1.0) and procs[names[0]].is_alive():
                     pass
-                options = {**options, "over_choice": options.get("over_choice") or pool.choice or "budget"}
             procs[name] = ctx.Process(target=child, args=(name, options), name=f"scan-{name}")
             procs[name].start()
-        for p in procs.values():
+        for name, p in procs.items():
             p.join()
+            if name == names[0]:
+                shared_done.set()       # killed before it could say so: the others stop waiting
+                pool.planned.set()
     except KeyboardInterrupt:
         for p in procs.values():
             p.join(30)
             if p.is_alive():
                 p.terminate()
         raise
+    finally:
+        sharedkinds.end()
+        enginesplit.end()
     return {n: "ok" if p.exitcode == 0 else "incomplete" if p.exitcode == INCOMPLETE else "failed" for n, p in procs.items()}
 
 
@@ -379,22 +417,44 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
     live.save_scan_id(out_dir, scan_id)
     index = {"schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "scan_id": scan_id,
              "engines": []}
-    # side by side (a pool: one gate, one budget, one sandbox at a time): every engine at once, each in its own process
+    # side by side (a pool: one gate, one budget, one sandbox turn): every engine at once, each in its own process; the
+    # sandbox turn is per engine when the CPU budget gives each engine its share (enginesplit.py)
+    if pool is not None and len(names) > 1:
+        from .cli import load_config
+        from .engines.base import find_runtime
+        try:
+            runtime = find_runtime()
+        except Exception:       # noqa: BLE001 -- no runtime: the benches say so themselves
+            runtime = None
+        split = enginesplit.plan(names, scan_settings(settings), load_config(path).get("bench"), runtime)
+        enginesplit.begin(split)
+        measured_together = enginesplit.record()
+        console.print(f"sandbox: {'engines measure at the same time' if split['together'] else 'one engine at a time'} ({split['why']})"
+                      + ("; " + ", ".join(f"{n} {s['cpus']} CPU" + (f" on {s['cpuset']}" if s['cpuset'] else "") + (f", {s['memory']}" if s['memory'] else "")
+                                          for n, s in split["per_engine"].items()) if split["together"] else ""),
+                      style="dim", markup=False, highlight=False)
     done = _side_by_side(run_one, names, pool, out_dir, console,
                          lambda name, opts: dict(path=path, out=out_dir / name, engine=name, engine_version=version_of.get(name),
                                                  include=include, resume=resume, offline=False, scan_id=scan_id, skip_discover=True,
                                                  **opts), options) if pool is not None and len(names) > 1 else None
+    if done is None and len(names) > 1:
+        import threading
+        sharedkinds.begin(names[0], out_dir / names[0], threading.Event())
     for name in names:
         sub = out_dir / name
         link_inventory(out_dir, sub)
         if done is None:
+            sharedkinds.role(name)
             console.rule(f"[bold]{engines.get(name).label}[/bold] → {sub}", align="left")
         status = "ok" if done is None else done[name]
         try:
             # discover ran once for all engines; the run budget is one for the whole scan: each engine gets what is left
             if done is None:
-                run_one(path=path, out=sub, engine=name, engine_version=version_of.get(name), include=include, resume=resume,
-                        offline=False, scan_id=scan_id, skip_discover=True, **options)
+                try:
+                    run_one(path=path, out=sub, engine=name, engine_version=version_of.get(name), include=include, resume=resume,
+                            offline=False, scan_id=scan_id, skip_discover=True, **options)
+                finally:
+                    sharedkinds.finished()
         except typer.Exit as e:
             status = "ok" if not e.exit_code else "incomplete" if e.exit_code == INCOMPLETE else "failed"
         except Exception as e:      # one engine failing must not lose the other's results
@@ -413,6 +473,7 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
                                  **({"agent_spent_usd": round(spent, 4)} if spent else {}),
                                  **({"could_not_finish": missed} if missed else {})})
         (out_dir / "engines.json").write_text(json.dumps(index, indent=1))
+    sharedkinds.end()
     # where the whole scan's time went: each engine's own timings.json under one total
     per = {}
     for e in index["engines"]:
@@ -423,6 +484,7 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
     together = agent_together(out_dir, names, scan_id)
     (out_dir / "timings.json").write_text(json.dumps({"schema_version": 1, "total_s": round(_time.monotonic() - began, 1),
                                                       "discover_s": round(discover_s, 1), "side_by_side": done is not None,
+                                                      **({"sandbox_turn": measured_together} if done is not None else {}),
                                                       **({"agent": together} if together else {}), "engines": per}, indent=1))
     family_outcomes(path, out_dir, console)
     from . import coverage as coverage_mod

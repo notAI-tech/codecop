@@ -30,7 +30,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 QUERY = "query"
 # the documented kinds (docs/kinds.md): reserved names
-PLANNED = ("query", "regex", "transaction", "calls")
+PLANNED = ("query", "regex", "transaction", "calls", "dbshape", "dbconn", "loop", "setup", "vector")
 NAME = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
 STATES = ("fixed", "blocked", "not_judged", "nothing_to_gain")
 HARMS = ("speed", "correctness", "both")
@@ -39,7 +39,16 @@ SOURCES = ("sandbox", "production", "claimed")
 BETTER = ("lower", "higher")
 # The sameness check, by kind: each kind names its own (a new kind adds its name here and to the server's words).
 SAMENESS = {"query": "same_rows", "regex": "same_matches", "transaction": "same_final_state", "calls": "same_output",
-            "testkind": "same_output"}
+            "testkind": "same_output", "dbshape": "same_rows", "dbconn": "same_output", "loop": "same_output", "setup": "same_output", "rls": "same_rows",
+            "vector": "same_output"}
+# How a proof ran (docs/kinds.md "proof levels"): replay = CodeCop's own harness calls the library on generated inputs (no
+# line of the repository runs); snippet and function are later slices (the exec container).
+LEVELS = ("replay", "snippet", "function")
+LEVEL_WORDS = {"replay": "replayed call (CodeCop's harness, the library, generated inputs)", "snippet": "lifted snippet",
+               "function": "your function"}
+RAN_KEYS = ("what", "file", "lines", "spans", "sha256", "image", "libs", "missing", "audit", "runtime")
+# Where the size a proof was measured at came from (expected.py): a learning, a line of the code, or a stated default
+SIZED_BY = ("note", "code", "default")
 # Reason codes every kind may use without a prefix, with the state each belongs to.
 GENERIC_REASONS = {
     "verified": "fixed",                    # measured: the fix gains beyond the spread, and the sameness check held
@@ -52,7 +61,12 @@ GENERIC_REASONS = {
     "budget_reached": "not_judged",
     "sandbox_could_not_run": "not_judged",
     "needs_production_fact": "not_judged",  # the gain depends on a size or rate nobody measured
+    "exec_level": "not_judged",             # needs a higher proof level (a lifted snippet) than replay; the detail in evidence.code
+    "exec_refused": "not_judged",           # the exec container refused the run (a fork, or the audit saw a network call or a write
+                                            # outside the scratch directory); evidence.code
+    "exec_could_not_run": "not_judged",     # the exec container could not run it; evidence.code from exec.CODES (cannot_lift, ...)
     "already_cheap_measured": "nothing_to_gain",
+    "negligible_gain": "nothing_to_gain",   # "Low value fix": verified, the saving is negligible at the plausible size
 }
 GENERIC_WORDS = {
     "verified": "a fix gains beyond the spread, same result",
@@ -65,10 +79,24 @@ GENERIC_WORDS = {
     "budget_reached": "budget reached before its call",
     "sandbox_could_not_run": "the sandbox could not run it",
     "needs_production_fact": "needs a production fact",
+    "exec_level": "needs a higher execution level (a lifted snippet)",
+    "exec_refused": "the run was refused",
+    "exec_could_not_run": "the code could not be run",
     "already_cheap_measured": "already cheap (measured)",
+    "negligible_gain": "Low value fix: verified, the saving is negligible at the plausible size",
 }
 STATE_WORDS = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 HARM_WORDS = {"speed": "speed", "correctness": "wrong results under concurrency", "both": "speed and wrong results under concurrency"}
+
+
+def negligible_ms(root) -> float:
+    """The one threshold of a "Low value fix" (worth.py): `[blockers] negligible_saved_ms` of codecop.toml, default 0.5 ms."""
+    try:
+        from ..blockers import settings_of
+        from ..heat import config_of
+        return float(settings_of(config_of(Path(root)).get("blockers") if root else None).get("negligible_saved_ms", 0.5))
+    except Exception:       # noqa: BLE001 -- a config that cannot be read keeps the default
+        return 0.5
 
 
 def harm_words(kind: str, harm: str) -> str:
@@ -95,6 +123,8 @@ class Kind:
     sameness: str = ""              # `same_matches`; default SAMENESS[name]
     default_on: bool = True         # `codecop scan` runs it unless `--skip <name>`
     hidden: bool = False            # never on unless named (`--only <name>`): the test kind
+    per_engine: bool = False        # its findings depend on the engine under test: in a multi-engine scan every engine runs
+                                    # it; any other kind runs once per scan (sharedkinds.py)
     # The kind's own reason codes: `<name>.<code>` -> (state, the words in report.html). The console has its own words
     # table for these codes; the two are kept in step.
     reasons: dict[str, tuple[str, str]] = {}
@@ -181,6 +211,12 @@ def _load_builtin() -> None:
     from . import regex  # noqa: F401
     from . import transaction  # noqa: F401  (locks and contention)
     from . import calls  # noqa: F401  (outbound calls: client per call, blocking in async, no timeout)
+    from . import dbshape  # noqa: F401  (statement shapes the bench measured: counts, substring search, keyset, bulk writes)
+    from . import dbconn  # noqa: F401  (database connections: timeouts, pool limits, a connection per task)
+    from . import loop  # noqa: F401  (body-sized decode, parse, hash and text work on a shared event loop)
+    from . import setup  # noqa: F401  (a schema, template or validator built, or a config file parsed, on every call)
+    from . import rls  # noqa: F401  (row-level security policies: per-row auth calls, unindexed policy filters)
+    from . import resultset  # noqa: F401  (whole result sets read into memory where a part or a stream is needed)
 
 
 def parse_list(text: Any) -> list[str]:
@@ -242,10 +278,19 @@ def measure(name: str, unit: str, before: float | None, after: float | None, *, 
     return out
 
 
-def sameness(check: str, held: bool | None, *, compared: int | None = None, differed: int | None = None, basis: str = "") -> dict:
+def sameness(check: str, held: bool | None, *, compared: int | None = None, differed: int | None = None, basis: str = "",
+             mode: str = "", rtol: float | None = None, atol: float | None = None, max_diff: float | None = None) -> dict:
     """The sameness check: its kind-specific name (same_rows, same_matches, same_final_state, ...), whether it held (None:
-    not compared), how many were compared and how many differed, and the basis in a few words (cut to 120 characters)."""
+    not compared), how many were compared and how many differed, and the basis in a few words (cut to 120 characters).
+    `mode`: exact | tolerance (with rtol, atol and the largest difference seen): tolerance is never worded as exact."""
     out: dict = {"check": check, "held": held}
+    if mode:
+        if mode not in ("exact", "tolerance"):
+            raise ContractError(f"sameness mode {mode!r}: exact or tolerance")
+        out["mode"] = mode
+        for key, v in (("rtol", rtol), ("atol", atol), ("max_diff", max_diff)):
+            if _num(v) is not None:
+                out[key] = float(v)
     if compared is not None:
         out["compared"] = int(compared)
     if differed is not None:
@@ -256,7 +301,8 @@ def sameness(check: str, held: bool | None, *, compared: int | None = None, diff
 
 
 def proof(*, source: str, measures: list[dict], same: dict | None = None, runtime: dict | None = None, scale: dict | None = None,
-          schedule: dict | None = None, series: list[dict] | None = None, inputs: dict | None = None) -> dict:
+          schedule: dict | None = None, series: list[dict] | None = None, inputs: dict | None = None, level: str = "",
+          sized_by: dict | None = None, ran: dict | None = None) -> dict:
     """The proof unit (docs/kinds.md "proof"). `runtime`: {engine, version, settings{name: value}} (settings that flatter
     the numbers, such as fsync off, are printed); `scale`: {name, unit, points[], at} what it was measured at; `schedule`:
     {name: value} facts of a concurrent schedule (sessions, operations, hot_rows, think_ms, ...); `series`: curves
@@ -269,6 +315,20 @@ def proof(*, source: str, measures: list[dict], same: dict | None = None, runtim
     for key, value in (("runtime", runtime), ("scale", scale), ("schedule", schedule), ("series", series), ("inputs", inputs)):
         if value:
             out[key] = value
+    if level:
+        if level not in LEVELS:
+            raise ContractError(f"proof level {level!r}: one of {', '.join(LEVELS)}")
+        out["level"] = level
+    if sized_by:
+        # {key, typical, max, judged_at, source: note|code|default, ref}: the size the proof was judged at and where it came from
+        if sized_by.get("source") not in SIZED_BY:
+            raise ContractError(f"proof sized_by.source: one of {', '.join(SIZED_BY)}")
+        out["sized_by"] = {k: v for k, v in sized_by.items() if k in ("key", "typical", "max", "judged_at", "source", "ref", "question", "about")
+                           and v not in (None, "")}
+    if ran:
+        # what ran in the exec container (level snippet or function): the lines and their hash, the image, the libraries'
+        # versions, the audit counts
+        out["ran"] = {k: v for k, v in ran.items() if k in RAN_KEYS and v not in (None, "")}
     return out
 
 
@@ -422,12 +482,28 @@ def proof_lines(kind: str, p: dict | None) -> list[str]:
         counts = f", {s['differed']} of {s['compared']} differed" if s.get("compared") is not None and s.get("differed") is not None \
             else (f", {s['compared']} compared" if s.get("compared") is not None else "")
         out.append(f"Sameness: {SAMENESS_WORDS.get(s.get('check'), str(s.get('check')).replace('_', ' '))} {held}{counts}"
-                   + (f" ({s['basis']})" if s.get("basis") else ""))
+                   + (f" ({s['basis']})" if s.get("basis") else "")
+                   + (f", within a tolerance (rtol {s.get('rtol', 0):g}, largest difference {s.get('max_diff', 0):g}), not exact"
+                      if s.get("mode") == "tolerance" else ", exact" if s.get("mode") == "exact" else ""))
     if p.get("scale"):
         sc = p["scale"]
         out.append(f"Measured at: {sc.get('name')} {_fmt(sc.get('at'))} {sc.get('unit') or ''}".rstrip())
     if p.get("schedule"):
         out.append("Schedule: " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in p["schedule"].items()))
+    if p.get("level"):
+        ran = p.get("ran") or {}
+        where = ""
+        if ran.get("spans"):
+            where = ", " + "; ".join(f"{sum(b - a + 1 for a, b in sp)} lines of {f}" for f, sp in list(ran["spans"].items())[:3])
+        out.append(f"Proven by: {LEVEL_WORDS.get(p['level'], p['level'])}{where}"
+                   + (f" (hash {str(ran['sha256'])[:12]}, {ran.get('image')}" + (", " + ", ".join(f"{k} {v}" for k, v in (ran.get("libs") or {}).items())
+                                                                              if ran.get("libs") else "") + ")" if ran.get("sha256") else ""))
+    sb = p.get("sized_by") or {}
+    if sb:
+        words = {"note": "a learning", "code": "a line of the code", "default": "an assumption (a stated default)"}.get(sb.get("source"), "?")
+        out.append(f"Sized by {words}: {str(sb.get('key') or '').replace('_', ' ')} typical {_fmt(sb.get('typical'))}, largest "
+                   f"{_fmt(sb.get('max'))}, judged at {_fmt(sb.get('judged_at'))}" + (f" ({sb['ref']})" if sb.get("ref") else "")
+                   + (f"; open question {sb['question']}" if sb.get("question") else ""))
     rt = p.get("runtime") or {}
     if rt:
         out.append(f"Runtime: {rt.get('engine', '')} {rt.get('version', '')}".rstrip()

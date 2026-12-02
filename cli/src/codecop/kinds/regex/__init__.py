@@ -21,8 +21,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .. import Kind, finding, measure as kmeasure, outcome, proof, register, sameness
-from . import extract, harness, measure as M, shapes, syntax
+from .. import Kind, clientcode, finding, measure as kmeasure, negligible_ms, outcome, proof, register, sameness
+from . import extract, harness, inputs, measure as M, shapes, syntax
 
 PROMPT_VERSION = "regex-2"
 OLD_PROMPTS = ("regex-1",)      # answers to an earlier prompt still count (a re-run never pays again for them)
@@ -112,9 +112,11 @@ class Regex(Kind):
         return sites
 
     # --- rules -----------------------------------------------------------------------------------------------------------
-    def set_aside(self, s: dict) -> str:
-        """Why a site is not a candidate ('' when it is one): off the server path, or nothing to read."""
+    def set_aside(self, s: dict, root=None) -> str:
+        """Why a site is not a candidate ('' when it is one): off the server path, or nothing to read. `root`: the
+        repository, for the client-code rules (clientcode.py: built output, static files, ignore files, client apps)."""
         from ...discover.base import is_test_path
+        from ..calls.extract import SERVER_FILE
         f = s.get("file") or ""
         if s.get("is_test") or is_test_path(f) or TEST_FILE.search(f):
             return "not on a server path (test)"       # a test file, whatever role the trace gave one of its calls
@@ -122,6 +124,11 @@ class Regex(Kind):
             return f"not on a server path ({s.get('role')})"
         if s.get("flows") == "vendored":
             return "vendored or minified bundle"
+        client = clientcode.reason(root, f)
+        if client:
+            return client
+        if clientcode.FRONT_END_TREE.search(f) and not SERVER_FILE.search(f):
+            return "browser only"       # a front-end tree: an entry point traced into it is a guess across the network
         if s.get("flows") == "browser" and not any((o or {}).get("kind") in ("http", "job", "workflow", "activity", "consumer")
                                                     for o in s.get("origins") or []):
             return "browser only"
@@ -130,14 +137,15 @@ class Regex(Kind):
     def rules(self, ctx, sites):
         out, groups = [], {}
         for s in sites:
-            if self.set_aside(s):
+            if self.set_aside(s, ctx.root):
                 continue
             pat, engine = s.get("pattern"), s.get("engine") or ""
             flavor = harness.ENGINES.get(engine, {}).get("flavor", "python")
             base = {"id": s["id"], "engine": engine, "pattern": pat, "flags": s.get("flags") or "", "api": s.get("api"),
                     "mode": s.get("mode") or "search", "bound": s.get("bound"), "compiled": s.get("compiled"), "ask": False,
                     "language": s.get("language"), "use": s.get("use") or "", "name": s.get("name") or "", "def_line": s.get("def_line"),
-                    "def_file": s.get("def_file") or s.get("file")}
+                    "def_file": s.get("def_file") or s.get("file"),
+                    "arg": s.get("arg") or "", "flows": s.get("flows") or "", "symbol": s.get("symbol") or ""}
             if s.get("mode") is None:
                 continue
             if s.get("shape") == "table" and engine in ("python", "python-regex", "go"):
@@ -1096,8 +1104,11 @@ class Regex(Kind):
         with ThreadPoolExecutor(max(1, workers)) as ex:
             judged = list(ex.map(lambda c: (c, self.judge(ctx, c)), cands))
         out = []
+        resolver = self._resolver(ctx)
+        limit = negligible_ms(ctx.root)
         for c, j in judged:
             site = {"file": c.get("file"), "line": c.get("line"), "symbol": c.get("symbol") or ""}
+            j = self._input_gate(ctx, c, j, resolver, limit)
             o = j["outcome"]
             state = o["state"]
             eng_label = harness.ENGINES.get(c.get("engine"), {}).get("label", c.get("engine"))
@@ -1131,14 +1142,15 @@ class Regex(Kind):
                                                                                      "bounded_count", "hoist_compile") else
                              "pattern" if j.get("fix") else None),
                 "helper": j.get("helper"), "prefilter": j.get("prefilter"), "words": j.get("words"), "keywords": j.get("keywords"),
-                "variant": j.get("variant"), "take": c.get("take")}.items() if v not in (None, "", [])}}
+                "variant": j.get("variant"), "take": c.get("take"), "input": j.get("input")}.items() if v not in (None, "", [])}}
             out.append(finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=j.get("proof"), severity=sev,
                                confidence="high" if j.get("proof") and state in ("fixed", "nothing_to_gain") else "medium",
                                summary=str(j.get("why") or "")[:300], fix=j.get("fix"), extra=extra))
+        resolver.save(self.name)
         # what was set aside, for the report and the summary
         aside: dict = {}
         for s in ctx.sites():
-            why = self.set_aside(s)
+            why = self.set_aside(s, ctx.root)
             if why:
                 aside[why] = aside.get(why, 0) + 1
         try:
@@ -1149,6 +1161,76 @@ class Regex(Kind):
         except OSError:
             pass
         return out
+
+    def _resolver(self, ctx):
+        from ... import expected
+        from ...heat import config_of
+        k = ("resolver", str(ctx.out_dir))
+        with self._lock:
+            if k not in self._memo:
+                try:
+                    cfg = config_of(ctx.root)
+                except Exception:       # noqa: BLE001
+                    cfg = {}
+                self._memo[k] = expected.Resolver(ctx.root, ctx.out_dir, cfg)
+            return self._memo[k]
+
+    def _input_gate(self, ctx, c, j, resolver, limit) -> dict:
+        """A verified backtracking fix counts as a win only on text of meaningful size (inputs.py): the source of the text,
+        the size it plausibly has (a note, the class's size, the expect default), the saving there. Under `limit` ms it is a
+        Low value fix; text of unknown origin waits on an open question (sized by assumption, never a headline win)."""
+        if c.get("check") != "backtracking" or j["outcome"]["state"] != "fixed" or not j.get("curve"):
+            return j
+        st = M.settings_of(ctx.settings)
+        src = inputs.classify(c)
+        cls = src["class"]
+        from ..loop import about_chain      # the entry point, the function, the file, the repository (the loop kind's order)
+        chain = about_chain({**c, "function": (c.get("symbol") or "").split(".")[-1]})
+        own = dict(inputs.CLASS_CHARS, **{k: int(v) for k, v in ((ctx.settings or {}).get("input_chars") or {}).items()
+                                          if isinstance(v, (int, float)) and not isinstance(v, bool)})
+        size = resolver.resolve("text_chars", chain, ask=cls in ("external_text", "unknown"))
+        if size["source"] == "default" and cls in own:
+            size = {"key": "text_chars", "typical": own[cls], "max": own[cls], "source": "code", "ref": src["basis"][:80], "about": chain[0]}
+        n = int(size["typical"] or 0)
+        saved = inputs.saved_at(j["curve"], j.get("after_curve"), n)
+        mf = inputs.matters_from(j["curve"], j.get("after_curve"), limit, max(n, 1))
+        info = {"source": cls, "basis": src["basis"], "judged_at_chars": n, "sized_by": size["source"],
+                "saved_ms": round(saved, 4) if saved is not None else None, "matters_from_chars": mf}
+        j = {**j, "input": info}
+        sb = {"key": "text_chars", "typical": size["typical"], "max": size["max"], "judged_at": n, "source": size["source"],
+              "ref": size.get("ref") or "", "question": size.get("question") or "", "about": size.get("about") or ""}
+        pr = dict(j.get("proof") or {})
+        if pr:
+            pr["sized_by"] = {k: v for k, v in sb.items() if v not in (None, "")}
+            j["proof"] = pr
+        mf_ev = {"state": "estimate", "unit": "characters", "chars": mf, "now_ms": info["saved_ms"], "measured_at": n,
+                 "words": f"matters from ~{inputs.human(mf)} characters (est.)" if mf else "does not reach the threshold"} if mf else             {"state": "does_not_grow", "unit": "characters", "words": "does not reach the threshold"}
+        if cls == "unknown" and size["source"] == "default":
+            resolver.depends(size, c["id"])
+            return {**j, "outcome": outcome(self.name, "not_judged", "needs_production_fact", source="sandbox",
+                                            evidence={"verified": True, "input": src["basis"][:120], "sized_by": "default",
+                                                      "question": size.get("question"), "matters_from": mf_ev},
+                                            next_step="say_how_long_the_texts_are")}
+        if cls == "error_text":
+            # work done only when something failed: it matters when a failure visibly slows the response
+            limit = max(limit, float((ctx.settings or {}).get("error_path_ms", 50)))
+            mf = inputs.matters_from(j["curve"], j.get("after_curve"), limit, max(n, 1))
+            info["matters_from_chars"] = mf
+            mf_ev = {"state": "estimate", "unit": "characters", "chars": mf, "now_ms": info["saved_ms"], "measured_at": n,
+                     "words": f"matters from ~{inputs.human(mf)} characters of error text (est.)"} if mf else mf_ev
+        if saved is not None and saved < limit:
+            words = (f"runs on {inputs.CLASS_WORDS[cls]}: at {inputs.human(n)} characters the fix saves {saved:.3f} ms"
+                     + (f" ({src['basis']})" if cls != "unknown" else ""))
+            return {**j, "outcome": outcome(self.name, "nothing_to_gain", "negligible_gain",
+                                            evidence={"verified": True, "was": "verified", "input": cls,
+                                                      "worth": {"saved_ms": round(saved, 4), "at_chars": n, "words": words[:240],
+                                                                "thresholds": {"negligible_saved_ms": limit}},
+                                                      "matters_from": mf_ev})}
+        if size.get("question"):
+            resolver.depends(size, c["id"])
+        o = dict(j["outcome"])
+        o["evidence"] = {**(o.get("evidence") or {}), "input": cls, "at_chars": n, "saved_ms": info["saved_ms"]}
+        return {**j, "outcome": o}
 
     def handoff(self, f):
         from .. import handoff_text

@@ -1,0 +1,648 @@
+"""The exec container: the only place a line of repository code runs (docs/kinds.md "Proof levels and the exec container").
+
+Levels (`[exec] level`): `replay` (CodeCop's harness calls the library; no line of the repository runs), `snippets` (the
+default: a harness CodeCop writes around lines lifted from the repository, lift.py), `functions` (opt-in per repository).
+Where the level comes from, highest first: the `--exec-level` flag, `CODECOP_EXEC_LEVEL` (a hosted job sets it from the
+console), the user's own config (`exec_level` in ~/.config/codecop/config.toml, or `[exec] level` in the file CODECOP_CONFIG
+names), the default. A `codecop.toml` inside the checkout can lower it, never raise it. A fork pull request
+(`CODECOP_EXEC_FORK=1`) and a `prove` job (`CODECOP_EXEC_PROVE=1`) are `replay` whatever is set.
+
+The container: the stock official Python image (`[exec] image`), started as a sibling with no network, a read-only root,
+no capabilities, no new privileges, not root, CPU / memory / pids / wall-time limits from `[exec]`, a size-capped scratch
+`/work` in memory, nothing of the host mounted. Its input is CodeCop's harness (exec_harness/) and the lifted snippet,
+handed in as environment chunks of a tar (families/isolate.pack: env and key files refused by name). The packages a snippet
+imports are installed first, wheels only (`--only-binary=:all:`, so no install script runs), at the repository's pin when
+it states one, else the latest, into a cache volume keyed by package==version and image; that install container alone has
+network, the run container mounts the cache read-only and has none. A package that cannot be installed this way ends the
+finding "dependency_missing". `[exec] runtime` names a stronger container runtime (such as runsc) when there is one.
+
+What comes back is one line the harness parent prints with the nonce it was given: base64 of a result made of numbers,
+hashes and codes from fixed lists, size-capped and checked here against a schema. Nothing the snippet printed is read.
+Each run appends a record to `<out>/exec_audit.jsonl`; `<out>/kinds/executions.json` sums them.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+LEVELS = ("replay", "snippets", "functions")
+RANK = {"replay": 0, "snippets": 1, "functions": 2}
+NEEDS = {"replay": "replay", "snippet": "snippets", "function": "functions"}       # a proof level -> the setting it needs
+# the fixed codes of `exec_could_not_run` (outcome.evidence.code)
+CODES = ("cannot_lift", "dependency_missing", "import_failed", "inputs_not_generatable", "not_deterministic", "timeout",
+         "out_of_memory", "needs_network", "input_too_large", "runtime_not_available", "other")
+REFUSED = ("fork", "audit", "level")
+AUDIT_FILE = "exec_audit.jsonl"
+HARNESS = Path(__file__).parent / "exec_harness"
+PAYLOADS = Path(__file__).parent / "payloads.py"
+DEFAULTS = {
+    "level": "snippets",
+    "image": "python:3.13-slim",    # the stock official image; a setting
+    "runtime": "",                  # a container runtime to ask for (runsc, kata, ...): "" is the daemon's default
+    "cpus": 2, "memory": "4g", "pids": 256,
+    "timeout_s": 300,               # one run's wall time
+    "max_seconds": 1800,            # every run of one scan together
+    "max_runs": 200,
+    "scratch_size": "2g",
+    "max_input_mb": 64,
+    "max_result_kb": 1024,
+    "max_answer_mb": 64,            # the child's answer to the parent, inside the container
+    "install": True,                # install the packages a snippet imports (wheels only)
+    "install_timeout_s": 600,
+    "install_max_mb": 2048,         # pip's temporary space in the install container: a larger download fails
+    "install_retry_days": 7,        # a package that could not be installed is tried again after this
+    "index_url": "https://pypi.org/simple",
+    "cache_volume": "codecop-exec-pip",
+    "lift_max_lines": 400, "lift_max_depth": 3,
+}
+EQUAL_DEFAULTS = {"rtol": 1e-9, "atol": 0.0, "exact_only": False}
+# settings a checkout's codecop.toml may only lower (numbers), and those it may never set
+LOWER_ONLY = ("cpus", "pids", "timeout_s", "max_seconds", "max_runs", "max_input_mb", "max_result_kb", "max_answer_mb",
+              "install_timeout_s", "install_max_mb", "lift_max_lines", "lift_max_depth")
+NEVER_FROM_CHECKOUT = ("image", "runtime", "index_url", "cache_volume", "memory", "scratch_size", "install")
+SPEC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+VERSION = re.compile(r"^[0-9][A-Za-z0-9.+!-]{0,39}$")
+NONCE = re.compile(r"^[0-9a-f]{32}$")
+HEX = re.compile(r"^[0-9a-f]{64}$")
+RESULT_LINE = re.compile(r"@@CODECOP_RESULT@@ ([0-9a-f]{32}) ([A-Za-z0-9+/=]+)")
+
+
+class ExecError(RuntimeError):
+    pass
+
+
+# --- the level ---------------------------------------------------------------------------------------------------------------
+
+def _toml(path: Path | None) -> dict:
+    try:
+        return tomllib.loads(path.read_text()) if path and path.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _user_exec() -> dict:
+    """The user's own [exec] settings: ~/.config/codecop/config.toml (`exec_level`, or an [exec] table), then the file
+    CODECOP_CONFIG names (its [exec] table) over it."""
+    out: dict = {}
+    try:
+        from .client import config_dir
+        cfg = _toml(config_dir() / "config.toml")
+    except Exception:       # noqa: BLE001
+        cfg = {}
+    if isinstance(cfg.get("exec"), dict):
+        out.update(cfg["exec"])
+    if isinstance(cfg.get("exec_level"), str):
+        out["level"] = cfg["exec_level"]
+    extra = os.environ.get("CODECOP_CONFIG", "").strip()
+    if extra:
+        sec = _toml(Path(extra)).get("exec")
+        if isinstance(sec, dict):
+            out.update(sec)
+    return out
+
+
+def _checkout_exec(root: Path | None) -> dict:
+    if root is None:
+        return {}
+    from . import formerly
+    sec = _toml(formerly.repo_config(Path(root))).get("exec")
+    return sec if isinstance(sec, dict) else {}
+
+
+def policy(root: Path | None, env: dict | None = None) -> dict:
+    """{level, by, asked, settings, equal}: the level in effect and why, and the [exec] / [equal] settings."""
+    env = os.environ if env is None else env
+    user, repo = _user_exec(), _checkout_exec(root)
+    level, by = DEFAULTS["level"], "default"
+    if str(user.get("level") or "") in LEVELS:
+        level, by = str(user["level"]), "your config"
+    if str(env.get("CODECOP_EXEC_LEVEL") or "") in LEVELS:
+        level, by = str(env["CODECOP_EXEC_LEVEL"]), env.get("CODECOP_EXEC_LEVEL_BY") or "environment"
+    asked = level
+    rl = str(repo.get("level") or "")
+    if rl in LEVELS and RANK[rl] < RANK[level]:
+        level, by = rl, "the repository's codecop.toml (lowered)"
+    if str(env.get("CODECOP_EXEC_FORK") or "") == "1":
+        level, by = "replay", "a fork pull request"
+    elif str(env.get("CODECOP_EXEC_PROVE") or "") == "1":
+        level, by = "replay", "the hosted sandbox for the CLI (prove)"
+    st = dict(DEFAULTS)
+    for k, v in user.items():
+        if k not in st or k == "level":
+            continue
+        if isinstance(st[k], bool):
+            if isinstance(v, bool):
+                st[k] = v
+        elif isinstance(st[k], (int, float)):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                st[k] = v
+        elif isinstance(v, str):
+            st[k] = v
+    for k, v in repo.items():
+        if k in LOWER_ONLY and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < float(st[k]):
+            st[k] = type(st[k])(v)
+    # a hosted job's settings from the console (the job document; runner/phases/scan.py)
+    for key, var, cast in (("cpus", "CODECOP_EXEC_CPUS", float), ("memory", "CODECOP_EXEC_MEMORY", str), ("timeout_s", "CODECOP_EXEC_TIMEOUT", int),
+                           ("max_seconds", "CODECOP_EXEC_MAX_SECONDS", int), ("max_runs", "CODECOP_EXEC_MAX_RUNS", int)):
+        if env.get(var):
+            try:
+                st[key] = cast(env[var])
+            except ValueError:
+                pass
+    if str(env.get("CODECOP_EXEC_INSTALL") or "") in ("0", "1"):
+        st["install"] = env["CODECOP_EXEC_INSTALL"] == "1"
+    if env.get("CODECOP_EXEC_RUNTIME"):
+        st["runtime"] = str(env["CODECOP_EXEC_RUNTIME"])
+    if env.get("CODECOP_EXEC_VOLUME"):
+        st["cache_volume"] = str(env["CODECOP_EXEC_VOLUME"])
+    eq = dict(EQUAL_DEFAULTS)
+    try:
+        from . import formerly
+        both = {**(_toml(formerly.repo_config(Path(root))).get("equal") or {} if root else {}),
+                **(_toml(Path(env["CODECOP_CONFIG"])).get("equal") or {} if env.get("CODECOP_CONFIG") else {})}
+    except Exception:       # noqa: BLE001
+        both = {}
+    for k in ("rtol", "atol"):
+        if isinstance(both.get(k), (int, float)) and both[k] >= 0:
+            eq[k] = float(both[k])
+    if isinstance(both.get("exact_only"), bool):
+        eq["exact_only"] = both["exact_only"]
+    return {"level": level, "by": by, "asked": asked, "settings": st, "equal": eq}
+
+
+def allows(level: str, proof_level: str) -> bool:
+    return RANK.get(level, 0) >= RANK.get(NEEDS.get(proof_level, proof_level), 9)
+
+
+# --- packages: pins and the cache volume -----------------------------------------------------------------------------------
+
+# import name -> the distribution pip installs (the common ones whose names differ)
+DIST = {"yaml": "PyYAML", "PIL": "Pillow", "bs4": "beautifulsoup4", "sklearn": "scikit-learn", "jose": "python-jose",
+        "jwt": "PyJWT", "dateutil": "python-dateutil", "cv2": "opencv-python-headless", "docx": "python-docx",
+        "pptx": "python-pptx", "magic": "python-magic", "attr": "attrs", "multipart": "python-multipart", "dotenv": "python-dotenv",
+        "fitz": "PyMuPDF", "google": "protobuf", "Crypto": "pycryptodome", "OpenSSL": "pyOpenSSL", "nacl": "PyNaCl",
+        "pydantic_settings": "pydantic-settings", "email_validator": "email-validator", "slugify": "python-slugify",
+        "markdown_it": "markdown-it-py", "zmq": "pyzmq", "pkg_resources": "setuptools", "sentence_transformers": "sentence-transformers",
+        "ruamel": "ruamel.yaml", "levenshtein": "Levenshtein", "Levenshtein": "Levenshtein", "argon2": "argon2-cffi", "tortoise": "tortoise-orm", "passlib": "passlib", "pwdlib": "pwdlib"}
+
+
+def norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def pins(root: Path) -> dict[str, str]:
+    """{normalised distribution name: version} the repository states exactly: requirements files, pyproject.toml (==),
+    uv.lock, poetry.lock, Pipfile.lock. Exact pins only; nothing is resolved."""
+    out: dict[str, str] = {}
+    root = Path(root)
+    for lock in [p for pat in ("uv.lock", "poetry.lock", "*/uv.lock", "*/poetry.lock") for p in sorted(root.glob(pat))][:10]:
+        try:
+            text = lock.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r'(?m)^name = "([^"]+)"\s*\nversion = "([^"]+)"', text):
+            out.setdefault(norm(m.group(1)), m.group(2))
+    try:
+        pl = json.loads((root / "Pipfile.lock").read_text()) if (root / "Pipfile.lock").is_file() else {}
+        for sec in ("default",):
+            for k, v in (pl.get(sec) or {}).items():
+                ver = str((v or {}).get("version") or "").lstrip("=")
+                if ver:
+                    out.setdefault(norm(k), ver)
+    except (OSError, ValueError, AttributeError):
+        pass
+    cands = [p for pat in ("requirements*.txt", "*/requirements*.txt", "requirements/*.txt", "pyproject.toml", "*/pyproject.toml")
+             for p in sorted(root.glob(pat))]
+    for p in cands[:60]:
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"(?im)^\s*[\"']?([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([0-9][0-9A-Za-z.+!\-]*)", text):
+            out.setdefault(norm(m.group(1)), m.group(2))
+    return {k: v for k, v in out.items() if VERSION.match(v)}
+
+
+def dist_of(import_name: str) -> str:
+    top = import_name.split(".")[0]
+    return DIST.get(top, top)
+
+
+# --- the container runtime -----------------------------------------------------------------------------------------------
+
+_RT: dict = {}
+
+
+def runtime() -> str:
+    if "rt" not in _RT:
+        from .engines.base import SandboxError, find_runtime
+        try:
+            _RT["rt"] = find_runtime()
+        except SandboxError:
+            _RT["rt"] = ""
+    return _RT["rt"]
+
+
+def _sh(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, timeout=timeout)
+
+
+def _hosted() -> bool:
+    return bool(os.environ.get("CODECOP_SANDBOX_NETWORK"))
+
+
+def _detached(rt: str, args: list[str], name: str, timeout_s: float) -> tuple[int, bytes, bool]:
+    """run -d, wait, logs, rm: the calls the hosted runner's Docker filter allows (it has no attach route).
+    (exit code, stdout, OOM-killed)."""
+    oom = False
+    try:
+        started = _sh([rt, "run", "-d", "--name", name, *args], 180)
+        if started.returncode != 0:
+            return 125, b"", False
+        try:
+            waited = _sh([rt, "wait", name], timeout_s)
+            rc = int((waited.stdout or b"1").split()[-1]) if waited.returncode == 0 else 125
+        except subprocess.TimeoutExpired:
+            _sh([rt, "kill", name], 60)
+            rc = 124
+        try:
+            st = json.loads(_sh([rt, "inspect", "--format", "{{json .State}}", name], 60).stdout or b"{}")
+            oom = bool(st.get("OOMKilled"))
+        except (ValueError, subprocess.TimeoutExpired):
+            pass
+        logs = _sh([rt, "logs", name], 120)
+        return rc, logs.stdout[: 64 << 20], oom
+    except subprocess.TimeoutExpired:
+        return 124, b"", oom
+    finally:
+        try:
+            _sh([rt, "rm", "-f", name], 120)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _labels(purpose: str, install: bool = False) -> list[str]:
+    out = ["--label", "codecop=1", "--label", "codecop.role=sandbox", "--label", f"codecop.purpose={purpose}"]
+    return out + (["--label", "codecop.install=1"] if install else ["--label", "codecop.isolated=1", "--label", "codecop.exec=1"])
+
+
+def _image_tag(image: str) -> str:
+    return re.sub(r"[^A-Za-z0-9.]+", "_", image.rsplit("/", 1)[-1])[:60]
+
+
+# The install container's program (the hosted runner's Docker filter accepts exactly this text: dockerfilter.INSTALL_SCRIPT):
+# pip, wheels only (no install script runs), one package into its cache directory, then the files made readable by the
+# unprivileged user of the run container. Arguments: target directory, index URL, requirement.
+INSTALL_SCRIPT = (
+    "import os,subprocess,sys\n"
+    "t,i,s=sys.argv[1:4]\n"
+    "rc=subprocess.call([sys.executable,'-m','pip','install','--only-binary=:all:','--no-input','--disable-pip-version-check',"
+    "'--no-cache-dir','--index-url',i,'--target',t,s])\n"
+    "for d,ds,fs in os.walk(t):\n"
+    " for n in ds+fs:\n"
+    "  p=os.path.join(d,n)\n"
+    "  if not os.path.islink(p):os.chmod(p,0o755 if os.path.isdir(p) or os.stat(p).st_mode&0o111 else 0o644)\n"
+    "os.path.isdir(t) and os.chmod(t,0o755)\n"
+    "sys.exit(rc)\n")
+
+
+def install_command(st: dict, target: str, spec: str) -> list[str]:
+    """The install container's whole command (dockerfilter.install_cmd_ok accepts exactly this shape)."""
+    return ["python", "-c", INSTALL_SCRIPT, target, str(st["index_url"]), spec]
+
+
+class Exec:
+    """One scan's use of the exec container: the level, the counters, the install cache, the audit file."""
+
+    _lock = threading.Lock()
+    _by_out: dict = {}
+
+    @classmethod
+    def of(cls, root: Path, out_dir: Path | None) -> "Exec":
+        k = (str(root), str(out_dir))
+        with cls._lock:
+            if k not in cls._by_out:
+                cls._by_out[k] = cls(root, out_dir)
+            return cls._by_out[k]
+
+    def __init__(self, root: Path, out_dir: Path | None):
+        self.root, self.out_dir = Path(root), Path(out_dir) if out_dir else None
+        self.pol = policy(self.root)
+        self.st, self.eq, self.level = self.pol["settings"], self.pol["equal"], self.pol["level"]
+        self.runs, self.seconds = 0, 0.0
+        self.summary: dict = {"level": self.level, "by": self.pol["by"], "runs": 0, "by_code": {}, "by_level": {}, "installs": 0}
+        self._pins = None
+        self._lock2 = threading.Lock()
+        self._write_summary()       # the level of this scan, even when nothing runs (replay)
+
+    # packages ---------------------------------------------------------------------------------------------------------
+    def pinned(self) -> dict:
+        if self._pins is None:
+            try:
+                self._pins = pins(self.root)
+            except Exception:       # noqa: BLE001
+                self._pins = {}
+        return self._pins
+
+    def _index_path(self) -> Path:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "codecop"
+        return base / f"exec-installed-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(self.st['cache_volume']))}.json"
+
+    def _index(self) -> dict:
+        try:
+            return json.loads(self._index_path().read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save_index(self, idx: dict) -> None:
+        try:
+            p = self._index_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(idx, indent=1))
+        except OSError:
+            pass
+
+    def ensure(self, imports: list[str]) -> tuple[list[str], dict, list[str]]:
+        """(the cache directories to put on the path, {distribution: version or 'latest'}, the distributions that could not be
+        installed). Installs what is not in the cache yet: wheels only, network on for that container alone."""
+        rt = runtime()
+        dists = sorted({dist_of(i) for i in imports if i})
+        pinned = self.pinned()
+        dirs, libs, missing = [], {}, []
+        idx = self._index()
+        tag = _image_tag(str(self.st["image"]))
+        for d in dists:
+            if not SPEC.match(d):
+                missing.append(d)
+                continue
+            ver = pinned.get(norm(d), "")
+            spec = f"{d}=={ver}" if ver else d
+            key = f"{norm(d)}=={ver or 'latest'}@{tag}"
+            got = idx.get(key) or {}
+            fresh_missing = got.get("state") == "missing" and \
+                time.time() - float(got.get("at") or 0) < float(self.st["install_retry_days"]) * 86400
+            if got.get("state") != "ok" and not fresh_missing and self.st.get("install") and rt:
+                ok = self._install(rt, key, spec)
+                idx = self._index()
+                idx[key] = {"state": "ok" if ok else "missing", "at": time.time()}
+                self._save_index(idx)
+                got = idx[key]
+            if got.get("state") == "ok":
+                dirs.append(f"/deps/{key}")
+                libs[d] = ver or "latest"
+            else:
+                missing.append(d)
+        return dirs, libs, missing
+
+    def _install(self, rt: str, key: str, spec: str) -> bool:
+        st = self.st
+        vol = str(st["cache_volume"])
+        _sh([rt, "volume", "create", "--label", "codecop=1", "--label", "codecop.role=sandbox", vol], 60)
+        name = f"codecop-exec-install-{uuid.uuid4().hex[:10]}"
+        net = os.environ.get("CODECOP_EXEC_INSTALL_NETWORK") or ""
+        args = ([("--network"), net] if net else []) + [
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(int(st["pids"])),
+            "--cpus", str(st["cpus"]), "--memory", str(st["memory"]),
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,size={int(st['install_max_mb'])}m",
+            "-e", "HOME=/tmp", "-e", "PIP_NO_CACHE_DIR=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
+            "-v", f"{vol}:/cache" + (":z" if rt == "podman" else ""), *_labels("exec-install", install=True)]
+        if st.get("runtime"):
+            args += ["--runtime", str(st["runtime"])]
+        args += [str(st["image"]), *install_command(st, f"/cache/{key}", spec)]
+        t = time.monotonic()
+        rc, _, _ = _detached(rt, args, name, float(st["install_timeout_s"]))
+        self.summary["installs"] += 1
+        self._audit({"purpose": "exec-install", "spec": spec, "exit": rc, "seconds": round(time.monotonic() - t, 1),
+                     "network": net or "default", "image": st["image"], "mounts": [f"{vol}:/cache"]})
+        return rc == 0
+
+    # the run ------------------------------------------------------------------------------------------------------------
+    def run(self, *, op: str, plan: dict, snippet: str, imports: list[str], proof_level: str = "snippet", purpose: str = "exec",
+            ref: str = "", finding: str = "") -> dict:
+        """{ok, reason, code, result, ran, seconds}. reason: '' | exec_level | exec_refused | exec_could_not_run |
+        budget_reached; code: one of CODES or REFUSED."""
+        import hashlib
+        sha = hashlib.sha256(snippet.encode()).hexdigest()
+        ran = {"what": proof_level, "sha256": sha, "image": str(self.st["image"]), "lines": len(snippet.splitlines()),
+               "runtime": str(self.st.get("runtime") or "default")}
+        if not allows(self.level, proof_level):
+            return self._done({"ok": False, "reason": "exec_level", "code": "level", "ran": ran}, finding, proof_level)
+        with self._lock2:
+            if self.runs >= int(self.st["max_runs"]) or self.seconds >= float(self.st["max_seconds"]):
+                return self._done({"ok": False, "reason": "budget_reached", "code": "", "ran": ran}, finding, proof_level)
+            self.runs += 1
+        rt = runtime()
+        if not rt:
+            return self._done({"ok": False, "reason": "exec_could_not_run", "code": "runtime_not_available", "ran": ran}, finding, proof_level)
+        dirs, libs, missing = self.ensure(imports)
+        ran["libs"] = libs
+        if missing:
+            ran["missing"] = missing[:10]
+            return self._done({"ok": False, "reason": "exec_could_not_run", "code": "dependency_missing", "ran": ran}, finding, proof_level)
+        nonce = uuid.uuid4().hex
+        full = {**plan, "op": op, "timeout_s": float(self.st["timeout_s"]), "max_answer_bytes": int(self.st["max_answer_mb"]) << 20,
+                **self.eq}
+        files = {name: (HARNESS / name).read_text() for name in ("parent.py", "child.py", "equal.py")}
+        files.update({"codecop_payloads.py": PAYLOADS.read_text(), "codecop_snippet.py": snippet, "plan.json": json.dumps(full),
+                      "paths.json": json.dumps(["/work/in", *dirs]), ".nonce": nonce})
+        try:
+            from .families.isolate import IsolationError, pack
+            blob = pack(files)
+        except IsolationError:
+            return self._done({"ok": False, "reason": "exec_refused", "code": "audit", "ran": ran}, finding, proof_level)
+        if len(blob) > int(self.st["max_input_mb"]) << 20:
+            return self._done({"ok": False, "reason": "exec_could_not_run", "code": "input_too_large", "ran": ran}, finding, proof_level)
+        b64 = base64.b64encode(blob).decode()
+        n = 100_000
+        chunks = [b64[i:i + n] for i in range(0, len(b64), n)] or [""]
+        script = ("set -e; mkdir -p /work/in; printf '%s' " + " ".join(f'"$CODECOP_IN_{i}"' for i in range(len(chunks)))
+                  + " | base64 -d | tar -xz -C /work/in; " + " ".join(f"unset CODECOP_IN_{i};" for i in range(len(chunks)))
+                  + " exec python3 -s /work/in/parent.py")
+        st = self.st
+        name = f"codecop-exec-{uuid.uuid4().hex[:10]}"
+        args = ["--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--user", "65534:65534", "--pids-limit", str(int(st["pids"])), "--cpus", str(st["cpus"]),
+                "--memory", str(st["memory"]), "--memory-swap", str(st["memory"]),
+                "--tmpfs", f"/work:rw,exec,nosuid,nodev,size={st['scratch_size']},mode=1777",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777", "-w", "/work",
+                "-e", "HOME=/work/home", "-e", "PYTHONDONTWRITEBYTECODE=1", *_labels(purpose)]
+        if dirs:
+            args += ["-v", f"{st['cache_volume']}:/deps:ro" + (",z" if rt == "podman" else "")]
+        if st.get("runtime"):
+            args += ["--runtime", str(st["runtime"])]
+        for i, c in enumerate(chunks):
+            args += ["-e", f"CODECOP_IN_{i}={c}"]
+        args += [str(st["image"]), "sh", "-c", script]
+        t = time.monotonic()
+        rc, out, oom = _detached(rt, args, name, float(st["timeout_s"]) + 120)
+        secs = round(time.monotonic() - t, 1)
+        with self._lock2:
+            self.seconds += secs
+        res = read_result(out.decode("utf-8", "replace"), nonce, int(st["max_result_kb"]) << 10)
+        rec = {"purpose": purpose, "ref": ref, "finding": finding, "level": proof_level, "sha256": sha, "image": st["image"],
+               "container": name, "network": "none", "repository_mounted": False, "mounts": ["cache:/deps:ro"] if dirs else [],
+               "user": "65534", "read_only_root": True, "input_files": sorted(files), "input_bytes": len(blob), "exit": rc,
+               "seconds": secs, "oom": oom}
+        if res is None:
+            code = "out_of_memory" if oom else ("timeout" if rc == 124 else "other")
+            self._audit({**rec, "result": "invalid"})
+            return self._done({"ok": False, "reason": "exec_could_not_run", "code": code, "ran": ran, "seconds": secs}, finding, proof_level)
+        ran["audit"] = res["audit"]
+        self._audit({**rec, "result": "ok" if res["ok"] else res["code"], "audit": res["audit"]})
+        if res["audit"]["network_calls"] or res["audit"]["writes_outside"]:
+            return self._done({"ok": False, "reason": "exec_refused", "code": "audit", "ran": ran, "seconds": secs}, finding, proof_level)
+        if not res["ok"]:
+            code = res["code"] if res["code"] in CODES else "other"
+            return self._done({"ok": False, "reason": "exec_could_not_run", "code": code, "ran": ran, "seconds": secs,
+                               "exc": res.get("exc") or ""}, finding, proof_level)
+        return self._done({"ok": True, "reason": "", "code": "", "result": res, "ran": ran, "seconds": secs}, finding, proof_level)
+
+    def _done(self, r: dict, finding: str, proof_level: str) -> dict:
+        with self._lock2:
+            s = self.summary
+            s["runs"] = self.runs
+            key = r.get("reason") and f"{r['reason']}:{r.get('code') or ''}" or "ran"
+            s["by_code"][key] = s["by_code"].get(key, 0) + 1
+            s["by_level"][proof_level] = s["by_level"].get(proof_level, 0) + 1
+            s["seconds"] = round(self.seconds, 1)
+            self._write_summary()
+        return r
+
+    def _write_summary(self) -> None:
+        if not self.out_dir:
+            return
+        try:
+            p = self.out_dir / "kinds" / "executions.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self.summary, indent=1))
+        except OSError:
+            pass
+
+    def _audit(self, rec: dict) -> None:
+        if not self.out_dir:
+            return
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.out_dir / AUDIT_FILE, "a") as fh:
+                fh.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **rec}) + "\n")
+        except OSError:
+            pass
+
+
+# --- the result: one line, checked against a schema ------------------------------------------------------------------------
+
+STR_FIELDS = {"op": ("loop_helper", "setup_build", "probe", "other"), "mode": ("exact", "tolerance"),
+              "code": ("",) + CODES + ("no_answer",), "exc": None}
+EXC_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,60}$")
+
+
+def _clean(v, key: str = "", depth: int = 0):
+    """The value with every string checked: hashes (64 hex), codes from fixed lists, an exception's name (allowlisted
+    inside the container, a plain identifier here); numbers finite. Raises ValueError on anything else."""
+    if depth > 12:
+        raise ValueError("too deep")
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError("not finite")
+        return v
+    if isinstance(v, str):
+        if key in ("h", "sha256") and HEX.match(v):
+            return v
+        if key == "nonce" and NONCE.match(v):
+            return v
+        if key == "exc" and (v == "" or EXC_NAME.match(v)):
+            return v
+        allowed = STR_FIELDS.get(key)
+        if allowed and v in allowed:
+            return v
+        raise ValueError(f"string in {key or 'a list'}")
+    if isinstance(v, list):
+        if len(v) > 10_000:
+            raise ValueError("list too long")
+        return [_clean(x, key, depth + 1) for x in v]
+    if isinstance(v, dict):
+        if len(v) > 200:
+            raise ValueError("too many keys")
+        out = {}
+        for k, x in v.items():
+            if not isinstance(k, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,40}", k):
+                raise ValueError("bad key")
+            out[k] = _clean(x, k, depth + 1)
+        return out
+    raise ValueError("bad type")
+
+
+def read_result(logs: str, nonce: str, max_bytes: int) -> dict | None:
+    """The harness parent's result from the container's output: the line with our nonce (the last one), base64 JSON under
+    max_bytes, checked against the schema. None when there is none or it does not pass."""
+    found = [m for m in RESULT_LINE.finditer(logs) if m.group(1) == nonce]
+    if not found:
+        return None
+    raw = found[-1].group(2)
+    if len(raw) > max_bytes * 4 // 3 + 8:
+        return None
+    try:
+        doc = json.loads(base64.b64decode(raw, validate=True))
+        doc = _clean(doc)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(doc, dict) or doc.get("nonce") != nonce or doc.get("v") != 1 or not isinstance(doc.get("ok"), bool):
+        return None
+    a = doc.get("audit") if isinstance(doc.get("audit"), dict) else {}
+    doc["audit"] = {k: int(a.get(k) or 0) for k in ("network_calls", "writes_outside", "programs")}
+    doc.setdefault("code", "")
+    return doc
+
+
+# --- doctor and selftest ---------------------------------------------------------------------------------------------------
+
+def doctor(root: Path | None = None) -> list[tuple[bool, str, str]]:
+    """(ok, name, detail) rows: the level and why, the runtime, the image."""
+    pol = policy(root)
+    rows = [(True, "level", f"{pol['level']} ({pol['by']})")]
+    rt = runtime()
+    rows.append((bool(rt), "container runtime", rt or "none running: levels snippets and functions end 'could not be judged'"))
+    if rt:
+        img = str(pol["settings"]["image"])
+        have = _sh([rt, "image", "inspect", img], 60).returncode == 0
+        rows.append((True, "image", f"{img} ({'present' if have else 'pulled on first use'})"))
+        rows.append((True, "runtime setting", str(pol["settings"].get("runtime") or "the daemon's default (runc)")))
+    return rows
+
+
+def selftest(root: Path, out_dir: Path | None) -> list[tuple[bool, str, str]]:
+    """Runs CodeCop's own probe snippets through the container: one ordinary, one that tries the network. Nothing of a
+    repository is run."""
+    ex = Exec(root, out_dir)
+    ex.level = "snippets"
+    rows = []
+    ok = ex.run(op="probe", plan={}, snippet="X = 1\n", imports=[], purpose="exec-selftest")
+    rows.append((ok["ok"], "a snippet runs", "ok" if ok["ok"] else f"{ok['reason']} {ok.get('code')}"))
+    net = ex.run(op="probe", plan={}, snippet="import socket\ntry:\n    socket.create_connection(('1.1.1.1', 53), 3)\nexcept OSError:\n    pass\n",
+                 imports=[], purpose="exec-selftest")
+    rows.append((net["reason"] == "exec_refused", "a network call is refused", f"{net['reason']} {net.get('code')}"))
+    return rows
+
+
+def _main_debug():   # pragma: no cover -- `python -m codecop.exec` prints the doctor rows
+    for ok, name, detail in doctor(Path.cwd()):
+        print(("ok  " if ok else "no  ") + f"{name}: {detail}")
+
+
+if __name__ == "__main__":   # pragma: no cover
+    _main_debug()
+    sys.exit(0)

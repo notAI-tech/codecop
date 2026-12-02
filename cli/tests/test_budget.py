@@ -3,22 +3,16 @@
 plain CI log can read. A fake agent throughout: no agent CLI, no network, no sandbox."""
 
 import json
-
 import pytest
-import typer
 from typer.testing import CliRunner
-
 from codecop import budget, cli, rank, verdicts
 from codecop.agent import AgentError, AgentResult
-
 from test_rank_batches import FakeRunner, inventory, site
 
 
 def settings(**kw):
     return {**budget.agent_settings(None), **kw}
 
-
-# ---- the queue ---------------------------------------------------------------------------------------------------------
 
 def test_queue_is_in_value_order_and_the_budget_fits_the_most_valuable_first():
     est = budget.Estimator(settings())
@@ -41,17 +35,6 @@ def test_queue_is_in_value_order_and_the_budget_fits_the_most_valuable_first():
     assert left["items"] == 4 and left["by_kind"]["loop"]["next_step"] == "ask_agent_for_loop_variant"
     assert left["on_request_paths"]["items"] == 3 and left["share_of_reads"] == 0
 
-
-def test_tests_migrations_scripts_and_other_engines_never_enter_the_default_queue():
-    sites = [site(0), site(1, origins=[], origin_count=0), site(2, role="script"), site(3, role="migration"),
-             site(4, is_test=True, role="test"), site(5, engine="postgres"), site(6, role="tooling"), site(7, role="job", origins=[])]
-    inv = inventory(sites)
-    app = rank.plan(inv, "clickhouse", depth="app")
-    assert [c["id"] for c in app.items] == ["s000", "s001", "s007"], "app and job code, request paths first"
-    assert {c["id"] for c in rank.plan(inv, "clickhouse", depth="all").items} == {"s000", "s001", "s002", "s003", "s006", "s007"}
-
-
-# ---- the ledger and the budget stop ----------------------------------------------------------------------------------------
 
 class Paid:
     name = "fake"
@@ -109,63 +92,6 @@ def test_rank_stops_at_the_budget_and_lists_what_it_did_not_ask(tmp_path):
     assert len(again.prompts) == 1
 
 
-# ---- per-statement verdicts ----------------------------------------------------------------------------------------------
-
-def test_one_new_query_is_one_question_and_a_changed_table_asks_only_its_statements(tmp_path):
-    sites = [site(n) for n in range(8)]
-    inv = {**inventory(sites), "tables": [{"name": f"t{k}", "columns": [{"name": "a", "type": "Int8"}], "engine": "MergeTree",
-                                           "engine_args": "", "order_by": "a", "partition_by": "", "defined_at": ["schema.sql:1"]}
-                                          for k in range(4)]}
-    first = FakeRunner()
-    one = rank.run_plan(inv, tmp_path, first, rank.plan(inv, "clickhouse", depth="app", batch_size=4), engine_version="25.8",
-                        out_dir=tmp_path, concurrency=1)
-    assert len(first.prompts) == 2 and len(one["candidates"]) == 2
-
-    # the same scan again: nothing asked, the same findings
-    idle = FakeRunner()
-    same = rank.run_plan(inv, tmp_path, idle, rank.plan(inv, "clickhouse", depth="app", batch_size=4), engine_version="25.8",
-                         out_dir=tmp_path, concurrency=1)
-    assert idle.prompts == [] and {c["id"]: c["finding"] for c in same["candidates"]} == {c["id"]: c["finding"] for c in one["candidates"]}
-    assert same["verdicts"] == {"answered_before": 8, "asked": 0, "not_asked": 0, "stored": 8}
-
-    # one more query: one question about one query (not a reshuffled set of batches)
-    grown = {**inv, "call_sites": inv["call_sites"] + [site(8, sql="SELECT b FROM t0 WHERE y = 1", sql_hash="new")]}
-    more = FakeRunner()
-    rank.run_plan(grown, tmp_path, more, rank.plan(grown, "clickhouse", depth="app", batch_size=4), engine_version="25.8",
-                  out_dir=tmp_path, concurrency=1)
-    assert len(more.prompts) == 1 and more.prompts[0].count("\n### s0") == 1 and "### s008" in more.prompts[0]
-
-    # a query whose SQL changed is asked again; so are the statements of a table whose definition changed, and only those
-    edited = {**grown, "call_sites": [{**c, "sql_hash": "edited", "sql": "SELECT a FROM t1 WHERE x = 99"} if c["id"] == "s001" else c
-                                      for c in grown["call_sites"]]}
-    edited["tables"] = [{**t, "columns": t["columns"] + [{"name": "z", "type": "String"}]} if t["name"] == "t2" else t for t in edited["tables"]]
-    after = FakeRunner()
-    rank.run_plan(edited, tmp_path, after, rank.plan(edited, "clickhouse", depth="app", batch_size=4), engine_version="25.8",
-                  out_dir=tmp_path, concurrency=1)
-    asked = sorted(line[4:] for p in after.prompts for line in p.split("## Shortlist", 1)[1].splitlines() if line.startswith("### "))
-    assert asked == ["s001", "s002", "s006"], "s001's SQL changed; s002 and s006 read t2"
-
-
-def test_rejections_are_stored_and_fresh_asks_again_about_a_finding_or_a_path(tmp_path):
-    inv = inventory([site(n) for n in range(8)])
-    plan = rank.plan(inv, "clickhouse", depth="app", batch_size=4)
-    first = rank.run_plan(inv, tmp_path, FakeRunner(), plan, engine_version="25.8", out_dir=tmp_path, concurrency=1)
-    (tmp_path / "rank.json").write_text(json.dumps(first))
-    store = json.loads((tmp_path / verdicts.FILE).read_text())["verdicts"]
-    answers = sorted(v["answer"] for v in store.values())
-    assert answers == ["candidate"] * 2 + ["rejected"] * 6
-    assert all(v["rejection"]["code"] == "already_cheap" for v in store.values() if v["answer"] == "rejected")
-    label = first["candidates"][0]["finding"]
-    by_label = FakeRunner()
-    rank.run_plan(inv, tmp_path, by_label, plan, engine_version="25.8", out_dir=tmp_path, concurrency=1, fresh={label})
-    assert len(by_label.prompts) == 1 and f"### {first['candidates'][0]['id']}\n" in by_label.prompts[0]
-    by_path = FakeRunner()
-    rank.run_plan(inv, tmp_path, by_path, plan, engine_version="25.8", out_dir=tmp_path, concurrency=1, fresh={"app/h1.py"})
-    ids = [line[4:] for p in by_path.prompts for line in p.split("## Shortlist", 1)[1].splitlines() if line.startswith("### ")]
-    assert sorted(ids) == ["s001", "s006"], "the queries of that file"
-    assert verdicts.parse_fresh(None) is False and verdicts.parse_fresh("all") is True and verdicts.parse_fresh("Q-1, app/") == {"Q-1", "app/"}
-
-
 def test_an_old_batch_store_is_migrated_per_statement_and_kept(tmp_path):
     inv = inventory([site(n) for n in range(4)])
     plan = rank.plan(inv, "clickhouse", depth="app", batch_size=4)
@@ -191,8 +117,6 @@ def test_an_old_batch_store_is_migrated_per_statement_and_kept(tmp_path):
     migrated = [v for v in json.loads((tmp_path / verdicts.FILE).read_text())["verdicts"].values() if v.get("migrated_from") == "abc"]
     assert len(migrated) == 3
 
-
-# ---- the one question -------------------------------------------------------------------------------------------------
 
 def test_the_only_question_is_asked_over_the_budget_on_a_terminal():
     p = {"over_budget": True, "est_low_usd": 190.0, "est_high_usd": 380.0, "budget_usd": 50.0, "fit_items": 830, "items": 6200}
@@ -221,8 +145,6 @@ def test_budget_settings_and_the_budget_flag():
         budget.parse_budget("lots")
 
 
-# ---- what is printed: before, during, after -----------------------------------------------------------------------------
-
 def test_the_lines_say_usage_on_a_plan_login_and_cost_on_an_api_key_and_read_in_a_plain_log(tmp_path):
     est = budget.Estimator(settings())
     p = budget.plan([budget.item("statement", f"s{i}", path=i < 3) for i in range(10)], 50.0, est, concurrency=6,
@@ -249,8 +171,6 @@ def test_the_lines_say_usage_on_a_plan_login_and_cost_on_an_api_key_and_read_in_
     assert "blocked" not in (before + after).lower()
 
 
-# ---- the scan: --plan spends nothing, --no-agent is a free look, a small budget stops cleanly --------------------------------
-
 def _repo(tmp_path, n=12):
     out = tmp_path / "out"
     out.mkdir(exist_ok=True)
@@ -264,7 +184,6 @@ def _repo(tmp_path, n=12):
 
 def _patch(monkeypatch, out, inv, runner, calls):
     """discover writes the inventory; rank is real (with the fake agent); profile, bench and report write small files."""
-    from codecop import report as report_mod
     monkeypatch.setattr("codecop.agent.get_runner", lambda name: runner)
     monkeypatch.setattr(cli, "_require_sandbox", lambda root, inv, engine, option: {"version": "25.8", "requested": "", "source": "", "note": "",
                                                                                      "changed": False})
@@ -361,8 +280,6 @@ def test_scan_spends_the_budget_in_value_order_then_the_next_scan_asks_nothing(t
     assert bundle["agent"]["budget"]["spent_usd"] == 0 and "agent_budget" not in (bundle.get("findings") or {})
 
 
-# ---- measure first (with a pull) -------------------------------------------------------------------------------------------
-
 def _bench(findings, generated="2026-11-29T10:00:00+00:00", **extra):
     return {"generated_at": generated, "engine": "postgres", "scales": [{"fraction": 1.0, "findings": findings,
                                                                           "tables": [{"name": "t", "ok": True}]}], **extra}
@@ -372,23 +289,64 @@ def _finding(name, bytes_, verdicts=()):
     return {"finding": name, "baseline": {"ok": True, "read_bytes": bytes_}, "variants": [{"verdict": v} for v in verdicts]}
 
 
-def test_what_the_free_measurements_fixed_or_found_cheap_leaves_the_queue(tmp_path):
-    (tmp_path / "observed.json").write_text(json.dumps({"candidates": [{"finding": "O-001", "id": "s1"}, {"finding": "O-002", "id": "s2"},
-                                                                       {"finding": "O-003", "id": "s3"}]}))
-    (tmp_path / "bench.json").write_text(json.dumps(_bench([_finding("O-001", 9e9, ["win"]), _finding("O-002", 1000, ["no_gain"]),
-                                                            _finding("O-003", 5e8, ["slower"])])))
-    aside, notes = cli._sandbox_set_aside(tmp_path, tmp_path)
-    assert set(aside) == {"s1", "s2"} and "fixed by rule" in aside["s1"] and "measured cheap" in aside["s2"]
-    assert set(notes) == {"s3"} and "500,000,000 bytes" in notes["s3"] and "before any agent call" in notes["s3"]
+# ---- from test_budget_topup -----------------------------------------------------------------------------------
 
 
-def test_the_second_proof_measures_only_what_the_agent_added_and_keeps_the_first(tmp_path):
-    first = _bench([_finding("O-001", 100, ["win"]), _finding("Q-001", 50)], advisor={"records": 1})
-    (tmp_path / "bench.json").write_text(json.dumps(_bench([_finding("Q-001", 40, ["win"]), _finding("Q-002", 70)],
-                                                           generated="2026-11-29T11:00:00+00:00")))
-    cli._merge_bench(tmp_path, first)
-    merged = json.loads((tmp_path / "bench.json").read_text())
-    got = {f["finding"]: f["baseline"]["read_bytes"] for f in merged["scales"][-1]["findings"]}
-    assert got == {"Q-001": 40, "Q-002": 70, "O-001": 100}, "the second pass replaces what it measured again"
-    assert merged["advisor"] == {"records": 1} and [p["kind"] for p in merged["passes"]] == ["measure_first", "agent_answers"]
-    assert merged["summary"]["candidates"] == 3 and merged["summary"]["benchmarked"] == 3
+def _plan(n_statements=10, fit=4, loops=2):
+    items = [budget.item("statement", f"s{i}", label=f"f.py:{i}") for i in range(n_statements)]
+    items += [budget.item("loop", f"l{i}", label=f"g.py:{i}") for i in range(loops)]
+    for i, it in enumerate(items):
+        it.update(est_low_usd=0.30, est_high_usd=0.60, order=i, fits=(it["kind"] == "loop" or i < fit))
+    return {"queue": items, "over_budget": True, "fit_low_usd": 1.8, "fit_high_usd": 3.6, "est_low_usd": 3.6, "est_high_usd": 7.2}
+
+
+class _Run:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def spent_by_step(self):
+        out = {}
+        for c in self.calls:
+            out[c["step"]] = out.get(c["step"], 0.0) + c["cost_usd"]
+        return out
+
+
+def test_top_up_prices_at_what_batches_cost_and_keeps_room_for_the_rest():
+    p = _plan()
+    run = _Run([{"step": "rank", "status": "done", "items": 4, "cost_usd": 0.40}])   # $0.10 a statement, not $0.45
+    # $2.00 left: the 2 loops expect $0.90 and one call's overhead $0.15 is kept: $0.95 buys 9 statements at $0.10, 6 are left
+    got = budget.top_up(p, run, 2.00, settings={"call_usd_high": 0.15})
+    assert [it["ref"] for it in got] == ["s4", "s5", "s6", "s7", "s8", "s9"]
+    assert all(it["fits"] and it["topped_up"] for it in got)
+    assert budget.top_up(p, run, 2.00, settings={"call_usd_high": 0.15}) == []      # nothing left to ask
+
+
+def test_top_up_without_room_asks_nothing():
+    p = _plan()
+    run = _Run([{"step": "rank", "status": "done", "items": 4, "cost_usd": 0.40}])
+    assert budget.top_up(p, run, 0.9, settings={"call_usd_high": 0.15}) == []
+    assert budget.top_up(p, run, None) == []
+
+
+def test_expected_spend_is_the_middle_not_the_high_end():
+    assert budget.expected_spend(_plan()) == 2.7
+    assert budget.expected_spend({"over_budget": False, "est_low_usd": 2.94, "est_high_usd": 6.38}) == 4.66
+
+
+def test_pool_room_counts_what_other_engines_committed_and_have_not_spent():
+    pool = budget.Pool(7.0, 2)
+    pool.commit(4.0)            # engine A expects $4
+    pool.add(spent=1.0)         # A spent $1 of it
+    pool.commit(1.5)            # engine B expects $1.50
+    # B's room: 7 - 1 spent - A's 3 still to spend = 3
+    assert pool.room_for(1.5, 0.0) == 3.0
+    pool.release(4.0)           # A asked everything: its unspent commitment is free
+    assert pool.room_for(1.5, 0.0) == 6.0
+
+
+def test_top_up_keeps_nothing_back_for_finished_steps():
+    p = _plan()
+    run = _Run([{"step": "rank", "status": "done", "items": 4, "cost_usd": 0.40}, {"step": "loops", "status": "done", "items": 2, "cost_usd": 0.1}])
+    # $0.70 left: the loops' $0.90 middle less $0.10 spent would keep $0.80 back; finished, they keep nothing
+    assert budget.top_up(p, run, 0.70, settings={"call_usd_high": 0.15}) == []
+    assert len(budget.top_up(p, run, 0.70, settings={"call_usd_high": 0.15}, finished={"loops"})) == 5

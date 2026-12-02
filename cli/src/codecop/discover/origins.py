@@ -4223,8 +4223,8 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
                 found = reach(fn.id)
                 via, paths = via_cache[fn.id], path_cache[fn.id]
                 py = langs.get("python")
-                if not found and s["kind"] == "call" and isinstance(py, Python) and s["file"] not in py.imported_files \
-                        and not s["is_test"]:
+                if not found and s["kind"] == "call" and s["language"] == "python" and isinstance(py, Python) \
+                        and s["file"] not in py.imported_files and not s["is_test"]:
                     found = {-1: 0}
         if in_test_fn and not s["is_test"]:
             s["is_test"] = True
@@ -4293,6 +4293,14 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         s["_kinds"] = {r[5] for r in real}
         s["_starts"] = {r[6] for r in real if r[5] in ("main", "cli")}
 
+    from . import resultuse     # result_use: what the code does with a read's result, up its callers (discover/resultuse.py)
+    try:
+        used = resultuse.annotate(root, ix, callers, sites, loop_settings)
+    except Exception:
+        if DEBUG:
+            raise
+        ix.errors += 1
+        used = {}
     _assign_roles(sites + extra, roles)
     for s in sites + extra:
         s.pop("_kinds", None)
@@ -4324,6 +4332,7 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
             "nearest_origin_hops": {str(k): v for k, v in sorted(hops.items())},
             "parse_errors": ix.errors,
             "loops": lp.summary(sites),
+            "result_use": used,
         },
     }
 

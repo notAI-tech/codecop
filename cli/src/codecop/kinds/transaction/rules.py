@@ -325,6 +325,10 @@ def classify(sites: list[dict], inventory: dict, root: Path, catalog: dict | Non
     # foreign keys without an index, when the parent is deleted
     for c in fk_candidates(inventory, root, idx, catalog):
         add(c)
+    # one write that locks many rows in the caller's list order (rows_order.py)
+    from .rows_order import candidates as row_order_candidates
+    for c in row_order_candidates(idx.sites, candidate):
+        add(c)
     # SQLite opened without WAL or a busy timeout, when the repository writes SQLite
     sqlite_writes = [q for q in idx.sites if (q.get("engine") or "") == "sqlite" and (q.get("statement") or "") in ("insert", "update", "delete")]
     for o in opens:

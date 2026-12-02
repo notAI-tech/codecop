@@ -189,6 +189,7 @@ _ENGINE_WORDS = {
 }
 _WORD_SPLIT = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])")
 DURABLE_OBJECT_SQL = re.compile(r"(?:^|\.)storage\.sql$")
+MIGRATION_DIR = re.compile(r"^v?\d{3,}[_.-]")
 
 
 def _engine_words(text: str) -> list[str]:
@@ -205,13 +206,21 @@ def _engine_words(text: str) -> list[str]:
     return found
 
 
-def receiver_engine(sink: str) -> str:
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def receiver_engine(sink: str, tables: list[str] | tuple = ()) -> str:
     """The engine a call's receiver names: `s.chConn.Select` -> clickhouse, `self.pg_pool.fetch` -> postgres.
     Empty when the receiver names no engine or more than one. A Cloudflare Durable Object's own storage
-    (`this.ctx.storage.sql.exec`, `state.storage.sql.exec`) is SQLite, whatever the project's other database is."""
+    (`this.ctx.storage.sql.exec`, `state.storage.sql.exec`) is SQLite, whatever the project's other database is.
+    A part that is the statement's own table or model (`prisma.clickhouseSyncState.findMany`) names no engine."""
     receiver = sink.rsplit(".", 1)[0] if "." in sink else ""
     if DURABLE_OBJECT_SQL.search(receiver):
         return "sqlite"
+    own = {_norm(t.split(".")[-1]) for t in tables}
+    if own:
+        receiver = ".".join(p for p in receiver.split(".") if _norm(p) not in own and _norm(p).rstrip("s") not in own)
     found = set(_engine_words(receiver))
     return next(iter(found)) if len(found) == 1 else ""
 
@@ -226,6 +235,8 @@ def path_engine(rel: str) -> str:
     if stem in _ENGINE_WORDS:
         return _ENGINE_WORDS[stem]
     for part in reversed(parts):
+        if MIGRATION_DIR.match(part):
+            continue        # `20240101_add_clickhouse_sync/`: a migration's name says what it changes, not its engine
         found = set(_engine_words(part))
         if len(found) == 1:
             return next(iter(found))

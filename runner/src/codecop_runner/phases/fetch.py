@@ -38,7 +38,9 @@ set -- "+$QJ_REF:refs/remotes/origin/codecop-head"
 if [ -n "$QJ_BASE_REF" ]; then
   set -- "$@" "+refs/heads/$QJ_BASE_REF:refs/remotes/origin/$QJ_BASE_REF"
 fi
-git -c credential.helper= fetch -q --no-tags --no-recurse-submodules origin "$@"
+depth=""
+if [ "${QJ_DEPTH:-0}" -gt 0 ]; then depth="--depth=$QJ_DEPTH"; fi
+git -c credential.helper= fetch -q --no-tags --no-recurse-submodules $depth origin "$@"
 target="${QJ_HEAD_SHA:-refs/remotes/origin/codecop-head}"
 # a branch, not a detached head: the scan records the branch it ran on (the base a pull request is compared with)
 if [ -n "$QJ_BRANCH" ]; then
@@ -105,7 +107,7 @@ class FetchPhase(Phase):
         else:
             ctx.gateway.open("git")
         env = {"QJ_NAME": name, "QJ_REF": ref, "QJ_BASE_REF": base, "QJ_HEAD_SHA": head_sha, "QJ_REMOTE": remote,
-               "QJ_BRANCH": branch_for(job),
+               "QJ_BRANCH": branch_for(job), "QJ_DEPTH": str(int(getattr(ctx.opts, "attribution_depth", 0) or 0)),
                "QJ_PROTOCOL": protocol, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
                "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/home/codecop",
                # the local source belongs to another uid: the upload-pack git starts for file:// drops GIT_CONFIG_*

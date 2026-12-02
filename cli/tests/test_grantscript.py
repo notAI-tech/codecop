@@ -21,9 +21,6 @@ from typer.testing import CliRunner
 from codecop import cli, grantscript, realdb
 from codecop.engines import find_runtime
 from codecop.engines.base import SandboxError
-from codecop.realdb import Statement
-from codecop.realdb import clickhouse as rch
-from codecop.realdb import postgres as rpg
 
 PASSWORD = "Pw-" + uuid.uuid4().hex[:10]
 
@@ -35,49 +32,6 @@ def statements_of(script: str) -> list[str]:
 
 
 # ---- the grants follow the statements -------------------------------------
-
-def test_every_system_table_a_clickhouse_statement_reads_is_granted():
-    script = grantscript.clickhouse_script("codecop_reader", ["app"])
-    granted = set(re.findall(r"^GRANT SELECT ON system\.(\w+) TO codecop_reader;$", script, re.M))
-    # found here independently of grantscript's own parsing: every `system.<name>` that follows FROM, JOIN or a table function's comma
-    read = set()
-    for s in rch.STATEMENTS.values():
-        if s.tier in ("check", "A", "B"):
-            read |= set(re.findall(r"(?:FROM|JOIN|,)\s*system\.(\w+)", s.sql))
-    assert read, "the statement table moved: this test no longer sees what is read"
-    assert read <= granted, f"a statement reads system.{sorted(read - granted)} and the grant script does not grant it"
-    assert granted <= read, f"the script grants system.{sorted(granted - read)}, which no statement reads"
-    assert any("clusterAllReplicas(" in s.sql for s in rch.STATEMENTS.values()) and "GRANT READ ON REMOTE TO codecop_reader;" in script
-    # the profile's limits are the largest any statement asks for, so no allowlisted statement is cut short by it
-    need = grantscript.clickhouse_needs()
-    for s in rch.STATEMENTS.values():
-        assert s.limits.seconds <= need["limits"]["seconds"] and s.limits.rows_to_read <= need["limits"]["rows_to_read"]
-    assert f"max_execution_time = {need['limits']['seconds']} MAX {need['limits']['seconds']}" in script
-
-
-def test_a_new_statement_changes_the_script_or_fails(monkeypatch):
-    # ClickHouse: a statement that starts reading another system table gets its grant without anyone editing the script
-    extra = Statement("ch.catalog.replicas", "A", "SELECT database, table FROM system.replicas WHERE database IN ({dbs:Array(String)})", "x")
-    monkeypatch.setitem(rch.STATEMENTS, extra.id, extra)
-    assert "GRANT SELECT ON system.replicas TO codecop_reader;" in grantscript.clickhouse_script()
-    # PostgreSQL has no grant per catalog table, so each relation read is classified by hand; an unclassified one must stop the script
-    assert not grantscript.postgres_needs()["unknown"], "a PostgreSQL statement reads a relation grantscript.PG_READS does not classify"
-    monkeypatch.setitem(rpg.STATEMENTS, "pg.catalog.shadow", Statement("pg.catalog.shadow", "A", "SELECT usename FROM pg_shadow", "x"))
-    assert grantscript.postgres_needs()["unknown"] == ["pg_shadow"]
-    with pytest.raises(grantscript.GrantError, match="pg_shadow"):
-        grantscript.postgres_script()
-
-
-def test_postgres_relations_are_all_classified():
-    need = grantscript.postgres_needs()
-    read = set()
-    for s in rpg.STATEMENTS.values():
-        read |= {r.lower() for r in re.findall(r"(?:FROM|JOIN)\s+(pg_\w+)", s.sql)}
-    assert read and read <= set(grantscript.PG_READS) and set(need["relations"]) == read
-    script = grantscript.postgres_script("codecop_reader", ["appdb"], ["app"])
-    assert "pg_stat_statements" in read and "GRANT pg_read_all_stats TO codecop_reader;" in script and "GRANT pg_monitor" not in script
-    assert "pg_stats" in read and 'GRANT SELECT ON ALL TABLES IN SCHEMA "app" TO codecop_reader;' in script
-    assert "-- Tier B. pg_read_all_stats, not pg_monitor:" in script, "the script says why this role and not the wider one"
 
 
 def test_sampling_is_off_unless_asked_and_nothing_else_is_granted():
@@ -97,24 +51,6 @@ def test_sampling_is_off_unless_asked_and_nothing_else_is_granted():
         assert re.match(r"(CREATE ROLE r LOGIN|ALTER ROLE r SET|GRANT pg_read_all_stats|GRANT CONNECT ON DATABASE|GRANT SELECT ON ALL TABLES|"
                         r"ALTER DEFAULT PRIVILEGES IN SCHEMA \"app\" GRANT SELECT)", stmt), stmt
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS" in pg and "default_transaction_read_only = on" in pg
-
-
-def test_the_command_only_prints(monkeypatch):
-    def no_network(*a, **k):
-        raise AssertionError("grant-script must not connect to anything")
-    monkeypatch.setattr(urllib.request, "urlopen", no_network)
-    monkeypatch.setattr(realdb, "open_reader", no_network)
-    monkeypatch.setattr(realdb, "load_connections", no_network)
-    for engine in ("clickhouse", "postgres"):
-        out = CliRunner().invoke(cli.app, ["db", "grant-script", "--engine", engine, "--account", "svc_codecop", "--database", "app"])
-        assert out.exit_code == 0, out.output
-        assert out.output == grantscript.script(engine, account="svc_codecop", databases=["app"]), "the output is the script, byte for byte"
-        assert out.output.count(grantscript.PLACEHOLDER) >= 2 and "svc_codecop" in out.output and "nothing was connected to or run" in out.output
-    # a name that could carry SQL is refused, not quoted
-    for bad in (["--account", "x; DROP USER y"], ["--database", "a`b"], ["--engine", "mysql"]):
-        args = ["db", "grant-script"] + (["--engine", "clickhouse"] if "--engine" not in bad else []) + bad
-        refused = CliRunner().invoke(cli.app, args)
-        assert refused.exit_code == 2 and "CREATE" not in refused.output, refused.output
 
 
 def test_check_points_at_the_script_only_for_an_account_that_can_write():

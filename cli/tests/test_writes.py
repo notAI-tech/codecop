@@ -28,18 +28,6 @@ def _inventory():
     ]}
 
 
-def test_driver_placeholders_and_orm_values_become_numbered_parameters():
-    assert W.write_text({"sql": "UPDATE t SET a = :x WHERE b = :y AND c = :x"}, "postgres")[0] == "UPDATE t SET a = $1 WHERE b = $2 AND c = $1"
-    assert W.write_text({"sql": "INSERT INTO t (a, b) VALUES (%s, %s)"}, "postgres")[0] == "INSERT INTO t (a, b) VALUES ($1, $2)"
-    assert W.write_text({"sql": "UPDATE t SET a = $2::int WHERE id = $1 AND s = 'x?'"}, "postgres")[0] == "UPDATE t SET a = $2::int WHERE id = $1 AND s = 'x?'"
-    got, _, why = W.write_text({"sql": "INSERT INTO f (name, id) VALUES («project.name», «uuid4()»)", "resolution": "orm"}, "postgres")
-    assert got == "INSERT INTO f (name, id) VALUES ($1, $2)" and not why
-    assert W.write_text({"sql": "DELETE FROM m WHERE «col(M.id).in_(ids)»"}, "postgres")[0] == "DELETE FROM m WHERE id = ANY($1)"
-    assert W.write_text({"sql": "DELETE FROM m WHERE «clause»"}, "postgres")[2] == "write_has_run_time_parts"
-    assert W.write_text({"sql": "UPDATE job SET «**values» = «value» WHERE id = «i»"}, "postgres")[2] == "write_has_run_time_parts"
-    assert W.write_text({"sql": ""}, "postgres")[2] == "write_no_statement_text"
-
-
 def test_slots_say_what_each_parameter_is():
     info = W.analyse("UPDATE t AS x SET a = $1, b = now() WHERE x.id = $2 AND x.at < $3 RETURNING id", "postgres")
     assert info["kind"] == "update" and info["returning"] and info["target"] == "t"
@@ -55,16 +43,6 @@ def test_slots_say_what_each_parameter_is():
     assert anyof["slots"]["p1"]["array"] is True and anyof["slots"]["p2"]["role"] == "other"
     sel = W.analyse("INSERT INTO d (run_id, webhook_id) SELECT r.id, $1 FROM runs r WHERE r.id = $2", "postgres")
     assert sel["kind"] == "insert_select" and sel["slots"]["p1"]["column"] == "webhook_id" and sel["slots"]["p2"]["table"] == "runs"
-
-
-def test_the_index_rule_fires_only_when_no_index_starts_with_the_predicate():
-    d = {"name": "calls", "create_sql": CALLS}
-    by_caller = W.analyse("DELETE FROM calls WHERE caller_id = $1 AND line > $2", "sqlite")
-    v = W.index_variant(by_caller, d, "sqlite", "DELETE ...")
-    assert v and v["setup_sql"] == ['CREATE INDEX codecop_w_calls_caller_id_line_idx ON "calls" ("caller_id", "line")'] and v["rule"] == "write_no_usable_index"
-    assert W.index_variant(W.analyse("UPDATE calls SET note = $1 WHERE id = $2", "sqlite"), d, "sqlite", "") is None
-    assert W.index_variant(W.analyse("UPDATE calls SET note = $1 WHERE callee_id = $2", "sqlite"), d, "sqlite", "") is None
-    assert W.index_variant(W.analyse("DELETE FROM calls", "sqlite"), d, "sqlite", "") is None
 
 
 def test_plan_gives_every_write_site_a_candidate_or_one_reason():

@@ -418,7 +418,9 @@ class PgWrites:
                     self.prelude = old
         self.values, self.how, self.text = values, how, text
         m = self.read(self.explain(text, runs + 1))
-        h, compared = self.digest(text)
+        # the final state is hashed only when a variant is compared with it: the hash reads the whole target table
+        # (every row as JSON), the largest part of a write baseline on a wide table, and nothing else uses it
+        h, compared = self.digest(text) if self.cand.get("variants") else (None, "not compared: no variant")
         self.base_hash = h
         m["result_hash"] = h or ""
         m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, tried=self.tried,
@@ -581,7 +583,8 @@ class SqliteWrites:
         m = timed[-1]
         m["runs"] = [t["duration_ms"] for t in timed]
         m["duration_ms"] = min(m["runs"])
-        m["result_hash"] = self.run_once(text, True)["result_hash"]
+        # the final state only when a variant is compared with it (it reads the whole target table)
+        m["result_hash"] = self.run_once(text, True)["result_hash"] if self.cand.get("variants") else ""
         m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, tried=i + 1, predicate_params=has_where,
                           state_hash=m["result_hash"], state_compared=f"final rows of {W.bare(wd.get('target') or '')}", sql_run=text[:4000])
         return m

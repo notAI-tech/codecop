@@ -26,6 +26,29 @@ log = logging.getLogger("codecop_runner.worker")
 GIB = 2**30
 
 
+def host_cpus() -> list[int]:
+    import os
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return list(range(os.cpu_count() or 0))
+
+
+def slot_cpuset(cfg: Config, slot: int) -> str:
+    """The CPUs of a job slot: block `slot` of sandbox_cpus_list (or this host's CPUs) cut into max_jobs blocks."""
+    from .dockerfilter import cpu_set
+    spec = str(getattr(cfg, "sandbox_cpus_list", "") or "").strip()
+    if spec.lower() == "none":
+        return ""
+    cpus = sorted(cpu_set(spec)) if spec else host_cpus()
+    n = max(1, cfg.max_jobs)
+    per = len(cpus) // n
+    if per < 1:
+        return ""
+    block = cpus[slot * per:(slot + 1) * per]
+    return ",".join(str(c) for c in block)
+
+
 class Admission:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -33,6 +56,7 @@ class Admission:
         self.used_cpus = 0.0
         self.used_mem = 0
         self.running: dict[str, Limits] = {}
+        self.slots: dict[str, int] = {}     # job -> its slot (which block of sandbox_cpus_list it is pinned to)
 
     def share(self) -> tuple[float, int]:
         n = max(1, self.cfg.max_jobs)
@@ -63,6 +87,9 @@ class Admission:
             if self.used_cpus + limits.cpus > self.cfg.cpu_budget + 1e-6 or self.used_mem + limits.memory_bytes > self.cfg.memory_budget_gb * GIB:
                 return False
             self.running[job_id] = limits
+            slot = min(set(range(max(1, self.cfg.max_jobs))) - set(self.slots.values()), default=0)
+            self.slots[job_id] = slot
+            limits.sandbox_cpuset = slot_cpuset(self.cfg, slot)
             self.used_cpus += limits.cpus
             self.used_mem += limits.memory_bytes
             return True
@@ -70,6 +97,7 @@ class Admission:
     def give(self, job_id: str) -> None:
         with self.lock:
             lim = self.running.pop(job_id, None)
+            self.slots.pop(job_id, None)
             if lim:
                 self.used_cpus -= lim.cpus
                 self.used_mem -= lim.memory_bytes
@@ -100,7 +128,7 @@ def recover(docker: dk.Docker, runner_id: str, client: RunnerClient | None) -> d
             jid = docker.labels_of(kind, name).get(dk.JOB_LABEL)
             if jid:
                 jobs.add(jid)
-    removed = docker.remove_labelled({dk.RUNNER_LABEL: runner_id}, keep_roles=("state",))
+    removed = docker.remove_labelled({dk.RUNNER_LABEL: runner_id}, keep_roles=("state", "testdata"))
     released = []
     for jid in sorted(jobs):
         if client is None:
@@ -185,19 +213,50 @@ class Worker:
                           sandbox_max_containers=self.cfg.sandbox_max_containers, pids_limit=self.cfg.pids_limit,
                           gateway_networks=self.cfg.gateway_networks, sandbox_slots=self.sandbox_slots,
                           **self.io,
-                          stop_grace_seconds=self.cfg.stop_grace_seconds, audit_exec=self.audit_exec)
+                          stop_grace_seconds=self.cfg.stop_grace_seconds, audit_exec=self.audit_exec,
+                          testdata_dir=str(self.cfg.work_path) if self.cfg.testdata else "",
+                          testdata_budget_bytes=int(self.cfg.testdata_budget_gb * 2**30), runner_name=self.cfg.name,
+                          attribution_depth=max(0, int(self.cfg.attribution_depth)))
 
     # ---- loops -------------------------------------------------------------------------------------------------
     def heartbeat_loop(self) -> None:
         while not self.stop.wait(self.cfg.heartbeat_seconds):
             try:
-                ans = self.client.heartbeat(sorted(self.jobs), host_load(str(self.cfg.work_path)), {"job": self.cfg.job_image})
+                ans = self.client.heartbeat(sorted(self.jobs), host_load(str(self.cfg.work_path)), {"job": self.cfg.job_image},
+                                            test_data=self.testdata_inventory())
                 self.paused = bool(ans.get("paused"))
+                self.testdata_sweep((ans.get("test_data") or {}).get("remove") or [])
                 wait = (ans.get("settings") or {}).get("claim_wait_seconds")
                 if wait:
                     self.cfg.claim_wait_seconds = int(wait)
             except ProtocolError as e:
                 log.warning("heartbeat failed: %s", e)
+
+    def testdata_inventory(self) -> list[dict] | None:
+        if not self.cfg.testdata:
+            return None
+        from . import testdata as td
+        return td.inventory(td.Store(self.cfg.work_path, self.cfg.runner_key))
+
+    def testdata_sweep(self, remove_ids=(), force: bool = False) -> list[dict]:
+        """Saved test data: what the console asked to remove now; idle and over-budget copies every ten minutes."""
+        if not self.cfg.testdata:
+            return []
+        if not remove_ids and not force and time.monotonic() - getattr(self, "_swept", 0.0) < 600:
+            return []
+        self._swept = time.monotonic()
+        from . import testdata as td
+        busy = {td.safe(str((j.ctx.job.get("repo") or {}).get("id") or (j.ctx.job.get("repo") or {}).get("full_name") or ""))
+                for j in list(self.jobs.values())}
+        try:
+            gone = td.sweep(self.docker, td.Store(self.cfg.work_path, self.cfg.runner_key),
+                            runner_budget_bytes=int(self.cfg.testdata_budget_gb * 2**30), remove_ids=remove_ids, busy=busy)
+        except Exception:       # noqa: BLE001 - a sweep that failed is tried again later
+            log.exception("saved test data sweep")
+            return []
+        for g in gone:
+            log.info("saved test data removed: %s (%s)", g.get("id") or "-", g.get("why"))
+        return gone
 
     def job_heartbeat_loop(self, job: Job) -> None:
         ctx = job.ctx
@@ -266,6 +325,8 @@ class Worker:
             except ProtocolError as e:
                 log.warning("artifact %s of %s: %s", name, jid, e)
         body = {k: summary.get(k) for k in ("state", "state_reason", "phases", "spent_usd", "exit_code")}
+        if summary.get("test_data"):
+            body["test_data"] = summary["test_data"]
         if summary.get("retry"):
             body["retry"] = True
         try:
@@ -336,6 +397,7 @@ class Worker:
         rec = recover(self.docker, self.cfg.runner_key, self.client)
         if rec["released"] or any(rec["removed"].values()):
             log.info("recovered: %s", rec)
+        self.testdata_sweep(force=True)
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
 
         def shutdown(signum, frame):

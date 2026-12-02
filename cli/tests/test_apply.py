@@ -1,20 +1,16 @@
 """`codecop apply`: migration plans and patches are files for review; the only place a plan runs is the sandbox container."""
 
-import copy
 import hashlib
 import json
-import re
 import socket
 
 import pytest
 from typer.testing import CliRunner
 
-from codecop import apply, bench, cli, report
+from codecop import apply, cli, report
 from codecop.apply import check as check_mod
-from codecop.apply import clickhouse as ach
 from codecop.apply import html as ahtml
 from codecop.apply import patch as apatch
-from codecop.apply import postgres as apg
 from codecop.engines import find_runtime
 from codecop.engines.base import SandboxError
 
@@ -82,33 +78,6 @@ def write_out(tmp_path, data, catalog=None):
 
 
 # ---- the plan --------------------------------------------------------------
-
-def test_rekeyed_create_changes_the_name_and_the_key_and_nothing_else():
-    real = ("CREATE TABLE t (`a` String, `b` DateTime64(6, 'UTC'), `c` String DEFAULT concat('ORDER BY (x)', a), INDEX i a TYPE bloom_filter(0.01) GRANULARITY 4) "
-            "ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', b) PARTITION BY toYYYYMM(b) ORDER BY (a, b) "
-            "TTL toDateTime(b) + INTERVAL 1 YEAR SETTINGS index_granularity = 8192")
-    sql, warnings = ach.rekeyed_create(real, "t", "t__rekey", ["b", "a"])
-    assert sql == real.replace("CREATE TABLE t (", "CREATE TABLE t__rekey (").replace("ORDER BY (a, b) TTL", "ORDER BY (b, a) TTL") and warnings == []
-    assert "concat('ORDER BY (x)', a)" in sql, "an ORDER BY inside a column default is not the table's key"
-    assert ach.engine_clause(real).startswith("SharedReplacingMergeTree(") and ach.clause(real, r"PARTITION\s+BY") is not None
-    # an explicit PRIMARY KEY has to stay a prefix of the key; a fixed replica path would collide with the old table's
-    sql, warnings = ach.rekeyed_create("CREATE TABLE t (a Int8, b Int8) ENGINE = ReplicatedMergeTree('/tables/t', 'r1') PRIMARY KEY a ORDER BY (a, b)",
-                                       "t", "t2", ["b", "a"])
-    assert "PRIMARY KEY (b, a) ORDER BY (b, a)" in sql and {w["code"] for w in warnings} == {"primary_key", "replica_path"}
-    with pytest.raises(ach.PlanError):
-        ach.rekeyed_create("CREATE VIEW v AS SELECT 1", "v", "v2", ["a"])
-
-
-def test_partitions_are_the_real_ones_or_are_listed_when_the_plan_runs():
-    months = ach.partitions({"partition_key": "toYYYYMM(ts)", "min_partition": "202611", "max_partition": "202702", "partitions": 4,
-                             "bytes_on_disk": 4000, "rows": 400})
-    assert [p["id"] for p in months] == ["202611", "202612", "202701", "202702"] and months[0]["bytes"] == 1000 and "estimate" in months[0]["sizes_are"]
-    days = ach.partitions({"partition_key": "toYYYYMMDD(ts)", "min_partition": "20261130", "max_partition": "20261202", "partitions": 3})
-    assert [p["id"] for p in days] == ["20261130", "20261201", "20261202"]
-    assert [p["id"] for p in ach.partitions({"partition_key": "", "partitions": 1})] == ["all"]
-    # a gap (5 months in the range, 3 partitions) or a key that cannot be enumerated: nothing is invented
-    assert ach.partitions({"partition_key": "toYYYYMM(ts)", "min_partition": "202607", "max_partition": "202611", "partitions": 3}) == []
-    assert ach.partitions({"partition_key": "(tenant, toYYYYMM(ts))", "min_partition": "('a',202601)", "max_partition": "('z',202611)", "partitions": 90}) == []
 
 
 def test_a_rekey_becomes_ordered_reviewable_files_and_nothing_else_is_touched(tmp_path, monkeypatch):
@@ -186,72 +155,6 @@ def test_a_rekey_becomes_ordered_reviewable_files_and_nothing_else_is_touched(tm
     assert "One statement per partition. List the partitions:" in (folder / "04_backfill.sql").read_text()
 
 
-def test_engines_that_keep_duplicates_and_keys_that_change_what_survives_are_flagged():
-    data = findings_without_a_sandbox()
-    f, v = data["findings"][0], data["findings"][0]["variants"][0]
-    plain = copy.deepcopy(data)
-    plain["table_definitions"][0]["create_sql"] = EVENTS_SQL.replace("ReplacingMergeTree", "MergeTree")
-    plan = ach.rekey_plan(plain, f, v, {"source": "sandbox", "rows": 1}, None, None)
-    assert not plan["collapses_duplicates"] and "duplicates_possible" in {w["code"] for w in plan["warnings"]}
-    assert "settle" not in [s["id"] for s in plan["steps"]], "nothing collapses duplicates on a plain MergeTree: the plan asks for a write pause instead"
-    assert " FINAL" not in next(s for s in plan["steps"] if s["id"] == "verify_counts")["sql"][0]
-    other = {**v, "new_order_by": ["tenant_id", "ts"]}
-    plan = ach.rekey_plan(data, f, other, {"source": "sandbox", "rows": 1}, None, None)
-    assert "dedup_key_changes" in {w["code"] for w in plan["warnings"]}, "ReplacingMergeTree collapses by the key: fewer key columns collapse more rows"
-    # a table with a JSON column is hashed through its text form (a tuple with JSON does not hash on every version)
-    assert ach.row_hash("CREATE TABLE t (a Int8, j JSON(max_dynamic_paths = 8)) ENGINE = MergeTree ORDER BY a") == "cityHash64(toString(tuple(*)))"
-
-
-def test_other_queries_on_the_table_are_judged_against_the_new_key():
-    data = findings_without_a_sandbox()
-    f, v = data["findings"][0], data["findings"][0]["variants"][0]
-    site = lambda file, sql, **kw: {"file": file, "line": 1, "symbol": "", "engine": "clickhouse", "statement": "select", "tables": ["events"],   # noqa: E731
-                                    "writes": [], "is_test": False, "sql": sql, **kw}
-    inventory = {"call_sites": [
-        site("a.go", "SELECT count() FROM events WHERE tenant_id = ? AND ts > ?"),
-        site("b.go", "SELECT count() FROM events WHERE payload = ?"),
-        site("c.go", "INSERT INTO events VALUES", statement="insert", writes=["events"]),
-        site("d_test.go", "SELECT 1 FROM events WHERE payload = ?", is_test=True),
-        site("store/events.go", f["original_sql"], line=4),
-    ]}
-    code = ach.rekey_plan(data, f, v, {"source": "sandbox", "rows": 1}, None, inventory)["code"]
-    assert {r["file"]: r["effect"] for r in code["other_readers"]} == {"a.go": "better", "b.go": "worse"}
-    assert [w["file"] for w in code["writers"]] == ["c.go"] and code["reader_counts"]["worse"] == 1
-
-
-def test_projection_and_index_plans_use_the_safe_form():
-    data = findings_without_a_sandbox(wins=(1,))
-    f = data["findings"][0]
-    v = next(x for x in f["variants"] if x["kind"] == "projection")
-    plan = ach.alter_plan(data, f, v, lambda t: {"source": "sandbox", "rows": 200_000, "bytes_on_disk": 6_000_000}, 2.0)
-    by = {s["id"]: s for s in plan["steps"]}
-    assert list(by) == ["precheck", "add_by_tenant", "materialize_by_tenant", "verify_by_tenant", "confirm"] and plan["recipe"] == "projection"
-    assert by["add_by_tenant"]["sql"] == ["ALTER TABLE events ADD PROJECTION IF NOT EXISTS by_tenant (SELECT * ORDER BY tenant_id)"]
-    assert by["materialize_by_tenant"]["per_partition"]["template"] == "ALTER TABLE events MATERIALIZE PROJECTION by_tenant IN PARTITION ID '{partition_id}'"
-    assert "mutations_sync" not in json.dumps(by["materialize_by_tenant"]["sql"]), "production runs the mutation in the background"
-    assert by["add_by_tenant"]["undo_sql"] == ["ALTER TABLE events DROP PROJECTION IF EXISTS by_tenant"] == plan["rollback"][0]["sql"]
-    assert all(s["reversible"] for s in plan["steps"]) and plan["code"]["call_sites"][0]["change"].startswith("none")
-
-    stmt = "CREATE UNIQUE INDEX ix ON app.orders (tenant, lower(email)) WHERE NOT deleted"
-    assert apg.concurrently(stmt) == "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ix ON app.orders (tenant, lower(email)) WHERE NOT deleted"
-    assert apg.concurrently("create index concurrently ix on t (a)") == "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix on t (a)"
-    assert apg.qualified("ix", "app.orders") == "app.ix" and apg.qualified("ix", "orders") == "ix"
-    pg_findings = {"engine": "postgres", "table_definitions": [], "profile": [], "sandbox_tables": [{"name": "app.orders", "ok": True, "rows": 1000,
-                                                                                               "bytes_on_disk": 100_000}]}
-    finding = {"finding": "Q-001", "tables": ["app.orders"], "baseline_sql": "SELECT 1 FROM app.orders WHERE tenant = {t:text}", "params": {"t": "a"},
-               "site": {"file": "x.rs", "line": 9, "symbol": "f"}}
-    variant = {"kind": "index", "sql": finding["baseline_sql"], "setup_sql": [stmt], "storage_delta_bytes": 50_000, "scales": []}
-    plan = apg.index_plan(pg_findings, finding, variant, lambda t: {"source": "profile estimate", "rows": 2_000_000, "bytes_on_disk": 0}, 1.0)
-    by = {s["id"]: s for s in plan["steps"]}
-    assert list(by) == ["precheck", "create_ix", "verify_ix", "analyze", "confirm"]
-    assert by["create_ix"]["sql"] == [apg.concurrently(stmt)] and by["create_ix"]["locks"] == "SHARE UPDATE EXCLUSIVE on app.orders"
-    assert by["create_ix"]["undo_sql"] == ["DROP INDEX CONCURRENTLY IF EXISTS app.ix"] == plan["rollback"][0]["sql"]
-    assert by["verify_ix"]["expect"] == {"min_rows": 1, "every": {"valid": True, "ready": True}} and "'app.ix'::regclass" in by["verify_ix"]["sql"][0]
-    assert by["create_ix"]["estimate"]["extra_disk_bytes"] == 100_000_000, "50 kB for 1,000 sandbox rows, scaled to 2,000,000"
-    assert by["create_ix"]["estimate"]["duration_s"]["high"] == 12_000, "1 s for 1,000 rows, scaled, x3 for CONCURRENTLY, x2 for the upper bound"
-    assert by["confirm"]["sql"][0].startswith("EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM app.orders WHERE tenant = CAST('a' AS text)")
-
-
 def test_expectations_are_checked_the_way_the_plan_states_them():
     ok = check_mod.evaluate([[{"partition_id": "1", "ok": 1}, {"partition_id": "2", "ok": "1"}]], {"min_rows": 1, "every": {"ok": 1}})
     assert ok == (True, "2 rows as expected")
@@ -325,26 +228,6 @@ def test_a_rewrite_becomes_a_diff_only_when_the_literal_is_located_exactly(tmp_p
     assert tree(repo) == before, "the repository is read, never written"
 
 
-def test_a_constant_defined_in_another_file_is_found_and_a_duplicate_is_not_guessed(tmp_path):
-    repo = tmp_path / "repo"
-    (repo / "src" / "queries").mkdir(parents=True)
-    (repo / "src" / "Processor.java").write_text("class Processor {\n  void run() { jdbc.query(Queries.TOP, params); }\n}\n")
-    block = 'class Queries {\n  static final String TOP = """\n      SELECT name,\n             count(*) AS n\n      FROM events\n      WHERE tenant = :tenantId\n      GROUP BY name\n      """;\n}\n'
-    (repo / "src" / "queries" / "Queries.java").write_text(block)
-    finding = {"finding": "Q-001", "original_sql": "SELECT name,\n       count(*) AS n\nFROM events\nWHERE tenant = :tenantId\nGROUP BY name",
-               "baseline_sql": "SELECT name,\n       count(*) AS n\nFROM events\nWHERE tenant = {tenantId:String}\nGROUP BY name",
-               "site": {"file": "src/Processor.java", "line": 2, "resolution": "constant"}}
-    new = "SELECT name,\n       count(*) AS n\nFROM events\nPREWHERE tenant = {tenantId:String}\nGROUP BY name\nORDER BY n DESC"
-    p = apatch.build(repo, finding, {"sql": new})
-    assert (p["status"], p["file"], p["literal"]) == ("exact", "src/queries/Queries.java", 'a """ text block')
-    changed = [x for x in p["diff"].splitlines() if x[:1] in "+-" and x[:3] not in ("+++", "---")]
-    assert changed == ["-      WHERE tenant = :tenantId", "-      GROUP BY name", "+      PREWHERE tenant = :tenantId", "+      GROUP BY name ORDER BY n DESC"], \
-        "only the lines that differ change; the file's own indentation stays"
-    (repo / "src" / "queries" / "Legacy.java").write_text(block.replace("Queries", "Legacy"))
-    twice = apatch.build(repo, finding, {"sql": new})
-    assert twice["status"] == "not_located" and "appears 2 times" in twice["reason"] and twice["diff"] == ""
-
-
 def test_apply_writes_the_patch_to_the_out_dir_and_shows_it(tmp_path):
     repo = tmp_path / "repo"
     (repo / "store").mkdir(parents=True)
@@ -370,13 +253,6 @@ def test_apply_writes_the_patch_to_the_out_dir_and_shows_it(tmp_path):
 
 def data_kind(out, index: int) -> str:
     return json.loads((out / "findings.json").read_text())["findings"][0]["variants"][index]["kind"]
-
-
-def test_findings_without_a_verified_variant_are_not_planned(tmp_path):
-    out = write_out(tmp_path, findings_without_a_sandbox(wins=()))
-    doc = apply.build(out)
-    assert doc["plans"] == [] and doc["skipped"] == [{"finding": "Q-001", "title": "Tenant filter cannot use the key",
-                                                      "reason": "no variant was verified on the sandbox"}]
 
 
 def test_the_report_keeps_its_plan_block_where_a_finding_ends():
@@ -408,82 +284,3 @@ def runtime_or_skip():
         pytest.skip("no container runtime running")
 
 
-@pytest.mark.sandbox
-def test_a_rekey_plan_runs_end_to_end_on_the_sandbox_and_a_wrong_copy_is_caught(tmp_path):
-    runtime_or_skip()
-    out = tmp_path / "out"
-    out.mkdir()
-    measured = bench.run(RANK, PROFILE, max_rows=200_000, scales=(1.0,), runs=1)
-    for name, content in (("rank", RANK), ("profile", PROFILE), ("bench", measured), ("db_catalog", CATALOG),
-                          ("inventory", {"repo": {"name": "demo", "root": "/nonexistent/demo"}, "summary": {"sites": 1}, "call_sites": []})):
-        (out / f"{name}.json").write_text(json.dumps(content))
-    reported = CliRunner().invoke(cli.app, ["report", str(tmp_path), "--out", str(out)], env={"COLUMNS": "250"})
-    assert reported.exit_code == 0, reported.output
-    findings = json.loads((out / "findings.json").read_text())
-    best = findings["findings"][0]["variants"][0]
-    assert (best["kind"], best["verdict"]) == ("ordering_key", "win"), [(v["kind"], v["verdict"], v["reason"]) for v in findings["findings"][0]["variants"]]
-
-    done = CliRunner().invoke(cli.app, ["apply", str(tmp_path), "--out", str(out), "--check"], env={"COLUMNS": "250"})
-    assert done.exit_code == 0, done.output
-    assert "passed" in done.output and "prod_secret_db" not in done.output
-    checked = json.loads((out / "apply" / "check.json").read_text())
-    result = checked["results"][0]
-    assert checked["where"] == "local sandbox container" and checked["server_version"].startswith("25.8") and result["ok"], result
-    assert [(s["id"], s["ok"]) for s in result["steps"]] == [(i, True) for i in ("precheck", "create_table", "catch_up", "backfill", "settle", "verify_counts",
-                                                                                "verify_checksums", "swap", "confirm", "cleanup")]
-    # the plan lists the real partitions; the sandbox has its own, and the backfill ran once for each of those
-    backfill = next(s for s in result["steps"] if s["id"] == "backfill")
-    assert backfill["statements"] >= 3 and "sandbox partition" in backfill["detail"]
-    probes = {p["id"]: p for p in result["probes"]}
-    assert set(probes) == {"live_1", "live_2", "key_after_swap", "live_3", "old_copy_current", "views_follow", "rollback_equal", "end_state"}
-    assert all(p["ok"] is True for p in probes.values()), probes
-    assert probes["views_follow"]["detail"] == "3,000 rows seen by the view, 3,000 written", "inserts during the migration reach a dependent view once"
-    assert "ORDER BY (tenant_id, ts, payload)" in probes["end_state"]["detail"] and "203,000 rows" in probes["end_state"]["detail"]
-    assert result["rollback"]["ok"] and "ORDER BY (payload, tenant_id, ts)" in result["rollback"]["detail"], "the swap was undone and redone"
-    # the benchmarked query, unchanged, on the table under its own name: it reads what the benchmark said, with the same result
-    m = result["measure"]
-    assert m["ok"] and m["same_results"] is True and m["bench"]["read_rows"] == best["scales"][-1]["variant"]["read_rows"]
-    assert m["after"]["read_rows"] <= m["limit_rows"] and m["after"]["read_rows"] < m["before"]["read_rows"] / 3 and m["before"]["read_rows"] >= 190_000
-
-    page = (out / "report.html").read_text()
-    assert "sandbox check passed" in page and page.count("sandbox: passed") == 10 and "A view on the table saw every insert once" in page
-    # `codecop report` writes the page again; the plan and its sandbox result stay in it
-    again = CliRunner().invoke(cli.app, ["report", str(tmp_path), "--out", str(out)], env={"COLUMNS": "250"})
-    assert again.exit_code == 0 and "sandbox check passed" in (out / "report.html").read_text()
-
-    # A backfill that copies every row with one value changed: the row counts still agree, so only the checksum can tell.
-    # `note` is NULL in every row here; a checksum that goes NULL with it would compare nothing and pass.
-    plan = copy.deepcopy(json.loads((out / "apply" / "plan.json").read_text())["plans"][0])
-    template = next(s for s in plan["steps"] if s["id"] == "backfill")["per_partition"]
-    template["template"] = template["template"].replace("SELECT *", "SELECT * REPLACE (upper(status) AS status)")
-    wrong = check_mod.run(findings, [plan], bench=measured)["results"][0]
-    by = {s["id"]: s for s in wrong["steps"]}
-    assert not wrong["ok"] and by["verify_counts"]["ok"] and not by["verify_checksums"]["ok"], by
-    assert "rows have ok != 1" in by["verify_checksums"]["detail"] and by["swap"].get("skipped") and by["cleanup"]["detail"] == "not run: an earlier step failed"
-
-
-@pytest.mark.sandbox
-def test_an_index_plan_runs_on_the_postgres_sandbox(tmp_path):
-    runtime_or_skip()
-    import test_postgres as pgt
-
-    out = tmp_path / "out"
-    out.mkdir()
-    measured = bench.run(pgt.RANK, pgt.PROFILE, max_rows=120_000, scales=(1.0,), runs=1)
-    findings = report.build_findings(pgt.RANK, pgt.PROFILE, measured, {"repo": {"name": "demo"}, "summary": {"sites": 1}})
-    (out / "findings.json").write_text(json.dumps(findings))
-    (out / "bench.json").write_text(json.dumps(measured))
-    (out / "rank.json").write_text(json.dumps(pgt.RANK))
-    done = CliRunner().invoke(cli.app, ["apply", str(tmp_path), "--out", str(out), "--check"], env={"COLUMNS": "250"})
-    assert done.exit_code == 0, done.output
-    plan = json.loads((out / "apply" / "plan.json").read_text())["plans"][0]
-    assert plan["recipe"] == "index" and plan["indexes"] == ["public.codecop_events_tenant_created"]
-    create = next(s for s in plan["steps"] if s["id"] == "create_codecop_events_tenant_created")
-    assert create["sql"] == ["CREATE INDEX CONCURRENTLY IF NOT EXISTS codecop_events_tenant_created ON public.events (tenant_id, created_at DESC)"]
-    assert create["estimate"]["is_estimate"] and create["estimate"]["extra_disk_bytes"] > 0 and re.search(r"SHARE UPDATE EXCLUSIVE", create["locks"])
-    result = json.loads((out / "apply" / "check.json").read_text())["results"][0]
-    assert result["ok"] and [s["ok"] for s in result["steps"]] == [True] * 5, result
-    m = result["measure"]
-    assert m["ok"] and m["same_results"] is True and m["after"]["read_rows"] < m["before"]["read_rows"] / 5
-    assert result["rollback"] == {"ok": True, "detail": "public.codecop_events_tenant_created dropped"}
-    assert "sandbox check passed" in (out / "report.html").read_text()

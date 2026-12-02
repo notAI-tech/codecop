@@ -50,6 +50,8 @@ def fix_of(f: dict, engine: str = "") -> dict | None:
                             _norm(ix.get("where") or ""), "unique" if ix.get("unique") else ""))
             stmt = next((s for s in setup if re.search(r"\bCREATE\s+(UNIQUE\s+)?INDEX\b", s, re.I)), "")
             return {"key": key, "label": "Unique index" if ix.get("unique") else "Index", "table": table,
+                    # one index whatever its INCLUDE, method or name: two findings proposing it are one fix in every total
+                    "index": "|".join(("index", engine, table.lower(), ",".join(_norm(c) for c in ix["columns"]))),
                     "text": _flat(stmt) or f"CREATE INDEX ON {table} ({', '.join(map(str, ix['columns']))})"}
     if kind in ORDER_KINDS:
         order = [_flat(c) for c in v.get("new_order_by") or [] if str(c).strip()]
@@ -78,16 +80,22 @@ def is_trade_off(f: dict) -> bool:
 
 
 WRITE_COST_UNKNOWN_REASONS = {"insert_cost_not_measured"}
+# verified in the sandbox and still not a fix worth doing (worth.py): outcome nothing_to_gain with one of these reasons
+VERIFIED_NOT_WORTH = {"negligible_gain": "negligible", "already_indexed": "already_indexed", "same_as_another": "same_fix"}
 PROOF_WORDS = {"proven": "Verified win", "trade_off": "Trade-off", "write_cost_unknown": "Reads less, write cost not measured",
+               "negligible": "Low value fix", "already_indexed": "Low value fix: already indexed",
+               "same_fix": "Same fix as another finding",
                "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain",
                "unverified": "Not verified"}
 
 
 def proof_state(f: dict) -> str:
-    """proven, trade_off, write_cost_unknown, blocked, not_judged, nothing_to_gain or unverified: the one rule every
-    "verified fix" count of the CLI uses (the summary, report.html, the pull-request comment). A finding is proven only
-    when the sandbox verified its best variant (status verified) and its own outcome says Fixed (or it has none); a
-    trade-off is never proven; reads verified with the insert side not measured is its own state."""
+    """proven, trade_off, write_cost_unknown, negligible, already_indexed, same_fix, blocked, not_judged, nothing_to_gain or
+    unverified: the one rule every "verified fix" count of the CLI uses (the summary, report.html, the pull-request
+    comment). A finding is proven only when the sandbox verified its best variant (status verified) and its own outcome
+    says Fixed (or it has none); a trade-off is never proven; reads verified with the insert side not measured is its own
+    state, and so is a verified win that is not worth doing (worth.py: negligible at this size, an index the repository
+    already has, the same index as another finding's)."""
     o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
     state = o.get("state") if isinstance(o.get("state"), str) else ""
     if f.get("status") == "verified":
@@ -97,6 +105,8 @@ def proof_state(f: dict) -> str:
             return "proven"
         if o.get("reason") in WRITE_COST_UNKNOWN_REASONS:
             return "write_cost_unknown"
+        if state == "nothing_to_gain" and o.get("reason") in VERIFIED_NOT_WORTH:
+            return VERIFIED_NOT_WORTH[o["reason"]]
     return state if state in ("blocked", "not_judged", "nothing_to_gain") else "unverified"
 
 
@@ -115,14 +125,47 @@ def summary(findings: list[dict], engine: str = "") -> dict:
         if proof_state(f) != "proven":
             continue
         fix = fix_of(f, engine)
-        key = fix["key"] if fix else f"#{id(f)}"
+        key = (fix.get("index") or fix["key"]) if fix else f"#{id(f)}"
         g = groups.setdefault(key, {**(fix or {"label": "", "text": ""}), "sites": [], "n": 0})
         g["n"] += 1
-        if place(f) not in g["sites"]:
-            g["sites"].append(place(f))
+        # the call sites of findings whose index this one's serves too (worth.py `also_serves`): one fix, more sites
+        also = [(x.get("file"), x.get("line")) for x in ((f.get("outcome") or {}).get("evidence") or {}).get("also_serves") or []
+                if isinstance(x, dict) and x.get("file")]
+        for p in [place(f), *also]:
+            if p not in g["sites"]:
+                g["sites"].append(p)
     shared = sorted((g for g in groups.values() if len(g["sites"]) > 1), key=lambda g: -len(g["sites"]))
     return {"fixes": len(groups), "call_sites": len({p for g in groups.values() for p in g["sites"]}),
             "findings": sum(g["n"] for g in groups.values()), "shared": shared}
+
+
+def headline(findings: list[dict], suggestions: list[dict] | None = None, engine: str = "") -> dict:
+    """The one count of verified fixes every headline shows (report header, budget strip, console): the proven statement
+    fixes (summary) plus the index advisor's Fixed suggestions (an index no statement finding proposed: advisor_worth
+    counts a twin of a statement finding's index under that finding). {fixes, call_sites, statement_fixes, advisor_fixes,
+    sites_of_same_fix}: `sites_of_same_fix`, the call sites counted through a finding whose index another one's serves."""
+    fx = summary(findings, engine)
+    sites = {p for g in fx["shared"] for p in g["sites"]} if fx["shared"] else set()
+    own = {place(f) for f in findings if proof_state(f) == "proven"}
+    adv = [s for s in suggestions or [] if isinstance(s, dict) and ((s.get("outcome") or {}).get("state") == "fixed" if isinstance(s.get("outcome"), dict)
+                                                                   else s.get("verdict") == "fixed")]
+    # an advisor index a proven statement finding already proposes is that fix, counted once
+    have = {"|".join(fix["index"].split("|")[2:]) for f in findings if proof_state(f) == "proven"
+            for fix in [fix_of(f, engine)] if fix and fix.get("index")}
+
+    def adv_index(s: dict) -> str:
+        k = s.get("key") if isinstance(s.get("key"), dict) else s
+        cols = [c.get("column") if isinstance(c, dict) else c for c in k.get("columns") or []]
+        return f"{str(s.get('table') or k.get('table') or '').replace(chr(34), '').rsplit('.', 1)[-1].lower()}|{','.join(_norm(c) for c in cols)}"
+    adv = [s for s in adv if adv_index(s) not in have]
+    adv_sites = set()
+    for s in adv:
+        for x in s.get("serves") or []:
+            if isinstance(x, dict) and x.get("file") and x.get("verdict") == "win":
+                adv_sites.add((x.get("file"), x.get("line")))
+    all_sites = sites | own | adv_sites
+    return {"fixes": fx["fixes"] + len(adv), "call_sites": len(all_sites), "statement_fixes": fx["fixes"], "advisor_fixes": len(adv),
+            "sites_of_same_fix": len(sites - own)}
 
 
 def words(fixes: int, sites: int) -> str:

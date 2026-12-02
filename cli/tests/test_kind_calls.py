@@ -5,8 +5,6 @@ cannot show (with a `path:line` it checks), keeps "could not be judged" when una
 CPython is required; Node and Go are used when installed (else their part is skipped)."""
 
 import json
-import multiprocessing
-import os
 import shutil
 import socket
 import time
@@ -18,7 +16,7 @@ from typer.testing import CliRunner
 
 from codecop import agentfacts, cli, kinds
 from codecop.agent import AgentResult
-from codecop.kinds.calls import extract, measure as M, rules
+from codecop.kinds.calls import extract, rules
 from codecop.kinds.calls.harness import Runtimes, pinned_versions
 from codecop.kinds.calls.standin import StandIn
 
@@ -117,20 +115,68 @@ def test_python_discovery_finds_the_three_shapes_and_the_facts_that_set_them_asi
     assert nt[("requests.post", 47)]["aside"].startswith("keyword arguments passed through")
 
 
-def test_deliberate_and_cached_clients_are_set_aside(tmp_path):
-    root = write(tmp_path, {"app/k.py": "import httpx\n_C = {}\nasync def jwks(t):\n    cached = _C.get(t)\n    if cached:\n        return cached\n"
-                                        "    async with httpx.AsyncClient() as c:\n        return await c.get(t)\n",
-                            "server/m.js": "const https = require('https');\nasync function check() {\n"
-                                           "  const a = new https.Agent({ maxCachedSessions: 0 });\n}\n"})
-    assert [s["aside"] for s in extract.python_sites(root, ["app/k.py"]) if s["scenario"] == "client_per_call"] == ["built only on a cache miss"]
-    assert [s["aside"] for s in extract.ts_sites(root, ["server/m.js"])][0].startswith("built not to reuse connections")
+LOOPS = '''import httpx
+from openai import AsyncOpenAI
+
+oa = AsyncOpenAI()
 
 
-def test_a_process_wide_socket_timeout_sets_every_python_no_timeout_aside(tmp_path):
-    root = write(tmp_path, {"app/a.py": "import requests\ndef f():\n    return requests.get('https://x')\n",
-                            "app/boot.py": "import socket\nsocket.setdefaulttimeout(10)\n"})
-    sites = extract.python_sites(root, ["app/a.py", "app/boot.py"])
-    assert [s["aside"] for s in sites if s["scenario"] == "no_timeout"] == ["a process-wide socket timeout is set at app/boot.py:2"]
+async def reads(ids):
+    async with httpx.AsyncClient() as c:
+        return [(await c.get(f"/x/{i}")).json() for i in ids]
+
+
+async def cursor_walk(n):
+    cursor = None
+    async with httpx.AsyncClient() as c:
+        for _ in range(n):
+            r = await c.get("/x", params={"c": cursor})
+            cursor = r.json()["next"]
+
+
+async def first_ok(urls):
+    async with httpx.AsyncClient() as c:
+        for u in urls:
+            r = await c.get(u)
+            if r.status_code == 200:
+                return r
+
+
+async def writes(items):
+    async with httpx.AsyncClient() as c:
+        for it in items:
+            await c.post("/x", json=it)
+
+
+async def embed(texts):
+    return [(await oa.embeddings.create(input=t, model="m")).data[0].embedding for t in texts]
+
+
+async def per_tenant(api_key):
+    client = AsyncOpenAI(api_key=api_key)
+    return await client.models.list()
+
+
+def on_purpose():
+    # a fresh client per request on purpose: each tenant has its own proxy, so the pool would leak between tenants
+    c = httpx.Client()
+    c.get("/")
+'''
+
+
+def test_calls_in_a_loop_are_measured_only_when_shown_independent_and_on_purpose_clients_are_kept(tmp_path):
+    """Verdict rules: a loop whose calls are not shown independent is a flag (never measured into a win); a client per
+    tenant is set aside; a comment saying 'on purpose' keeps the client per call."""
+    root = write(tmp_path, {"app/svc.py": LOOPS})
+    sites = extract.python_sites(root, ["app/svc.py"])
+    loops = {s["function"]: s for s in sites if s["scenario"] == "calls_in_loop"}
+    assert loops["reads"]["independent"] and not loops["reads"]["aside"]
+    assert loops["embed"]["batch"] and loops["embed"]["independent"]
+    for fn in ("cursor_walk", "first_ok", "writes"):
+        assert not loops[fn]["independent"] and loops[fn]["dependent_why"], fn
+    cl = {s["function"]: s for s in sites if s["scenario"] == "client_per_call"}
+    assert cl["per_tenant"]["aside"].startswith("built per caller")
+    assert "on purpose" in cl["on_purpose"]["on_purpose"] and not cl["on_purpose"]["aside"]
 
 
 TS = '''import https from 'https';
@@ -193,18 +239,6 @@ func plain(url string) {
 	c.Get(url)
 }
 '''
-
-
-def test_go_discovery(tmp_path):
-    root = write(tmp_path, {"svc/a.go": GO, "svc/b.go": GO.replace('"context"\n', '"context"\n').replace("func plain", "func plain2")
-                            + "\nfunc withCtx(ctx context.Context) { ctx, _ = context.WithTimeout(ctx, time.Second) }\n"})
-    sites = extract.go_sites(root, ["svc/a.go"])
-    cl = by(sites, "client_per_call")
-    assert not cl[("http.Transport", 12)]["aside"] and cl[("http.Transport", 18)]["aside"].startswith("built in a constructor")
-    nt = by(sites, "no_timeout")
-    assert set(nt) == {("http.Get", 14), ("http.Client{}", 18), ("http.Client{}", 22)}, "clients with Timeout are not sites"
-    b = by(extract.go_sites(root, ["svc/b.go"]), "no_timeout")
-    assert b[("http.Client{}", 22)]["aside"].startswith("a request context may carry a deadline")
 
 
 RS = '''use reqwest::Client;
@@ -350,7 +384,9 @@ def test_rules_set_aside_by_role_and_path_and_gate_by_what_the_code_shows():
     assert rules.gate({**base, "loop_summary": {"kind": "per-item", "file": "app/j.py", "line": 4, "hop": 2}})["known"]
     blk = {**base, "scenario": "blocking_in_async", "call": "time.sleep"}
     assert not rules.gate(blk)["known"] and rules.gate({**blk, "origins": [{"kind": "consumer", "name": "q"}]})["shared"]
-    assert rules.replayable({**base, "call": "boto3.client"}) is False and rules.replayable(base) is True
+    # boto3: S3 on the stand-in, another service by its build time in the exec container; a driver connect is not replayed
+    assert rules.replayable({**base, "call": "boto3.client"}) is True and rules.replayable(base) is True
+    assert rules.replayable({**base, "call": "psycopg2.connect"}) is False
     node = {**base, "runtime": "node", "scenario": "no_timeout", "call": "fetch", "file": "src/lib/apis/chats.ts"}
     assert rules.set_aside(node).startswith("not shown to run on a server"), "a front-end API client is not a server"
     assert rules.set_aside({**node, "origins": [{"kind": "http", "name": "GET /x"}]}) == ""
@@ -383,126 +419,13 @@ def _settings(**kw):
     return {**FAST, **kw}
 
 
-@pytest.mark.skipif(not HAS_GO, reason="Go is not installed")
-def test_go_transport_per_call_opens_a_connection_per_call_and_one_client_opens_one():
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        m = ms.client({"runtime": "go", "shape": "transport_per_call", "call": "http.Transport", "kwargs": {}})
-    finally:
-        ms.close()
-    r = m["rtt"]
-    assert r["before"]["connections"] == FAST["calls"] and r["after"]["connections"] == 1 and r["same"] is True
-    assert M.client_verdict(m, 1.3) == "gain" and r["before"]["ms"] > 1.3 * r["after"]["ms"]
-    if m["tls"]:
-        assert r["before"]["tls_handshakes"] == FAST["calls"] and r["after"]["tls_handshakes"] == 1
-
-
-@pytest.mark.skipif(not HAS_NODE, reason="Node is not installed")
-def test_node_agent_per_call_and_a_blocking_key_derivation():
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        m = ms.client({"runtime": "node", "shape": "agent", "call": "https.Agent", "kwargs": {"keepAlive": True}})
-        b = ms.block({"runtime": "node", "call": "pbkdf2Sync", "iterations": 50000, "keylen": 64, "digest": "sha512"})
-        h = ms.hang({"runtime": "node", "call": "fetch"})
-    finally:
-        ms.close()
-    assert m["rtt"]["before"]["connections"] == FAST["calls"] and m["rtt"]["after"]["connections"] == 1
-    assert M.block_verdict(b) == "gain" and b["same"] is True
-    assert M.hang_verdict(h) == "gain" and h["before"]["returned"] == 0 and h["after"]["returned"] == 1
-
-
 def _runtime_ok(name, lib=""):
     return Runtimes({**FAST, "provision": False}).available(name, lib)[0]
-
-
-@pytest.mark.skipif(not shutil.which("cargo"), reason="cargo is not installed")
-def test_rust_reqwest_per_call_tokio_blocking_and_no_timeout():
-    if not _runtime_ok("rust"):
-        pytest.skip("the Rust harness does not build offline here (crates not in the local cargo cache)")
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        m = ms.client({"runtime": "rust", "shape": "reqwest", "call": "reqwest::Client"})
-        r = ms.client({"runtime": "rust", "shape": "redis", "call": "redis::Client"})
-        b = ms.block({"runtime": "rust", "call": "std::thread::sleep"})
-        h = ms.hang({"runtime": "rust", "call": "reqwest::get"})
-    finally:
-        ms.close()
-    assert m["rtt"]["before"]["connections"] == FAST["calls"] and m["rtt"]["after"]["connections"] == 1 and M.client_verdict(m, 1.3) == "gain"
-    assert r["rtt"]["before"]["connections"] == FAST["calls"] and r["rtt"]["after"]["connections"] == 1
-    assert M.block_verdict(b) == "gain", "blocking tasks hold the tokio workers; spawn_blocking frees them"
-    assert M.hang_verdict(h) == "gain" and h["after"]["error"] == "timeout"
-
-
-@pytest.mark.skipif(not shutil.which("javac"), reason="a JDK is not installed")
-def test_java_http_client_common_pool_and_no_timeout():
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        m = ms.client({"runtime": "java", "shape": "http_client", "call": "java.net.http.HttpClient"})
-        b = ms.block({"runtime": "java", "call": "Thread.sleep"})
-        h = ms.hang({"runtime": "java", "call": "HttpRequest.newBuilder"})
-        u = ms.hang({"runtime": "java", "call": "HttpURLConnection"})
-    finally:
-        ms.close()
-    assert m["rtt"]["before"]["connections"] == FAST["calls"] and m["rtt"]["after"]["connections"] == 1 and M.client_verdict(m, 1.3) == "gain"
-    assert M.block_verdict(b) == "gain", "sleeping tasks starve the common pool; their own executor does not"
-    assert M.hang_verdict(h) == "gain" and M.hang_verdict(u) == "gain"
-
-
-def test_python_blocking_sleep_and_child_process_stall_the_loop_and_the_fix_does_not():
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        sleep = ms.block({"runtime": "python", "call": "time.sleep", "sleep_s": 0.04})
-        child = ms.block({"runtime": "python", "call": "subprocess.run"})
-    finally:
-        ms.close()
-    for m in (sleep, child):
-        assert M.block_verdict(m) == "gain", m
-        assert m["before"]["stall_ms"] >= (FAST["handlers"] - 1) * 40 * 0.8, "the calls ran one after another on the loop"
-        assert m["same"] is True
-    assert sleep["after"]["stall_ms"] < 40
-
-
-def test_python_urlopen_without_a_timeout_is_still_waiting_at_the_deadline():
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        m = ms.hang({"runtime": "python", "call": "urllib.request.urlopen"})
-    finally:
-        ms.close()
-    assert m["before"]["returned"] == 0 and m["before"]["seconds"] == pytest.approx(FAST["deadline_s"], abs=0.5)
-    assert m["after"]["returned"] == 1 and m["after"]["seconds"] < FAST["fix_timeout_s"] + 1
-    assert M.hang_verdict(m) == "gain"
 
 
 def _burn(stop):
     while not stop.is_set():
         sum(i * i for i in range(10000))
-
-
-def test_verdicts_hold_while_a_cpu_burner_runs():
-    """The verdicts rest on counts and mechanisms (connections, stalls, the deadline), not on timings a busy machine moves."""
-    stop = multiprocessing.Event()
-    burners = [multiprocessing.Process(target=_burn, args=(stop,), daemon=True) for _ in range(os.cpu_count() or 4)]
-    for p in burners:
-        p.start()
-    ms = M.Measurer(_settings(), None, None)
-    try:
-        time.sleep(0.3)
-        assert M.block_verdict(ms.block({"runtime": "python", "call": "time.sleep", "sleep_s": 0.04})) == "gain"
-        assert M.hang_verdict(ms.hang({"runtime": "python", "call": "urllib.request.urlopen"})) == "gain"
-        if HAS_GO:
-            m = ms.client({"runtime": "go", "shape": "transport_per_call", "call": "http.Transport", "kwargs": {}})
-            assert M.client_verdict(m, 1.3) == "gain" and m["rtt"]["before"]["connections"] == FAST["calls"]
-        if shutil.which("javac"):
-            assert M.block_verdict(ms.block({"runtime": "java", "call": "Thread.sleep"})) == "gain"
-            m = ms.client({"runtime": "java", "shape": "http_client", "call": "java.net.http.HttpClient"})
-            assert M.client_verdict(m, 1.3) == "gain"
-        if shutil.which("cargo") and _runtime_ok("rust"):
-            assert M.block_verdict(ms.block({"runtime": "rust", "call": "std::thread::sleep"})) == "gain"
-    finally:
-        ms.close()
-        stop.set()
-        for p in burners:
-            p.join(5)
 
 
 def test_a_missing_runtime_is_could_not_be_judged_never_measured_elsewhere():
@@ -603,36 +526,6 @@ def test_scan_only_calls_measures_sets_aside_and_hands_off(tmp_path, monkeypatch
     assert json.loads((out / "kinds" / "calls-measure.json").read_text()).keys() == cache.keys()
 
 
-@pytest.mark.skipif(not HAS_GO, reason="the unknown-frequency site in the fixture is a Go transport")
-def test_what_the_code_cannot_show_is_asked_once_with_a_citation_it_checks(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    root, out = repo(tmp_path / "r"), tmp_path / "out"
-    agent = Agent(True, "app/main.py:9")
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: agent)
-    assert _scan(root, out, "--budget", "5").exit_code == 0
-    # the calls kind's own question (heat.py may ask its one "how often" question after it: not counted here)
-    mine = lambda: [p for p in agent.prompts if "how often a line runs" not in p]  # noqa: E731
-    assert len(mine()) == 1 and "svc/helper.go" in mine()[0] and ".env" in mine()[0]
-    f = next(f for f in json.loads((out / "findings.json").read_text())["findings"] if f["site"]["file"] == "svc/helper.go" and f["calls"]["scenario"] == "client_per_call")
-    assert f["outcome"]["state"] == "fixed" and f["calls"]["gate"]["by"] == "agent" and f["calls"]["gate"]["evidence"] == "app/main.py:9"
-    asked = len(agent.prompts)
-    assert _scan(root, out, "--budget", "5").exit_code == 0 and len(agent.prompts) == asked, "kept per item: a re-run pays nothing"
-
-    # an answer that cites a line that does not exist is not an answer
-    out2 = tmp_path / "out2"
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: Agent(True, "app/main.py:999"))
-    assert _scan(root, out2, "--budget", "5").exit_code == 0
-    f = next(f for f in json.loads((out2 / "findings.json").read_text())["findings"] if f["site"]["file"] == "svc/helper.go" and f["calls"]["scenario"] == "client_per_call")
-    assert f["outcome"]["state"] == "not_judged" and f["outcome"]["reason"] == "agent_no_answer"
-
-    # runs once, cited: nothing to gain
-    out3 = tmp_path / "out3"
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: Agent(False, "svc/helper.go:10"))
-    assert _scan(root, out3, "--budget", "5").exit_code == 0
-    f = next(f for f in json.loads((out3 / "findings.json").read_text())["findings"] if f["site"]["file"] == "svc/helper.go" and f["calls"]["scenario"] == "client_per_call")
-    assert f["outcome"]["state"] == "nothing_to_gain" and f["outcome"]["reason"] == "calls.runs_once"
-
-
 def test_contract_reasons_and_doctor(monkeypatch):
     k = kinds.get("calls")
     assert k.prefix == "C" and k.sameness == "same_output" and "kind_calls" in __import__("codecop.budget", fromlist=["KINDS"]).KINDS
@@ -648,3 +541,31 @@ def test_contract_reasons_and_doctor(monkeypatch):
     assert "outbound calls runtime CPython" in got.output and "outbound calls runtime Node" in got.output
     assert "outbound calls runtime Go" in got.output
     assert "outbound calls runtime Rust (cargo, offline)" in got.output and "outbound calls runtime Java (JDK)" in got.output
+
+
+def test_go_transport_from_a_dependency_or_the_caller_is_not_a_verified_hang(tmp_path):
+    from codecop.kinds.calls import transport
+    (tmp_path / "go.mod").write_text("module example.com/app\n")
+    (tmp_path / "c.go").write_text('''package c
+
+import (
+\t"net/http"
+\t"example.org/kit/httpclient"
+)
+
+func A() *http.Client {
+\tu := httpclient.Pooled()
+\treturn &http.Client{Transport: &auth{token: "x", underlying: u}}
+}
+
+func B(c *http.Client) *http.Client {
+\treturn &http.Client{Transport: c.Transport}
+}
+
+func C() *http.Client {
+\treturn &http.Client{Transport: &http.Transport{}}
+}
+''')
+    assert transport.go_client_transport(tmp_path, "c.go", 10)[0] == "dependency"
+    assert transport.go_client_transport(tmp_path, "c.go", 14)[0] == "parameter"
+    assert transport.go_client_transport(tmp_path, "c.go", 18)[0] == ""

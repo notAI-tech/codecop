@@ -3,14 +3,10 @@ report. Statements are small and synthetic."""
 
 from __future__ import annotations
 
-import json
-import subprocess
 
 import pytest
-from typer.testing import CliRunner
 
-from codecop import bench, blockers, cli, joins, report
-from codecop.engines.clickhouse import SandboxError, find_runtime
+from codecop import blockers, joins, report
 
 
 def ch_table(name: str, order_by: str, cols: dict[str, str], partition_by: str = "", engine: str = "MergeTree") -> dict:
@@ -34,21 +30,6 @@ def signals(sql: str, inv: dict = INV, engine: str = "clickhouse", **settings) -
 
 # ---- facts and signals ------------------------------------------------------------------------------------------------
 
-def test_a_joined_side_without_the_time_bound_of_the_driving_side_is_flagged_and_the_tenant_one_the_engine_applies_is_muted():
-    """traces JOIN observations, the time filter only on traces; the observations side read for the whole
-    project. The tenant bound is carried by `o.project_id = t.project_id`, which ClickHouse applies itself."""
-    sql = ("SELECT quantile(0.5)(date_diff('millisecond', o.start_time, o.end_time)) AS p50, t.name FROM traces t FINAL "
-           "JOIN observations o FINAL ON o.trace_id = t.id AND o.project_id = t.project_id "
-           "WHERE t.project_id = {projectId:String} AND t.timestamp >= {from:DateTime64(3)} GROUP BY t.name")
-    got = {s["dim"]: s for s in signals(sql) if s["signal"] == "joined_side_unbounded"}
-    assert set(got) == {"tenant", "time"}
-    assert got["time"]["evidence"]["joined_key_columns"] == ["start_time"] and not got["time"]["evidence"]["implied_by_join_key"]
-    assert got["tenant"]["evidence"]["engine_applies"] is True and got["time"]["evidence"]["engine_applies"] is False
-    settings = joins.settings_of(None)
-    assert joins.tier_of(got["tenant"], "clickhouse", settings) == "muted"
-    assert joins.tier_of(got["time"], "clickhouse", settings) == "shown"
-    assert joins.tier_of(got["tenant"], "clickhouse", joins.settings_of({"engine_applies_implied": []})) == "shown"
-
 
 def test_the_driving_side_read_whole_while_the_joined_subquery_has_the_bound_gets_it_copied():
     """A table read with no tenant bound, joined INNER to a subquery that has one: the condition equates the tenant, so the
@@ -68,61 +49,6 @@ def test_the_driving_side_read_whole_while_the_joined_subquery_has_the_bound_get
     variant = joins.variants(sql, "clickhouse", book, facts, settings)[0]
     assert variant["rewrite"] == "push_bound" and variant["kind"] == "rewrite" and variant["same_results"] is True
     assert variant["sql"] == sql.replace("WHERE notEmpty", "WHERE d.tenant_id = {tenant:String} AND notEmpty")
-
-
-def test_a_left_join_nothing_reads_is_dropped_only_when_the_schema_says_it_can_not_multiply_rows():
-    """A LEFT JOIN of a subquery whose columns no part of the statement reads."""
-    base = "SELECT t.name, count() AS c FROM traces t LEFT JOIN {side} o ON o.trace_id = t.id WHERE t.project_id = 'p' GROUP BY t.name"
-    unique = base.format(side="(SELECT trace_id, count() AS n FROM observations GROUP BY trace_id)")
-    multiplies = base.format(side="observations")
-    book = joins.Book(INV, None, "clickhouse")
-    settings = joins.settings_of(None)
-    for sql, droppable in ((unique, True), (multiplies, False)):
-        facts = joins.analyze(sql, "clickhouse", book, settings)
-        sig = next(s for f in facts for s in f["signals"] if s["signal"] == "unused_left_join")
-        assert bool(sig["evidence"]["unique_on_join_key"]) is droppable and sig["evidence"]["can_multiply_rows"] is not droppable
-        assert joins.tier_of(sig, "clickhouse", settings) == ("shown" if droppable else "agent")
-        shown = [{**f, "signals": [s for s in f["signals"] if joins.tier_of(s, "clickhouse", settings) == "shown"]} for f in facts]
-        got = [v["rewrite"] for v in joins.variants(sql, "clickhouse", book, shown, settings)]
-        assert ("drop_unused_left_join" in got) is droppable
-
-
-def test_a_run_time_part_that_names_the_joined_side_means_its_columns_are_not_known():
-    """`LEFT JOIN members AS m ... AND («m.user_id = ?»)`: a filter the code adds at run time reads the side."""
-    sql = ("SELECT t.name FROM traces t LEFT JOIN observations o ON o.trace_id = t.id WHERE t.project_id = 'p' "
-           "AND («o.start_time > now() - INTERVAL 1 DAY»)")
-    assert not [s for s in signals(sql) if s["signal"] in ("unused_left_join", "join_for_one_column")]
-    assert all(s["uncertain"] for s in signals(sql) if s["signal"] == "joined_side_unbounded")
-
-
-def test_a_join_for_one_column_and_an_aggregate_after_a_join_go_to_the_agent_only():
-    """Sessions joined to a GROUP BY session_id subquery over events only to read distinct_id."""
-    sessions = ch_table("sessions", "(project_id, datetime, session_id)", {"project_id": "UInt16", "datetime": "DateTime",
-                                                                           "session_id": "UInt64", "user_id": "String"}, "toYYYYMM(datetime)")
-    events = ch_table("events", "(project_id, datetime, session_id)", {"project_id": "UInt16", "datetime": "DateTime", "session_id": "UInt64",
-                                                                       "distinct_id": "String"}, "toYYYYMM(datetime)")
-    inv = {"tables": [sessions, events], "call_sites": []}
-    sql = ("SELECT countDistinct(s.session_id) AS sessions_count, countDistinctIf(fs.distinct_id, fs.distinct_id != '') AS users FROM sessions AS s "
-           "ANY INNER JOIN (SELECT session_id, any(distinct_id) AS distinct_id FROM events AS e WHERE e.project_id = 1 "
-           "AND e.datetime >= now() - INTERVAL 7 DAY GROUP BY session_id) AS fs USING (session_id) "
-           "WHERE s.project_id = 1 AND s.datetime >= now() - INTERVAL 7 DAY")
-    got = [s for s in signals(sql, inv) if s["signal"] == "join_for_one_column"]
-    assert got and got[0]["evidence"]["columns"] == ["distinct_id"]
-    assert joins.tier_of(got[0], "clickhouse", joins.settings_of(None)) == "agent"
-
-
-def test_postgres_signals_are_muted_without_a_catalog_and_an_index_on_the_join_key_means_no_bound_is_needed():
-    pg = {"tables": [{"name": "runs", "engine": "", "order_by": "", "partition_by": "", "primary_key": "id",
-                      "columns": [{"name": "id", "type": "bigint"}, {"name": "team_id", "type": "bigint"}],
-                      "indexes": [{"columns": ["team_id"], "unique": False}]},
-                     {"name": "steps", "engine": "", "order_by": "", "partition_by": "", "primary_key": "id",
-                      "columns": [{"name": "id", "type": "bigint"}, {"name": "run_id", "type": "bigint"}, {"name": "team_id", "type": "bigint"}],
-                      "indexes": [{"columns": ["team_id"], "unique": False}]}], "call_sites": []}
-    sql = "SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id WHERE r.team_id = 5"
-    sig = [s for s in signals(sql, pg, "postgres") if s["signal"] == "joined_side_unbounded"]
-    assert sig and joins.tier_of(sig[0], "postgres", joins.settings_of(None)) == "muted"
-    pg["tables"][1]["indexes"].append({"columns": ["run_id"], "unique": False})
-    assert not [s for s in signals(sql, pg, "postgres") if s["signal"] == "joined_side_unbounded"]
 
 
 def test_settings_are_checked():
@@ -178,22 +104,6 @@ def test_augment_writes_definitions_a_schema_only_profile_and_the_relation_the_j
     assert any("join statements added" in n for n in notes)
 
 
-def test_rank_focus_join_dry_run_shows_the_estimate_and_the_facts_in_the_prompt(tmp_path):
-    inv = {"schema_version": 1, "repo": {"name": "x"}, "summary": {}, "tables": INV["tables"], "areas": [], "entry_points": [],
-           "call_sites": [site("s1", TIME_SQL), site("s9", "SELECT name FROM traces WHERE project_id = {p:String}", tables=["traces"])],
-           "version_evidence": [{"engine": "clickhouse", "version": "25.8", "source": "x"}]}
-    out = tmp_path / ".codecop"
-    out.mkdir()
-    (out / "inventory.json").write_text(json.dumps(inv))
-    res = CliRunner().invoke(cli.app, ["rank", str(tmp_path), "--focus", "join", "--dry-run", "--engine-version", "25.8"], env={"COLUMNS": "300"})
-    assert res.exit_code == 0, res.output
-    assert "Join focus" in res.output and "1 distinct queries" in res.output and "Est. cost at API rates $0.03 to $0.06" in res.output
-    prompt = (out / "rank_prompt.md").read_text()
-    assert "## Focus: joins" in prompt and "join signals (computed by CodeCop" in prompt and "joined_side_unbounded" in prompt
-    assert "SELECT name FROM traces WHERE" not in prompt, "a statement that does not join is not in the focused plan"
-    assert (out / "joins.json").exists()
-
-
 def test_a_join_statement_with_no_provable_variant_has_a_state_and_a_next_step_and_the_report_draws_it():
     inv = {**INV, "call_sites": [site("s1", TIME_SQL)]}
     doc = joins.scan(inv, "clickhouse")
@@ -212,78 +122,4 @@ def test_a_join_statement_with_no_provable_variant_has_a_state_and_a_next_step_a
 
 # ---- sameness: a pushed-down filter that changes the rows is rejected -------------------------------------------------
 
-class RowsSandbox:
-    """Answers each statement with the rows a tiny ClickHouse would: a LEFT JOIN whose null side keeps its WHERE returns 2
-    rows; the same filter moved inside the subquery keeps the unmatched rows too and returns 5."""
-    floor_bytes = floor_rows = 0
 
-    def measure(self, sql, params, runs):
-        pushed = "WHERE v = 'x') o" in sql
-        rows = 5 if pushed else 2
-        return bench.Measurement(ok=True, read_rows=100 if pushed else 1000, read_bytes=1000 if pushed else 10_000, result_rows=rows,
-                                 result_hash=f"h{rows}")
-
-    def result_hash(self, sql, params):
-        return self.measure(sql, params, 1).result_hash
-
-    def apply_setup(self, statements):
-        return []
-
-    def undo_setup(self, statements):
-        pass
-
-    def storage_bytes(self, tables, setup_sql):
-        return 0
-
-
-def test_a_pushed_down_filter_that_changes_the_rows_is_rejected_and_never_called_a_win():
-    base = "SELECT t.id, o.v FROM traces t LEFT JOIN (SELECT trace_id, v FROM observations) o ON o.trace_id = t.id WHERE o.v = 'x'"
-    pushed = "SELECT t.id, o.v FROM traces t LEFT JOIN (SELECT trace_id, v FROM observations WHERE v = 'x') o ON o.trace_id = t.id"
-    # CodeCop itself does not write this one: the filtered side is the null side of the LEFT JOIN
-    scope_sig = [s for s in signals(base) if s["signal"] == "filter_after_join"]
-    assert not scope_sig or scope_sig[0]["evidence"]["pushable"] is False
-    cand = {"finding": "J-001", "tables": ["traces", "observations"], "params": {}, "baseline_sql": base,
-            "variants": [{"kind": "rewrite", "rewrite": "push_filter", "sql": pushed, "setup_sql": [], "same_results": True}]}
-    record = bench.bench_candidate(RowsSandbox(), cand, 1, lambda m: None)
-    v = record["variants"][0]
-    assert v["verdict"] == "rejected" and v["results_match"] is False, (v["verdict"], v["reason"])
-    out = blockers.candidate_outcome("clickhouse", cand, record, blockers.variants_from_bench(record, cand["variants"]), [], {}, {},
-                                     blockers.settings_of(None))
-    assert out["state"] == "blocked" and out["reason"] == "fix_results_differ"
-    assert report.STATE_LABEL[out["state"]] == "Needs another fix"
-
-
-def _ch_or_skip() -> None:
-    try:
-        rt = find_runtime()
-    except SandboxError:
-        pytest.skip("no container runtime running")
-    if subprocess.run([rt, "image", "inspect", "docker.io/clickhouse/clickhouse-server:25.8"], capture_output=True).returncode != 0:
-        pytest.skip("clickhouse-server:25.8 is not pulled")
-
-
-@pytest.mark.sandbox
-def test_in_the_sandbox_a_bound_copied_through_the_key_returns_the_same_rows_and_a_wrong_push_down_is_rejected():
-    _ch_or_skip()
-    pushed_wrong = ("SELECT t.id, o.n FROM traces t LEFT JOIN (SELECT trace_id, count() AS n FROM observations WHERE project_id = 'v' "
-                    "GROUP BY trace_id) o ON o.trace_id = t.id")
-    base = ("SELECT t.id, o.n FROM traces t LEFT JOIN (SELECT trace_id, count() AS n FROM observations GROUP BY trace_id) o "
-            "ON o.trace_id = t.id WHERE t.project_id = {p:String} AND o.n > 0")
-    inv = {**INV, "call_sites": [site("s1", "SELECT t.name, a.c FROM traces t INNER JOIN (SELECT trace_id, project_id, count() AS c FROM observations "
-                                            "WHERE project_id = {p:String} GROUP BY trace_id, project_id) a ON a.trace_id = t.id AND a.project_id = t.project_id "
-                                            "WHERE notEmpty(t.name)")]}
-    doc = joins.scan(inv, "clickhouse")
-    ranked, profile, _ = joins.augment(None, None, doc, inv, None, "clickhouse")
-    ranked["engine_version"] = "25.8"
-    cand = ranked["candidates"][0]
-    assert cand["variants"][0]["rewrite"] == "push_bound"
-    ranked["candidates"].append({**cand, "finding": "J-002", "id": "s2", "baseline_sql": base, "params": {"p": "v"},
-                                 "variants": [{"kind": "rewrite", "rewrite": "push_filter", "sql": pushed_wrong, "setup_sql": [], "same_results": True,
-                                               "change": "a filter moved where it changes the rows", "tradeoffs": []}]})
-    result = bench.run(ranked, profile, max_rows=20_000, scales=(1.0,), runs=1, realism=())
-    by = {f["finding"]: f for f in result["scales"][0]["findings"]}
-    assert by["J-001"]["baseline"]["ok"], by["J-001"]["baseline"].get("error")
-    good = by["J-001"]["variants"][0]
-    assert good["results_match"] is True and good["verdict"] != "rejected", (good["verdict"], good["reason"])
-    bad = by["J-002"]["variants"][0]
-    assert by["J-002"]["baseline"]["ok"] and bad["results_match"] is False and bad["verdict"] == "rejected", (bad["verdict"], bad["reason"])

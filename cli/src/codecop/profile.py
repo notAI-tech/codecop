@@ -26,11 +26,13 @@ STRING_TYPE = re.compile(r"^(?:Nullable\(|LowCardinality\()*(?:String|FixedStrin
                          r"^(?:text|character varying|varchar|json|jsonb|bytea)\b", re.I)
 
 
-def build_prompt(rank: dict, facts=None, db_sizes: bool = True) -> str:
+def build_prompt(rank: dict, facts=None, db_sizes: bool = True, expect: dict | None = None, notes=None) -> str:
+    """`expect`: table key -> a person's expect learning (learnings.expects); `notes`: tables -> the learnings block."""
     def note(t: dict) -> str:
         real = facts.table_note(rank["engine"], t["name"], sizes=db_sizes) if facts and t.get("source") == "real catalog" else ""
+        given = _expected(t["name"], expect)
         if not real:
-            return ""
+            return f"\nexpected rows given by a person: {given['value']['rows']:,} (use it)" if given and not (facts and facts.rows(rank["engine"], t["name"])) else ""
         widths = facts.column_sizes(rank["engine"], t["name"]) if db_sizes else {}
         top = sorted(widths.items(), key=lambda kv: -kv[1]["mean_bytes"])[:8]
         wide = ("\nreal mean uncompressed bytes per value: " + ", ".join(f"{n} {v['mean_bytes']:,.0f}" for n, v in top)
@@ -51,13 +53,31 @@ def build_prompt(rank: dict, facts=None, db_sizes: bool = True) -> str:
             f"parameters: {params}\n```sql\n{c['baseline_sql'].strip()}\n```\n{variants}".rstrip()
         )
     eng = engines.get(rank["engine"])
-    return _fill(load_prompt(eng.profile_prompt), {
+    prompt = _fill(load_prompt(eng.profile_prompt), {
         "sizes": load_prompt("profile_sizes"),
         "engine": eng.label,
         "engine_version": rank["engine_version"],
         "tables": tables or "(none)",
         "candidates": "\n\n".join(blocks) or "(none)",
     })
+    block = notes({t["name"].split(".")[-1] for t in rank["table_definitions"]}) if notes else ""
+    return prompt + ("\n" + block if block else "")
+
+
+def _expected(name: str, expect: dict | None) -> dict | None:
+    if not expect:
+        return None
+    from .learnings import tkey
+    return expect.get(tkey(name))
+
+
+def apply_expect(table: dict, expect: dict | None) -> dict:
+    """A person's expected row count (an `expect` learning) when the real catalog gave none. Never over the real count."""
+    e = _expected(table["name"], expect)
+    if e and table.get("rows_evidence") != REAL_CATALOG and (e.get("value") or {}).get("rows"):
+        table.update(rows=int(e["value"]["rows"]), rows_basis=f"given by you (learning {e['id']}, {e['updated']})",
+                     rows_confidence="high", rows_evidence="user")
+    return table
 
 
 def clean_column(col: dict) -> dict:
@@ -197,7 +217,7 @@ def apply_planner_stats(table: dict, facts, rows: int | None) -> dict:
     return table
 
 
-def apply_facts(table: dict, engine: str, facts, db_sizes: bool = True) -> dict:
+def apply_facts(table: dict, engine: str, facts, db_sizes: bool = True, expect: dict | None = None) -> dict:
     """Replace what was guessed with what the real database says, and record which is which.
 
     Row counts come from the catalog. With a tier D sample, a key column's distinct count comes from the
@@ -208,10 +228,12 @@ def apply_facts(table: dict, engine: str, facts, db_sizes: bool = True) -> dict:
         c.setdefault("evidence", "inferred")
     apply_sizes(table, engine, facts if db_sizes else None)
     if not facts:
-        return table
+        return apply_expect(table, expect)
     rows = facts.rows(engine, table["name"])
     if rows:
         table.update(rows=rows, rows_basis="real catalog: the table's row count", rows_confidence="high", rows_evidence="real catalog")
+    else:
+        apply_expect(table, expect)
     if engine == "postgres":
         apply_planner_stats(table, facts, rows)
     sample = facts.sampled(engine, table["name"])
@@ -402,9 +424,11 @@ def merge_observed(profile: dict | None, got: dict, tables: list[str]) -> dict:
 
 
 def propose(rank: dict, root: Path, runner: AgentRunner, *, model: str | None = None,
-            max_budget_usd: float | None = None, facts=None, db_sizes: bool = True) -> dict:
-    """`db_sizes=False`: the agent is not shown the real catalog's sizes and they are not applied (to test its estimates)."""
-    result = runner.run(build_prompt(rank, facts, db_sizes), load_schema("profile_output"), root, model=model, max_budget_usd=max_budget_usd)
+            max_budget_usd: float | None = None, facts=None, db_sizes: bool = True, expect: dict | None = None, notes=None) -> dict:
+    """`db_sizes=False`: the agent is not shown the real catalog's sizes and they are not applied (to test its estimates).
+    `expect`, `notes`: the learnings (a person's expected rows, the notes block); see build_prompt."""
+    result = runner.run(build_prompt(rank, facts, db_sizes, expect, notes), load_schema("profile_output"), root, model=model,
+                        max_budget_usd=max_budget_usd)
     known = {t["name"] for t in rank["table_definitions"]}
     tables = []
     for t in result.output.get("tables", []):
@@ -425,7 +449,7 @@ def propose(rank: dict, root: Path, runner: AgentRunner, *, model: str | None = 
                           for r in t.get("relations") or [] if r.get("column") and r.get("parent_table") in known and r.get("parent_column")],
             **({"duplicate_share": float(t["duplicate_share"]), "duplicate_basis": t.get("duplicate_basis") or ""}
                if t.get("duplicate_share") is not None else {}),
-        }, rank["engine"], facts, db_sizes))
+        }, rank["engine"], facts, db_sizes, expect))
     return {
         "schema_version": 1,
         "tool_version": __version__,

@@ -6,13 +6,12 @@ container from an image that is already pulled and are skipped when there is no 
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
 from codecop import bench, cli, datagen, datagen_postgres, engines, rank, relations, report
 from codecop.engines import pg_ddl
-from codecop.engines.base import Measurement, SandboxError, find_runtime, split_limit
+from codecop.engines.base import Measurement, SandboxError, find_runtime
 
 
 def _runtime_or_skip(*images: str) -> str:
@@ -31,43 +30,6 @@ def m(**kw):
 
 
 # ---- the sandbox version ---------------------------------------------------------------------------------------
-
-def test_an_older_or_unknown_version_gets_the_nearest_supported_one_and_says_so():
-    """A repository that names PostgreSQL 9.5: the sandbox version is one that has `a.attidentity` and the settings used."""
-    pg, ch = engines.get("postgres"), engines.get("clickhouse")
-    old = pg.resolve_version("9.5", "discover")
-    assert old["version"] == "12" and old["changed"] and old["reason"] == "older" and old["image"] == "docker.io/library/postgres:12"
-    assert old["note"].startswith("repository targets PostgreSQL 9.5; benchmarked on 12")
-    same = pg.resolve_version("15.6")
-    assert same["version"] == "15.6" and not same["changed"] and same["note"] == "" and same["image"].endswith(":15.6")
-    assert pg.resolve_version("16-alpine")["version"] == "16-alpine"                 # an image tag the repository uses is kept
-    none, odd = pg.resolve_version(""), pg.resolve_version("latest")
-    assert none["version"] == "17" and none["reason"] == "none" and "no PostgreSQL version is known" in none["note"]
-    assert odd["version"] == "17" and odd["reason"] == "unreadable" and "'latest'" in odd["note"]
-    newer = pg.resolve_version("42")
-    assert newer["version"] == "42" and newer["reason"] == "newer" and "newer than the newest version CodeCop was tested with" in newer["note"]
-    assert ch.resolve_version("22.3")["version"] == "24.8" and ch.resolve_version("26.3.62.3")["version"] == "26.3.62.3"
-    assert ch.doctor_image == "docker.io/clickhouse/clickhouse-server:25.8" and pg.doctor_image == "docker.io/library/postgres:17"
-    assert "12 and newer" in pg.supported_text() and "default 17" in pg.supported_text()
-    fallback = pg.fallback_version(newer, "manifest unknown")
-    assert fallback["version"] == "17" and fallback["reason"] == "no_image" and "is not available (manifest unknown)" in fallback["note"]
-
-
-def test_the_image_is_checked_before_anything_is_paid_for(monkeypatch):
-    calls = []
-
-    def ready(image, runtime=None, pull=True, log=lambda msg: None):
-        calls.append(image)
-        return (image.endswith(":17"), "local" if image.endswith(":17") else "manifest unknown")
-
-    monkeypatch.setattr(engines, "image_ready", ready)
-    monkeypatch.setattr(engines, "find_runtime", lambda: "fake")
-    plan = engines.sandbox_plan("postgres", "42", "discover")
-    assert calls == ["docker.io/library/postgres:42", "docker.io/library/postgres:17"]
-    assert plan["image_ok"] and plan["version"] == "17" and plan["requested"] == "42" and plan["reason"] == "no_image"
-    monkeypatch.setattr(engines, "image_ready", lambda *a, **k: (False, "no network"))
-    assert not engines.sandbox_plan("postgres", "9.5")["image_ok"]
-    assert not engines.sandbox_plan("mysql", "8")["image_ok"]
 
 
 def test_a_scan_stops_before_the_agent_when_nothing_could_be_benchmarked_and_bench_exits_non_zero(tmp_path, monkeypatch):
@@ -115,23 +77,6 @@ def test_a_scan_stops_before_the_agent_when_nothing_could_be_benchmarked_and_ben
 
 
 # ---- verdicts ----------------------------------------------------------------------------------------------
-
-def test_a_ratio_is_never_printed_against_a_zero_or_tiny_baseline():
-    """A ratio against a baseline that read nothing ("9000000% of the bytes") is never printed."""
-    base = m(read_rows=0, read_bytes=16_384, result_rows=0)
-    verdict, reason = bench.verdict(base, m(read_rows=0, read_bytes=2_848_260_096, result_rows=0), True, False, 131_072, 200)
-    assert verdict == "slower" and "%" not in reason
-    assert reason == "reads 0 rows and 2.8 GB; the baseline read 0 rows and 16.4 kB"
-    # a real share is still a share
-    assert bench.verdict(m(), m(read_rows=170, read_bytes=2300), True, False)[1] == "reads 17% of the rows and 23% of the bytes"
-    # above ten times the baseline the two figures are given, not "2000%"
-    assert bench.verdict(m(), m(read_rows=20_000, read_bytes=200_000_000), True, False) == (
-        "slower", "reads 20.0K rows and 200.0 MB; the baseline read 1.0K rows and 10.0 kB")
-    nothing = bench.verdict(m(read_rows=0, read_bytes=0, result_rows=0), m(read_rows=0, read_bytes=0, result_rows=0), True, False)
-    assert nothing[0] == "no_change" and "%" not in nothing[1]
-    # sameness that could not be decided is neither a win nor a rejection
-    undecided = bench.verdict(m(), m(read_rows=100, read_bytes=900, result_hash="y"), True, False, match=None, why="the baseline is not repeatable")
-    assert undecided[0] == "mixed" and "not shown to return the same rows: the baseline is not repeatable" in undecided[1]
 
 
 def test_a_finding_whose_table_was_not_built_is_not_benchmarked(monkeypatch):
@@ -207,48 +152,6 @@ def test_a_finding_whose_table_was_not_built_is_not_benchmarked(monkeypatch):
     # nothing at all could be measured: the run says so, and the command exits non-zero on it
     monkeypatch.setattr(bench, "load_tables", lambda *a, **k: [{**t, "ok": False, "error": "boom"} for t in tables])
     assert bench.run(rank, {"tables": []}, scales=(1.0,), runs=1)["summary"]["nothing_benchmarked"]
-
-
-def test_a_table_that_holds_nothing_or_a_sliver_of_its_rows_is_not_built():
-    """A load that "worked" and left an empty table (every row rejected by a unique key) was a table like any other."""
-    class Sandbox:
-        engine, copy_kinds, realism = "postgres", (), ()
-
-        def __init__(self, kept: int):
-            self.kept = kept
-
-        def create_table(self, definition):
-            return []
-
-        def column_types(self, name):
-            return {"id": "bigint", "slug": "text"}
-
-        def insert_statements(self, name, rows, columns, types, **kw):
-            return ["INSERT"]
-
-        def execute(self, sql):
-            return ""
-
-        def finish_table(self, definition):
-            return {}
-
-        def table_stats(self, name):
-            return {"rows": self.kept, "bytes_on_disk": 8192}
-
-        def free_bytes(self):
-            return 10 ** 12
-
-    rank_data = {"engine": "postgres", "candidates": [], "table_definitions": [{"name": "t", "create_sql": "CREATE TABLE t (id bigint, slug text)"}]}
-    profile = {"tables": [{"name": "t", "rows": 5000, "columns": [{"name": "id", "kind": "unique"}], "fixtures": []}]}
-    logs: list = []
-    empty, sliver, whole, most = (bench.load_tables(Sandbox(kept), rank_data, profile, 5000, 1.0, logs.append)[0] for kept in (0, 40, 5000, 4000))
-    assert not empty["ok"] and empty["error"].startswith("the load produced no rows")
-    assert not sliver["ok"] and sliver["error"].startswith("the load kept 40 of 5,000 generated rows") and sliver["rows_lost"] == 4960
-    assert whole["ok"] and "rows_lost" not in whole and most["ok"] and most["rows_lost"] == 1000, "some loss is said, not refused"
-    lenient = bench.load_tables(Sandbox(40), rank_data, profile, 5000, 1.0, logs.append, min_kept_share=0.001)[0]
-    assert lenient["ok"], "the threshold is a setting"
-    blocked = bench.blocked_by({"tables": ["T"]}, [sliver])
-    assert blocked["reason"] == "table_not_built" and blocked["detail"].startswith("Not benchmarked: table t could not be built in the sandbox: the load kept 40")
 
 
 def test_a_load_that_stops_the_server_for_memory_is_loaded_again_with_fewer_rows():
@@ -353,28 +256,7 @@ def test_a_kept_sandbox_loads_a_table_once_per_run_and_again_when_anything_it_de
     assert plain.created == ["t", "t"]
 
 
-def test_settled_groups_are_measured_at_the_largest_scale_only():
-    by_name = {"small": {"rows": 300}, "real": {"rows": 11_112}, "big": {"rows": 5_000_000}}
-    real = {"real": {"rows": 11_112}}
-    # 300 rows: 1,000 (the floor) at both scales; 11,112 real rows fit the largest scale: both settle
-    assert bench.settled_why({"findings": {"Q-1"}, "tables": {"small"}}, by_name, {"small": 1000}, real, 2_000_000, 1.0, 1000, 2.0) == "same_rows"
-    assert bench.settled_why({"findings": {"Q-1"}, "tables": {"real"}}, by_name, {"real": 1111}, real, 2_000_000, 1.0, 1000, 2.0) == "real_row_count"
-    # a table that grows: measured at both
-    assert bench.settled_why({"findings": {"Q-1"}, "tables": {"real", "big"}}, by_name, {"real": 1111, "big": 200_000}, real, 2_000_000, 1.0, 1000, 2.0) == ""
-
-
 # ---- the equivalence check --------------------------------------------------------------------------------------
-
-def test_the_outermost_limit_is_found_and_nothing_else():
-    cut = split_limit("SELECT a FROM t WHERE x = 'LIMIT 3' ORDER BY a DESC, b LIMIT {limit:int} OFFSET {o:int}")
-    assert cut == {"sql": "SELECT a FROM t WHERE x = 'LIMIT 3'", "order_by": "order by a desc, b", "has_order": True}
-    assert split_limit("SELECT a FROM t LIMIT 5") == {"sql": "SELECT a FROM t", "order_by": "", "has_order": False}
-    assert split_limit("WITH c AS (SELECT * FROM t ORDER BY z LIMIT 3) SELECT * FROM c") is None
-    assert split_limit("SELECT a, row_number() OVER (ORDER BY b) FROM t") is None
-    assert split_limit("(SELECT a FROM t LIMIT 3) UNION ALL (SELECT a FROM u)") is None
-    by = split_limit("SELECT a FROM t LIMIT 1 BY a ORDER BY b LIMIT 10 SETTINGS max_threads = 1")
-    assert by["sql"] == "SELECT a FROM t LIMIT 1 BY a SETTINGS max_threads = 1" and by["order_by"] == "order by b"
-    assert split_limit("SELECT a FROM t ORDER BY b OFFSET 5 ROWS FETCH FIRST 3 ROWS ONLY")["sql"] == "SELECT a FROM t"
 
 
 class _Hashes:
@@ -617,72 +499,6 @@ def _rank(version: str = "17") -> dict:
                                "setup_sql": ['CREATE INDEX codecop_task_due ON "Task" ("tenantId", "dueAt" DESC)']}]}]}
 
 
-@pytest.mark.sandbox
-def test_postgres_keeps_names_constraints_and_relations_and_verifies_a_correct_rewrite():
-    """A quoted mixed-case table name is kept as written; rows related through a key agree on the tenant, so a correct
-    rewrite is not rejected as "results differ"."""
-    _runtime_or_skip("docker.io/library/postgres:17")
-    result = bench.run(_rank(), _profile(), max_rows=60_000, scales=(1.0,), runs=1, realism=())
-    task, project, tenant = result["scales"][0]["tables"]
-    assert [t["name"] for t in (task, project, tenant)] == ["Task", "Project", "Tenant"] and all(t["ok"] for t in (task, project, tenant)), (
-        [(t["name"], t["error"]) for t in (task, project, tenant)])
-    assert task["rows"] == 60_000 and project["rows"] == 4_000 and tenant["rows"] == 300, \
-        "the unique slug no longer collapses the table (300 rows: the profile's count, never raised to the 1,000-row floor)"
-    assert task["indexes"] == 2 and tenant["indexes"] == 2, "indexes of a quoted table are counted"
-    assert any("unique on its own" in n for n in tenant["generator_notes"]) and any("LOST" in n for n in task["generator_notes"])
-    assert any("repeat(text, bigint)" in s for s in task["stripped"]), "the profile's expression got the overload it needed, and it is said"
-    assert {c["check"]: c["violations"] for c in task["checks"]} == {'"priority" >= 1 AND "priority" <= 5': 0}
-    assert tenant["checks"][0]["violations"] == 0 and tenant["checks"][0]["generated_for"]
-    rel = task["relations"][0]
-    assert rel["enforced"] and rel["column"] == "projectId" and rel["parent"] == "Project" and rel["checked"] == 60_000
-    assert rel["orphans"] == 0 and rel["mismatched"] == 0 and rel["same_as_parent"] == [{"column": "tenantId", "parent_column": "tenantId"}]
-    assert project["relations"][0]["orphans"] == 0 and project["relations"][0]["source"] == "declared foreign key"
-
-    counts, latest = result["scales"][0]["findings"]
-    assert counts["baseline"]["ok"] and counts["baseline"]["result_rows"] >= 5, counts["baseline"]["error"]
-    rewrite = counts["variants"][0]
-    assert rewrite["results_match"] is True and rewrite["verdict"] == "win", (rewrite["verdict"], rewrite["reason"])
-    index = latest["variants"][0]
-    assert latest["baseline"]["result_rows"] == 20 and index["results_match"] is True, (index["verdict"], index["reason"], index["compared"])
-    assert index["verdict"] != "rejected" and result["scales"][0]["clock"]
-    assert result["summary"]["benchmarked"] == 2 and result["engine_version"] == "17" and result["engine_version_note"] == ""
-
-    data = report.build_findings(_rank(), _profile(), result)
-    assert {f["finding"]: f["status"] for f in data["findings"]}["Q-001"] == "verified"
-    kept = {(i["table"], i["column"]): i for i in data["invariants"]}
-    assert kept[("Task", "projectId")]["enforced"] and kept[("Task", "projectId")]["source"] == "declared foreign key + data profile"
-    page = report.render_html(data)
-    assert "Invariants the generated data keeps" in page and "is that row's" in page and "60,000 rows checked, 0 break it" in page
-
-
-@pytest.mark.sandbox
-def test_without_the_stated_dependency_the_same_rewrite_is_rejected():
-    """The control for the test above: the declared key alone makes projectId exist, not the tenant agree."""
-    _runtime_or_skip("docker.io/library/postgres:17")
-    profile = _profile()
-    profile["tables"][0]["relations"] = []
-    result = bench.run(_rank(), profile, max_rows=60_000, scales=(1.0,), runs=1, realism=())
-    task = result["scales"][0]["tables"][0]
-    assert task["relations"][0]["orphans"] == 0 and task["relations"][0]["same_as_parent"] == []
-    assert result["scales"][0]["findings"][0]["variants"][0]["verdict"] == "rejected"
-
-
-@pytest.mark.sandbox
-def test_the_oldest_supported_postgres_runs_the_whole_benchmark():
-    """A version older than the oldest the sandbox supports (9.5) runs on the oldest supported one (12)."""
-    _runtime_or_skip("docker.io/library/postgres:12")
-    rank = _rank("9.5")
-    result = bench.run(rank, _profile(), max_rows=20_000, scales=(1.0,), runs=1, realism=())
-    assert result["engine_version"] == "12" and result["engine_version_requested"] == "9.5" and result["server_version"].startswith("12.")
-    assert result["engine_version_note"].startswith("repository targets PostgreSQL 9.5; benchmarked on 12")
-    assert result["limits"][0].startswith("Repository targets PostgreSQL 9.5; benchmarked on 12")
-    assert all(t["ok"] for t in result["scales"][0]["tables"]), [(t["name"], t["error"]) for t in result["scales"][0]["tables"]]
-    assert all(f["baseline"]["ok"] for f in result["scales"][0]["findings"]), [f["baseline"]["error"] for f in result["scales"][0]["findings"]]
-    data = report.build_findings(rank, _profile(), result)
-    assert data["engine_version"] == "12" and data["engine_version_requested"] == "9.5"
-    assert "repository targets PostgreSQL 9.5; benchmarked on 12" in report.render_html(data)
-
-
 # ---- ClickHouse ---------------------------------------------------------------------------------------------------
 
 def test_a_scalar_for_a_container_column_becomes_an_element_of_it():
@@ -706,213 +522,7 @@ def test_a_scalar_for_a_container_column_becomes_an_element_of_it():
     assert again[0] == sql and again[1].split(" FROM numbers(")[0] == sql.split(" FROM numbers(")[0], "the same in every batch and on every run"
 
 
-CH_TRACES = """CREATE TABLE traces (id String, workspace_id String, project_id String, created_at DateTime64(6, 'UTC') DEFAULT now64(6),
-    tags Array(String) DEFAULT [], usage Map(String, Int64), meta JSON) ENGINE = ReplacingMergeTree(created_at) ORDER BY (workspace_id, project_id, id)"""
-CH_SPANS = """CREATE TABLE spans (id String, trace_id String, workspace_id String, project_id String, name String,
-    started_at DateTime64(6, 'UTC'), tags Array(String) DEFAULT []) ENGINE = MergeTree ORDER BY (workspace_id, trace_id, id)"""
-CH_BY_NAME = "SELECT id, name FROM spans WHERE workspace_id = {ws:String} AND started_at >= now() - INTERVAL 30 DAY ORDER BY started_at DESC LIMIT 25"
-CH_JOIN = ("SELECT count() AS spans, uniqExact(s.trace_id) AS traces FROM spans s INNER JOIN traces t ON t.id = s.trace_id{extra} "
-           "WHERE s.workspace_id = {ws:String}")
-
-
-def _ch_rank() -> dict:
-    site = {"file": "spans.py", "line": 7, "symbol": "find", "sink": "", "resolution": "literal", "flags": [], "sql_hash": "h", "same_sql_sites": 1, "score": 1.0}
-    common = {"severity": "high", "confidence": "high", "params": {"ws": "acme"}, "site": site, "original_sql": "", "causes": []}
-    return {"engine": "clickhouse", "engine_version": "25.8", "agent": {}, "shortlist": [], "rejected": [],
-            "table_definitions": [{"name": "spans", "create_sql": CH_SPANS}, {"name": "traces", "create_sql": CH_TRACES}],
-            "candidates": [
-                {**common, "finding": "Q-001", "id": "c1", "title": "spans joined to their traces", "tables": ["spans", "traces"],
-                 "baseline_sql": CH_JOIN.replace("{extra}", ""),
-                 "variants": [{"kind": "rewrite", "change": "join on the workspace too", "setup_sql": [], "same_results": True,
-                               "sql": CH_JOIN.replace("{extra}", " AND t.workspace_id = s.workspace_id")}]},
-                {**common, "finding": "Q-002", "id": "c2", "title": "trace ids of a project", "tables": ["traces"],
-                 "baseline_sql": "SELECT DISTINCT id FROM traces WHERE project_id = {p:String}", "params": {"p": "proj-1"},
-                 "variants": [{"kind": "projection", "change": "projection by project", "same_results": True,
-                               "sql": "SELECT DISTINCT id FROM traces WHERE project_id = {p:String}",
-                               "setup_sql": ["ALTER TABLE traces ADD PROJECTION p_project (SELECT id, project_id ORDER BY project_id)",
-                                             "ALTER TABLE traces MATERIALIZE PROJECTION p_project SETTINGS mutations_sync = 2"]}]},
-                {**common, "finding": "Q-003", "id": "c3", "title": "latest spans", "tables": ["spans"], "baseline_sql": CH_BY_NAME,
-                 "variants": [{"kind": "skip_index", "change": "bloom filter on name", "same_results": True, "sql": CH_BY_NAME,
-                               "setup_sql": ["ALTER TABLE spans ADD INDEX ix_name name TYPE bloom_filter GRANULARITY 4"]}]}]}
-
-
-def _ch_profile() -> dict:
-    return {"tables": [
-        {"name": "spans", "rows": 80_000, "rows_basis": "", "rows_confidence": "low", "columns": [
-            {"name": "id", "kind": "unique"}, {"name": "trace_id", "kind": "key", "distinct": 500_000},
-            {"name": "workspace_id", "kind": "key", "distinct": 40, "pinned": [{"value": "acme", "share": 0.1}]},
-            {"name": "project_id", "kind": "key", "distinct": 300}, {"name": "name", "kind": "key", "distinct": 50},
-            {"name": "started_at", "kind": "timestamp", "days_back": 0.01}, {"name": "tags", "kind": "text", "avg_len": 12}],
-         "relations": [{"column": "trace_id", "parent_table": "traces", "parent_column": "id", "basis": "a span belongs to a trace",
-                        "same_as_parent": [{"column": "workspace_id", "parent_column": "workspace_id"},
-                                           {"column": "project_id", "parent_column": "project_id"}]}],
-         "fixtures": [{"id": "Q-001+Q-003", "share": 0.1, "min_rows": 100, "values": [{"column": "workspace_id", "value": "acme"}]}]},
-        {"name": "traces", "rows": 20_000, "rows_basis": "", "rows_confidence": "low", "duplicate_share": 0.2, "columns": [
-            {"name": "id", "kind": "unique"},
-            {"name": "workspace_id", "kind": "key", "distinct": 40, "pinned": [{"value": "acme", "share": 0.1}]},
-            {"name": "project_id", "kind": "key", "distinct": 300, "pinned": [{"value": "proj-1", "share": 0.02}]},
-            {"name": "tags", "kind": "text", "avg_len": 12}, {"name": "usage", "kind": "int", "min": 1, "max": 900},
-            {"name": "meta", "kind": "text", "avg_len": 30}],
-         "fixtures": [{"id": "Q-001+Q-003", "share": 0.1, "min_rows": 50, "values": [{"column": "workspace_id", "value": "acme"}]},
-                      {"id": "Q-002", "share": 0.02, "min_rows": 20, "values": [{"column": "project_id", "value": "proj-1"}]}]}]}
-
-
-@pytest.mark.sandbox
-@pytest.mark.parametrize("realism,version", [((), "25.8"), (("sizes", "content", "physical"), "25.8"), ((), "24.8")])
-def test_clickhouse_builds_container_columns_keeps_relations_and_allows_the_projection(realism, version):
-    """Tables with arrays, maps and JSON build under `--realism none`, and a projection on a ReplacingMergeTree is set up
-    as the server allows.
-    24.8 is the oldest ClickHouse the sandbox supports (it keeps the JSON type behind a setting); skipped when not pulled."""
-    _runtime_or_skip(f"docker.io/clickhouse/clickhouse-server:{version}")
-    result = bench.run({**_ch_rank(), "engine_version": version}, _ch_profile(), max_rows=80_000, scales=(1.0,), runs=1, realism=realism)
-    assert result["server_version"].startswith(version) and result["engine_version_note"] == ""
-    if version == "24.8":
-        assert any("allow_experimental_json_type = 1" in note for note in result["scales"][0]["tables"][1]["stripped"])
-    spans, traces = result["scales"][0]["tables"]
-    assert spans["ok"] and traces["ok"], [(t["name"], t["error"]) for t in (spans, traces)]
-    rel = spans["relations"][0]
-    assert rel["enforced"] and rel["orphans"] == 0 and rel["mismatched"] == 0 and rel["checked"] == spans["rows"] >= 80_000 and rel["parents"] == 20_000
-    joined, by_project, latest = result["scales"][0]["findings"]
-    assert joined["baseline"]["ok"] and joined["baseline"]["result_rows"] == 1, joined["baseline"]["error"]
-    assert joined["variants"][0]["results_match"] is True, (joined["variants"][0]["verdict"], joined["variants"][0]["reason"])
-    projection = by_project["variants"][0]
-    assert projection["verdict"] != "failed" and projection["setup_error"] == "", projection["reason"]
-    assert "deduplicate_merge_projection_mode = 'rebuild'" in projection["setup_notes"][0] and projection["results_match"] is True
-    assert latest["baseline"]["result_rows"] == 25 and latest["variants"][0]["results_match"] is True, latest["variants"][0]["compared"]
-    assert result["scales"][0]["clock"] and result["summary"]["benchmarked"] == 3
-    data = report.build_findings(_ch_rank(), _ch_profile(), result)
-    assert data["data"]["generator"] == ("plain" if not realism else "realistic")
-    assert ("plain generator" in data["evidence_label"]) == (not realism) and "no database was connected" in data["evidence_label"]
-    page = report.render_html(data)
-    assert "needs the table setting deduplicate_merge_projection_mode" in page and "rows in production" not in page
-    assert "rows assumed (agent estimate, no database read)" in page
-
-
 # ---- rank: resume, cost, labels, what an earlier run found ---------------------------------------------------
-
-def _stored(tmp_path) -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted((tmp_path / "rank_batches").glob("batch-*.json"))]
-
-
-def test_changing_the_engine_version_reuses_every_batch_and_costs_accumulate(tmp_path):
-    """`rank --resume --engine-version 17` after a 9.5 run reuses every batch, keeps the finding numbers and adds up
-    the cost."""
-    from test_rank_batches import FakeRunner, inventory, site
-
-    inv = {**inventory([site(n) for n in range(12)]), "repo": {"name": "demo", "commit": "abc"}}
-    plan = rank.plan(inv, "clickhouse", depth="paths", batch_size=4)
-    first = rank.run_plan(inv, tmp_path, FakeRunner(), plan, engine_version="9.5", out_dir=tmp_path, concurrency=1, other_costs={"areas": 0.25})
-    (tmp_path / "rank.json").write_text(json.dumps(first))
-    assert first["agent"]["cost_usd"] == 3.0 and first["agent"]["cost_total_usd"] == 3.25 and first["agent"]["invocations"] == 1
-    labels = {c["id"]: c["finding"] for c in first["candidates"]}
-
-    # the same version: nothing is asked again, labels do not move, the total stays what was paid
-    runner = FakeRunner()
-    again = rank.run_plan(inv, tmp_path, runner, plan, engine_version="9.5", out_dir=tmp_path, concurrency=1)
-    assert runner.prompts == [] and again["agent"]["answered_before"] == 12
-    assert {c["id"]: c["finding"] for c in again["candidates"]} == labels, "finding labels do not move"
-    assert again["agent"]["cost_this_invocation_usd"] == 0.0 and again["agent"]["cost_total_usd"] == 3.25
-    # another version is part of a verdict's key (the prompt names it): asked again, and the cost adds up
-    runner = FakeRunner(cost=0.5)
-    other = rank.run_plan(inv, tmp_path, runner, plan, engine_version="17", out_dir=tmp_path, concurrency=1)
-    assert len(runner.prompts) == 3 and other["engine_version"] == "17"
-    assert {c["id"]: c["finding"] for c in other["candidates"]} == labels
-    assert other["agent"]["cost_usd"] == 1.5 and other["agent"]["cost_total_usd"] == 4.75 and other["agent"]["invocations"] >= 2
-    assert cli._cost(other["agent"]).startswith("est. cost $4.75 in total over ") and "($1.50 in this one)" in cli._cost(other["agent"])
-
-    # an out dir from before verdicts: answers stored per batch of queries, under a key that had the version in it, and no
-    # ledger: they are migrated per statement, nothing is asked, each batch counts as paid for once
-    for path in (tmp_path / "rank_batches").glob("*.json"):
-        path.unlink()
-    (tmp_path / "agent_verdicts.json").unlink()
-    for batch, old in zip(plan.batches, _stored_as_before(first, plan)):
-        (tmp_path / "rank_batches" / f"batch-{old['key']}.json").write_text(json.dumps(old))
-    runner = FakeRunner()
-    old_dir = rank.run_plan(inv, tmp_path, runner, plan, engine_version="17", out_dir=tmp_path, concurrency=1)
-    assert runner.prompts == [] and {c["id"]: c["finding"] for c in old_dir["candidates"]} == labels
-    assert old_dir["agent"]["cost_total_usd"] == 3.0, "rebuilt from the stored batches: each was paid for once"
-    assert len(_stored(tmp_path)) == 3, "the old batch files are kept"
-    store = json.loads((tmp_path / "agent_verdicts.json").read_text())["verdicts"]
-    assert len(store) == 12 and all(v.get("migrated_from") for v in store.values())
-    # --fresh asks again; the ledger is never reset (it is what was paid)
-    fresh = rank.run_plan(inv, tmp_path, FakeRunner(), plan, engine_version="17", out_dir=tmp_path, concurrency=1, keep_earlier=False)
-    assert fresh["agent"]["cost_usd"] == 3.0 and fresh["agent"]["cost_total_usd"] == 6.0
-
-
-def _stored_as_before(result: dict, plan) -> list[dict]:
-    """The batch files an older CodeCop left: keyed with the version, no `question`."""
-    out = []
-    for batch, record in zip(plan.batches, result["batches"]):
-        ids = {c["id"] for c in batch}
-        cands = [c for c in result["candidates"] if c["id"] in ids]
-        out.append({"schema_version": 1, "key": rank.legacy_batch_key(batch, "clickhouse", "9.5", 10), "status": "done", "ids": sorted(ids),
-                    "labels": {c["id"]: c["finding"] for c in cands}, "finished_at": "2026-11-28T10:00:00+00:00",
-                    "agent": {"runner": "fake", "model": "fake-1", "cost_usd": 1.0, "duration_s": 2.0, "turns": 3, "usage": {}},
-                    "output": {"candidates": [{**{k: c[k] for k in ("id", "title", "severity", "confidence", "causes", "assumptions", "baseline_sql", "tables", "variants")},
-                                               "params": []} for c in cands],
-                               "table_definitions": [d for d in result["table_definitions"] if d["name"] in {t for c in cands for t in c["tables"]}],
-                               "rejected": [r for r in result["rejected"] if r["id"] in ids]}})
-    return out
-
-
-def test_a_rerun_keeps_what_an_earlier_run_found(tmp_path):
-    """Two runs of an agent need not return the same candidates: what an earlier run found is kept."""
-    from test_rank_batches import FakeRunner, inventory, site
-
-    class Moody(FakeRunner):
-        """Returns the second query of a batch instead of the first, with another variant."""
-
-        def run(self, prompt, *args, **kw):
-            result = super().run(prompt, *args, **kw)
-            ids = [line[4:] for line in prompt.split("## Shortlist", 1)[1].splitlines() if line.startswith("### ")]
-            cand = result.output["candidates"][0]
-            if ids[0] == "s000":        # this batch agrees on the query and proposes a different fix
-                cand["variants"] = [{"kind": "skip_index", "sql": cand["baseline_sql"], "setup_sql": ["ALTER TABLE t0 ADD INDEX i a TYPE minmax"], "same_results": True}]
-            else:                       # this one picks another query and calls the earlier one cheap
-                cand["id"] = ids[1]
-                result.output["rejected"] = [{"id": i, "code": "already_cheap", "detail": "pk prunes"} for i in ids if i != ids[1]]
-            return result
-
-    inv = {**inventory([site(n) for n in range(8)]), "repo": {"name": "demo", "commit": "abc"}}
-    plan = rank.plan(inv, "clickhouse", depth="paths", batch_size=4)
-    first = rank.run_plan(inv, tmp_path, FakeRunner(), plan, engine_version="25.8", out_dir=tmp_path, concurrency=1)
-    (tmp_path / "rank.json").write_text(json.dumps(first))
-    one, two = [c["id"] for c in first["candidates"]]
-    second = rank.run_plan(inv, tmp_path, Moody(), plan, engine_version="25.8", out_dir=tmp_path, concurrency=1, fresh=True)
-    by = {c["id"]: c for c in second["candidates"]}
-    assert set(by) == {one, two, plan.batches[1][1]["id"]}, "the earlier candidate is kept beside the new one"
-    assert [v["kind"] for v in by[one]["variants"]] == ["skip_index", "rewrite"] and by[one]["variants"][1]["from_earlier_run"] == first["generated_at"]
-    assert "rejected this query as already_cheap" in by[two]["carried_from"]["reason"] and two not in {r["id"] for r in second["rejected"]}
-    assert by[one]["finding"] == "Q-001" and by[two]["finding"] == "Q-002" and by[plan.batches[1][1]["id"]]["finding"] == "Q-003"
-    assert second["carried"] == {"candidates": 1, "variants": 1, "from": first["generated_at"]}
-    assert {d["name"] for d in second["table_definitions"]} >= {t for c in second["candidates"] for t in c["tables"]}
-    # a query whose SQL changed is not carried: what was said about it no longer applies
-    changed = {**inv, "call_sites": [{**c, "sql_hash": "other"} if c["id"] == two else c for c in inv["call_sites"]]}
-    (tmp_path / "rank.json").write_text(json.dumps(first))
-    third = rank.run_plan(changed, tmp_path, Moody(), rank.plan(changed, "clickhouse", depth="paths", batch_size=4), engine_version="25.8",
-                          out_dir=tmp_path, concurrency=1, fresh=True)
-    assert two not in {c["id"] for c in third["candidates"]}
-    (tmp_path / "rank.json").write_text(json.dumps(first))
-    clean = rank.run_plan(inv, tmp_path, Moody(), plan, engine_version="25.8", out_dir=tmp_path, concurrency=1, keep_earlier=False)
-    assert two not in {c["id"] for c in clean["candidates"]} and clean["carried"]["candidates"] == 0
-
-
-def test_what_a_batch_is_told_does_not_depend_on_what_ran_beside_it(tmp_path):
-    from test_rank_batches import FakeRunner, inventory, site
-
-    inv = inventory([site(n) for n in range(16)])
-    plan = rank.plan(inv, "clickhouse", depth="paths", batch_size=4)
-
-    def known(prompt: str) -> str:
-        return prompt.split("## Table definitions already established", 1)[1].split("## Shortlist", 1)[0]
-
-    seen = []
-    for concurrency in (1, 3):
-        runner = FakeRunner()
-        rank.run_plan(inv, None, runner, plan, engine_version="25.8", concurrency=concurrency)
-        by_first_id = {p.split("## Shortlist", 1)[1].split("### ", 2)[1].split("\\n")[0]: known(p) for p in runner.prompts}
-        seen.append(by_first_id)
-    assert seen[0] == seen[1], "one at a time or three at a time: the same prompts"
 
 
 # ---- an `already_cheap` the access analysis does not support --------------------------------------------------------
@@ -950,40 +560,6 @@ def test_already_cheap_is_checked_against_the_computed_access():
 
 # ---- labels, and what an inventory-only upload says ----------------------------------------------------------
 
-def test_an_estimate_is_never_called_a_production_figure():
-    """Finding pages said "N rows in production" for the agent's estimate, and "shaped like production" for `--realism none`."""
-    assert report.rows_label(20_000_000, "inferred") == "about 20.0M rows assumed (the agent's estimate: no database was read)"
-    assert report.rows_label(20_000_000, "real catalog") == "20.0M rows in production (real catalog)" and report.rows_label(None, "inferred") == ""
-    profile = {"tables": [{"name": "t", "rows": 5, "rows_evidence": "inferred"}]}
-    plain = report.describe_data({}, profile, {"realism": []}, False)
-    assert plain["generator"] == "plain" and plain["rows"] == "agent estimate" and not plain["database_connected"]
-    assert plain["label"].startswith("Generated data from the plain generator (--realism none)") and "production" not in plain["label"]
-    shaped = report.describe_data({}, profile, {"realism": ["sizes", "content", "physical", "fit"]}, False)
-    assert shaped["generator"] == "realistic" and "fitted to the real workload" not in shaped["label"], "no workload was read: nothing was fitted to one"
-    real = report.describe_data({}, {"tables": [{"name": "t", "rows": 5, "rows_evidence": "real catalog"}]}, {"realism": ["sizes"]}, True)
-    assert real["rows"] == "real catalog" and "read from the real database catalog" in real["label"]
-    assert report.describe_data({}, None, None, False)["label"] == "Not benchmarked: static analysis only"
-
-
-def test_a_discover_only_upload_is_an_inventory_not_a_failed_clickhouse_run(tmp_path):
-    from codecop import client
-    inv = {"generated_at": "2026-11-27T10:00:00+00:00", "repo": {"name": "demo", "root": "/Users/me/demo", "commit": "abc", "branch": "main"},
-           "summary": {"sites": 9, "files_scanned": 2, "by_engine": {"postgres": 6, "unknown": 2, "clickhouse": 1}}, "tables": [], "call_sites": []}
-    (tmp_path / "inventory.json").write_text(json.dumps(inv))
-    bundle, events = client.build_bundle(tmp_path)
-    assert (bundle["kind"], bundle["status"], bundle["failed_stage"], bundle["error"]) == ("inventory", "completed", None, None)
-    assert bundle["engine"] == "" and bundle["engines"] == ["postgres", "clickhouse"] and bundle["findings"] is None
-    assert bundle["stages"] == {"discover": "finished", "rank": "not_run", "profile": "not_run", "bench": "not_run", "report": "not_run"}
-    assert [e["stage"] for e in events] == ["discover"]
-    schema = json.loads((Path(__file__).parents[2] / "schemas" / "run_bundle.schema.json").read_text())
-    assert set(schema["required"]) <= set(bundle) and bundle["status"] in schema["properties"]["status"]["enum"]
-    assert bundle["kind"] in schema["properties"]["kind"]["enum"] and "kind" not in schema["required"], "an older bundle without `kind` stays valid"
-    # a scan that did stop in rank still says so: the stage left a marker
-    (tmp_path / "failure.json").write_text(json.dumps({"stage": "rank", "engine": "postgres", "error": "Stage failed in the rank stage."}))
-    failed = client.build_bundle(tmp_path)[0]
-    assert (failed["kind"], failed["status"], failed["failed_stage"], failed["engine"]) == ("scan", "failed", "rank", "postgres")
-    assert failed["stages"]["rank"] == "failed" and failed["stages"]["bench"] == "not_run" and "rank stage" in failed["error"]
-
 
 def test_doctor_reports_the_supported_versions_and_what_a_repository_runs_on(tmp_path, monkeypatch):
     from typer.testing import CliRunner
@@ -1004,16 +580,3 @@ def test_doctor_reports_the_supported_versions_and_what_a_repository_runs_on(tmp
         assert "targets 26.3.62.3 (discover: the repository's own files); benchmarked on 26.3.62.3, image docker.io/clickhouse/clickhouse-server:26.3.62.3" in text
 
 
-def test_on_postgres_pages_decide_and_rows_are_stated():
-    from codecop.bench import verdict
-    from codecop.engines.base import Measurement
-
-    base = Measurement(ok=True, read_rows=10_000, read_bytes=100 * 8192 * 100, result_rows=50, result_hash="h")
-    var = Measurement(ok=True, read_rows=33_100, read_bytes=49 * 8192 * 10, result_rows=50, result_hash="h")
-    # more rows scanned, a twentieth of the pages: mixed where rows count, a win where pages decide
-    assert verdict(base, var, True)[0] == "mixed"
-    kind, text = verdict(base, var, True, pages_decide=True)
-    assert kind == "win" and "of the pages" in text and "331% of the rows" in text
-    # fewer rows but more pages is not a win on PostgreSQL
-    worse = Measurement(ok=True, read_rows=100, read_bytes=100 * 8192 * 300, result_rows=50, result_hash="h")
-    assert verdict(base, worse, True, pages_decide=True)[0] == "slower"

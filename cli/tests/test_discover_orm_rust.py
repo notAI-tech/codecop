@@ -1,8 +1,10 @@
 """Diesel: the table! schema and query DSL chains as SQL. Synthetic fixtures only."""
 
-from pathlib import Path
+from __future__ import annotations
 
+from pathlib import Path
 from codecop.discover import discover
+
 
 SCHEMA = '''// @generated automatically by Diesel CLI.
 diesel::table! {
@@ -38,6 +40,7 @@ diesel::joinable!(post_likes -> users (user_id));
 diesel::joinable!(post_likes -> posts (post_id));
 diesel::allow_tables_to_appear_in_same_query!(users, posts, post_likes);
 '''
+
 
 QUERIES = '''use crate::schema::{post_likes, posts, users};
 use diesel::prelude::*;
@@ -181,68 +184,199 @@ def test_table_macro_gives_tables(tmp_path):
     assert tables["users"]["indexes"] == [{"name": "", "columns": ["id"], "unique": True, "primary": True}]
 
 
-def test_diesel_chains_become_sql(tmp_path):
-    inv = run(tmp_path, default_engine="postgres")
-    sites = [c for c in inv["call_sites"] if c.get("orm")]
-    by = {c["symbol"].split("::")[-1]: c for c in sites}
-    for c in sites:
-        assert c["resolution"] == "orm" and c["orm"]["library"] == "diesel" and c["parse_ok"], c["sql"]
-        assert c["engine"] == "postgres" and c["language"] == "rust"
-
-    assert by["read"]["sql"] == "SELECT users.id, users.name, users.email_address, users.banned, users.created_at FROM users WHERE users.id = ? LIMIT 1"
-    assert by["by_email"]["sql"] == ("SELECT users.id, users.name FROM users WHERE (users.email_address = ? AND NOT (users.banned)) "
-                                     "ORDER BY users.created_at DESC LIMIT 20")
-    assert by["by_email"]["orm"] == {"library": "diesel", "model_or_table": "users", "operation": "select", "confidence": "high"}
-    # joinable! gives the join key; a column imported inside the function resolves to its table
-    assert by["posts_of"]["sql"] == ("SELECT posts.title FROM posts INNER JOIN users ON posts.user_id = users.id "
-                                     "WHERE users.id = ? AND posts.deleted = FALSE")
-    assert by["posts_of"]["tables"] == ["posts", "users"]
-    # a boxed query extended later: the conditional filter is a run-time part, the rest is the statement
-    assert by["list"]["sql"] == ("SELECT users.id, users.name, users.email_address, users.banned, users.created_at FROM users "
-                                 "WHERE «filter(users::banned.eq(b))» AND users.id IN (SELECT posts.user_id FROM posts WHERE posts.score > ?) "
-                                 "ORDER BY users.id ASC LIMIT ?")
-    assert by["list"]["orm"]["confidence"] == "medium"
-    assert by["count"]["sql"] == "SELECT COUNT(*) FROM users WHERE users.banned = FALSE LIMIT 1"
-    assert by["create"]["sql"].startswith("INSERT INTO users (name, email_address) VALUES (?, ?) ON CONFLICT (email_address) DO NOTHING RETURNING users.id")
-    assert by["create_form"]["sql"] == "INSERT INTO users («form columns») VALUES («form»)"
-    assert by["ban"]["sql"] == "UPDATE users SET banned = TRUE WHERE users.id = ?"
-    assert by["unlike"]["sql"] == "DELETE FROM post_likes WHERE post_likes.user_id = ? AND post_likes.post_id = ?"
-    assert by["like_all"]["in_loop"] and by["like_all"]["statement"] == "insert"
-    # the start of the query comes from a helper function
-    assert by["top"]["sql"] == ("SELECT posts.id, users.name FROM posts INNER JOIN users ON posts.user_id = users.id "
-                                "WHERE posts.deleted = FALSE ORDER BY posts.score DESC LIMIT 10")
-    assert "not_a_query" not in by and "returned" not in by and "base" not in by
-    # a join is made against the first table of the chain, a nested join against its own parent
-    assert by["likers"]["sql"] == ("SELECT users.name FROM post_likes INNER JOIN posts ON post_likes.post_id = posts.id "
-                                   "INNER JOIN users ON post_likes.user_id = users.id WHERE posts.score > ?")
-    assert by["authors"]["sql"] == ("SELECT users.name FROM post_likes INNER JOIN posts ON post_likes.post_id = posts.id "
-                                    "INNER JOIN users ON posts.user_id = users.id")
-
-    cov = lib(inv, "diesel")
-    # a subquery kept in a variable belongs to the statement that uses it; delete(&model) is the row with its key
-    purge = sorted(c["sql"] for c in sites if c["symbol"].endswith("purge"))
-    assert purge == ["DELETE FROM users WHERE users.id = ?",
-                     "DELETE FROM users WHERE users.id IN (SELECT posts.user_id FROM posts WHERE posts.deleted = TRUE)"]
-    assert cov["translated"] == len(sites) == 15
-    # a query handed to another function is counted, with the reason; a helper that returns one is counted at its callers
-    assert why(inv, "diesel") == {"query built here and executed elsewhere (returned or passed on)": 1}
-    assert cov["reasons"][0]["example"].startswith("src/user.rs:")
-    assert inv["summary"]["orm_calls"]["diesel"] == 16
+# ---- from test_discover_ecto_rust_libraries -------------------------------------------------------------------
 
 
-def test_ids_do_not_depend_on_the_formatting_of_the_call(tmp_path):
-    a = run(tmp_path / "a")
-    global QUERIES
-    saved = QUERIES
-    try:
-        QUERIES = saved.replace("""        users::table
-            .filter(users::email.eq(email).and(not(users::banned)))
-            .select((users::id, users::name))""", """        users::table.filter(
-                users::email.eq(email).and(not(users::banned)),
-            ).select((users::id, users::name))""")
-        assert QUERIES != saved
-        b = run(tmp_path / "b")
-    finally:
-        QUERIES = saved
-    ids = lambda inv: sorted(c["id"] for c in inv["call_sites"] if c.get("orm"))   # noqa: E731
-    assert ids(a) == ids(b)
+def _write(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+def _orm(inv: dict, lib: str) -> list[dict]:
+    return [s for s in inv["call_sites"] if (s.get("orm") or {}).get("library") == lib and not s["is_test"]]
+
+
+ECTO = {
+    "mix.exs": 'defmodule App.MixProject do\n  defp deps, do: [{:ecto_sql, "~> 3.0"}, {:postgrex, ">= 0.0.0"}]\nend\n',
+    "lib/app/repo.ex": "defmodule App.Repo do\n  use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.Postgres\nend\n",
+    "lib/app/ch_repo.ex": "defmodule App.ClickhouseRepo do\n  use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.ClickHouse\nend\n",
+    "lib/app/site.ex": '''defmodule App.Site do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "sites" do
+    field :domain, :string
+    field :public, :boolean
+    belongs_to :team, App.Team
+    has_many :goals, App.Goal
+    timestamps()
+  end
+
+  def changeset(site, attrs) do
+    site |> cast(attrs, [:domain, :public])
+  end
+end
+''',
+    "lib/app/goal.ex": '''defmodule App.Goal do
+  use Ecto.Schema
+  schema "goals" do
+    field :event_name, :string
+    belongs_to :site, App.Site
+  end
+end
+''',
+    "lib/app/sites.ex": '''defmodule App.Sites do
+  import Ecto.Query
+  alias App.{Repo, Site, ClickhouseRepo}
+
+  def by_domain(domain) do
+    from(s in Site, where: s.domain == ^domain, order_by: [desc: s.inserted_at], limit: 1)
+    |> Repo.one()
+  end
+
+  def public_goals(team_id) do
+    q = from s in Site, join: g in assoc(s, :goals), where: s.team_id == ^team_id and s.public, select: g.event_name
+    Repo.all(q)
+  end
+
+  def create(attrs) do
+    %Site{} |> Site.changeset(attrs) |> Repo.insert()
+  end
+
+  def visitors(site_id) do
+    ClickhouseRepo.one(from e in "events", where: e.site_id == ^site_id, select: count(e.user_id, :distinct))
+  end
+
+  def raw(id), do: Repo.query!("SELECT 1 FROM sites WHERE id = $1", [id])
+end
+''',
+    "priv/repo/migrations/20200101_create_sites.exs": '''defmodule App.Repo.Migrations.CreateSites do
+  use Ecto.Migration
+  def change do
+    create table(:sites) do
+      add :domain, :string, null: false
+      add :public, :boolean
+      add :team_id, references(:teams)
+      timestamps()
+    end
+  end
+end
+''',
+}
+
+
+def test_ecto_calls_become_sql(tmp_path):
+    _write(tmp_path, ECTO)
+    inv = discover(tmp_path)
+    sites = {s["symbol"].split(".")[-1]: s for s in _orm(inv, "ecto")}
+    one = sites["by_domain"]
+    assert one["sql"].startswith('SELECT s0."id", s0."domain"')
+    assert 'FROM "sites" AS s0 WHERE (s0."domain" = «domain») ORDER BY s0."inserted_at" DESC LIMIT 1' in one["sql"]
+    assert one["engine"] == "postgres" and one["orm"]["mechanism"] == "orm_api"
+    goals = sites["public_goals"]
+    assert 'INNER JOIN "goals" AS s1 ON s1."site_id" = s0."id"' in goals["sql"]
+    assert goals["sql"].startswith('SELECT s1."event_name"')
+    ins = sites["create"]
+    assert ins["sql"].startswith('INSERT INTO "sites" ("domain", "public", "inserted_at", "updated_at")')
+    ch = sites["visitors"]
+    assert ch["engine"] == "clickhouse" and "count(DISTINCT s0.\"user_id\")" in ch["sql"]
+    assert sites["raw"]["sql"] == "SELECT 1 FROM sites WHERE id = $1"
+    tables = {t["name"]: t for t in inv["tables"]}
+    assert {"id", "domain", "team_id", "inserted_at"} <= {c["name"] for c in tables["sites"]["columns"]}
+
+
+SEA = {
+    "Cargo.toml": '[package]\nname = "x"\n[dependencies]\nsea-orm = "1"\n',
+    "src/model/users.rs": '''use sea_orm::entity::prelude::*;
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "users")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub user_id: String,
+    pub email: String,
+    pub display_name: Option<String>,
+}
+''',
+    "src/model/prelude.rs": "pub use super::users::Column as UserColumn;\npub use super::users::Entity as User;\n",
+    "src/handler.rs": '''use sea_orm::{EntityTrait, QueryFilter, QueryOrder, ColumnTrait, ActiveModelTrait, Set};
+use crate::model::{self, UserColumn};
+
+pub async fn find(db: &DatabaseConnection, email: &str) -> Vec<model::users::Model> {
+    model::User::find()
+        .filter(UserColumn::Email.eq(email))
+        .order_by_asc(UserColumn::DisplayName)
+        .all(db)
+        .await
+        .unwrap()
+}
+
+pub async fn create(db: &DatabaseConnection, id: String) {
+    let new_user = model::users::ActiveModel {
+        user_id: Set(id),
+        email: Set("a@b".to_owned()),
+        ..Default::default()
+    };
+    new_user.insert(db).await.unwrap();
+}
+''',
+}
+
+
+def test_sea_orm_calls_become_sql(tmp_path):
+    _write(tmp_path, SEA)
+    inv = discover(tmp_path)
+    sites = {s["symbol"].split("::")[-1]: s for s in _orm(inv, "sea-orm")}
+    assert sites["find"]["sql"] == ('SELECT "users"."user_id", "users"."email", "users"."display_name" FROM "users" '
+                                    'WHERE "users"."email" = «email» ORDER BY "users"."display_name" ASC')
+    assert sites["create"]["sql"] == 'INSERT INTO "users" ("user_id", "email") VALUES («user_id», «email»)'
+    assert any(t["name"] == "users" for t in inv["tables"])
+
+
+DIESEL = {
+    "Cargo.toml": '[package]\nname = "x"\n[dependencies]\ndiesel = "2"\n',
+    "src/schema.rs": '''diesel::table! {
+    users (id) {
+        id -> Int4,
+        name -> Text,
+    }
+}
+diesel::table! {
+    emails (id) {
+        id -> Int4,
+        user_id -> Int4,
+        email -> Text,
+    }
+}
+diesel::joinable!(emails -> users (user_id));
+''',
+    "src/models.rs": '''use diesel::prelude::*;
+use crate::schema::*;
+#[derive(Queryable, Selectable, HasQuery)]
+#[diesel(table_name = users)]
+pub struct User { pub id: i32, pub name: String }
+
+#[derive(Queryable, Associations)]
+#[diesel(table_name = emails)]
+#[diesel(belongs_to(User))]
+pub struct Email { pub id: i32, pub user_id: i32, pub email: String }
+
+impl User {
+    pub fn email(&self, conn: &mut PgConnection) -> QueryResult<String> {
+        Email::belonging_to(self).select(emails::email).first(conn)
+    }
+    pub fn named(conn: &mut PgConnection, n: &str) -> QueryResult<User> {
+        User::query().filter(users::name.eq(n)).first(conn)
+    }
+}
+''',
+}
+
+
+def test_diesel_belonging_to_and_has_query(tmp_path):
+    _write(tmp_path, DIESEL)
+    inv = discover(tmp_path)
+    by = {s["symbol"].split("::")[-1]: s for s in _orm(inv, "diesel")}
+    assert "FROM emails" in by["email"]["sql"] and "emails.user_id = «self.id»" in by["email"]["sql"]
+    assert "FROM users" in by["named"]["sql"] and "users.name = " in by["named"]["sql"]

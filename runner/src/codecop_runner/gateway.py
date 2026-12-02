@@ -43,7 +43,7 @@ DOCKER_PORT = 2375
 
 ANTHROPIC_PATHS = ("/v1/messages", "/v1/messages/count_tokens")
 CODECOP_ANY = re.compile(r"^/api/v1/runs(?:/[^?]*)?$")
-CODECOP_GET = re.compile(r"^/api/v1/(?:me|orgs/[^/]+/runs(?:/[^?]*)?)$")
+CODECOP_GET = re.compile(r"^/api/v1/(?:me|orgs/[^/]+/runs(?:/[^?]*)?|orgs/[^/]+/projects/[^/?]+/schema)$")
 GIT_GET = "/info/refs"
 GIT_POST = "/git-upload-pack"
 

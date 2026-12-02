@@ -1508,6 +1508,14 @@ def prove_table(sb, doc: dict, plan: dict, suggestions: list[dict], stmts: list[
         served = {sv["statement"] for sv in s["serves"]}
         rec = {"fingerprint": s["fingerprint"], "id": s["id"], "kind": s["kind"], "table": s["table"], "statements": []}
         ddl = s["ddl"]
+        detail = s.get("engine_detail") or {}
+        if not any(st["ref"] in served for st in stmts) and (detail.get("production") or {}).get("status") != "answered" \
+                and (detail.get("production_trial") or {}).get("status") != "answered":
+            # no runnable statement it serves: judged "claimed, not measured" whatever the other statements read with it,
+            # so it is not built (building one on a table of many parts took most of a first look)
+            out.append({**rec, "skip": "no_runnable_statement"})
+            log(f"advisor {s['id']} {s['kind']} on {s['table']}: not built (no runnable statement it serves)")
+            continue
         try:
             if s["kind"] == "dedup_on_read":
                 mine = [st for st in stmts if st["ref"] in served]

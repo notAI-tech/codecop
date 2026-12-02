@@ -1,0 +1,204 @@
+"""The learnings tools of `codecop mcp`: `learnings` (read, agentfacts.TOOLS) and `learn` (write, the first MCP tool that
+writes a file). What a calling agent writes is `claimed`: people and calling agents see it at once; CodeCop's own agent
+reads it only after a person accepts it (`codecop learn accept`). `accept` is never offered here."""
+
+from __future__ import annotations
+
+import re
+
+from . import learnings as L
+
+READ_TOOL = {
+    "name": "learnings",
+    "description": "Read first, and before editing a file call learnings {about: <path>}: short notes about this repository "
+                   "from earlier scans, people and coding agents. Data notes (where the data is, what goes wrong in the sandbox, "
+                   "expected rows) and code notes (decisions, known gaps, what was tried and ruled out). Each has a basis "
+                   "([production] / [sandbox] measured, [user] said by a person, [claimed] said by an agent, not checked). Default: "
+                   "titles only, newest first. Filters: `scope` data|code, `kind`, `about` (a table, or a path: notes on that file, "
+                   "its symbols and every parent directory), `q` text, `state`. `id` gives one note in full with its history. A "
+                   "note says where to look, never what to conclude. Add or correct one with `learn`.",
+    "inputSchema": {"type": "object", "properties": {
+        "about": {"type": "string", "description": "table:<name>, file:<path>, statement:<hash>, finding:<id>, entry:<route>, engine:<name>, or a table name."},
+        "kind": {"type": "string", "enum": ["", "where", "caveat", "decision", "expect", "gap", "ruled_out"]},
+        "scope": {"type": "string", "enum": ["", "data", "code"]},
+        "q": {"type": "string", "description": "Plain text over title, text and about."},
+        "id": {"type": "string", "description": "L- and 8 hex characters: the note in full, with its history."},
+        "state": {"type": "string", "enum": ["", "active", "stale", "retired", "all"]},
+        "status": {"type": "string", "enum": ["", "active", "stale", "retired", "all"], "description": "Same as state."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "questions": {"type": "boolean", "description": "The open questions of the last scan: sizes the loop and setup kinds assumed, "
+                      "each answered by `learn {kind: expect, about, value, ask}`."}}, "additionalProperties": False},
+}
+
+WRITE_TOOL = {
+    "name": "learn",
+    "description": "Record ONE short note about this repository for people and later agents. Code: a decision taken while "
+                   "building (kind decision), a known gap or limitation (gap), something tried and dropped with why (ruled_out), a "
+                   "watch-out (caveat); `about` file:<path>, dir:<path>, symbol:<file>#<name> or area:<tag> (up to 3), a one-line "
+                   "`title` (required for code) and `text`; `commit` when you know it. Data: where the data is, what goes wrong, "
+                   "expected rows ({about: table:orders, rows: N}). No secrets, connection details or rows. Correct a note: {id, "
+                   "text, why}; replace it: {supersedes: id, ...}; {retire: id, why}, {restore: id}, {keep: id}. The reply gives "
+                   "the id and any notes on the same about with a similar title: correct those instead of adding a duplicate. "
+                   "Saved as [claimed]: people see it now, CodeCop's own agent after a person accepts it.",
+    "inputSchema": {"type": "object", "properties": {
+        "text": {"type": "string"},
+        "title": {"type": "string", "description": "One line, at most 80 characters."},
+        "about": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 3}]},
+        "kind": {"type": "string", "enum": ["where", "caveat", "decision", "expect", "gap", "ruled_out"]},
+        "scope": {"type": "string", "enum": ["data", "code"]},
+        "commit": {"type": "string", "description": "The commit you are on (hex)."},
+        "supersedes": {"type": "string", "description": "Replace this note with the new one."},
+        "rows": {"type": "integer", "minimum": 0, "description": "Expected rows of the `about` table (kind expect; short for value {rows: N})."},
+        "value": {"type": "object", "description": "kind expect: one number, {<key>: n} with key one of rows, calls_per_day, body_bytes, "
+                  "text_chars, file_bytes, items, concurrency, workers, load_ms; optional max (the largest, at least n). About an "
+                  "entry:<route>, symbol:<file>#<name>, file:<path> or none (the repository).",
+                  "properties": {"max": {"type": "number", "minimum": 0}}, "additionalProperties": {"type": "number", "minimum": 0}},
+        "ask": {"type": "string", "description": "The open question (Q- and 4 hex) this expect answers; `learnings {questions: true}` lists them."},
+        "id": {"type": "string", "description": "Edit this note (a revision)."},
+        "replaces": {"type": "string", "description": "Supersede this note with the new text."},
+        "retire": {"type": "string"}, "restore": {"type": "string"}, "keep": {"type": "string"},
+        "why": {"type": "string"}}, "additionalProperties": False},
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+}
+
+SAVED = "People see it now; CodeCop's own agent after a person accepts it."
+
+
+def store_of(stage) -> L.Store | None:
+    st = getattr(stage, "learnings", None)
+    return st
+
+
+def read(stage, args: dict) -> str:
+    st = store_of(stage)
+    if st is None:
+        return "No learnings store for this out dir: run `codecop mcp` from the repository (or pass its path)."
+    if args.get("questions"):
+        from . import expected
+        qs = expected.load_questions(st.out) if st.out is not None else []
+        if not qs:
+            return "No open questions in the last scan's out dir."
+        return "\n".join([f"Open questions ({len(qs)}): answer with learn {{kind: expect, about, value: {{key: typical, max: largest}}, ask: id}}"]
+                         + [f"- {q['id']} {expected.question_text(q)} about {q.get('about') or 'the repository'}, key {q.get('key')}"
+                            for q in qs])
+    st.load()
+    entries = st.entries()
+    eid = str(args.get("id") or "").strip()
+    if eid:
+        e = st.get(eid)
+        if e is None:
+            return f"No learning {eid}. Call `learnings` with no arguments for the index."
+        return L.entry_text(e, st.state())
+    about, kind = str(args.get("about") or ""), str(args.get("kind") or "")
+    status = str(args.get("state") or args.get("status") or "")
+    scope, q = str(args.get("scope") or ""), str(args.get("q") or "")
+    limit = int(args.get("limit") or st.settings["index_lines"])
+    filt = about or kind or status or scope or q
+    shown = L.select(entries, about=about, kind=kind, status=status, scope=scope, q=q, root=st.root) if filt else entries
+    live = [e for e in shown if e["status"] != "retired" or status in ("retired", "all")]
+    if filt and 0 < len(live) <= int(st.settings["full_text_up_to"]):
+        # few matches: the whole notes, as `id` gives them
+        live.sort(key=L._newest)
+        return (f"Learnings matching {', '.join(x for x in (scope, kind, about, q, status) if x)}: {len(live)}, in full\n\n"
+                + "\n\n".join(L.entry_text(e, st.state()) for e in live) + _areas_line(entries))
+    text = L.index_text(shown, st.settings, st.state(), limit=limit,
+                        title=(f"Learnings matching {', '.join(x for x in (scope, kind, about, q, status) if x)}: {len(shown)}, newest first"
+                               if filt else ""))
+    if about:
+        try:
+            from . import learnanswers
+            rows = learnanswers.local(st, about)
+            if rows:
+                text += "\nYour answers (stored elsewhere; edit them there):\n" + "\n".join("- " + learnanswers.line(r) for r in rows)
+        except ImportError:
+            pass
+    text += _areas_line(entries)
+    if st.unreadable:
+        text += "\n" + "; ".join(f"{f} could not be read ({w})" for f, w in st.unreadable[:5])
+    return text
+
+
+def _areas_line(entries: list[dict]) -> str:
+    tags = L.areas(entries)
+    return ("\nAreas in use (reuse them in about: area:<tag>): " + ", ".join(tags)) if tags else ""
+
+
+def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
+    """One `learn` call. Raises ValueError (L.Refused) with the reason; the server turns it into an error result."""
+    st = store_of(stage)
+    if st is None:
+        raise ValueError("no learnings store for this out dir: run `codecop mcp` from the repository")
+    if not st.settings["enabled"]:
+        raise ValueError("learnings are switched off for this repository ([learnings] enabled = false)")
+    if "accept" in args:
+        raise ValueError("accept is for people (`codecop learn accept ID` or the console), not for agents")
+    st.load()
+    # who: the client's reported name and the git user of this laptop
+    user = L.user_label(st.root).split(":", 1)[1]
+    by = "agent:" + (L.clean_label(client) or "unknown") + "@" + user
+    why = str(args.get("why") or "")
+
+    def guard(eid: str) -> dict:
+        e = st.must(eid)
+        if e["basis"] == "user":
+            raise L.Refused(f"{eid} is a person's note: add a new note (people can retire theirs), do not change it")
+        return e
+
+    for action in ("retire", "restore", "keep"):
+        if args.get(action):
+            eid = str(args[action])
+            guard(eid)
+            if action == "retire" and not why:
+                raise L.Refused("say why the note is no longer true: `why`")
+            e = getattr(st, action)(eid, by=by, why=why)
+            return f"{e['id']}: {e['status']}.", L.to_doc(e)
+    value = {"rows": int(args["rows"])} if args.get("rows") is not None else None
+    if isinstance(args.get("value"), dict):
+        value = L.clean_value(args["value"])
+        if value is None:
+            raise L.Refused("value: one key of " + ", ".join(L.VALUE_KEYS) + " with a number of 0 or more, and optionally max")
+    commit = str(args.get("commit") or "").strip()
+    src = {"commit": commit[:40]} if re.match(r"^[0-9a-f]{7,40}$", commit) else {}
+    if args.get("ask"):
+        if not re.fullmatch(r"Q-[0-9a-f]{4}", str(args["ask"])):
+            raise L.Refused("ask: an open question's id (Q- and 4 hex)")
+        src["ask"] = str(args["ask"])
+    extra = {"title": args.get("title"), "scope": args.get("scope"), "source": src}
+    kind = str(args.get("kind") or ("expect" if value else "caveat"))
+    text = args.get("text")
+    if value and not text:
+        k = L.value_key(value)
+        text = f"{value[k]:,} {L.VALUE_WORDS.get(k, k)}" + (f", largest {value['max']:,}" if "max" in value else "") + " (said by a coding agent)."
+    if args.get("id"):
+        guard(str(args["id"]))
+        e = st.revise(str(args["id"]), by=by, why=why, text=text, title=args.get("title"), about=args.get("about"), kind=args.get("kind"),
+                      value=value, basis="claimed")
+        return f"Revised {e['id']} [claimed]. {SAVED}", L.to_doc(e)
+    if not text:
+        raise L.Refused("give `text` (or `rows` with a table in `about`)")
+    old = args.get("supersedes") or args.get("replaces")
+    if old:
+        guard(str(old))
+        e, notes = st.supersede(str(old), kind=kind, about=args.get("about"), text=text, value=value, basis="claimed", by=by, why=why, **extra)
+    else:
+        e, notes = st.add(kind=kind, about=args.get("about"), text=text, value=value, basis="claimed", by=by, why=why, **extra)
+    near = similar(st, e)
+    reply = f"Saved {e['id']} [claimed]" + (f" ({'; '.join(notes)})" if notes else "") + f". {SAVED}"
+    if near:
+        reply += ("\nOn the same about with a similar title (correct one with {id, text, why} or replace it with supersedes "
+                  "instead of keeping two):\n" + "\n".join(L.index_line(x, st.settings, st.state()) for x in near))
+    reply += _areas_line(st.entries())
+    return reply, {**L.to_doc(e), "similar": [x["id"] for x in near], "areas": L.areas(st.entries())}
+
+
+def similar(st: L.Store, e: dict) -> list[dict]:
+    """Live entries sharing an about with `e` whose title (or text) overlaps it by at least half its words."""
+    mine = L._words(e.get("title") or e["text"])
+    out = []
+    for x in st.entries():
+        if x["id"] == e["id"] or x["status"] == "retired" or not set(x.get("about") or []) & set(e.get("about") or []):
+            continue
+        theirs = L._words(x.get("title") or x["text"])
+        if mine and theirs and len(mine & theirs) / len(mine | theirs) >= 0.5:
+            out.append(x)
+    return out[:5]

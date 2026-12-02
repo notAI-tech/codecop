@@ -119,10 +119,61 @@ def ident(name: str) -> str:
     return "`" + str(name).replace("\\", "\\\\").replace("`", "\\`") + "`"
 
 
+FIXED = re.compile(r"^FixedString\((\d+)\)$")
+DECIMAL = re.compile(r"^Decimal(32|64|128|256)?\((\d+)(?:\s*,\s*(\d+))?\)$")
+DECIMAL_PRECISION = {"32": 9, "64": 18, "128": 38, "256": 76}
+
+
+def fixed_length(ch_type: str) -> int | None:
+    """N of a FixedString(N) column (Nullable / LowCardinality aside), else None."""
+    m = FIXED.match(base_type(ch_type or ""))
+    return int(m.group(1)) if m else None
+
+
+def decimal_bound(ch_type: str) -> float | None:
+    """The largest absolute value a Decimal column holds (10^(P-S) less a step), else None."""
+    m = DECIMAL.match(base_type(ch_type or ""))
+    if not m:
+        return None
+    if m.group(1):          # Decimal32(S): the precision is the width's, the argument is the scale
+        precision, scale = DECIMAL_PRECISION[m.group(1)], int(m.group(2))
+    else:
+        precision, scale = int(m.group(2)), int(m.group(3) or 0)
+    return 10.0 ** max(precision - scale, 0) - 10.0 ** -scale if precision > scale else 0.0
+
+
+def value_fits(value, ch_type: str) -> bool:
+    """Whether a profile value (pinned, a fixture's, a categorical one) can be cast to the column's type. A value that
+    can not (`abc` for an Int32, `true~g-001` for a Bool, an unparseable date) fails the whole load: its arm is left out
+    and the rows take a generated value instead. Text, UUID (derived from any text, literal) and containers always fit."""
+    if value is None:
+        return True
+    bt = base_type(ch_type or "")
+    if bt.startswith(("Array(", "Map(", "Tuple(", "JSON", "Nested(")):
+        return True             # value_expr reads the container's text, element by element
+    text = str(value).strip()
+    if re.match(r"^U?Int\d+$", bt):
+        return bool(re.fullmatch(r"-?\d+(\.0*)?", text)) and not (bt.startswith("U") and text.startswith("-"))
+    if bt.startswith(("Float", "Decimal")):
+        if not re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", text):
+            return False
+        bound = decimal_bound(bt)
+        return bound is None or abs(float(text)) <= bound
+    if bt.startswith("Bool"):
+        return text.lower() in ("true", "false", "0", "1")
+    if bt.startswith("Date"):
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+-]\d{2}:?\d{2})?|\d+", text))
+    return _enum_ok(value, ch_type)
+
+
 def literal(value, ch_type: str) -> str:
     bt = base_type(ch_type)
     if value is None:
         return "NULL"
+    n = fixed_length(bt)
+    if n is not None and len(str(value).encode()) > n:
+        # FixedString(N) refuses a longer value ("String too long for type FixedString(N)"): its first N bytes
+        value = str(value).encode()[:n].decode("utf-8", "ignore")
     if (INT_TYPE.match(bt) or bt.startswith(("Float", "Bool"))) and re.fullmatch(r"-?\d+(\.\d+)?|true|false", str(value), re.I):
         return str(value)
     if bt == "UUID" and not re.fullmatch(r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}", str(value)):
@@ -363,12 +414,14 @@ def column_expr(col: dict, ch_type: str, seeds: _Seeds, realism: tuple = REALISM
         values = col.get("values") or []
         if not values:
             raise ProfileError(f"{name}: kind 'categorical' needs 'values'")
+        # a value the type can not hold would fail the whole load: the others are drawn; none left, the type's default
+        values = [v for v in values if value_fits(v.get("value"), ch_type)] or [{"value": None, "weight": 1, "default": True}]
         total = sum(float(v.get("weight", 1)) for v in values) or 1.0
         r, acc, arms = _u(seeds.next()), 0.0, []
         for v in values[:-1]:
             acc += float(v.get("weight", 1)) / total
             arms.append(f"{r} < {acc:.6f}, {value_expr(v['value'], ch_type)}")
-        last = value_expr(values[-1]["value"], ch_type)
+        last = f"defaultValueOfTypeName({quote(ch_type)})" if values[-1].get("default") else value_expr(values[-1]["value"], ch_type)
         expr = f"multiIf({', '.join(arms)}, {last})" if arms else last
     elif kind in ("int", "float"):
         lo, hi = float(col.get("min", 0)), float(col.get("max", 1000))
@@ -396,17 +449,27 @@ def column_expr(col: dict, ch_type: str, seeds: _Seeds, realism: tuple = REALISM
         if vocab and used is not None:
             used.append("vocabulary")
     elif kind == "constant":
-        expr = value_expr(col.get("value"), ch_type)
+        expr = value_expr(col.get("value"), ch_type) if value_fits(col.get("value"), ch_type) else f"defaultValueOfTypeName({quote(ch_type)})"
     elif kind == "expr":
         if not col.get("sql"):
             raise ProfileError(f"{name}: kind 'expr' needs 'sql'")
         expr = f"({col['sql']})"
     else:
         raise ProfileError(f"{name}: unknown generator kind '{kind}'")
+    labels = enum_labels(et)
+    if labels and kind != "expr" and not (kind in ("constant", "categorical") and all(
+            str(v) in labels for v in ([col.get("value")] if kind == "constant" else [x.get("value") for x in col.get("values") or []]))):
+        # an Enum column takes only its labels: an identifier, a text or a value it does not list fails the whole load
+        # ("Unknown element 'x' for enum"). The values are drawn from the declared labels, as many as `distinct` allows.
+        spread = min(int(col.get("distinct") or len(labels)), len(labels)) if kind == "key" else len(labels)
+        pick = _index(col, seeds, spread) if kind == "key" else f"({_h(seeds.next())} % {len(labels)})"
+        expr = f"arrayElement([{', '.join(quote(x) for x in labels)}], toUInt64({pick}) + 1)"
+        kind = "enum"
     if kind not in ("expr", "constant", "categorical"):
         expr = into_type(expr, ch_type)          # a scalar for an Array, Map or JSON column becomes one element of it
+    expr = fit_value(expr, ch_type, kind)
 
-    pinned = [p for p in (col.get("pinned") or []) if float(p.get("share", 0)) > 0]
+    pinned = [p for p in (col.get("pinned") or []) if float(p.get("share", 0)) > 0 and value_fits(p.get("value"), ch_type)]
     if pinned:
         r, acc, arms = _u(seeds.next()), 0.0, []
         for p in pinned:
@@ -417,6 +480,20 @@ def column_expr(col: dict, ch_type: str, seeds: _Seeds, realism: tuple = REALISM
     if nulls > 0 and ch_type.startswith(("Nullable", "LowCardinality(Nullable")):
         expr = f"if({_u(seeds.next())} < {nulls:.6f}, NULL, {expr})"
     return f"CAST({expr} AS {ch_type})"
+
+
+def fit_value(expr: str, ch_type: str, kind: str = "") -> str:
+    """A generated scalar kept inside what the column's type holds: a FixedString(N) gets its first N bytes (a uuid,
+    an identifier `name_123` or profile-length text is longer than a two-letter code column), a Decimal(P, S) number is
+    held within its precision ("Decimal math overflow" otherwise). Containers keep their own element rules."""
+    bt = base_type(ch_type)
+    n = fixed_length(bt)
+    if n is not None:
+        return f"substring(toString({expr}), 1, {n})"
+    bound = decimal_bound(bt)
+    if bound is not None and kind in ("int", "float", "unique", "key", "timestamp"):
+        return f"least(greatest(toFloat64({expr}), {-bound!r}), {bound!r})"
+    return expr
 
 
 def _inner(ch_type: str) -> list[str]:
@@ -610,6 +687,14 @@ def _scale(col: dict, types: dict[str, str], generated: set[str], fixtures: list
     return " * ".join(f"({p})" for p in parts) if len(parts) > 1 else "".join(parts)
 
 
+def enum_labels(ch_type: str) -> list[str]:
+    """The labels of an Enum8 / Enum16 type (`Enum8('a' = 1, 'b' = 2)`), in declared order; [] for any other type."""
+    m = re.match(r"\s*Enum(?:8|16)?\((.*)\)\s*$", base_type(ch_type or ""), re.S)
+    if not m:
+        return []
+    return [x.replace("\\'", "'") for x in re.findall(r"'((?:[^'\\]|\\.)*)'\s*(?:=|,|$)", m.group(1))]
+
+
 def _enum_ok(value, ch_type: str) -> bool:
     """False for a value an Enum column does not list (ClickHouse refuses the whole load for it): that fixture arm is
     left out and the table still builds."""
@@ -622,7 +707,7 @@ def _enum_ok(value, ch_type: str) -> bool:
 
 def _with_fixtures(expr: str, name: str, ch_type: str, conditions: list[tuple[str, dict]]) -> str:
     arms = [f"{cond}, CAST({value_expr(values[name], ch_type)} AS {ch_type})" for cond, values in conditions
-            if name in values and _enum_ok(values[name], ch_type)]
+            if name in values and value_fits(values[name], ch_type)]
     return f"multiIf({', '.join(arms)}, {expr})" if arms else expr
 
 
@@ -717,6 +802,25 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
 RELATION_SEED = 9100
 
 
+def key_cast(text: str, ch_type: str) -> str:
+    """A parent's key (text, as the lookup tables hold it) as the child column's type. The parent's key column can have
+    another type than the child's (an identifier `id_1` where the child holds a UUID, text where it holds a number): a
+    plain CAST fails the whole load ("Cannot parse uuid"). A key that does not read as the child's type becomes the
+    value derived from it (the same one for the same key), so the table builds; the relation check counts such rows."""
+    bt = base_type(element_type(ch_type))
+    if bt == "UUID":
+        value = f"ifNull(toUUIDOrNull({text}), reinterpretAsUUID(MD5({text})))"
+    elif re.match(r"^U?Int\d+$", bt):
+        value = f"ifNull(toInt64OrNull({text}), toInt64(cityHash64({text}) % 32767))"
+    elif bt.startswith(("Float", "Decimal")):
+        value = f"ifNull(toFloat64OrNull({text}), toFloat64(cityHash64({text}) % 32767))"
+    elif fixed_length(bt) is not None:
+        value = f"substring({text}, 1, {fixed_length(bt)})"
+    else:
+        value = text
+    return f"CAST({value} AS {ch_type})"
+
+
 def as_text(expr: str) -> str:
     """Any scalar as a String key, NULL as '': what the relation lookup tables are keyed by."""
     return f"ifNull(CAST({expr} AS Nullable(String)), '')"
@@ -751,7 +855,7 @@ def _relation_layer(inner: str, names: list[str], types: dict[str, str], rel: di
 
     def kept(name: str, value: str) -> str:
         """NULL keys stay NULL and keep their own shared values, unless the key was never generated (`always`)."""
-        typed = f"CAST({value} AS {types[name]})"
+        typed = key_cast(value, types[name])
         return typed if rel.get("always") else f"if(isNull({ident(fk)}), {ident(name)}, {typed})"
 
     replaced = {fk: kept(fk, chosen)}

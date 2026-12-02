@@ -38,7 +38,10 @@ RUN set -eux; \
 
 COPY cli/pyproject.toml cli/README.md cli/LICENSE /opt/codecop/
 COPY cli/src /opt/codecop/src
-RUN pip install "/opt/codecop[postgres]" && rm -rf /opt/codecop && codecop --help >/dev/null
+# pg8000 (a core dependency): the transaction and connection sandboxes reach their PostgreSQL with it; checked here so an
+# image without it fails its build instead of every scan's sandbox
+RUN pip install "/opt/codecop[postgres]" && rm -rf /opt/codecop && codecop --help >/dev/null \
+    && python -c "import pg8000.native"
 
 RUN set -eux; \
     useradd --uid 10001 --user-group --home-dir /home/codecop --no-create-home --shell /usr/sbin/nologin codecop; \

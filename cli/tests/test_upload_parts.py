@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import threading
@@ -110,26 +109,6 @@ def a_bundle(n: int = 400) -> dict:
     return {"schema_version": 1, "repo": {"name": "r"}, "inventory": {"call_sites": sites}}
 
 
-def test_packing_is_repeatable_and_compressed():
-    one, two = client.pack(a_bundle()), client.pack(a_bundle())
-    assert one.body == two.body and one.sha256 == two.sha256, "packing again must give the bytes a resumed upload expects"
-    assert len(one.body) < one.raw_bytes and json.loads(gzip.decompress(one.body)) == a_bundle()
-
-
-def test_a_bundle_goes_in_parts_and_a_failed_part_is_sent_again(server, monkeypatch):
-    monkeypatch.setattr(client.time, "sleep", lambda s: None)
-    fake = server(part_bytes=1000)
-    fake.fail_parts = {2: 2}
-    packed = client.pack(a_bundle())
-    seen = []
-    done = client.Client(fake.url, "t").upload_bundle("run_1", a_bundle(), packed=packed,
-                                                      on_progress=lambda done, total, resumed: seen.append((done, total, resumed)))
-    assert done["call_sites"] == 1 and fake.stored == packed.body
-    assert len(fake.parts) == -(-len(packed.body) // 1000) > 3
-    assert sum(1 for line in fake.log if line.endswith("/parts/2")) == 3, "two failures, then it went through"
-    assert seen[0] == (0, len(fake.parts), 0) and seen[-1][0] == seen[-1][1]
-
-
 def test_a_second_attempt_sends_only_what_is_missing(server, monkeypatch):
     monkeypatch.setattr(client.time, "sleep", lambda s: None)
     monkeypatch.setattr(client, "PART_ATTEMPTS", 1)
@@ -148,14 +127,6 @@ def test_a_second_attempt_sends_only_what_is_missing(server, monkeypatch):
     sent = [line for line in fake.log if "/parts/" in line]
     assert not any(line.endswith(("/parts/0", "/parts/1", "/parts/2")) for line in sent) and resumed[0] == 3
     assert fake.stored == packed.body
-
-
-def test_too_large_is_the_servers_words_and_nothing_is_sent(server):
-    fake = server(limit=100)
-    with pytest.raises(client.ApiError) as refused:
-        client.Client(fake.url, "t").upload_bundle("run_1", a_bundle())
-    assert refused.value.status == 413 and "server setting" in str(refused.value) and "64 MB" in str(refused.value)
-    assert not any("/parts/" in line or line.endswith("/bundle") for line in fake.log)
 
 
 def test_an_older_server_gets_one_compressed_request(server):

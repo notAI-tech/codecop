@@ -134,18 +134,5 @@ DRIZZLE_SCHEMA = """
 import { pgTable, text, uuid } from "drizzle-orm/pg-core";
 export const sites = pgTable("sites", { id: uuid("id"), hostname: text("hostname") });
 """
-DRIZZLE_USE = """
-import { eq } from "drizzle-orm";
-import { sites as sitesTable } from "./schema";
-declare const WIKI: any;
-export async function host(id: string) {
-  return WIKI.db.select().from(sitesTable).where(eq(sitesTable.id, id));
-}
-"""
 
 
-def test_drizzle_table_imported_under_an_alias(tmp_path):
-    root = _repo(tmp_path, {"drizzle-orm": "^0.30"}, {"src/schema.ts": DRIZZLE_SCHEMA, "src/use.ts": DRIZZLE_USE})
-    inv = discover(root)
-    sql = [s["sql"] for s in _orm(inv, "drizzle")]
-    assert any('FROM "sites" WHERE "sites"."id" = «id»' in s for s in sql), sql

@@ -1,0 +1,226 @@
+"""`codecop project ...` and `codecop repos watch`: multi-repository projects from the terminal, plus the MCP tools
+`project` (read) and `project_update` (write). Local files first; the server when logged in."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+
+from . import siblings
+
+project_app = typer.Typer(help="Projects that hold several repositories: repositories, sibling tables, tables without a definition.",
+                          no_args_is_help=True)
+repos_app = typer.Typer(help="Connected repositories: which ones the console adds by itself.", no_args_is_help=True)
+console = Console()
+
+
+def _config(root: Path) -> dict:
+    from .cli import load_config
+    return load_config(root)
+
+
+def _client():
+    from . import client as api
+    url = api.server_url(None)
+    token = api.load_token(url)
+    if not token:
+        raise RuntimeError("Not logged in: run `codecop login` (or use [project] repos in codecop.toml for local siblings).")
+    return api.Client(url, token), api.org_setting(api.load_settings())
+
+
+def _name(root: Path, project: Optional[str]) -> str:
+    return project or siblings.project_name(root, _config(root))
+
+
+def _print(data, as_json: bool) -> None:
+    if as_json:
+        console.print_json(json.dumps(data, default=str))
+    else:
+        console.print(data)
+
+
+def local_view(root: Path) -> dict:
+    """What this checkout knows without a server: [project] settings, sibling paths, the open schema question."""
+    from . import expected
+    cfg = _config(root)
+    out = root / ".codecop"
+    qs = [q for q in expected.load_questions(out) if q.get("key") == "schema_source"]
+    return {"project": siblings.project_name(root, cfg), "repo": root.name,
+            "sibling_paths": [str(p) for p in siblings.paths_of(root, cfg)],
+            "questions": [{**q, "text": expected.question_text(q), "answer": expected.answer_command(q)} for q in qs]}
+
+
+def view(root: Path, project: Optional[str] = None) -> dict:
+    out = local_view(root)
+    name = _name(root, project)
+    out["project"] = name
+    try:
+        c, org = _client()
+        out["server"] = c.project_call("GET", name, "/repos", org=org)
+        out["gaps"] = c.project_call("GET", name, "/gaps", org=org)
+    except Exception as e:  # noqa: BLE001 - local view stands without a server
+        out["server_note"] = str(e)[:200]
+    return out
+
+
+@project_app.command("show")
+def show(path: Path = typer.Argument(Path(".")), project: Optional[str] = typer.Option(None, "--project"),
+         as_json: bool = typer.Option(False, "--json")) -> None:
+    """Repositories, last scan each, engines, tables defined, and the open schema question."""
+    _print(view(path.resolve(), project), as_json)
+
+
+@project_app.command("services")
+def services(project: Optional[str] = typer.Option(None, "--project", help="One project; default All repos (every repository)."),
+             frm: Optional[str] = typer.Option(None, "--from", help="Calling repository: list the calls of one edge."),
+             to: Optional[str] = typer.Option(None, "--to", help="Called repository."),
+             as_json: bool = typer.Option(False, "--json")) -> None:
+    """Which repository calls which, and calls to services no scanned repository serves (server)."""
+    from urllib.parse import urlencode
+    c, org = _client()
+    q = urlencode({k: v for k, v in (("project", project), ("from", frm), ("to", to)) if v})
+    path = "/map/services/calls" if (frm or to) else "/map/services"
+    _print(c.request("GET", f"/api/v1/orgs/{c.org_slug(org)}{path}{'?' + q if q else ''}", None), as_json)
+
+
+@project_app.command("repos")
+def repos(path: Path = typer.Argument(Path(".")), project: Optional[str] = typer.Option(None, "--project"),
+          as_json: bool = typer.Option(False, "--json")) -> None:
+    """The repositories of the project (server)."""
+    c, org = _client()
+    _print(c.project_call("GET", _name(path.resolve(), project), "/repos", org=org), as_json)
+
+
+@project_app.command("add-repo")
+def add_repo(repo: str = typer.Argument(..., help="A connected repository's name or owner/name, or a local PATH."),
+             path: Path = typer.Option(Path("."), "--path"), project: Optional[str] = typer.Option(None, "--project")) -> None:
+    """Place a repository in the project. A local PATH prints the codecop.toml lines to add instead."""
+    root = path.resolve()
+    if Path(repo).is_dir():
+        rel = Path(repo).resolve()
+        console.print(f'Add to codecop.toml of {root.name}:\n[project]\nrepos = ["{rel}"]', markup=False)
+        return
+    c, org = _client()
+    _print(c.project_call("POST", _name(root, project), "/repos", {"repo": repo}, org=org), False)
+
+
+@project_app.command("remove-repo")
+def remove_repo(repo: str = typer.Argument(...), path: Path = typer.Option(Path("."), "--path"),
+                project: Optional[str] = typer.Option(None, "--project")) -> None:
+    """Move a repository back to a project of its own (nothing is deleted)."""
+    c, org = _client()
+    _print(c.project_call("DELETE", _name(path.resolve(), project), f"/repos/{repo}", org=org), False)
+
+
+@project_app.command("schema")
+def schema(path: Path = typer.Argument(Path(".")), project: Optional[str] = typer.Option(None, "--project"),
+           repo: Optional[str] = typer.Option(None, "--repo"), as_json: bool = typer.Option(False, "--json")) -> None:
+    """Tables with the repository each comes from (local siblings and the server)."""
+    root = path.resolve()
+    sib = siblings.load(root, None, _config(root))
+    rows = [{"repo": t.get("from_repo"), "engine": t.get("engine"), "name": t.get("name")} for t in sib.tables
+            if not repo or t.get("from_repo") == repo]
+    _print({"project": _name(root, project), "repos": sib.repos, "tables": rows, "notes": sib.notes}, as_json)
+
+
+@project_app.command("answer")
+def answer(question: str = typer.Argument(..., help="Q- id of the schema question."),
+           repo: Optional[str] = typer.Option(None, "--repo"), dismiss: bool = typer.Option(False, "--dismiss"),
+           why: str = typer.Option("", "--why"), path: Path = typer.Option(Path("."), "--path"),
+           project: Optional[str] = typer.Option(None, "--project")) -> None:
+    """Answer the schema question: the repository that defines the tables, or --dismiss --why."""
+    if not repo and not dismiss:
+        raise typer.BadParameter("Pass --repo NAME or --dismiss --why TEXT.")
+    c, org = _client()
+    body = {"repo": repo} if repo else {"dismiss": True, "why": why}
+    _print(c.project_call("POST", _name(path.resolve(), project), f"/questions/{question}/answer", body, org=org), False)
+
+
+@project_app.command("auto-link")
+def auto_link(mode: str = typer.Argument(..., help="on | off"), org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """Organisation setting: a repository that defines a project's missing tables joins it by itself (default on)."""
+    c, default_org = _client()
+    from urllib.parse import quote
+    _print(c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/hosted-settings",
+                     {"projects.auto_link_schema_repos": mode == "on"}), False)
+
+
+@repos_app.command("scan-unscanned")
+def scan_unscanned(org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """Free scan of every connected repository never scanned, to find table definitions."""
+    c, default_org = _client()
+    from urllib.parse import quote
+    _print(c.request("POST", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/repos/scan-unscanned", {}), False)
+
+
+@repos_app.command("watch")
+def watch(mode: str = typer.Argument(..., help="all | selected"), connection: int = typer.Option(..., "--connection"),
+          include: list[str] = typer.Option([], "--include", help="Name glob to include (repeatable)."),
+          exclude: list[str] = typer.Option([], "--exclude", help="Name glob to exclude (repeatable)."),
+          org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """all: every repository the connection can see is added (unassigned, indexed by a free scan); selected: only the picked ones."""
+    if mode not in ("all", "selected"):
+        raise typer.BadParameter("all or selected")
+    c, default_org = _client()
+    from urllib.parse import quote
+    body = {"watch": mode, **({"include": include} if include else {}), **({"exclude": exclude} if exclude else {})}
+    _print(c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/repo-connections/{connection}", body), False)
+
+
+# --- MCP ----------------------------------------------------------------------------------------------------------------
+
+MCP_TOOLS = [
+    {"name": "project",
+     "description": "The project this repository belongs to (a project may hold several repositories): its repositories, where "
+                    "each table definition comes from (this repository, a sibling, inferred), and the open schema question.",
+     "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}, "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
+    {"name": "project_update",
+     "description": "Change the project: {add_repo}, {remove_repo}, {question, repo} or {question, "
+                    "dismiss: true, why}, or a connection's watch mode {connection_id, watch: all|selected}. Needs a login.",
+     "inputSchema": {"type": "object", "properties": {
+         "project": {"type": "string"}, "add_repo": {"type": "string"}, "remove_repo": {"type": "string"},
+         "question": {"type": "string"}, "repo": {"type": "string"},
+         "dismiss": {"type": "boolean"}, "why": {"type": "string"}, "connection_id": {"type": "integer"},
+         "watch": {"type": "string", "enum": ["all", "selected"]},
+         "auto_link": {"type": "boolean", "description": "Organisation setting: add the repository that defines missing tables by itself."},
+         "scan_unscanned": {"type": "boolean", "description": "Free scan of connected repositories never scanned."}},
+         "additionalProperties": False},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
+]
+
+
+def mcp_call(stage, name: str, args: dict) -> tuple[str, dict]:
+    root = Path(stage.repo or ".").resolve()
+    project = args.get("project") or None
+    if name == "project":
+        data = view(root, project)
+        return json.dumps(data, default=str)[:20000], data
+    c, org = _client()
+    pname = _name(root, project)
+    if args.get("watch"):
+        from urllib.parse import quote
+        data = c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org))}/repo-connections/{int(args['connection_id'])}",
+                         {"watch": args["watch"]})
+    elif "auto_link" in args:
+        from urllib.parse import quote
+        data = c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org))}/hosted-settings",
+                         {"projects.auto_link_schema_repos": bool(args["auto_link"])})
+    elif args.get("scan_unscanned"):
+        from urllib.parse import quote
+        data = c.request("POST", f"/api/v1/orgs/{quote(c.org_slug(org))}/repos/scan-unscanned", {})
+    elif args.get("add_repo"):
+        data = c.project_call("POST", pname, "/repos", {"repo": args["add_repo"]}, org=org)
+    elif args.get("remove_repo"):
+        data = c.project_call("DELETE", pname, f"/repos/{args['remove_repo']}", org=org)
+    elif args.get("question"):
+        body = {"repo": args["repo"]} if args.get("repo") else {"dismiss": True, "why": str(args.get("why") or "")}
+        data = c.project_call("POST", pname, f"/questions/{args['question']}/answer", body, org=org)
+    else:
+        raise ValueError("Say what to change: add_repo, remove_repo, question, or watch.")
+    data = data if isinstance(data, dict) else {"result": data}
+    return json.dumps(data, default=str)[:20000], data

@@ -212,6 +212,7 @@ class ClickHouseSandbox:
         # (the migration check, a test) gets a plain server: no merge settings changed, no staged loads.
         self.realism: tuple = ()
         self.parts_plan: dict[str, int] = {}  # table -> parts per partition to build (plan_parts)
+        self.sign_columns: dict[str, str] = {}  # table -> the sign column of its (Versioned)CollapsingMergeTree engine
         self.layout_plan: dict[str, dict] = {}  # table -> the real parts per partition by age, when a pull has them (plan_parts)
         self.time_plan: dict[str, dict] = {}    # table -> the time column its parts are cut by, and their shape (plan_time_ranges)
         self.max_parts_per_partition = MAX_PARTS_PER_PARTITION   # setting bench.max_parts_per_partition
@@ -385,6 +386,11 @@ class ClickHouseSandbox:
             self.execute(f"CREATE DATABASE IF NOT EXISTS `{name.split('.')[0]}`")
         self.execute(f"DROP TABLE IF EXISTS {quote_table(name)} SYNC")
         self._drop_full_width(name)
+        sign = re.search(r"CollapsingMergeTree\s*\(\s*(?:'[^']*'\s*,\s*'[^']*'\s*,\s*)?[`\"]?(\w+)", definition.get("create_sql") or "", re.I)
+        if sign:
+            self.sign_columns[name] = sign.group(1)
+        else:
+            self.sign_columns.pop(name, None)
         notes: list[str] = []
         for _ in range(6):
             try:
@@ -507,6 +513,13 @@ class ClickHouseSandbox:
         from ..datagen import insert_statements
         short = name.split(".")[-1]
         batches = {"batches": self.parts_plan[name]} if "physical" in self.realism and name in self.parts_plan else {}
+        sign = self.sign_columns.get(name)
+        if sign and sign in types:
+            # a Collapsing engine refuses a row whose sign is not 1 or -1 ("Incorrect data: Sign = 31"): every generated
+            # row is a state row (1); duplicate versions, when wanted, are added after the load (add_versions)
+            columns = [c for c in columns if c.get("name") != sign] + [{"name": sign, "kind": "constant", "value": 1}]
+            fixtures = [{**f, "values": [v for v in f.get("values") or [] if v.get("column") != sign or str(v.get("value")) in ("1", "-1")]}
+                        for f in fixtures or []]
         return [s.replace(f"INSERT INTO {quote_ident(short)}", f"INSERT INTO {quote_table(name)}", 1)
                 for s in insert_statements(short, rows, columns, types, fixtures=fixtures, placed=placed, realism=self.realism,
                                            relations=relations, insert_block_bytes=self.insert_block_bytes, filler=filler, **batches)]
@@ -671,7 +684,7 @@ class ClickHouseSandbox:
         qs, qn = quote_table(stage), quote_table(name)
         self.execute(f"DROP TABLE IF EXISTS {qs} SYNC")
         self.execute(f"CREATE TABLE {qs} AS {qn}")
-        today = date.fromisoformat(self._http("SELECT toString(today())").strip())
+        today = self._today()
         steps = len(fills)
         try:
             self._merging_stage(stage)
@@ -724,7 +737,7 @@ class ClickHouseSandbox:
         self.execute(f"DROP TABLE IF EXISTS {rows_table} SYNC")
         self.execute(f"CREATE TABLE {rows_table} AS {qn} ENGINE = MergeTree PARTITION BY {partition_by} ORDER BY {key} "
                      f"SETTINGS {KEEP_PARTS}")
-        today = date.fromisoformat(self._http("SELECT toString(today())").strip())
+        today = self._today()
         layout = self.layout_plan.get(name)
         cut: dict = {"partitions": 0, "parts": 0, "duplicate_rows": 0}
         try:
@@ -828,7 +841,7 @@ class ClickHouseSandbox:
         col = plan["column"]
         key = f"assumeNotNull({quote_ident(col)})" if plan.get("nullable") else quote_ident(col)
         partition_by = (plan.get("partition_key") or "").strip() or "tuple()"
-        saved, self.clock = self.clock, self._http("SELECT toString(now64(6, 'UTC'))").strip()
+        saved, self.clock = self.clock, self._now64()
         try:
             body = self.frozen(body)          # one instant for the whole load: a row's time is the same in every statement
         finally:
@@ -842,7 +855,7 @@ class ClickHouseSandbox:
         except QueryError:
             return False            # the partition key reads other columns: the copy path
         micros = f"toUnixTimestamp64Micro(toDateTime64({{f}}({quote_ident(col)}), 6, 'UTC'))"
-        today = date.fromisoformat(self._http("SELECT toString(today())").strip())
+        today = self._today()
         layout = self.layout_plan.get(name)
         cut: dict = {"partitions": 0, "parts": 0, "duplicate_rows": 0, "path": "direct"}
         share = float(plan.get("duplicate_share") or 0)
@@ -1384,8 +1397,17 @@ class ClickHouseSandbox:
 
         A baseline and its variant run seconds apart; with `created_at >= now() - INTERVAL 1 DAY` the window moves
         between the two and rows fall out of it, so a projection that can not change a result seems to."""
-        self.clock = self._http("SELECT toString(now64(6, 'UTC'))").strip()
+        self.clock = self._now64()
         return self.clock
+
+    def _now64(self) -> str:
+        """The server's now, or the data clock of saved test data (testdata.py): the instant the data is generated against."""
+        data_clock = getattr(self, "data_clock", "")
+        return f"{data_clock}.000000" if data_clock else self._http("SELECT toString(now64(6, 'UTC'))").strip()
+
+    def _today(self) -> date:
+        data_clock = getattr(self, "data_clock", "")
+        return date.fromisoformat(data_clock[:10]) if data_clock else date.fromisoformat(self._http("SELECT toString(today())").strip())
 
     def frozen(self, sql: str) -> str:
         """The statement with every reading of the clock replaced by the frozen instant (see freeze_clock)."""

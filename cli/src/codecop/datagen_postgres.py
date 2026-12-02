@@ -67,9 +67,49 @@ def literal(value, pg_type: str) -> str:
         value = "true" if value else "false"
     if (INTEGER.match(bt) or NUMERIC.match(bt)) and re.fullmatch(r"-?\d+(\.\d+)?", str(value)):
         return str(value)
-    if bt == "boolean" and str(value).lower() in ("true", "false", "t", "f", "1", "0"):
-        return "true" if str(value).lower() in ("true", "t", "1") else "false"
+    if bt in ("boolean", "bool") and BOOL_WORD.match(str(value)):
+        # the leading word decides: a value written with something after it (`true~g-001`) is still a boolean
+        return "true" if BOOL_WORD.match(str(value)).group(1).lower() in ("true", "t", "yes", "on", "1") else "false"
     return quote(value)
+
+
+NUMERIC_PS = re.compile(r"^(?:numeric|decimal)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)")
+BOOL_WORD = re.compile(r"^\s*(true|false|t|f|yes|no|on|off|1|0)\b", re.I)
+
+
+def numeric_bound(pg_type: str) -> float | None:
+    """The largest absolute value a numeric(p, s) column holds (10^(p-s) less a step), else None."""
+    m = NUMERIC_PS.match(base_type(pg_type))
+    if not m:
+        return None
+    p, sc = int(m.group(1)), int(m.group(2) or 0)
+    return 10.0 ** (p - sc) - 10.0 ** -sc if p > sc else 0.0
+
+
+def value_fits(value, pg_type: str) -> bool:
+    """Whether a profile value (pinned, a fixture's, a categorical one) can be cast to the column's type. One that can
+    not (`abc` for an integer, an unparseable date, a number past numeric(p, s)) fails every row of the load: its arm is
+    left out and the rows take a generated value. Text, uuid (derived from any text), json, arrays and enums (fit_enum)
+    are decided elsewhere."""
+    if value is None or str(value) == "NULL" or is_array(pg_type):
+        return True
+    bt = base_type(pg_type)
+    text = str(value).strip()
+    if bt in ("boolean", "bool"):
+        return bool(BOOL_WORD.match(text))
+    if INTEGER.match(bt):
+        if not re.fullmatch(r"-?\d+(\.0*)?", text):
+            return False
+        lim = INT_RANGE.get(bt)
+        return not lim or lim[0] <= float(text) <= lim[1]
+    if NUMERIC.match(bt):
+        if not re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?|NaN|-?Infinity", text):
+            return False
+        bound = numeric_bound(bt)
+        return bound is None or not re.match(r"-?\d", text) or abs(float(text)) <= bound
+    if TIME_PG.match(bt) and not bt.startswith("time "):
+        return bool(re.match(r"^(\d{4}-\d{2}-\d{2}|now\b|today\b|epoch\b|infinity\b|-infinity\b)", text, re.I))
+    return True
 
 
 class _Seeds:
@@ -242,6 +282,8 @@ def column_expr(col: dict, pg_type: str, seeds: _Seeds, nullable: bool = True, r
         values = col.get("values") or []
         if not values:
             raise ProfileError(f"{name}: kind 'categorical' needs 'values'")
+        # a value the type can not hold would fail every row: the others are drawn; none left, a neutral value of the type
+        values = [v for v in values if value_fits(v.get("value"), pg_type)] or [{"value": None, "weight": 1}]
         total = sum(float(v.get("weight", 1)) for v in values) or 1.0
         u, acc, arms = _uniform(seeds.next()), 0.0, []
         for v in values[:-1]:
@@ -287,7 +329,7 @@ def column_expr(col: dict, pg_type: str, seeds: _Seeds, nullable: bool = True, r
         if m:
             expr = f"left({expr}, {m.group(1)})"
     elif kind == "constant":
-        expr, typed = _literal_cast(col.get("value"), pg_type), True
+        expr, typed = (_literal_cast(col.get("value"), pg_type) if value_fits(col.get("value"), pg_type) else default_expr(pg_type)), True
     elif kind == "expr":
         if not col.get("sql"):
             raise ProfileError(f"{name}: kind 'expr' needs 'sql'")
@@ -295,10 +337,14 @@ def column_expr(col: dict, pg_type: str, seeds: _Seeds, nullable: bool = True, r
         typed = True
     else:
         raise ProfileError(f"{name}: unknown generator kind '{kind}'")
+    bound = numeric_bound(pg_type)
+    if bound is not None and kind in ("int", "float", "key", "unique", "timestamp"):
+        # numeric(p, s) refuses a number past its precision ("numeric field overflow"): held at its edge
+        expr = f"least(greatest(({expr})::numeric, {-bound!r}), {bound!r})"
     if not typed:
         expr = cast(expr, pg_type)
 
-    pinned = [p for p in (col.get("pinned") or []) if float(p.get("share", 0)) > 0]
+    pinned = [p for p in (col.get("pinned") or []) if float(p.get("share", 0)) > 0 and value_fits(p.get("value"), pg_type)]
     if pinned:
         u, acc, arms = _uniform(seeds.next()), 0.0, []
         for p in pinned:
@@ -352,7 +398,7 @@ def _size_scale(name: str, fixtures: list[dict], placed: dict[str, dict]) -> str
 
 def _with_fixtures(expr: str, name: str, pg_type: str, conditions: list[tuple[str, dict]]) -> str:
     arms = [f"WHEN {cond} THEN {_literal_cast(None if values[name] == 'NULL' else values[name], pg_type)}"
-            for cond, values in conditions if name in values]
+            for cond, values in conditions if name in values and value_fits(values[name], pg_type)]
     return f"(CASE {' '.join(arms)} ELSE {expr} END)" if arms else expr
 
 
@@ -419,6 +465,24 @@ def apply_domain(expr: str, pg_type: str, domain: dict, seed: int) -> str:
     return expr
 
 
+UUID_RE = "^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$"
+
+
+def key_cast(text: str, pg_type: str) -> str:
+    """A parent's key (text, as the relation map holds it) as the child column's type. The parent's key column can have
+    another type than the child's (an identifier `id_1` where the child holds a uuid, text where it holds an integer):
+    a plain CAST fails every row ("invalid input syntax for type uuid"). A key that does not read as the child's type
+    becomes the value derived from it (the same one for the same key), so the table builds; relation_check counts
+    those rows as not matching their parent."""
+    bt = base_type(pg_type)
+    if bt == "uuid":
+        return f"(CASE WHEN {text} ~ '{UUID_RE}' THEN CAST({text} AS uuid) ELSE CAST(md5({text}) AS uuid) END)"
+    if INTEGER.match(bt):
+        return (f"(CASE WHEN {text} ~ '^-?[0-9]{{1,9}}$' THEN CAST({text} AS {pg_type}) "
+                f"ELSE CAST(hashtext({text}) & 32767 AS {pg_type}) END)")
+    return f"CAST({text} AS {pg_type})"
+
+
 def _relation_layer(inner: str, names: list[str], types: dict[str, str], rel: dict, seed: int) -> str:
     """One relation applied to the rows of `inner` (relations.py says what is kept and what is chosen).
 
@@ -451,7 +515,7 @@ def _relation_layer(inner: str, names: list[str], types: dict[str, str], rel: di
         return f"(CASE {arms}ELSE {any_} END)"
 
     def typed(alias: str, column: str, name: str) -> str:
-        return f"CAST({alias}.{column} AS {types[name]})"
+        return key_cast(f"{alias}.{column}", types[name])
 
     replaced = {fk: choose(g(fk), g(fk), typed("pg", "k", fk), g(fk), typed("pa", "k", fk))}
     for child, map_col in rel.get("same") or []:

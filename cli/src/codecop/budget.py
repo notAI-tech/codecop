@@ -56,6 +56,8 @@ AGENT_DEFAULTS = {
     "seconds_per_call_low": 45,
     "seconds_per_call_high": 320,
     "api_key_first_run_wait_s": 5,      # the first run billed to an API key waits this long after the plan (Ctrl-C spends nothing)
+    "top_up_rounds": 3,                 # statements the plan's estimate left out are asked in up to this many more passes
+                                        # while the money really left pays for them at what the batches so far cost (0: off)
     # the agent CLI said the account cannot run more now (agent.UsageLimitError): a pause, not a failure
     "limit_retries": 6,                 # a rate limit (429) or an overloaded service: the call is tried again this many times
     "limit_backoff_s": 30,              # ... first after this long, then twice as long each time (at most limit_backoff_max_s)
@@ -292,6 +294,7 @@ class Pool:
         self._active = ctx.Value("i", 0, lock=False)
         self._spent = ctx.Value("d", 0.0, lock=False)
         self._reserved = ctx.Value("d", 0.0, lock=False)
+        self._planned = ctx.Value("d", 0.0, lock=False)   # what the engines' plans so far may spend (their high estimates)
         self.sandbox = ctx.RLock()
         self.planned = ctx.Event()                      # the first engine made its plan (and its over-budget choice)
         self._choice = ctx.Array("c", 16)
@@ -310,6 +313,35 @@ class Pool:
             self._reserved.value += reserved
             if reserved < 0 or spent:
                 self.cond.notify_all()
+
+    def plan_share(self) -> float | None:
+        """What an engine that plans now may plan to spend: the scan's budget less what the engines that planned before it
+        may spend (or have spent and hold, when that is more). None: no ceiling."""
+        if self.budget is None:
+            return None
+        with self.cond:
+            taken = max(self._spent.value + self._reserved.value, self._planned.value)
+            return max(round(self.budget - taken, 6), 0.0)
+
+    def commit(self, amount: float) -> None:
+        """An engine's plan may spend up to `amount`: the engines that plan after it share what is left."""
+        with self.cond:
+            self._planned.value += max(float(amount or 0.0), 0.0)
+
+    def release(self, amount: float) -> None:
+        """An engine asked what it planned: what it committed is no longer held for it (its spend is counted as spent)."""
+        with self.cond:
+            self._planned.value = max(self._planned.value - max(float(amount or 0.0), 0.0), 0.0)
+            self.cond.notify_all()
+
+    def room_for(self, committed: float, spent: float) -> float | None:
+        """What one engine may still spend now: the budget less what every engine spent and holds, less what the other
+        engines committed and have not spent yet. `committed`, `spent`: this engine's. None: no ceiling."""
+        if self.budget is None:
+            return None
+        with self.cond:
+            others_left = max(self._planned.value - committed - max(self._spent.value - spent, 0.0), 0.0)
+            return max(round(self.budget - self._spent.value - self._reserved.value - others_left, 6), 0.0)
 
     def chose(self, choice: str | None) -> None:
         """The first engine's answer to the over-budget question: the later engines start with it."""
@@ -639,13 +671,13 @@ def _usage_limit(message: str) -> bool:
 # ---- the queue --------------------------------------------------------------------------------------------------------
 
 def item(kind: str, ref: str, *, label: str = "", file: str = "", line: int = 0, share: float | None = None,
-         path: bool = False, score: float = 0.0, units: int = 1, why: str = "", group: str = "") -> dict:
+         path: bool = False, score: float = 0.0, units: int = 1, why: str = "", group: str = "", low: bool = False) -> dict:
     """One thing the agent would judge. `share`: the measured share of all bytes read (with a pull); `path`: on a request
     path or recurring work; `units`: what the estimate counts (statements, members, tables); `group`: items asked about
     in one call that cannot be split (loops, groups)."""
     return {"kind": kind, "step": STEP_OF[kind], "ref": ref, "label": label or ref, "file": file, "line": int(line or 0),
             "share": share, "path": bool(path), "score": float(score or 0), "units": max(int(units), 1), "why": why,
-            **({"group": group} if group else {})}
+            **({"group": group} if group else {}), **({"low": True} if low else {})}
 
 
 def value_key(it: dict) -> tuple:
@@ -653,6 +685,8 @@ def value_key(it: dict) -> tuple:
     code-area roles and the table sizes come before everything: the queue's order and the proof depend on them."""
     if it.get("kind") in ("areas", "table_profile"):
         return (-1, 0.0, 0, 0.0)
+    if it.get("low"):       # measured cheap at the baseline's small scale: after everything else, while the budget lasts
+        return (2, 0.0, 0 if it.get("path") else 1, -it.get("score", 0.0))
     share = it.get("share")
     if share is not None and share > 0:
         return (0, -float(share), 0, -it.get("score", 0.0))
@@ -742,6 +776,51 @@ def plan(items: list[dict], budget: float | None, estimator: Estimator, *, concu
 
 def chosen(p: dict, kind: str) -> list[dict]:
     return [it for it in p["queue"] if it["kind"] == kind and it.get("fits")]
+
+
+def expected_spend(p: dict) -> float:
+    """What a plan expects to spend: the middle of the estimate of the items it asks (the high end is a ceiling, not an
+    expectation: committing it starves the engines that plan after this one)."""
+    if p.get("over_budget"):
+        return round((float(p.get("fit_low_usd") or 0) + float(p.get("fit_high_usd") or 0)) / 2, 4)
+    return round((float(p.get("est_low_usd") or 0) + float(p.get("est_high_usd") or 0)) / 2, 4)
+
+
+def top_up(p: dict, run: "Run", room: float | None, *, kind: str = "statement", settings: dict | None = None,
+           finished: set | frozenset = frozenset()) -> list[dict]:
+    """The items of `kind` the plan left unasked that the money really left pays for, in value order, priced at what this
+    run's calls of that step actually cost per item (re-estimated from the batches asked so far; the plan's estimate when
+    none was asked). `room`: what may still be spent now. Before them, what the plan's other chosen items still expect
+    to spend (the middle of their estimate, less what their steps spent) is kept for them, with one call's overhead.
+    `finished`: steps already done, which keep nothing back. The items returned are marked as fitting (`fits`, `topped_up`)."""
+    left = [it for it in p.get("queue") or [] if it["kind"] == kind and not it.get("fits")]
+    if not left or room is None or room <= 0:
+        return []
+    step = STEP_OF.get(kind, kind)
+    done = [c for c in run.calls if c.get("step") == step and c.get("status") == "done"]
+    units = sum(int(c.get("items") or 0) for c in done)
+    cost = sum(float(c.get("cost_usd") or 0) for c in done)
+    spent = run.spent_by_step()
+    pending: dict[str, float] = {}
+    for it in p.get("queue") or []:
+        if it.get("fits") and it["kind"] != kind:
+            s = it.get("step") or STEP_OF.get(it["kind"], it["kind"])
+            if s in finished:
+                continue
+            pending[s] = pending.get(s, 0.0) + (float(it.get("est_low_usd") or 0) + float(it.get("est_high_usd") or 0)) / 2
+    reserve = sum(max(v - float(spent.get(s) or 0.0), 0.0) for s, v in pending.items())
+    reserve += float((settings or {}).get("call_usd_high") or 0.0)
+    money = room - reserve
+    picked, used = [], 0.0
+    for it in left:
+        mid = (float(it.get("est_low_usd") or 0) + float(it.get("est_high_usd") or 0)) / 2
+        price = (cost / units) * int(it.get("units") or 1) if units and cost > 0 else mid
+        if used + price > money + 1e-9:
+            break
+        used += price
+        it["fits"], it["topped_up"] = True, True
+        picked.append(it)
+    return picked
 
 
 def not_asked(queue: list[dict]) -> dict:
@@ -834,7 +913,9 @@ def summary(run: Run | None, p: dict | None, findings: dict | None, after_queue:
     calls = [c for c in (run.calls if run else []) if c.get("status") == "done"]
     judged = sum(int(c.get("items") or 0) for c in calls)
     fs = (findings or {}).get("findings") or []
-    verified = [f for f in fs if f.get("status") == "verified"]
+    from .fixgroups import proof_state
+    # a verified fix is a proven one (fixgroups.proof_state): not a trade-off, not negligible, not already indexed
+    verified = [f for f in fs if f.get("status") == "verified" and proof_state(f) == "proven"]
     units = {k: int(v or 0) for k, v in (verified_units or {}).items() if v}
     verified = verified + [{} for _ in range(sum(units.values()))]
     covered = 0.0
@@ -857,6 +938,8 @@ def summary(run: Run | None, p: dict | None, findings: dict | None, after_queue:
         "schema_version": 1,
         "billing": billing, "cost_basis": basis(billing),
         "budget_usd": run.budget if run else None, "budget_basis": (run.record.get("budget_basis") if run else "") or "",
+        **({"scan_budget_usd": run.pool.budget, "scan_spent_usd": round(run.pool.spent, 4)}
+           if run is not None and run.pool is not None and run.pool.budget is not None else {}),
         "spent_usd": spent, "calls": len(calls), "calls_failed": sum(1 for c in (run.calls if run else []) if c.get("status") == "failed"),
         "stopped_by_budget": bool(run and run.stopped_by_budget),
         "stopped_by_usage_limit": (dict(run.stopped_by_limit) if run and run.stopped_by_limit else None),
@@ -883,12 +966,29 @@ def summary(run: Run | None, p: dict | None, findings: dict | None, after_queue:
     return out
 
 
+def budget_reason(s: dict) -> str:
+    """Why what is left was not asked, with what was spent of what: the budget was really reached, or the plan's
+    estimate left it out while money was left (said with how much)."""
+    spent, budget = float(s.get("spent_usd") or 0.0), s.get("budget_usd")
+    if s.get("scan_budget_usd") is not None:
+        spent, budget = float(s.get("scan_spent_usd") or 0.0), s["scan_budget_usd"]
+    of = f"${spent:,.2f} of ${float(budget):,.2f}" if budget is not None else f"${spent:,.2f}"
+    whose = " (every engine)" if s.get("scan_budget_usd") is not None else ""
+    if s.get("stopped_by_budget"):
+        return f"The budget was reached: spent {of}{whose}"
+    left = (float(budget) - spent) if budget is not None else 0.0
+    return (f"Not asked: the plan's estimate did not fit them in the budget; spent {of}{whose}"
+            + (f", ${left:,.2f} not spent" if left >= 0.01 else ""))
+
+
 def after_lines(s: dict, *, minutes: float | None = None) -> list[str]:
     billing = s["billing"]
     head = f"Done  " + (f"{minutes:.0f} min · " if minutes is not None and minutes >= 1.5 else "") + money(s["spent_usd"], billing)
     if s.get("budget_usd") is not None:
         head += f" of ${s['budget_usd']:,.2f}"
     head += " (est. at API rates)" if billing != "api_key" else " (billed to the API key)"
+    if s.get("scan_budget_usd") is not None:
+        head += f" · every engine so far {money(s.get('scan_spent_usd') or 0.0, billing)} of the scan's ${s['scan_budget_usd']:,.2f}"
     lines = [head]
     lines.append(f"  judged   {s['judged_items']:,} by the agent this run" + (f" · {s['reused_items']:,} answered before, not paid again" if s.get("reused_items") else ""))
     fix = f"  verified {s['verified_fixes']} fix{'es' if s['verified_fixes'] != 1 else ''} (sandbox: same rows, reads less)"
@@ -917,6 +1017,7 @@ def after_lines(s: dict, *, minutes: float | None = None) -> list[str]:
                          + f" · est. ${ul['est_low_usd']:,.2f}–{ul['est_high_usd']:,.2f}")
             lines.append("  continue   codecop scan   (after the limit resets; nothing paid twice)")
         elif s.get("stopped_by_budget") or (s.get("planned") or {}).get("over_budget"):
+            lines.append(f"     {budget_reason(s)}")
             lines.append("  continue   codecop scan --budget N   (nothing paid twice)")
     else:
         lines.append("  not asked 0 · the next scan pays only for statements that change")

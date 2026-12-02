@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 
+from . import sqlglot_compat as compat      # ClickHouse aggregates sqlglot's list lacks; LIMIT BY followed by LIMIT
+
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -29,7 +31,11 @@ CLICKHOUSE = re.compile(
     r"\bsumMap\(|\bmapKeys\(|\btupleElement\(|\buniqHLL12\(|\btoIntervalDay\(|\bmultiIf\(|\bsimpleJSONExtract\w*\(",
     re.I,
 )
-POSTGRES = re.compile(r"\$\d+\b|::\w+|\bRETURNING\b|\bILIKE\b|\bON\s+CONFLICT\b|\bpg_\w+|\bFOR\s+UPDATE\b|\bjsonb\w*\b|\bNOW\(\)\s*-\s*INTERVAL\s+'", re.I)
+POSTGRES = re.compile(r"\$\d+\b|::\w+|\bRETURNING\b|\bILIKE\b|\bON\s+CONFLICT\b|\bpg_\w+|\bFOR\s+UPDATE\b|\bjsonb\w*\b|\bNOW\(\)\s*-\s*INTERVAL\s+'|"
+                      # schema statements only PostgreSQL writes (migrations): comments on objects, plpgsql, its own types
+                      r"\bCOMMENT\s+ON\s+(?:TABLE|COLUMN|SCHEMA|INDEX|FUNCTION|VIEW|TYPE|CONSTRAINT|MATERIALIZED\s+VIEW)\b|"
+                      r"\bLANGUAGE\s+plpgsql\b|\bCREATE\s+EXTENSION\b|\bINDEX\s+CONCURRENTLY\b|\bUSING\s+(?:gin|gist|brin)\b|"
+                      r"\btimestamptz\b|\bbigserial\b", re.I)
 # A cast to a type only ClickHouse has (`x::Nullable(String)`, `n::UInt32`): ClickHouse evidence, and not the
 # Postgres evidence a `::` cast otherwise is. Case-sensitive: Postgres writes `::int8`, ClickHouse `::Int8`.
 CLICKHOUSE_CAST = re.compile(r"::(?:Nullable|LowCardinality|UInt(?:8|16|32|64|128|256)|Int(?:8|16|32|64|128|256)|Float(?:32|64)|"
@@ -68,7 +74,7 @@ FROM_NOISE = re.compile(r"\bDISTINCT\s+FROM\b|\b(?:extract|substring|trim|overla
 
 def _strip_text(sql: str) -> str:
     """Comments and string literals removed: prose in them is not SQL."""
-    s = re.sub(r"--[^\n]*", " ", sql)
+    s = re.sub(r"--[^\n]*", " ", sql.replace("\x00", " "))     # NUL marks the held parts below (a binary file's text has some)
     s = re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
     held: list[str] = []
 
@@ -121,6 +127,14 @@ class SqlInfo:
 NON_SQL = ("cypher", "jpql")
 
 
+_COMMENT_OR_TEXT = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^'\\]|''|\\.)*'", re.S)
+
+
+def code_only(sql: str) -> str:
+    """The statement with its comments removed and every string literal emptied (`'...'` -> `''`)."""
+    return _COMMENT_OR_TEXT.sub(lambda m: "''" if m.group(0).startswith("'") else " ", sql or "")
+
+
 def guess_engine(sql: str, hint: str, by_receiver: bool = False) -> tuple[str, str]:
     """SQL features beat the sink or import hint, because one file often talks to two stores.
 
@@ -129,6 +143,7 @@ def guess_engine(sql: str, hint: str, by_receiver: bool = False) -> tuple[str, s
     this very call, which excuses more than a hint about the whole file."""
     if hint in NON_SQL:
         return hint, "hint"    # Cypher and JPQL are not SQL: the sink decides, never the text
+    sql = code_only(sql)       # a comment or a string literal that mentions FINAL or ENGINE says nothing about the dialect
     ch, pg, lite = len(CLICKHOUSE.findall(sql)), len(POSTGRES.findall(sql)), len(SQLITE.findall(sql))
     my = len(MYSQL.findall(sql))
     ch -= len(MYSQL_STORAGE.findall(sql))      # ENGINE = InnoDB is not a ClickHouse table engine
@@ -188,6 +203,11 @@ def resolve_template_tokens(sql: str, lookup) -> tuple[str, dict[str, str]]:
     out = BRACE_TABLE.sub(lambda m: m.group(1) + swap("{" + m.group(2) + "}", m.group(2), m.group(1)), sql)
     out = TEMPLATE_TOKEN.sub(lambda m: swap(m.group(0), next(g for g in m.groups() if g), m.string[:m.start()]), out)
     return out, resolved
+
+
+def parsable_for(text: str, dialect: str) -> str:
+    """The text as sqlglot reads it in this dialect (ClickHouse syntax it misreads, rewritten for analysis only)."""
+    return compat.parsable(text) if dialect == "clickhouse" else text
 
 
 def to_parsable(sql: str) -> tuple[str, list[str]]:
@@ -253,7 +273,7 @@ def parse_tree(sql: str, engine: str = "") -> tuple[exp.Expression | None, list[
         attempts += [(d, re.sub(r"(?<=\s)__qp\d+__(?=\s|$)", " ", parsable)) for d in dialects]
     for dialect, text in attempts:
         try:
-            tree = next((p for p in sqlglot.parse(text, read=dialect) if p is not None), None)
+            tree = next((p for p in sqlglot.parse(parsable_for(text, dialect), read=dialect) if p is not None), None)
         except Exception:   # any parser failure: try the next attempt
             continue
         if tree is not None and not isinstance(tree, exp.Command):
@@ -286,7 +306,7 @@ def analyze(sql: str, engine_hint: str = "", in_loop: bool = False) -> SqlInfo:
         attempts += [(d, re.sub(r"(?<=\s)__qp\d+__(?=\s|$)", " ", parsable)) for d in dialects]
     for dialect, text in attempts:
         try:
-            parsed = sqlglot.parse(text, read=dialect)
+            parsed = sqlglot.parse(parsable_for(text, dialect), read=dialect)
             tree = next((p for p in parsed if p is not None), None)
             if tree is not None and not isinstance(tree, exp.Command):
                 info.parse_ok = True
@@ -327,7 +347,7 @@ def analyze(sql: str, engine_hint: str = "", in_loop: bool = False) -> SqlInfo:
                 if isinstance(src_table, exp.Final):
                     src_table = src_table.this
                 reads_table = isinstance(src_table, exp.Table) and bool(src_table.name) and src_table.name not in ctes
-                if reads_table and any(isinstance(e, exp.Star) for e in sel.expressions):
+                if reads_table and any(isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for e in sel.expressions):
                     flags.add("select_star")
                 bounded = sel.args.get("where") or sel.args.get("prewhere") or sel.args.get("limit")
                 table_name = src_table.name if reads_table else ""

@@ -34,8 +34,14 @@ REASONS = {
                    "sql_too_long_for_agent", "variants_not_asked", "other_engine", "agent_no_answer", "agent_failed", "budget_reached", "bench_not_run",
                    "sandbox_table_not_loaded", "sandbox_could_not_run", "sandbox_lost", "parameters_match_no_rows", "sameness_not_shown",
                    "sandbox_unlike_production", "insert_cost_not_measured", "evidence_only", "not_a_candidate", "join_not_asked",
-                   "engine_not_benchmarkable", "definition_incomplete", "baseline_timed_out"),
-    "nothing_to_gain": ("small_table", "already_cheap", "same_as_another", "one_off", "cached", "already_cheap_measured", "rejected_other"),
+                   "engine_not_benchmarkable", "definition_incomplete", "baseline_timed_out", "time_budget",
+                   # reads less with an index of range columns only, while the statement's own narrowing filter is on another
+                   # (joined) table: the gain depends on how many tenants share the range (worth.py), doubtful, never Fixed
+                   "index_ignores_other_filters"),
+    "nothing_to_gain": ("small_table", "already_cheap", "same_as_another", "one_off", "cached", "already_cheap_measured", "rejected_other",
+                        # verified in the sandbox, and not a fix worth doing (worth.py): negligible at the size the table
+                        # plausibly reaches, or an index the repository already has
+                        "negligible_gain", "already_indexed"),
 }
 BLOCKERS = ("key_not_usable", "join_side_unfiltered", "dedup_read_required", "full_partition_range_read", "heavy_by_count", "no_fix_found")
 # what removes each kind of blocker, for grouping; never a suggestion of a specific change
@@ -89,6 +95,37 @@ DEFAULTS = {
     "confirm_small_table_max_rows": 10_000,
     # ... and a small_table claim is disputed when a table it reads has at least this many rows in the real catalog
     "dispute_small_table_min_rows": 1_000_000,
+    # a verified win is a "Low value fix" (worth.py, reason negligible_gain) when it saves under this many milliseconds
+    # per run at the size its largest table plausibly reaches (the real catalog's rows, else the profile's estimate; the
+    # saving at the largest scale carried there along the baseline's measured growth): sub-millisecond by default. The
+    # same number for every source of a verified win (statements, the index advisor, loops, write batches, shapes) ...
+    "negligible_saved_ms": 0.2,
+    # ... and above that floor it is worth doing only when it saves at least this share of the estimated database time of
+    # an endpoint that runs it, or that endpoint is among the repository's slowest (this share of the endpoints, by that
+    # time); estimated from the sandbox without production data ("est."), production's time per run when pulled
+    # (endpointworth.py)
+    "worth_endpoint_share": 0.1,
+    "worth_slowest_share": 0.1,
+    # ... or when the variant still reads more than this share of the baseline's rows and takes more than this share
+    # of its time (a constant-factor gain)
+    "negligible_kept_share": 0.6,
+    # a saving is never carried further than this many times the largest measured table's rows
+    "projection_max_factor": 1000,
+    # a statement that only runs on a schedule (the agent's frequency: every N seconds) is negligible when its saving
+    # adds up to less than this many seconds a day
+    "negligible_scheduled_s_per_day": 10,
+    # items a loop is judged at when its collection does not come from a statement CodeCop measured (a parameter, a
+    # field, a literal list): the loop benchmark's own item count is a setting, not the loop's
+    "loop_assumed_items": 5,
+    # the insert-time limit ([bench] insert_cost_max_time_ratio) times this for a busy table and times the next for a
+    # quietly written one (worth.write_class): busy at insert_busy_rows rows or more (the real catalog's rows or inserted
+    # rows when pulled, else the profile's estimate) or written in a loop, quiet at insert_quiet_rows or fewer or with no
+    # insert site. The measured insert ratios of one index spread by about x0.3 between rounds, so the busy factor
+    # defaults to no tightening
+    "insert_cost_hot_factor": 1.0,
+    "insert_cost_rare_factor": 2.0,
+    "insert_busy_rows": 5_000_000,
+    "insert_quiet_rows": 1_000_000,
 }
 
 DEDUPLICATING = re.compile(r"(Replacing|Collapsing|VersionedCollapsing|Coalescing|Aggregating|Summing)MergeTree", re.I)
@@ -289,7 +326,8 @@ def table_blockers(engine: str, cand: dict, access: list[dict], baseline: dict, 
     for a in access:
         name = a.get("table") or ""
         d = definitions.get(short(name)) or {}
-        source = "real catalog" if d.get("source") == "real catalog" else "assembled" if d.get("inferred") else "repository"
+        source = "real catalog" if d.get("source") == "real catalog" else "inferred_from_statements" if d.get("inferred_from") \
+            else "assembled" if d.get("inferred") else "repository"
         read = _read_share(engine, name, baseline, table_rows, len(tables) == 1)
         if read is None:
             continue
@@ -353,6 +391,10 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     if not benched or record is None:
         return outcome("not_judged", "bench_not_run", "run")
     nb = record.get("not_benchmarked")
+    if nb and nb.get("reason") == "time_budget":
+        # the scan's time budget was reached before it (benchorder.py): measured later, by the same scan or --continue
+        return outcome("not_judged", "time_budget", "run", {"detail": nb.get("detail", "")[:300],
+                                                             "next_step": "continue: codecop scan --continue"})
     if nb and nb.get("reason") == "sandbox_lost":
         return outcome("not_judged", "sandbox_lost", "sandbox", {"detail": nb.get("detail", "")[:300]})
     if nb and nb.get("reason") == RUNTIME_TEXT:
@@ -417,8 +459,12 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     floor_bytes, floor_rows = floors
     marks = int(base.get("selected_marks") or 0)
     cheap = None
-    if floor_bytes and measured["read_bytes"] <= floor_bytes and measured["read_rows"] <= floor_rows:
-        cheap = {**measured, "floor_bytes": floor_bytes, "floor_rows": floor_rows}
+    # a table the byte budget capped (sizecap.py): the floor is judged at the size the table would have had, its reads
+    # projected by the rows it was not given; a statement is never "already cheap" only because its table was cut
+    grow = max(float(record.get("byte_capped_factor") or 1.0), 1.0)
+    if floor_bytes and measured["read_bytes"] * grow <= floor_bytes and measured["read_rows"] * grow <= floor_rows:
+        cheap = {**measured, "floor_bytes": floor_bytes, "floor_rows": floor_rows,
+                 **({"projected_to_uncapped": round(grow, 3)} if grow > 1.0 else {})}
     elif engine != "sqlite" and measured["result_rows"] > 0 and 0 < measured["read_rows"] <= measured["result_rows"] * float(
             (settings or {}).get("read_per_returned_floor", DEFAULTS["read_per_returned_floor"])) + float(
             (settings or {}).get("read_floor_slack_rows", DEFAULTS["read_floor_slack_rows"])):
@@ -462,6 +508,17 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
         return outcome("blocked", reason, "sandbox", {**evidence, **more}, blockers)
 
     by_design = [v for v in variants if v["verdict"] == "mixed" and not v.get("same_results", True) and _reads_less(engine, v, measured)]
+    ru = cand.get("result_use") or {}
+    if by_design and ru.get("exists_only") and not ru.get("uses_value"):
+        # every caller only tests the result (discover's result_use): the yes/no form of the statement changes the rows by
+        # design and keeps the answer; with no yes/no proof at this site (yesno_merge.promote) the answer is not compared
+        from .yesno_merge import is_yes_no_form
+        yes_no = [v for v in by_design if is_yes_no_form(cand, v.get("sql") or "", engine)]
+        if yes_no:
+            v = _best(yes_no, measured)
+            return outcome("not_judged", "sameness_not_shown", "sandbox",
+                           {**evidence, "kind": v["kind"], "why": "yes_no_answer_not_compared", "callers_testing": int(ru.get("exists_only") or 0),
+                            **_ratios(v, measured)})
     if by_design:
         v = _best(by_design, measured)
         return blocked("fix_changes_results", {"kind": v["kind"], **_ratios(v, measured)})
@@ -550,7 +607,8 @@ def _insert_evidence(v: dict) -> dict:
     if ic is None:
         return {"insert_cost": {"measured": False, "reason": "not_measured"}}
     keep = ("measured", "reason", "rows", "blocks", "insert_time_ratio", "written_bytes_ratio", "storage_ratio", "parts_ratio", "within", "thresholds",
-            "wal_bytes_ratio", "index_bytes", "wal_from", "rounds", "insert_time_ratios", "insert_time_ratio_range", "near_limit")
+            "wal_bytes_ratio", "index_bytes", "wal_from", "rounds", "insert_time_ratios", "insert_time_ratio_range", "near_limit",
+            "weighed_limit", "write")
     return {"insert_cost": {k: ic[k] for k in keep if k in ic}}
 
 

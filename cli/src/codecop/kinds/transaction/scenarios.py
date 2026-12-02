@@ -16,17 +16,17 @@ from dataclasses import dataclass, field
 from .schedule import DbError, Program
 
 CODES = ("queue_claim", "poll_then_mark", "fk_without_index", "call_in_transaction", "read_modify_write", "lock_order",
-         "sqlite_deferred_begin", "sqlite_no_wal_timeout")
+         "sqlite_deferred_begin", "sqlite_no_wal_timeout", "row_lock_order")
 # the measure the verdict rests on, per scenario, and the harm the scenario can show
 VERDICT = {"queue_claim": "throughput", "poll_then_mark": "duplicates", "fk_without_index": "delete_ms",
            "call_in_transaction": "lock_hold_ms", "read_modify_write": "lost_updates", "lock_order": "deadlocks",
-           "sqlite_deferred_begin": "busy_errors", "sqlite_no_wal_timeout": "failed_writes"}
+           "sqlite_deferred_begin": "busy_errors", "sqlite_no_wal_timeout": "failed_writes", "row_lock_order": "deadlocks"}
 HARM = {"queue_claim": "speed", "poll_then_mark": "correctness", "fk_without_index": "speed", "call_in_transaction": "speed",
         "read_modify_write": "correctness", "lock_order": "both", "sqlite_deferred_begin": "correctness",
-        "sqlite_no_wal_timeout": "correctness"}
+        "sqlite_no_wal_timeout": "correctness", "row_lock_order": "both"}
 # a scenario whose wrong result needs two workers at once: measured at 1, 2 and k workers
 WORKER_SENSITIVE = {"poll_then_mark", "read_modify_write", "lock_order", "queue_claim", "sqlite_deferred_begin",
-                    "sqlite_no_wal_timeout", "call_in_transaction"}
+                    "sqlite_no_wal_timeout", "call_in_transaction", "row_lock_order"}
 SKIP = re.compile(r"\bSKIP\s+LOCKED\b|\bNOWAIT\b", re.I)
 
 
@@ -511,6 +511,14 @@ def sqlite_no_wal_timeout(f: dict) -> Scenario:
 BUILDERS = {"queue_claim": queue_claim, "poll_then_mark": poll_then_mark, "fk_without_index": fk_without_index,
             "call_in_transaction": call_in_transaction, "read_modify_write": read_modify_write, "lock_order": lock_order,
             "sqlite_deferred_begin": sqlite_deferred_begin, "sqlite_no_wal_timeout": sqlite_no_wal_timeout}
+
+
+def _row_lock_order(facts: dict) -> Scenario:
+    from .rows_order import build_scenario
+    return build_scenario(facts)
+
+
+BUILDERS["row_lock_order"] = _row_lock_order       # rows_order.py: many rows of one table locked in list order
 
 
 def build(code: str, facts: dict) -> Scenario:

@@ -63,14 +63,14 @@ DEFAULTS = {
     "report_detail": 30,                # patterns whose loop report.html draws (the table lists every one)
 }
 
-STATIC_KINDS = ("n_plus_one", "fan_out", "per_item", "same_input", "poll")
+STATIC_KINDS = ("n_plus_one", "fan_out", "per_item", "same_input", "poll", "per_item_write")
 MEASURED_KINDS = ("fires_together", "hot_small", "heavy_aggregate", "large_result", "offset_paging")
 KINDS = STATIC_KINDS + MEASURED_KINDS
 KIND_LABEL = {
     "n_plus_one": "Query per row of another query", "fan_out": "Query per item and per window", "per_item": "Query per item of a list",
     "same_input": "Same query every turn", "poll": "Query in a polling loop", "fires_together": "Queries that fire together",
     "hot_small": "Hot query, tiny result", "heavy_aggregate": "Heavy aggregate recomputed", "large_result": "Large result handed to the code",
-    "offset_paging": "OFFSET paging",
+    "offset_paging": "OFFSET paging", "per_item_write": "Write per item of a loop",
 }
 # what a change that removes the pattern touches, and what CodeCop could ever call verified about it
 CHANGES = {
@@ -85,6 +85,7 @@ CHANGES = {
     "heavy_aggregate": [("rollup_or_materialized_view", "source", "trade_off")],
     "large_result": [("filter_in_query", "query", "data_side_verifiable")],
     "offset_paging": [("keyset_paging", "code", "data_side_verifiable")],
+    "per_item_write": [("batch_into_one_statement", "code", "data_side_verifiable")],
 }
 # what no data CodeCop reads today can say, per kind
 UNKNOWNS = {
@@ -93,6 +94,7 @@ UNKNOWNS = {
     "same_input": ["repeated_parameters"], "poll": ["how_often_the_data_changes", "senders"],
     "fires_together": ["which_loop"], "hot_small": ["repeated_parameters", "how_often_the_data_changes"],
     "heavy_aggregate": ["how_often_the_data_changes"], "large_result": ["what_the_code_does_with_rows"], "offset_paging": ["page_depth"],
+    "per_item_write": ["items_per_turn"],
 }
 SET_ASIDE = ("already_batches", "retry", "leaves_when_done", "long_running", "small_fixed_list", "time_steps_only", "unknown_loop",
              "loop_writes", "loaded_once_per_instance", "guarded_by_loop_variable", "loop_variable_may_reach", "runs_once_then_leaves",
@@ -517,6 +519,11 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
             g["members"].append((s, lp))
 
     patterns = []
+    # writes per item of a loop (loopwrites.py): one INSERT, upsert or DELETE per item, under the same loop rules
+    from . import loopwrites
+    patterns += loopwrites.detect(sites, cfg, ordinal, set_aside, set_aside_loops)
+    for p in patterns:
+        _measure_static(p, [], None, measured, workloads, cfg)
     for (kind, file, line), g in groups.items():
         lp = g["loop"]
         members = g["members"]
@@ -595,6 +602,7 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
     by_conf = Counter(p["confidence"] for p in patterns)
     summary = {
         "select_sites_in_loops": sites_in_loops, "loops": len(loops_seen), "patterns": len(patterns),
+        "write_sites_in_loops": len({m["site_id"] for p in patterns if p["kind"] == "per_item_write" for m in p["members"]}),
         "by_kind": {k: by_kind[k] for k in KINDS if by_kind[k]},
         "by_confidence": {k: by_conf[k] for k in CONFIDENCE if by_conf[k]},
         "code_verified": sum(1 for p in patterns if (p.get("code") or {}).get("evidence") == "verified"),

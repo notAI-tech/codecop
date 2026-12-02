@@ -15,6 +15,7 @@ from .patterns import KIND_LABEL, SET_ASIDE
 from .formerly import code as _code  # next-step codes stored before the rename
 
 CHANGE_TEXT = {
+    "batch_into_one_statement": "Write all items in one statement (one INSERT with a row per item, or one DELETE over the items' keys)",
     "batch_into_one_query": "Fetch for all items in one query (IN over the items' keys, or a join), then look each item up in memory",
     "join_into_driver": "Join the per-item table into the query that produces the items",
     "read_only_what_changed": "Read again only the windows whose source rows changed since the last run",
@@ -250,6 +251,16 @@ RULE_TEXT = {"in_list": "IN over the items", "in_list_group_by": "IN over the it
 NO_RULE_NOTE = "a join, a CTE, a subquery, a window, OFFSET or an unclear key is the paid agent step's"
 
 
+def sizing_text(z: dict) -> str:
+    """How a loop's worth was sized: the items counted and where from, or, with no count, the gain per item and at a few
+    sizes, said as an assumption (loopworth.py)."""
+    per = float(z.get("saved_per_item_ms") or 0)
+    if z.get("sized_by_assumption") or not z.get("items"):
+        at = ", ".join(f"{float(v):,.2f} ms at {int(k):,}" for k, v in (z.get("saved_ms_at") or {}).items())
+        return f"sized by assumption: {per:.3f} ms saved per item ({at} items); the loop's item count is not known"
+    return f"{per:.3f} ms saved per item x {int(z['items']):,} items ({z.get('items_basis') or ''}) = {float(z.get('saved_ms') or 0):,.2f} ms per loop"
+
+
 def _reads(before, after, rows_before=None, rows_after=None) -> str:
     if before is None or after is None:
         return "-"
@@ -289,6 +300,8 @@ def batch_lines(p: dict) -> list[str]:
             lines.append(f"    per item    {mark[t.get('same_rows')]}: {t.get('items_reproduced', 0)} of {t.get('items_compared', 0)} items "
                          f"({t.get('absent', 0)} hold no row, {t.get('repeated', 0)} listed twice)"
                          + (f" · {mark[h.get('same_rows')]}: {h.get('items_reproduced', 0)} of {h.get('items_compared', 0)} (heavy)" if h else ""))
+        if m.get("sizing"):
+            lines.append(f"    worth       {sizing_text(m['sizing'])}")
         if m.get("production_per_driver_run") is not None:
             lines.append(f"    production  {m['production_per_driver_run']:,} runs per driver run (query log), beside the sandbox's N")
         if m.get("sql") and m.get("state") in ("fixed", "blocked"):
@@ -406,7 +419,7 @@ def _accounting_html(data: dict) -> str:
     return "".join(out)
 
 
-PK_COLORS = {"n_plus_one": "#b3261e", "fan_out": "#d0532f", "per_item": "#e08a3c", "same_input": "#c9a227", "poll": "#2f5fd0",
+PK_COLORS = {"per_item_write": "#8e3b9c", "n_plus_one": "#b3261e", "fan_out": "#d0532f", "per_item": "#e08a3c", "same_input": "#c9a227", "poll": "#2f5fd0",
              "fires_together": "#6a4fc7", "hot_small": "#3d8bd0", "heavy_aggregate": "#1a7f4b", "large_result": "#4f9a6d",
              "offset_paging": "#7a8a99", "no_signal": "#c9ccd1"}
 
@@ -481,6 +494,8 @@ def _batch_html(p: dict) -> str:
             mark += f" <span class=muted>{t.get('items_reproduced', 0)}/{t.get('items_compared', 0)} · {t.get('absent', 0)} empty · {t.get('repeated', 0)} twice</span>"
         stmts = (f"{t.get('statements_before')}→{t.get('statements_after')}" + (f"<br><span class=muted>{h.get('statements_before')}→{h.get('statements_after')}</span>" if h else "")) if t else "-"
         prod = f" <span class=muted>· prod {m['production_per_driver_run']:,}/driver run</span>" if m.get("production_per_driver_run") is not None else ""
+        if m.get("sizing"):
+            prod += f"<br><span class=muted>{_e(sizing_text(m['sizing']))}</span>"
         rows.append(f"<span class=mono>{_e(m.get('symbol') or '')} <span class=muted>{_e(m.get('file'))}:{_e(m.get('line'))}</span>"
                     f"{' · ' + _e(m['key']) if m.get('key') else ''}{prod}</span><span class=n>{stmts}</span>"
                     f"<span>{_pair(t.get('read_bytes_before'), t.get('read_bytes_after')) if t else '<span class=muted>-</span>'}</span>"

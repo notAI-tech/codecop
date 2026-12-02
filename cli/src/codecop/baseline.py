@@ -33,6 +33,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from . import optionals
+
 FILE = "baseline.json"
 SCHEMA_VERSION = 1
 PREFIX = "B-"
@@ -53,6 +55,8 @@ DEFAULTS = {
                                       # with its insert side); [advisor] max_indexes_per_table, when set, wins     # variants of a statement family (families.json) baselined per run-time-built site, best first
     "time_low": "2000-01-01 00:00:00",     # a lower time bound: every generated row is after it
     "time_high": "2099-01-01 00:00:00",    # an upper time bound: every generated row is before it
+    "usage_definitions": True,             # a table the repository never defines, assembled from the statements that use it
+    "usage_engines": "clickhouse,postgres",   # ... for these engines (comma-separated): usageschema.py
 }
 # The reasons a statement of the engine is not measured by the pass, in the report's wording (the shared list in
 # blockers.py has the outcome codes; these say which stage stopped it). One per statement.
@@ -457,10 +461,9 @@ def orm_parts(site: dict, tables: list[str], types: dict[str, dict[str, str]]) -
             text = text[len("optional:"):].strip()
             if "…" in text:
                 return None
-            # SQL with the code's names as values: `a.b = name` -> `a.b = $n`
-            sub = re.sub(r"(=|<>|!=|>=|<=|>|<)\s*([A-Za-z_][\w.]*)(?!\s*\()", lambda m: f"{m.group(1)} {value()}"
-                         if not re.fullmatch(r"\w+\.\w+", m.group(2)) or m.group(2).split(".")[0] not in tables else m.group(0), text)
-            return None if "«" in sub or "col(" in sub else sub
+            # SQL with the code's values as parameters: `a.b = name`, `a.b >= parse(d['k'])`, `LIKE LOWER(f'%(q)%')` -> `$n`
+            sub = optionals.code_values(text, tables, value)
+            return None if "«" in sub or "col(" in sub or not optionals.is_sql(sub) else sub
         if text.startswith("~"):
             inner_sql = one(text[1:])         # `~col(M.name).startswith(p)`: the condition negated
             return f"NOT ({inner_sql})" if inner_sql else None
@@ -497,8 +500,20 @@ def orm_parts(site: dict, tables: list[str], types: dict[str, dict[str, str]]) -
             return left
         return None
     out, last, changed = [], 0, False
-    for m in re.finditer(r"«([^«»]*)»", sql):
-        got = one(m.group(1))
+    marks = list(re.finditer(r"«([^«»]*)»", sql))
+    opt = [(m.group(1).strip()[len("optional:"):].strip(), one(m.group(1))) for m in marks if m.group(1).strip().startswith("optional:")]
+    kept, left = optionals.choose(opt)
+    n[0] = 9000                 # parameters numbered in the order they appear in the statement
+    k = -1
+    for m in marks:
+        if m.group(1).strip().startswith("optional:"):
+            k += 1
+            # one of the statement's real forms: measured without a filter that is left out
+            got = one(m.group(1)) if k in kept else optionals.LEFT_OUT
+            if k in kept:
+                opt[k] = (opt[k][0], got)
+        else:
+            got = one(m.group(1))
         if got is None:
             continue
         out.append(sql[last:m.start()] + got)
@@ -507,7 +522,10 @@ def orm_parts(site: dict, tables: list[str], types: dict[str, dict[str, str]]) -
     if not changed:
         return site
     out.append(sql[last:])
-    return {**site, "sql": "".join(out)}
+    done = {**site, "sql": optionals.drop_left_out("".join(out))}
+    if opt:
+        done["optional_filters"] = {"measured": [opt[i][1] for i in sorted(kept)], "left_out": left}
+    return done
 
 
 PG_RESERVED = {"user", "order", "group", "end", "table", "column", "check", "default", "limit", "offset", "window", "analyse",
@@ -561,8 +579,10 @@ PH_ANY = re.compile(r"«[^«»]*»")
 
 # ---------------------------------------------------------------------------- the bench input
 
-def definition_of(name: str, engine: str, inventory: dict, facts, loaded: dict, readers: list[str]) -> dict | None:
-    """The definition a table of the statement is built from: one the run already loads, the real catalog's, the repository's."""
+def definition_of(name: str, engine: str, inventory: dict, facts, loaded: dict, readers: list[str],
+                  usage: dict | None = None) -> dict | None:
+    """The definition a table of the statement is built from: one the run already loads, the real catalog's, the repository's,
+    else (`usage`: the pass's settings) one assembled from the statements that use it (usageschema)."""
     from . import loopschema
     key = _bare(name)
     if key in loaded:
@@ -575,6 +595,17 @@ def definition_of(name: str, engine: str, inventory: dict, facts, loaded: dict, 
             d = facts.definition(engine, bare.split(".", 1)[1])
     if d is None:
         d = loopschema.definition(inventory, re.sub(r'[`"]', "", name), engine, readers)
+        # a sibling repository's real definition (siblings.py adds those tables to the inventory, only for names this
+        # repository does not define); rule-based inference of a table nobody defines takes the slot after this one
+        sib = next((t.get("from_repo") for t in (inventory or {}).get("tables") or []
+                    if t.get("from_repo") and _bare(str(t.get("name") or "")) == key), None)
+        if d is not None and sib:
+            d = {**d, "source": "sibling", "from_repo": sib}
+    if usage is not None:
+        from . import usageschema       # a table the repository only reads: assembled from its statements, labelled so;
+        # one it defines in part (a fixture, a doc): completed with the columns its statements read
+        d = usageschema.complete(d, inventory, engine, usage) if d is not None else \
+            usageschema.definition(inventory, re.sub(r'[`"]', "", name), engine, usage)
     return copy.deepcopy(d) if d else None
 
 
@@ -586,7 +617,7 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
     from . import catalog_profile, loopschema
     cfg = settings_of(settings)
     doc = {"schema_version": SCHEMA_VERSION, "engine": engine, "settings": cfg, "statements": [], "skipped": {},
-           "by_reason": {}, "tables": {"catalog": 0, "repository": 0, "agent": 0}}
+           "by_reason": {}, "tables": {"catalog": 0, "repository": 0, "sibling": 0, "agent": 0}}
     if not cfg["enabled"] or engine not in ("postgres", "clickhouse", "sqlite"):
         return rank, profile, doc
     groups, skipped = statements(inventory, engine, cfg, families)
@@ -602,6 +633,8 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
     for g in groups:
         for t in g["site"].get("tables") or []:
             readers.setdefault(_bare(t), []).append(g["site"].get("file") or "")
+    table_names = {_bare(str(t.get("name") or "")) for t in inventory.get("tables") or []}
+    views = {_bare(v["name"]) for v in inventory.get("views") or []} - table_names
     added: dict[str, dict] = {}
     types_cache: dict[str, dict[str, str]] = {}
     out: list[dict] = []
@@ -640,13 +673,20 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             entry.update(state="not_measured", reason="no_table_definition", detail="the statement names no table")
             doc["statements"].append(entry)
             continue
+        on_view = [t for t in tables if t in views]
+        if on_view:
+            # a view the repository defines: a definition, not a table to find; the sandbox builds tables only
+            entry.update(state="not_measured", reason="reads_a_view", tables=on_view,
+                         detail=f"reads the view {', '.join(on_view[:4])} the repository defines")
+            doc["statements"].append(entry)
+            continue
         defs: dict[str, dict] = {}
         lacking = []
         for raw in raw_tables:
             t = _bare(raw)
             if t in defs:
                 continue
-            d = loaded.get(t) or added.get(t) or definition_of(raw, engine, inventory, facts, loaded, readers.get(t) or [])
+            d = loaded.get(t) or added.get(t) or definition_of(raw, engine, inventory, facts, loaded, readers.get(t) or [], cfg)
             if d is None:
                 lacking.append(t)
             else:
@@ -657,6 +697,11 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
                          detail=f"no definition of {', '.join(lacking[:4])} in the pulled catalog or the repository's schema")
             doc["statements"].append(entry)
             continue
+        if any(d.get("from_repo") for d in defs.values()):
+            entry["sibling_tables"] = [{"table": t, "repo": d["from_repo"]} for t, d in defs.items() if d.get("from_repo")]
+        if any(d.get("from_usage") for d in defs.values()):
+            # assembled from usage: still no definition anywhere, so it stays on the project's list of tables to find
+            entry["inferred_tables"] = [t for t, d in defs.items() if d.get("from_usage")]
         for t, d in defs.items():
             if t not in types_cache:
                 types_cache[t] = column_types(d, engine, facts)
@@ -725,7 +770,7 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             prof_t = loopschema.schema_profile(added[t], inventory, engine, lcfg)
             profile.setdefault("tables", []).append(prof_t)
             by_table[t] = prof_t
-            doc["tables"]["repository"] += 1
+            doc["tables"]["sibling" if added[t].get("from_repo") else "repository"] += 1
         elif t in agent_tables:
             doc["tables"]["agent"] += 1
         else:

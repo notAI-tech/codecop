@@ -107,7 +107,9 @@ def split(definitions: list[dict], engine: str) -> tuple[list[dict], list[str]]:
 
 def _parse(sql: str, engine: str):
     from .scenario_sql import dialect_of
+    from .sqlglot_compat import parsable
     text = PARAM.sub("NULL", sql or "")
+    text = parsable(text) if engine == "clickhouse" else text
     try:
         return sqlglot.parse_one(text, read=dialect_of(engine))
     except Exception:       # a statement the parser does not read is not checked

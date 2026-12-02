@@ -60,6 +60,7 @@ import sqlglot
 from sqlglot import exp
 
 from . import bench as bench_mod
+from . import loopwrites
 from .engines.base import Measurement, QueryError, SandboxError
 
 
@@ -70,7 +71,7 @@ def _dialect(engine: str) -> str:
 
 FILE = "loops.json"
 SCHEMA_VERSION = 1
-LOOP_KINDS = ("n_plus_one", "per_item", "fan_out")
+LOOP_KINDS = ("n_plus_one", "per_item", "fan_out", "per_item_write")     # per_item_write: loopwrites.py
 DEFAULTS = {
     "items_typical": 50,            # items per run when neither the driver nor a pull says (per_item)
     "heavy_factor": 10.0,           # the heavy run has this many times the typical run's items
@@ -90,18 +91,24 @@ DEFAULTS = {
     "agent_rounds": 3,              # `codecop scan`: rounds of the loop step, an answer opening the next question (a path then its batch)
     "agent_context_lines": 15,      # lines of code shown around the statement and below the loop
     "agent_max_columns": 60,        # columns of a table shown          # `LIMIT «n»` of an ORM translation is run with this many rows
+    "write_items_small": 10,        # write loops (loopwrites.py): items of the smallest, typical and heavy run
+    "write_items_typical": 100,
+    "write_items_heavy": 500,
+    "write_runs": 2,                # timed runs of each side of a write loop; the fastest counts
+    "max_bench_seconds": 1800,      # the loop benchmark's sandbox time in a run, at most (0: no bound); members not run by
+                                    # then stay "not benchmarked yet" (hottest first, so the coldest are left)
 }
 BOOL_DEFAULTS = {"fan_out_items": True}     # a fan-out's outer items, batched within one time step
 RULES = ("in_list", "in_list_group_by", "in_list_limit_by", "in_list_row_number")
 # what a loop pattern ends with: the four states of blockers.py; reasons of its own
 REASONS = {
     "fixed": ("batch_verified",),
-    "blocked": ("batch_reads_more", "loop_item_not_reproduced", "loop_batch_misses_writes"),
+    "blocked": ("batch_reads_more", "loop_item_not_reproduced", "loop_batch_misses_writes", "loop_body_does_more"),
     "not_judged": ("engine_not_benchmarkable", "other_engine_run", "loop_not_traced", "same_input_held_back",
                    "loop_member_not_runnable", "loop_member_not_a_read", "loop_writes_rows_it_reads", "loop_key_not_found",
                    "loop_variants_not_asked", "sameness_not_shown", "parameters_match_no_rows", "sandbox_table_not_loaded",
-                   "sandbox_could_not_run", "bench_not_run", "statement_known_at_run_time"),
-    "nothing_to_gain": ("one_item_per_run",),
+                   "sandbox_could_not_run", "bench_not_run", "statement_known_at_run_time", "loop_sized_by_assumption"),
+    "nothing_to_gain": ("one_item_per_run", "negligible_gain"),
 }
 NEXT_STEP = {
     "batch_verified": "batch_the_loop",
@@ -124,6 +131,9 @@ NEXT_STEP = {
     "bench_not_run": "run_codecop_bench",
     "statement_known_at_run_time": "ask_agent_for_loop_statement",
     "one_item_per_run": "none",
+    "loop_body_does_more": "read_the_loop_by_hand",
+    "negligible_gain": "none",
+    "loop_sized_by_assumption": "count_the_loop_items",
 }
 WORDS = {
     "batch_verified": "Fixed: one batched statement gives every item its own rows and reads no more than the per-item statements",
@@ -151,6 +161,13 @@ WORDS = {
     "statement_known_at_run_time": "Could not be judged: part of the statement is only known at run time (a parameter with no "
                                    "value and no column to read one from, or a part discover could not read)",
     "one_item_per_run": "Nothing to gain: production runs it about once per driver run",
+    "loop_body_does_more": "Needs another fix: every item's rows were reproduced by the batched read, but the loop does more "
+                           "than the read (items run concurrently, take locks, run in a transaction of their own, or an item's "
+                           "error is handled and the loop goes on): batching changes that, and the read comparison does not measure it",
+    "negligible_gain": "Low value fix: the batch saves little for the items the loop sees",
+    "loop_sized_by_assumption": "Verified, sized by assumption: one batched statement gives every item its own rows, and how many "
+                                "items the loop sees is not known, so the gain is shown per item and at 10, 100 and 1,000 items, "
+                                "not judged",
 }
 STATE_WORDS = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 NOT_TRACED_WHY = ("guessed_call", "named_not_called", "framework_calls_per_row", "loop_variable_not_traced", "driver_guessed", "lazy_load_eager_unknown")
@@ -768,6 +785,9 @@ def prepare(patterns_doc: dict, rank: dict | None, inventory: dict | None, setti
         dcand = next((by_site.get(i) or by_place.get(i) for i in drv_ids if by_site.get(i) or by_place.get(i)), None)
         dsite = sites.get(drv_ids[0]) if drv_ids else None
         for i, m in enumerate(qualifying_members(p)):
+            if p["kind"] == loopwrites.KIND:
+                plans.append(loopwrites.prepare(p, m, i, by_site.get(m["site_id"]), sites.get(m["site_id"]), engine, root, inventory))
+                continue
             plan = {"id": f"{p['id']}.{i + 1}", "pattern": p["id"], "fingerprint": p["fingerprint"], "kind": p["kind"],
                     "site_id": m["site_id"], "file": m.get("file"), "line": m.get("line"), "symbol": m.get("symbol"),
                     "tables": m.get("tables") or [], "engine": engine,
@@ -1158,6 +1178,8 @@ def run_plan(sb, plan: dict, runs: int, cfg: dict, log=lambda msg: None, tables:
              loaded: set | None = None, profile: dict | None = None) -> dict:
     """A member on the typical and the heavy run: N statements against the batched statement(s)."""
     from . import fidelity
+    if plan.get("write_loop"):
+        return loopwrites.run_plan(sb, plan, cfg, log, tables)
     started = time.monotonic()
     out = {"id": plan["id"], "pattern": plan["pattern"], "fingerprint": plan["fingerprint"], "site_id": plan["site_id"], "runs": {}, "variants": []}
     if plan.get("skip"):
@@ -1271,10 +1293,14 @@ def _combined(said: dict) -> tuple[str, str]:
     return t[0] if t[0] == h[0] else ("reads_more" if "reads_more" in (t[0], h[0]) else t[0]), both
 
 
-def run_all(sb, plans: list[dict], runs: int, cfg: dict, log, tables, loaded, profile, memo: dict | None = None) -> list[dict]:
+def run_all(sb, plans: list[dict], runs: int, cfg: dict, log, tables, loaded, profile, memo: dict | None = None,
+            until: float | None = None) -> list[dict]:
     out = []
     done: dict = memo if memo is not None else {}
+    from . import benchorder
     for plan in plans:
+        if not plan.get("skip") and (benchorder.checkpoint() or (until is not None and time.monotonic() >= until)):
+            break           # the time budget's mode "stop", or max_bench_seconds: the rest stay not benchmarked
         # one statement in several loops, with the same N source, the same driver and the same variants, is run once
         # (otherwise one member of many patterns is benchmarked once per pattern)
         same = None if plan.get("skip") else json.dumps(
@@ -1307,17 +1333,32 @@ class Collector:
         self.plans, self.runs, self.cfg, self.log = plans, runs, settings_of(settings), log
         self.by_scale: dict[float, list[dict]] = {}
         self.memo: dict[float, dict] = {}
+        self.spent = 0.0                # sandbox seconds of this run's loop benchmark (max_bench_seconds)
 
     def __call__(self, sb, tables, profile, fraction, findings=None):
+        limit = float(self.cfg.get("max_bench_seconds") or 0)
+        if limit and self.spent >= limit:
+            return None         # bounded: the rest stay not benchmarked (said once, when the bound was reached)
+        began = time.monotonic()
+        try:
+            return self._run(sb, tables, profile, fraction, findings, (began + limit - self.spent) if limit else None)
+        finally:
+            self.spent += time.monotonic() - began
+            if limit and self.spent >= limit:
+                self.log(f"loops: time bound of {limit:g} s reached ([loops] max_bench_seconds); the other members are not benchmarked yet")
+
+    def _run(self, sb, tables, profile, fraction, findings, until):
         done = self.by_scale.setdefault(fraction, [])
         seen = {r["id"] for r in done}
         loaded = {t["name"] for t in tables or [] if t.get("ok")}
-        todo = [p for p in self.plans if p["id"] not in seen and (p.get("skip") or findings is None or p.get("finding") in set(findings)
-                                                                 or (p.get("synthesized") and set(p["cand"]["tables"]) <= loaded))]
+        from . import benchorder
+        todo = benchorder.hottest([p for p in self.plans if p["id"] not in seen and (p.get("skip") or findings is None or p.get("finding") in set(findings)
+                                                                                    or (p.get("synthesized") and set(p["cand"]["tables"]) <= loaded))],
+                                  lambda p: p.get("finding"))
         if todo:
             self.log(f"{sum(1 for p in todo if not p.get('skip'))} loop member(s) benchmarked: N statements against one batched statement")
         try:
-            done.extend(run_all(sb, todo, self.runs, self.cfg, self.log, tables, loaded, profile, self.memo.setdefault(fraction, {})))
+            done.extend(run_all(sb, todo, self.runs, self.cfg, self.log, tables, loaded, profile, self.memo.setdefault(fraction, {}), until=until))
         except Exception as e:      # the loop benchmark never stops the bench
             for p in todo:
                 done.append({"id": p["id"], "pattern": p["pattern"], "fingerprint": p["fingerprint"], "site_id": p["site_id"],
@@ -1331,6 +1372,9 @@ class Collector:
 # --------------------------------------------------------------------------- outcome
 
 def member_outcome(plan: dict, result: dict | None) -> dict:
+    if plan.get("write_loop"):
+        return loopwrites.member_outcome(plan, result)
+
     def done(state, reason, **evidence):
         return {"state": state, "reason": reason, "next_step": NEXT_STEP[reason], **({"evidence": evidence} if evidence else {})}
     if plan.get("skip"):
@@ -1358,10 +1402,10 @@ def member_outcome(plan: dict, result: dict | None) -> dict:
     return done("not_judged", "parameters_match_no_rows" if empty else "sameness_not_shown")
 
 
-ORDER = ("loop_item_not_reproduced", "batch_reads_more", "loop_batch_misses_writes", "sandbox_could_not_run", "sameness_not_shown", "parameters_match_no_rows",
+ORDER = ("loop_item_not_reproduced", "batch_reads_more", "loop_batch_misses_writes", "loop_body_does_more", "sandbox_could_not_run", "sameness_not_shown", "parameters_match_no_rows",
          "loop_variants_not_asked", "loop_key_not_found", "loop_member_not_runnable", "statement_known_at_run_time",
          "sandbox_table_not_loaded", "bench_not_run",
-         "other_engine_run", "engine_not_benchmarkable", "batch_verified")
+         "other_engine_run", "engine_not_benchmarkable", "loop_sized_by_assumption", "negligible_gain", "batch_verified")
 
 
 def engine_reason(engine_of_pattern: str, bench_engine: str | None) -> str | None:
@@ -1500,6 +1544,11 @@ def batch_summary(entry: dict | None, p: dict, cfg: dict) -> dict:
                "reason": o.get("reason"), "next_step": o.get("next_step"), "items_basis": r.get("items_basis"),
                "production_per_driver_run": r.get("production_per_driver_run"), "driver": r.get("driver"),
                "sql_from": m.get("sql_from"), "path_confirmed": m.get("path_confirmed"), "why_not_runnable": m.get("why_not_runnable")}
+        w = (o.get("evidence") or {}).get("worth")
+        if isinstance(w, dict):
+            # how the loop's items were counted for its worth (loopworth.py): a count from the code or data, or none
+            row["sizing"] = {k: w[k] for k in ("items", "items_basis", "saved_per_item_ms", "saved_ms", "saved_ms_at", "sized_by_assumption")
+                             if w.get(k) is not None}
         vi = (o.get("evidence") or {}).get("variant")
         recs = r.get("variants") or []
         rec = recs[vi] if vi is not None and vi < len(recs) else (recs[0] if recs else None)
@@ -1579,6 +1628,21 @@ def needs_agent(loops_doc: dict, patterns_doc: dict | None = None) -> list[tuple
     for e0 in (loops_doc or {}).get("patterns") or []:
         p = by_fp.get(e0.get("fingerprint")) or {}
         e = {**e0, "loops": e0.get("loops") or p.get("loops"), "driver": e0.get("driver") or p.get("driver")}
+        if e0.get("kind") == loopwrites.KIND:
+            # write loops: the per-item write when rules have no text for it, the batched write when no rule batches it;
+            # proven by the write benchmark (the table's final state after N per-item writes against the batched one)
+            for m in e.get("members") or []:
+                o = m.get("outcome") or {}
+                if m.get("agent_asked") or m["site_id"] in seen or (m.get("engine") or e.get("engine") or "postgres") != "postgres":
+                    continue
+                if o.get("reason") in ("loop_member_not_runnable", "statement_known_at_run_time") and not was_asked(m["site_id"], "statement"):
+                    out.append((e, {**m, "ask": "statement", "write": True}))
+                elif o.get("reason") == "write_loop_no_rule" and not was_asked(m["site_id"], "batch"):
+                    out.append((e, {**m, "ask": "batch", "write": True}))
+                else:
+                    continue
+                seen.add(m["site_id"])
+            continue
         for m in e.get("members") or []:
             o = m.get("outcome") or {}
             if m.get("agent_asked") or m["site_id"] in seen:
@@ -1592,7 +1656,7 @@ def needs_agent(loops_doc: dict, patterns_doc: dict | None = None) -> list[tuple
             seen.add(m["site_id"])
     for p in (patterns_doc or {}).get("patterns") or []:
         ok, why = qualify(p, None)
-        if ok is not False or why != "loop_not_traced" or engine_reason(p.get("engine") or "", None):
+        if ok is not False or why != "loop_not_traced" or engine_reason(p.get("engine") or "", None) or p.get("kind") == loopwrites.KIND:
             continue
         e = {"fingerprint": p["fingerprint"], "id": p.get("id"), "kind": p.get("kind"), "engine": p.get("engine") or "",
              "loops": p.get("loops"), "driver": p.get("driver")}
@@ -1681,6 +1745,9 @@ def prompt(loops_doc: dict, rank: dict, engine: str, version: str, settings: dic
                 lines.append(f"The item is parameter `{key.get('param')}` ({key.get('column')}).")
         elif s.get("sql"):
             lines.append("CodeCop's reading of it (`«expr»` is a part known only at run time):\n```sql\n" + s["sql"][: cfg["agent_max_sql_chars"]] + "\n```")
+        if m.get("write"):
+            lines.append("This is a WRITE loop (see \"Write loops\" above): answer `statement` with the per-item write"
+                         + (" and `sql` with the batched write" if ask == "batch" else ", and `sql` with the batched write when one exists") + ".")
         if m.get("why_not_runnable"):
             lines.append(f"Why CodeCop could not run it by rule: {m['why_not_runnable']}")
         if m.get("no_rule"):
@@ -1716,7 +1783,17 @@ def prompt(loops_doc: dict, rank: dict, engine: str, version: str, settings: dic
         "CodeCop runs the per-item statement once per item and the batched one once per chunk, splits the result by `codecop_k` and "
         "compares every item's rows (an item with no row and an item listed twice included). A batched statement that changes "
         "any item's rows is not used; one that reads more is a trade-off, never a win. Your claims are recorded as yours.\n"
-        "- Use only syntax and functions of this engine and version. Skip a site you cannot answer.\n\n## Sites\n\n"
+        "- Use only syntax and functions of this engine and version. Skip a site you cannot answer.\n\n"
+        + ("## Write loops\nA site marked WRITE runs an INSERT, upsert, UPDATE or DELETE once per item. For it: `statement` is the ONE "
+           "write the code sends for one item, every value a positional parameter `$1`, `$2`, ... (no `{name:Type}`, no literals for "
+           "values); `key_param` may be empty. `sql` is ONE statement doing the work of all the items, where each per-item parameter "
+           "`$k` becomes an array of the items' values in the same position, typed (`$1::uuid[]`), as in `UPDATE t SET n = u.n FROM "
+           "unnest($1::bigint[], $2::text[]) AS u(id, n) WHERE t.id = u.id` or `INSERT ... SELECT * FROM unnest(...) ON CONFLICT ...`. "
+           "CodeCop runs the N per-item writes and the batched one in rolled-back transactions on generated rows and compares the "
+           "table's final state; a batch that changes it, or that the code cannot use (it reads what it writes, handles one item's "
+           "error and goes on, uses RETURNING per item), is not a fix: say so in `change`.\n\n"
+           if any(m.get("write") for _, m in (todo if todo is not None else needs_agent(loops_doc, patterns_doc))) else "")
+        + "## Sites\n\n"
         + "\n\n".join(parts)
         + "\n\nReturn JSON: {\"members\": [{\"site_id\", \"statement\", \"key_param\", \"params\": {name: {\"table\", \"column\"}}, "
         "\"tables\", \"sql\", \"param\", \"change\", \"per_item\": {\"order_by\", \"limit\", \"absent\"}, \"reaches\", \"item_reaches\", \"chain\"}]}.")
@@ -1751,7 +1828,7 @@ def agent_variant(sql: str, per_item: dict | None) -> dict | None:
 
 # Bumped when the paid step's instructions change in a way that changes answers: every stored loop answer is asked again.
 PROMPT_REV = "loops-3"
-ANSWER_FIELDS = ("agent_variants", "agent_statements", "agent_paths", "agent_asked_sites")
+ANSWER_FIELDS = ("agent_variants", "agent_statements", "agent_paths", "agent_asked_sites", "agent_write_batches")
 
 
 def prompt_version() -> str:
@@ -1770,12 +1847,14 @@ def site_answer(loops_doc: dict, sid: str) -> dict:
     paths = {k: v for k, v in (loops_doc.get("agent_paths") or {}).items() if k.endswith(f":{sid}")}
     return {"variants": list((loops_doc.get("agent_variants") or {}).get(sid) or []),
             "statement": (loops_doc.get("agent_statements") or {}).get(sid),
+            "write_batch": (loops_doc.get("agent_write_batches") or {}).get(sid),
             "paths": paths, "asks": [a for a in loops_doc.get("agent_asked_sites") or [] if a == sid or str(a).startswith(f"{sid}:")]}
 
 
 def _drop_site(loops_doc: dict, sid: str) -> None:
     (loops_doc.get("agent_variants") or {}).pop(sid, None)
     (loops_doc.get("agent_statements") or {}).pop(sid, None)
+    (loops_doc.get("agent_write_batches") or {}).pop(sid, None)
     for k in [k for k in (loops_doc.get("agent_paths") or {}) if k.endswith(f":{sid}")]:
         loops_doc["agent_paths"].pop(k, None)
     if loops_doc.get("agent_asked_sites"):
@@ -1788,6 +1867,8 @@ def _restore_site(loops_doc: dict, sid: str, rec: dict) -> None:
         loops_doc.setdefault("agent_variants", {})[sid] = list(rec["variants"])
     if rec.get("statement"):
         loops_doc.setdefault("agent_statements", {})[sid] = rec["statement"]
+    if rec.get("write_batch"):
+        loops_doc.setdefault("agent_write_batches", {})[sid] = rec["write_batch"]
     for k, v in (rec.get("paths") or {}).items():
         loops_doc.setdefault("agent_paths", {})[k] = v
     asked = loops_doc.setdefault("agent_asked_sites", [])
@@ -1918,6 +1999,16 @@ def ask_agent(loops_doc: dict, patterns_doc: dict, rank: dict, root, runner, *, 
                 if sid not in wanted:
                     continue
                 e, m = wanted[sid]
+                if m.get("write"):
+                    # a write loop: the per-item write (when rules had none) and the batched write with array parameters
+                    if (v.get("statement") or "").strip():
+                        stmts[sid] = {"sql": v["statement"], "key_param": v.get("key_param") or "", "params": v.get("params") or {},
+                                      "tables": [str(t) for t in v.get("tables") or m.get("tables") or []][:12], "write": True, "at": now()}
+                        answered["statements"] += 1
+                    if (v.get("sql") or "").strip():
+                        loops_doc.setdefault("agent_write_batches", {})[sid] = {"sql": v["sql"], "change": (v.get("change") or "")[:200], "at": now()}
+                        answered["variants"] += 1
+                    continue
                 av = agent_variant(v.get("sql") or "", v.get("per_item"))
                 if av:
                     store.setdefault(sid, []).append({**av, "site_id": sid, "change": (v.get("change") or "")[:120],
@@ -1974,6 +2065,9 @@ def with_agent_statements(patterns_doc: dict, loops_doc: dict | None) -> dict:
                 m["path_confirmed"] = {"by": "agent", **{k: got.get(k) for k in ("reaches", "item_reaches", "chain") if k in got}}
             if stmts.get(m.get("site_id")):
                 m["agent_statement"] = True
+            wb = ((loops_doc or {}).get("agent_write_batches") or {}).get(m.get("site_id"))
+            if wb and wb.get("sql"):
+                m["agent_write_batch"] = wb["sql"]      # a write loop's batched write the paid step wrote (loopwrites.prepare)
     return with_agent_variants(patterns_doc, loops_doc)
 
 
@@ -2030,7 +2124,7 @@ def with_agent_variants(patterns_doc: dict, loops_doc: dict | None) -> dict:
 # --------------------------------------------------------------------------- upload
 
 UPLOAD_MEMBER = ("site_id", "file", "line", "symbol", "key", "key_basis", "state", "reason", "next_step", "items_basis",
-                 "production_per_driver_run", "rule", "source", "verdict", "no_rule", "sql_from", "path_confirmed")
+                 "production_per_driver_run", "rule", "source", "verdict", "no_rule", "sql_from", "path_confirmed", "sizing")
 UPLOAD_RUN = ("items", "present", "absent", "repeated", "statements_before", "statements_after", "read_bytes_before", "read_rows_before",
               "read_bytes_after", "read_rows_after", "items_compared", "items_reproduced", "items_differ", "items_with_rows", "same_rows",
               "reads_worse")
@@ -2069,3 +2163,6 @@ def for_upload(batch: dict | None, with_text: bool = True, databases: set[str] |
     if rows:
         out["members"] = rows
     return out
+
+
+loopwrites.register()

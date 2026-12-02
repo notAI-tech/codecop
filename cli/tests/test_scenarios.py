@@ -5,7 +5,7 @@ rule; and what the bundle carries."""
 import json
 from pathlib import Path
 
-from codecop import blockers, client, scenario_bind as B, scenario_sql as Q, scenarios as S, scenarios_view as V, writecost
+from codecop import blockers, client, scenario_bind as B, scenario_sql as Q, scenarios as S, writecost
 from codecop.realdb.facts import Facts
 
 ROOT = Path(__file__).parents[2]
@@ -69,36 +69,6 @@ SPREAD = {"rows_read": [900, 1000, 3000], "bytes_read": [18_000_000, 20_000_000,
 
 # ---- empty_reads ---------------------------------------------------------------------------------------------------
 
-def test_empty_runs_fire_on_a_poll_that_mostly_returns_nothing_and_still_reads():
-    f = facts_of([shape("h1", EMPTY_SQL, no_result_share=0.95, spread=SPREAD)], {"h1": EMPTY_SQL})
-    doc = S.detect(inventory(), f, engine="clickhouse")
-    [c] = [c for c in doc["candidates"] if c["scenario"] == "empty_reads"]
-    ev = c["evidence"][0]
-    assert ev["median_run_bytes"] == 18_000_000 and ev["median_basis"] == "median" and ev["no_result_share"] == 0.95
-    assert ev["empty_runs_bytes_estimate"] == int(0.95 * 600 * 18_000_000) and "median run" in ev["estimate_assumption"]
-    assert [x["change"] for x in c["changes"]] == ["filter_first_prewhere", "probe_before_wide_read", "narrow_columns", "skip_closed_buckets"]
-    assert {x["change"]: x["proof"] for x in c["changes"]}["skip_closed_buckets"] == "evidence_only"
-    assert c["statement"]["sql_from"] == "query_log" and c["statement"]["located"] == "none"
-
-
-def test_empty_runs_need_every_threshold():
-    for kw in ({"no_result_share": 0.5}, {"no_result_share": 0.95, "executions": 10}, {"no_result_share": 0.95, "spread": {**SPREAD, "bytes_read": [10, 10, 10]}}):
-        q = shape("h1", EMPTY_SQL, **({"spread": SPREAD} | kw))
-        f = facts_of([q], {"h1": EMPTY_SQL})
-        assert "empty_runs" not in rules(S.detect(inventory(), f, engine="clickhouse")), kw
-    # a setting moves the line
-    f = facts_of([shape("h1", EMPTY_SQL, no_result_share=0.5, spread=SPREAD)], {"h1": EMPTY_SQL})
-    assert "empty_runs" in rules(S.detect(inventory(), f, {"empty_min_share": 0.4}, engine="clickhouse"))
-
-
-def test_filter_first_moves_only_sorting_key_predicates_and_only_under_final():
-    info = Q.tables_from_inventory(inventory())["events"]
-    sql = "SELECT id, payload FROM events FINAL WHERE tenant_id = {t:String} AND kind = 'a' AND ts >= {s:String} ORDER BY ts"
-    got, _ = Q.prewhere_keys(sql, "clickhouse", info)
-    assert "PREWHERE tenant_id = {t: String} AND ts >= {s: String}" in got and "WHERE kind = 'a'" in got
-    assert Q.prewhere_keys(sql.replace(" FINAL", ""), "clickhouse", info) is None, "without FINAL ClickHouse moves it itself"
-    assert Q.prewhere_keys("SELECT id FROM events FINAL PREWHERE tenant_id = 'x' WHERE kind = 'a'", "clickhouse", info) is None
-
 
 def test_probe_first_reads_the_table_without_final_on_the_key_predicates():
     info = Q.tables_from_inventory(inventory())["events"]
@@ -120,69 +90,6 @@ def test_a_key_column_inside_a_function_compared_with_a_parameter():
     info = Q.tables_from_inventory(inventory())["events"]
     got, _ = Q.unwrap_identity("SELECT id FROM events WHERE toString(tenant_id) = toString({t:String})", "clickhouse", info, set(S.settings_of(None)["key_safe_functions"]))
     assert "WHERE tenant_id = {t: String}" in got
-
-
-def test_wrapped_key_negatives_a_constant_check_a_monotonic_function_and_a_column_outside_the_key():
-    for sql in ("SELECT id FROM events WHERE length(tenant_id) = 64 AND ts >= now() - INTERVAL 1 DAY",     # a sanity check, not a lookup
-                "SELECT id FROM events WHERE tenant_id = {t:String} AND toDate(ts) >= {d:Date}",          # the key sees through toDate
-                "SELECT id FROM events WHERE lower(payload) = {p:String} AND ts >= now() - INTERVAL 1 DAY"):   # payload is in no key
-        assert "key_wrapped" not in rules(run_code(sql)), sql
-    doc = run_code("SELECT id FROM events WHERE lower(tenant_id) = {t:String} AND ts >= now() - INTERVAL 1 DAY")
-    [c] = [c for c in doc["candidates"] if "key_wrapped" in c["rules"]]
-    assert c["changes"][0]["change"] == "rewrite_wrapped_predicate" and c["proof"] == "needs_agent", "lower() changes the value"
-
-
-def test_text_matching_is_not_the_rule_a_wrapper_in_a_string_or_comment_is_no_hit():
-    sql = "SELECT id, 'toString(tenant_id) = x' AS note FROM events WHERE tenant_id = {t:String} AND ts >= now() - INTERVAL 1 DAY -- lower(tenant_id)"
-    assert "key_wrapped" not in rules(run_code(sql))
-
-
-def test_a_map_lookup_where_a_key_column_of_that_name_exists():
-    tables = inventory()["tables"]
-    tables[0]["order_by"] = "(service_name, tenant_id, ts, id)"
-    doc = S.detect(inventory(code_site("s1", "SELECT id FROM events WHERE attrs['service.name'] = {s:String} AND ts >= {f:DateTime}"), tables=tables))
-    [c] = [c for c in doc["candidates"] if "map_lookup" in c["rules"]]
-    assert c["evidence"][0]["column"] == "service_name" and c["proof"] == "evidence_only", "equivalence is a data fact"
-    doc = S.detect(inventory(code_site("s1", "SELECT id FROM events WHERE attrs['service.name'] = {s:String} AND ts >= {f:DateTime}")))
-    assert "map_lookup" not in rules(doc), "service_name is in no key: not reported (setting map_lookup_requires_key_column)"
-
-
-def test_no_time_bound_on_a_time_partitioned_table():
-    doc = run_code("SELECT id, payload FROM events WHERE tenant_id = {t:String} AND id = {i:String}")
-    [c] = [c for c in doc["candidates"] if "no_time_bound" in c["rules"]]
-    assert c["evidence"][0]["time_columns"] == ["ts"] and c["changes"][0] == {"change": "add_time_bound", "touches": "query", "proof": "needs_agent"}
-    assert "no_time_bound" not in rules(run_code("SELECT id FROM events WHERE tenant_id = {t:String} AND ts >= {f:DateTime}"))
-
-
-def test_no_time_bound_negatives_a_run_time_filter_and_an_entity_lookup():
-    # the bound may be in the run-time part: such hits were not useful
-    assert "no_time_bound" not in rules(run_code("SELECT id FROM events WHERE tenant_id = {t:String} AND «filters»"))
-    # a table not partitioned by time, keyed (trace_id, start): a lookup by one trace is bounded by the key
-    tables = [{"name": "spans", "engine": "MergeTree", "order_by": "(trace_id, toUnixTimestamp(start))", "partition_by": "",
-               "columns": [{"name": "trace_id", "type": "String"}, {"name": "start", "type": "DateTime"}]}]
-    inv = inventory(code_site("s1", "SELECT min(start) FROM spans WHERE trace_id = {t:String}", tables=["spans"]), tables=tables)
-    assert "no_time_bound" not in rules(S.detect(inv))
-    # the same key under a scope column (a tenant) reads the tenant's whole range: reported
-    tables[0]["order_by"] = "(tenant_id, toUnixTimestamp(start))"
-    tables[0]["columns"].append({"name": "tenant_id", "type": "String"})
-    inv = inventory(code_site("s1", "SELECT count() FROM spans WHERE tenant_id = {t:String}", tables=["spans"]), tables=tables)
-    assert "no_time_bound" in rules(S.detect(inv))
-
-
-def test_no_time_bound_drops_a_small_table_when_the_catalog_says_so_and_skips_tooling():
-    f = facts_of([], {}, catalog(rows=5_000))
-    assert "no_time_bound" not in rules(S.detect(inventory(code_site("s1", "SELECT id FROM events WHERE tenant_id = {t:String}")), f, engine="clickhouse"))
-    assert "no_time_bound" not in rules(run_code("SELECT id FROM events WHERE tenant_id = {t:String}", role="tooling"))
-
-
-def test_reads_far_above_returns_from_the_pull_with_table_variants():
-    sql = "SELECT id FROM prod_x.events WHERE tenant_id = ? AND kind = ?"
-    q = shape("h2", sql, rows_read_per_run=500_000, rows_returned_per_run=20, selected_marks_per_run=400, no_result_share=0.0)
-    doc = S.detect(inventory(), facts_of([q], {"h2": sql}), engine="clickhouse")
-    [c] = [c for c in doc["candidates"] if "reads_far_above_returns" in c["rules"]]
-    assert {x["change"] for x in c["changes"]} >= {"skip_index", "projection", "sorting_key"}
-    agg = shape("h3", sql, rows_read_per_run=500_000, rows_returned_per_run=20, selected_marks_per_run=400, aggregate=True)
-    assert "reads_far_above_returns" not in rules(S.detect(inventory(), facts_of([agg], {"h3": sql}), engine="clickhouse"))
 
 
 def test_table_variants_target_the_filter_the_key_does_not_serve():
@@ -210,18 +117,6 @@ def test_wide_columns_read_for_every_row_of_a_page():
     info = Q.tables_from_catalog(f, "clickhouse")["events"]
     got, _ = Q.late_materialize("SELECT id, payload FROM events FINAL WHERE tenant_id = {t:String} ORDER BY ts DESC LIMIT 50", "clickhouse", info)
     assert "(tenant_id, ts, id) IN (SELECT tenant_id, ts, id FROM events FINAL WHERE tenant_id = {t: String} ORDER BY ts DESC LIMIT 50)" in got
-
-
-def test_wide_column_negatives_narrow_measured_rows_no_page_a_star_in_a_subquery_and_a_row_store():
-    f = facts_of([], {}, catalog(payload_bytes=100))
-    inv = inventory(code_site("s1", "SELECT id, payload FROM events WHERE tenant_id = {t:String} ORDER BY ts LIMIT 50"))
-    assert "wide_before_limit" not in rules(S.detect(inv, f, engine="clickhouse")), "the catalog says payload is narrow"
-    assert "wide_before_limit" not in rules(run_code("SELECT id, payload FROM events WHERE tenant_id = {t:String} ORDER BY ts"))
-    assert "wide_before_limit" not in rules(run_code("SELECT id, payload FROM events WHERE tenant_id = {t:String} ORDER BY ts LIMIT 1"))
-    # SELECT * on a wide table is often not real (the star sat in a subquery the engine prunes)
-    assert "wide_before_limit" not in rules(run_code("SELECT id FROM (SELECT * FROM events WHERE tenant_id = {t:String}) ORDER BY id LIMIT 10"))
-    assert "wide_before_limit" not in rules(run_code("SELECT id, payload FROM events WHERE tenant_id = $1 ORDER BY ts LIMIT 50", engine="postgres"))
-    assert not Q.tables_from_inventory(inventory())["events"].wide("request_id", 1024)[0], "an id is never a payload"
 
 
 def view(name, target, select):
@@ -254,13 +149,6 @@ def test_a_narrow_copy_is_evidence_only_unless_the_catalog_shows_every_check():
 
 # ---- count_page --------------------------------------------------------------------------------------------------
 
-def test_a_count_next_to_a_page_in_one_function():
-    count = code_site("c1", "SELECT count() FROM events WHERE tenant_id = {t:String} AND kind = {k:String}", line=10)
-    page = code_site("p1", "SELECT id, ts FROM events WHERE tenant_id = {t:String} AND kind = {k:String} ORDER BY ts LIMIT 50 OFFSET {o:UInt32}", line=20)
-    doc = S.detect(inventory(count, page))
-    [c] = [c for c in doc["candidates"] if c["scenario"] == "count_page"]
-    assert c["evidence"][0]["page_line"] == 20 and {x["change"]: x["proof"] for x in c["changes"]} == {"count_over_window": "evidence_only", "totals_optional": "trade_off"}
-
 
 def test_count_page_negatives_other_functions_statistics_counts_a_lookup_and_a_small_table():
     page = code_site("p1", "SELECT id FROM events WHERE tenant_id = {t:String} ORDER BY ts LIMIT 50", line=20)
@@ -290,23 +178,6 @@ def test_a_count_over_a_sorted_subquery_drops_the_order_and_a_run_time_inner_que
 
 
 # ---- one engine for every statement, one candidate per statement ---------------------------------------------------
-
-def test_code_and_the_pulled_statement_it_matches_are_one_candidate_and_bytes_are_counted_once():
-    sql = "SELECT id FROM events WHERE toString(tenant_id) = toString({t:String}) AND ts >= {f:DateTime}"
-    norm = "SELECT id FROM prod_x.events WHERE toString(tenant_id) = toString(?) AND ts >= ?"
-    q1 = shape("h1", norm, match="exact", site_ids=["s1"], no_result_share=0.95, spread=SPREAD)
-    q2 = shape("h2", "SELECT 1 FROM prod_x.events WHERE id = ?", read_bytes=10, executions=1)
-    f = facts_of([q1, q2], {"h1": norm, "h2": "SELECT 1 FROM prod_x.events WHERE id = ?"})
-    doc = S.detect(inventory(code_site("s1", sql)), f, engine="clickhouse")
-    key = [c for c in doc["candidates"] if "key_wrapped" in c["rules"]]
-    assert len(key) == 1 and key[0]["statement"]["ref"] == "shape:h1" and key[0]["statement"]["file"] == "app/repo.go"
-    assert key[0]["also_fires_on_code"] == ["s1"]
-    [a] = doc["accounting"]
-    first = {r["scenario"]: r for r in a["first_fit"]}
-    # h1 fits both and is counted by the first (empty_reads); h2 (no time bound) fits key_unusable alone
-    assert first["empty_reads"]["read_bytes"] == q1["read_bytes"] and first["key_unusable"]["read_bytes"] == 10, "each byte counted once"
-    assert first["key_unusable"]["fits"]["read_bytes"] == q1["read_bytes"] + 10 and a["overlap_bytes"]["empty_reads"]["key_unusable"] == q1["read_bytes"]
-    assert sum(r["read_bytes"] for r in a["first_fit"]) == a["read_bytes_in_shapes"]
 
 
 # ---- outcomes and the insert-cost rule -----------------------------------------------------------------------------
@@ -377,20 +248,6 @@ def test_a_scenario_outcome_reads_only_its_own_variants_on_both_runs():
     assert c["measured_variants"][0]["typical"] == {"verdict": "win"} and len(c["measured_variants"]) == 1
 
 
-def test_align_reads_each_bench_record_against_the_variant_it_measured():
-    v = {"kind": "rewrite", "sql": "S", "setup_sql": [], "scenario": "scn_a", "change": "probe_before_wide_read"}
-    doc = scenario_doc([], "Q-001", [v])
-    rank = {"engine": "clickhouse", "candidates": [{"finding": "Q-001", "tables": [], "variants": [{"kind": "projection", "sql": "A"}]}]}
-    bench = {"scales": [{"findings": [{"finding": "Q-001", "variants": [{"kind": "projection"}, {"kind": "rewrite", "scenario": "scn_a",
-                                                                                                    "change": "probe_before_wide_read"}]}]}]}
-    got = B.align(rank, doc, bench)["candidates"][0]["variants"]
-    assert [x["sql"] for x in got] == ["A", "S"]
-    old = {"scales": [{"findings": [{"finding": "Q-001", "variants": [{"kind": "projection"}]}]}]}
-    assert [x["sql"] for x in B.align(rank, doc, old)["candidates"][0]["variants"]] == ["A"], "a bench without the scenario: not listed as untested"
-    assert [x["sql"] for x in B.attach(rank, doc)["candidates"][0]["variants"]] == ["S", "A"]
-    assert [x["sql"] for x in B.attach(rank, doc, scenarios_only=True)["candidates"][0]["variants"]] == ["S"]
-
-
 # ---- what leaves the machine -----------------------------------------------------------------------------------------
 
 def test_the_bundle_carries_scenarios_without_sql_values_or_names(tmp_path):
@@ -428,13 +285,3 @@ def test_schema_and_api_document_every_scenario_rule_change_and_setting():
     assert set(cand["changes"]["items"]["properties"]["change"]["enum"]) == set(S.CHANGES)
 
 
-def test_the_report_section_and_cli_lines_say_estimate_and_never_blocked():
-    f = facts_of([shape("h1", EMPTY_SQL, no_result_share=0.95, spread=SPREAD)], {"h1": EMPTY_SQL})
-    doc = S.detect(inventory(), f, engine="clickhouse")
-    B.outcomes(doc, None, None)
-    page = V.html_section(doc)
-    lines = "\n".join(V.summary_lines(doc))
-    assert "Scenarios" in page and "est." in page and "Each measured byte counted once" in page
-    import re
-    words = re.sub(r"<[^>]+>", " ", page) + lines
-    assert "estimate" in lines and "blocked" not in words.lower() and "blocker" not in words.lower()

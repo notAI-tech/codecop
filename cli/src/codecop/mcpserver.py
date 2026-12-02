@@ -1,4 +1,4 @@
-"""`codecop mcp`: a local, read-only Model Context Protocol server over the stage files of one out dir (docs/mcp.md).
+"""`codecop mcp`: a local Model Context Protocol server over the stage files of one out dir (docs/mcp.md).
 
 The stdio transport of MCP: one JSON-RPC 2.0 message per line on stdin, one per line on stdout, nothing else on stdout
 (logs go to stderr). The handshake revisions (`initialize`, 2024-11-05 to 2025-11-25) are served; a client that first
@@ -19,19 +19,25 @@ import sys
 from pathlib import Path
 from typing import IO, Any
 
-from . import agentfacts
+from . import agentfacts, mcpremote
 
 # The initialize-handshake revisions, oldest to newest; the newest is answered when the client asks for another.
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 SERVER_NAME = "codecop"
 INSTRUCTIONS = (
     "CodeCop's measured evidence about this repository's database statements, from the stage files of one scan (local, "
-    "read-only). Use `priorities` to choose what to work on (ranked by measured production load), `statement` before "
+    "read-only but for `learn`, which writes one note file). Use `priorities` to choose what to work on (ranked by measured production load), `statement` before "
     "proposing or reviewing a query or index change (what the sandbox measured, same rows, insert cost, fidelity), "
     "`table` for a table's real size, indexes and readers, `call_patterns` for loops that query per item, `not_asked` for "
     "what CodeCop has not judged yet. Every answer says where each figure comes from: [production] measured in production, "
     "[sandbox] a ratio measured on generated data, [claimed] not measured. Nothing is a win unless the sandbox verified it; "
-    "a trade-off is not a win; 'not judged' means the sandbox was not like production. Quote the basis with any number.")
+    "a trade-off is not a win; 'not judged' means the sandbox was not like production. Quote the basis with any number. "
+    "While you write: `check_query` checks one statement (and your alternatives) against the schema and, measured on a warm "
+    "sandbox of generated data, says whether a better form is verified; `plan_query` gives what you need to write a new "
+    "query (or measures your candidates); `result` fetches an ask by id; `sandbox` says what is warm. Call `learnings` first: "
+    "short notes from earlier scans and from people, each with its basis; add or correct one with `learn`. "
+    "Tools named console_* are the organisation's CodeCop console on the server (every project, hosted scans, shared "
+    "statuses and learnings): start with console_whoami.")
 
 
 def _version() -> str:
@@ -51,8 +57,21 @@ def _error(mid: Any, code: int, message: str) -> dict:
 
 
 class Server:
-    def __init__(self, stage: agentfacts.Stage):
+    def __init__(self, stage: agentfacts.Stage | None, remote=None, notify=None):
         self.stage = stage
+        self.remote = remote            # mcpremote.Remote: the console tools on the server, or None
+        self.notify = notify            # writes one notification to the client (tools/list_changed)
+        from . import assist_mcp
+        self.assist = assist_mcp.Session(stage.out, stage.repo) if stage else None
+        self.client = "unknown"         # params.clientInfo.name of initialize: the `by` of a note `learn` writes
+
+    def _remote_tools(self, local: set) -> list[dict]:
+        if self.remote is None:
+            return []
+        tools = self.remote.tools()
+        if not tools:
+            return [mcpremote.STUB] if self.remote.state() != "off" else []
+        return [{**t, "name": "remote_" + t["name"]} if t.get("name") in local else t for t in tools]
 
     def handle(self, msg: Any) -> dict | list | None:
         """One parsed message (or a batch) in, the response out; None for a notification or a response."""
@@ -69,23 +88,76 @@ class Server:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         if method == "initialize":
             asked = params.get("protocolVersion")
+            info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            from .learnings import clean_label
+            self.client = clean_label(info.get("name"))[:64] or "unknown"
             return _result(mid, {
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[-1],
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": SERVER_NAME, "title": "CodeCop evidence (read-only)", "version": _version()},
+                "capabilities": {"tools": {"listChanged": self.remote is not None}},
+                "serverInfo": {"name": SERVER_NAME, "title": "CodeCop evidence and learnings", "version": _version()},
                 "instructions": INSTRUCTIONS})
         if method == "ping":
             return _result(mid, {})
         if method == "tools/list":
-            tools = [{**t, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}}
+            from . import assist_mcp
+            tools = [{**t, **({"description": assist_mcp.TABLE_DESCRIPTION} if t["name"] == "table" else {}),
+                      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}}
                      for t in agentfacts.TOOLS]
-            return _result(mid, {"tools": tools})
+            from . import learnmcp
+            from .execcli import MCP_TOOL
+            from .projectcli import MCP_TOOLS as project_tools
+            local = tools + assist_mcp.TOOLS + [learnmcp.WRITE_TOOL, MCP_TOOL] + project_tools if self.stage else []
+            return _result(mid, {"tools": local + self._remote_tools({t["name"] for t in local})})
         if method == "tools/call":
             name = params.get("name")
+            from . import assist_mcp
+            if self.remote is not None:
+                local = {t["name"] for t in agentfacts.TOOLS} | set(assist_mcp.NAMES) | {"learn", "exec_level", "project", "project_update"}
+                target = str(name)[len("remote_"):] if str(name).startswith("remote_") and str(name)[7:] in local else name
+                if (target != name or target not in local) and self.remote.owns(target):
+                    return _result(mid, self.remote.call(target, params.get("arguments") or {}, self.client))
+                if name == mcpremote.STUB["name"]:
+                    if self.remote.refresh() == "ok":
+                        if self.notify:
+                            self.notify({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                        return _result(mid, self.remote.call(name, params.get("arguments") or {}, self.client))
+                    return _result(mid, {"content": [{"type": "text", "text": self.remote.message or "The console tools are off."}],
+                                         "isError": True})
+            if self.stage is None:
+                return _result(mid, {"content": [{"type": "text", "text": "No scan in this directory. Run `codecop scan`; "
+                                                  "the console tools work without one."}], "isError": True})
+            if name == "learn":
+                from . import learnmcp
+                try:
+                    text, data = learnmcp.write(self.stage, params.get("arguments") or {}, self.client)
+                    return _result(mid, {"content": [{"type": "text", "text": text}], "isError": False,
+                                         **({"structuredContent": data} if isinstance(data, dict) else {})})
+                except Exception as e:  # a refusal is a result the agent can read, with the reason
+                    return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
+            if name in ("project", "project_update"):
+                from .projectcli import mcp_call as project_call
+                try:
+                    text, data = project_call(self.stage, name, params.get("arguments") or {})
+                    return _result(mid, {"content": [{"type": "text", "text": text}], "isError": False, "structuredContent": data})
+                except Exception as e:  # noqa: BLE001
+                    return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
+            if name == "exec_level":
+                from .execcli import mcp_call
+                text, data = mcp_call(self.stage.repo, self.stage.out)
+                return _result(mid, {"content": [{"type": "text", "text": text}], "isError": False, "structuredContent": data})
+            if name in assist_mcp.NAMES:
+                try:
+                    text, data = assist_mcp.call(self.assist, name, params.get("arguments") or {})
+                    return _result(mid, {"content": [{"type": "text", "text": text}], "isError": False,
+                                         **({"structuredContent": data} if isinstance(data, dict) else {})})
+                except Exception as e:  # a tool error is a result the agent can read, not a protocol error
+                    return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
             if name not in {t["name"] for t in agentfacts.TOOLS}:
                 return _error(mid, -32602, f"Unknown tool: {name}")
             try:
                 text = agentfacts.call(self.stage, name, params.get("arguments") or {})
+                if name == "table":
+                    text = assist_mcp.table_facts_text(self.assist, text, (params.get("arguments") or {}).get("name"))
                 return _result(mid, {"content": [{"type": "text", "text": text}], "isError": False})
             except Exception as e:  # a tool error is a result the agent can read, not a protocol error
                 return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
@@ -94,11 +166,16 @@ class Server:
         return _error(mid, -32601, f"Method not found: {method}")
 
 
-def serve(stage: agentfacts.Stage, stdin: IO[str] | None = None, stdout: IO[str] | None = None) -> None:
+def serve(stage: agentfacts.Stage | None, stdin: IO[str] | None = None, stdout: IO[str] | None = None, remote=None) -> None:
     """Read messages until stdin closes."""
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
-    server = Server(stage)
+
+    def notify(message: dict) -> None:
+        stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+    server = Server(stage, remote, notify)
     for line in stdin:
         line = line.strip()
         if not line:
@@ -114,7 +191,11 @@ def serve(stage: agentfacts.Stage, stdin: IO[str] | None = None, stdout: IO[str]
             stdout.flush()
 
 
-def client_config(out_dir: Path, repo: Path | None, command: str) -> dict:
-    """The JSON snippet Claude Code (.mcp.json) and Cursor (.cursor/mcp.json) read: one stdio server named codecop."""
+def client_config(out_dir: Path, repo: Path | None, command: str, http: str = "") -> dict:
+    """The JSON snippet Claude Code (.mcp.json) and Cursor (.cursor/mcp.json) read: one stdio server named codecop,
+    or with `http` (the server URL) the hosted endpoint, the token left as <token>."""
+    if http:
+        return {"mcpServers": {SERVER_NAME: {"type": "http", "url": http.rstrip("/") + "/api/v1/mcp",
+                                             "headers": {"Authorization": "Bearer <token>"}}}}
     args = ["mcp"] + ([str(repo)] if repo else []) + ["--out", str(out_dir)]
     return {"mcpServers": {SERVER_NAME: {"type": "stdio", "command": command, "args": args}}}

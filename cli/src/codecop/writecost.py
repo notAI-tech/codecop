@@ -45,7 +45,10 @@ from .engines.base import QueryError
 
 DEFAULTS = {"insert_cost": True, "insert_rows": 200_000, "insert_sample_bytes": 256_000_000, "insert_blocks": 10,
             "insert_cost_max_time_ratio": 1.5, "insert_cost_max_storage_ratio": 1.5, "insert_cost_max_wal_ratio": 0.0,
-            "insert_rounds": 3}
+            "insert_rounds": 3,
+            # a band around the insert time limit (a share of it): a measured spread that reaches into it is "insert cost near
+            # the limit" (a trade-off, never fixed), so the noise of rounds near the limit no longer flips fixed / trade-off
+            "insert_cost_band": 0.15}
 TABLE_LEVEL_KINDS = ("skip_index", "projection", "ordering_key")
 PG_TABLE_LEVEL_KINDS = ("index",)
 ADD = re.compile(r"^\s*ALTER\s+TABLE\s+([`\"\w.]+)\s+(ADD\s+(?:INDEX|PROJECTION)\b.*)$", re.I | re.S)
@@ -63,7 +66,7 @@ def settings_of(config: dict | None) -> dict:
         if isinstance(d, bool):
             if isinstance(v, bool):
                 out[k] = v
-        elif isinstance(v, (int, float)) and not isinstance(v, bool) and (v > 0 or (k == "insert_cost_max_wal_ratio" and v >= 0)):
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and (v > 0 or (k in ("insert_cost_max_wal_ratio", "insert_cost_band") and v >= 0)):
             out[k] = type(d)(v)
     return out
 
@@ -192,7 +195,15 @@ def within(rec: dict, cfg: dict) -> bool | None:
     if not rec or not rec.get("measured"):
         return None
     t = _time_range(rec)
-    return (t is None or t[1] <= cfg["insert_cost_max_time_ratio"]) and _others_within(rec, cfg)
+    return (t is None or t[1] <= band(cfg)[0]) and _others_within(rec, cfg)
+
+
+def band(cfg: dict) -> tuple[float, float]:
+    """(lowest, highest) insert time ratio of the band around the limit (`insert_cost_band`): a spread that reaches
+    into it is near the limit; under it, within; wholly over it, over."""
+    limit = float(cfg["insert_cost_max_time_ratio"])
+    b = max(float(cfg.get("insert_cost_band") or 0.0), 0.0)
+    return limit / (1.0 + b), limit * (1.0 + b)
 
 
 def near_limit(rec: dict, cfg: dict) -> bool:
@@ -201,8 +212,8 @@ def near_limit(rec: dict, cfg: dict) -> bool:
     if not rec or not rec.get("measured"):
         return False
     t = _time_range(rec)
-    limit = cfg["insert_cost_max_time_ratio"]
-    return t is not None and t[0] <= limit < t[1] and _others_within(rec, cfg)
+    low, high = band(cfg)
+    return t is not None and t[1] > low and t[0] <= high and _others_within(rec, cfg)
 
 
 def _median(xs: list[float]) -> float:

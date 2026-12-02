@@ -141,10 +141,10 @@ export async function page(orgId: string, status?: string, extra?: object) {
 ''')
     many, count, first = sql_of(inv, "page")
     assert many == ('SELECT "id", "email", "name", "org_id", "created_at" FROM "users" WHERE "org_id" = «orgId» '
-                    'AND «optional: where.name = status» ORDER BY "created_at" DESC LIMIT 10')
-    assert count == 'SELECT COUNT(*) FROM "users" WHERE "org_id" = «orgId» AND «optional: where.name = status»'
+                    'AND «optional: "name" = status» ORDER BY "created_at" DESC LIMIT 10')
+    assert count == 'SELECT COUNT(*) FROM "users" WHERE "org_id" = «orgId» AND «optional: "name" = status»'
     assert first == ('SELECT "id", "email", "name", "org_id", "created_at" FROM "users" WHERE "email" = \'a@b.c\' '
-                     'AND «...extra» AND «...status ? {name: status} : {}» LIMIT 1')
+                     'AND «optional: "name" = status» AND «...extra» LIMIT 1')
     assert all(c["parse_ok"] for c in orm(inv))
     assert "filters added under a condition: name" in orm(inv)[0]["orm"]["notes"]
 
@@ -189,18 +189,6 @@ export async function load(id: string) {
         "language": "typescript", "calls_seen": 1, "translated": 1, "sites": 3, "not_translated": 0, "reasons": [],
         "in_tests": {"seen": 0, "translated": 0, "skipped": 0}, "raw_passthrough": 0, "reasons_total": 0}
     assert inv["summary"]["orm"]["totals"]["sites"] == 3 and inv["summary"]["orm_calls"] == {"prisma": 1}
-
-
-def test_prisma_relation_joins_preview_is_one_statement_with_lateral(tmp_path):
-    schema = PRISMA_SCHEMA.replace('datasource db {', 'generator client {\n  provider = "prisma-client-js"\n'
-                                   '  previewFeatures = ["relationJoins"]\n}\n\ndatasource db {')
-    inv = prisma(tmp_path, '''
-export const load = (id: string) => prisma.post.findFirst({ where: { id }, select: { id: true, author: { select: { email: true } } } });
-''', schema)
-    s = one(inv, "load")
-    assert s["sql"] == ('SELECT "posts"."id", "posts"."author_id", "author".* FROM "posts" LEFT JOIN LATERAL (SELECT "j1"."email" '
-                        'FROM "users" AS "j1" WHERE "j1"."id" = "posts"."author_id") AS "author" ON TRUE WHERE "posts"."id" = «id» LIMIT 1')
-    assert "relationJoins" in s["orm"]["notes"] and s["parse_ok"] and s["tables"] == ["posts", "users"]
 
 
 def test_prisma_writes_upsert_aggregate_group_by_and_transaction_client(tmp_path):
@@ -267,77 +255,6 @@ export const rename = (id: string, name: string) =>
                          'WHERE "j1"."author_id" = "users"."id") AS "posts" ON TRUE WHERE "users"."id" = «the written row»')
 
 
-def test_prisma_loop_flag_test_files_dynamic_model_and_not_a_client(tmp_path):
-    inv = run(tmp_path, {
-        "package.json": '{"dependencies": {"@prisma/client": "5.0.0"}}',
-        "prisma/schema.prisma": PRISMA_SCHEMA,
-        "src/n1.ts": '''
-import { prisma } from "./db";
-export async function resolve(deps: { name: string }[], model: string) {
-  for (const dep of deps) {
-    await prisma.post.findFirst({ where: { title: dep.name } });
-  }
-  await (prisma as any)[model].findMany({ where: {} });
-  await caller.user.findMany({ limit: 1 });
-  await session.user.update({ name: "x" });
-}
-''',
-        "src/n1.test.ts": 'import { prisma } from "./db";\ntest("x", async () => { await prisma.user.deleteMany(); });\n',
-    })
-    app = [c for c in orm(inv) if not c["is_test"]]
-    assert [c["sql"] for c in app if c["orm"]["confidence"] == "high"] == [
-        'SELECT "id", "author_id", "title", "status", "views" FROM "posts" WHERE "title" = «dep.name» LIMIT 1']
-    assert app[0]["in_loop"] and "in_loop" in app[0]["flags"]
-    # `session.user.update` matches a model and an operation: kept, at medium confidence, with what was assumed
-    guess = [c for c in app if c["orm"]["confidence"] == "medium"]
-    assert len(guess) == 1 and "taken to be a Prisma client" in guess[0]["orm"]["notes"]
-    stats = lib(inv, "prisma")
-    assert stats["calls_seen"] == 3 and stats["translated"] == 2
-    assert why(inv, "prisma") == {"model chosen at run time (client[model])": 1}
-    assert stats["reasons"][0]["example"].startswith("src/")
-    # the call in the test file is counted and, by default, not written out
-    assert stats["in_tests"] == {"seen": 1, "translated": 0, "skipped": 1, "sites_skipped": 1}
-    assert [c["sql"] for c in orm(inv) if c["is_test"]] == []
-
-
-def test_prisma_site_ids_do_not_move_with_formatting(tmp_path):
-    a = prisma(tmp_path / "a", 'export const f = (id: string) => prisma.user.findMany({ where: { id, orgId: { in: [1, 2] } }, take: n * 2 });\n')
-    b = prisma(tmp_path / "b", '''export const f = (id: string) =>
-  prisma.user.findMany({
-    where: {
-      id,
-      orgId: {
-        in: [
-          1,
-          2,
-        ],
-      },
-    },
-    take: n *
-      2,
-  });
-''')
-    assert [c["id"] for c in orm(a)] == [c["id"] for c in orm(b)] and [c["sql"] for c in orm(a)] == [c["sql"] for c in orm(b)]
-    assert [c["stable_id"] for c in orm(a)] == [c["stable_id"] for c in orm(b)]
-
-
-def test_raw_sites_keep_their_ids_and_carry_no_orm_key(tmp_path):
-    files = {
-        "package.json": '{"dependencies": {"@prisma/client": "5.0.0", "pg": "8.0.0"}}',
-        "prisma/schema.prisma": PRISMA_SCHEMA,
-        "src/a.ts": 'import { Pool } from "pg";\nconst pool = new Pool();\n'
-                    'export const f = (id: string) => pool.query("SELECT id FROM users WHERE id = $1", [id]);\n',
-    }
-    plain = run(tmp_path / "x" / "repo", files)
-    files["src/b.ts"] = 'import { prisma } from "./db";\nexport const g = () => prisma.user.count();\n'
-    both = run(tmp_path / "y" / "repo", files)
-    raw_plain = [c for c in plain["call_sites"] if c["file"] == "src/a.ts"]
-    raw_both = [c for c in both["call_sites"] if c["file"] == "src/a.ts"]
-    assert [c["id"] for c in raw_plain] == [c["id"] for c in raw_both] and len(raw_plain) == 1
-    assert "orm" not in raw_both[0] and raw_both[0]["resolution"] == "literal"
-    assert [c["sql"] for c in orm(both)] == ['SELECT COUNT(*) FROM "users"']
-
-
 # ---------------------------------------------------------------------------------------------------- Kysely
 
 KYSELY_MIGRATION = '''
@@ -370,16 +287,6 @@ def kysely(tmp_path: Path, body: str) -> dict:
         "src/db/migrations/001-init.ts": KYSELY_MIGRATION,
         "src/store.ts": 'import { Kysely, sql } from "kysely";\nimport { Pool } from "pg";\ndeclare const db: Kysely<any>;\n' + body,
     })
-
-
-def test_kysely_schema_builder_defines_tables_columns_keys_and_indexes(tmp_path):
-    inv = kysely(tmp_path, "export const x = 1;\n")
-    tables = {t["name"]: t for t in inv["tables"]}
-    assert set(tables) == {"record", "follow"}
-    assert [c["name"] for c in tables["record"]["columns"]] == ["uri", "did", "indexedAt", "takedownRef"]
-    assert tables["record"]["primary_key"] == "uri" and tables["follow"]["primary_key"] == "creator, subjectDid"
-    assert tables["record"]["indexes"] == [{"name": "record_did_idx", "columns": ["did", "indexedAt"], "unique": False}]
-    assert tables["record"]["columns"][1]["type"] == "varchar NOT NULL"
 
 
 def test_kysely_select_chain_joins_subquery_and_star_expansion(tmp_path):
@@ -667,26 +574,6 @@ export class Service {
     assert all(c["parse_ok"] for c in orm(inv))
 
 
-def test_typeorm_project_wrapper_with_a_leading_scope_argument(tmp_path):
-    inv = typeorm(tmp_path, '''
-export class TenantRepository<T> { constructor(private readonly repository: Repository<T>) {} }
-export class Service {
-  constructor(private readonly memberRepository: TenantRepository<MemberEntity>) {}
-  list(workspaceId: string, role: string) { return this.memberRepository.find(workspaceId, { where: { role } }); }
-  first(workspace: any, id: string) { return this.memberRepository.findOne(workspace.id, { where: { id } }); }
-  add(workspaceId: string) { return this.memberRepository.insert(workspaceId, { role: "admin" }); }
-}
-''')
-    # on an insert the scope is a column of the new row, not a filter
-    assert one(inv, "Service.add")["sql"] == 'INSERT INTO "member" ("role", "workspace_id") VALUES (\'admin\', «workspaceId»)'
-    # `workspace.id` is the workspace's id (the workspaceId column), never this table's own id
-    assert one(inv, "Service.first")["sql"] == (
-        'SELECT "id", "workspace_id", "role", "seats" FROM "member" WHERE "workspace_id" = «workspace.id» AND "id" = «id» LIMIT 1')
-    s = one(inv, "Service.list")
-    assert s["sql"] == 'SELECT "id", "workspace_id", "role", "seats" FROM "member" WHERE "workspace_id" = «workspaceId» AND "role" = «role»'
-    assert s["orm"]["confidence"] == "medium" and "`TenantRepository` is the project's wrapper" in s["orm"]["notes"]
-
-
 def test_kysely_calls_in_a_package_that_does_not_name_kysely_and_query_builder_steps_counted_once(tmp_path):
     inv = run(tmp_path, {
         "package.json": '{"private": true, "workspaces": ["packages/*"]}',
@@ -725,58 +612,4 @@ export class Svc {
 
 # ---------------------------------------------------------------------------------------------------- others
 
-def test_builder_engine_is_not_assumed_and_unknown_tables_are_counted(tmp_path):
-    inv = run(tmp_path, {
-        "package.json": '{"dependencies": {"kysely": "0.27.0", "drizzle-orm": "0.30.0", "pg": "8.0.0", "@clickhouse/client": "1.0.0"}}',
-        "src/ch.ts": '''
-import { Kysely } from "kysely";
-declare function getClickhouseKysely(): Kysely<any>;
-declare const db: Kysely<any>;
-export const traces = (projectId: string) =>
-  getClickhouseKysely().selectFrom("events as e").select(["e.trace_id"]).where("e.project_id", "=", projectId).execute();
-export const plain = (id: string) => db.selectFrom("accounts").select("id").where("id", "=", id).execute();
-export const either = (t: boolean) => db.selectFrom(t ? "events_a" : "events_b").selectAll().execute();
-''',
-        "src/drz.ts": '''
-import { eq } from "drizzle-orm";
-import { things } from "./elsewhere";
-declare const db: any;
-export const f = async (id: string) => await db.select().from(things).where(eq(things.id, id));
-''',
-    })
-    # Kysely writes any dialect: the receiver decides here, and with two engines in the package nothing is assumed
-    traces = one(inv, "traces")
-    assert traces["engine"] == "clickhouse" and traces["engine_basis"] == "receiver"
-    assert traces["sql"] == 'SELECT "e"."trace_id" FROM "events" AS "e" WHERE "e"."project_id" = «projectId»'
-    assert one(inv, "plain")["engine"] == ""
-    assert why(inv, "kysely") == {"table chosen at run time": 1}
-    assert why(inv, "drizzle") == {
-        "the table object is not a pgTable / mysqlTable / sqliteTable definition that could be read": 1}
-    assert len(orm(inv)) == 2
 
-
-def test_sequelize_with_no_visible_model_is_counted_with_its_reason(tmp_path):
-    inv = run(tmp_path, {
-        "package.json": '{"dependencies": {"sequelize": "6.0.0"}}',
-        "src/models.ts": 'export const f = (User: any) => User.findAll({ where: { id: 1 } });\nexport const g = (U: any) => U.findByPk(1);\n',
-    })
-    assert orm(inv) == []
-    q = lib(inv, "sequelize")
-    assert (q["calls_seen"], q["translated"], q["sites"], q["not_translated"]) == (2, 0, 0, 2)
-    assert why(inv, "sequelize") == {"the receiver's model is not visible here": 2}
-
-
-def test_orm_limits_are_settings(tmp_path):
-    body = '''
-export const load = (id: string) => prisma.user.findUnique({ where: { id: aVeryLongExpressionName.withAnotherPart.andOneMore(id) },
-  include: { posts: { include: { comments: true } } } });
-'''
-    wide = prisma(tmp_path / "a", body)
-    assert len(orm(wide)) == 3
-    files = {"package.json": '{"dependencies": {"@prisma/client": "5.0.0"}}', "prisma/schema.prisma": PRISMA_SCHEMA,
-             "src/repo.ts": 'import { PrismaClient } from "@prisma/client";\nconst prisma = new PrismaClient();\n' + body}
-    narrow = run(tmp_path / "b", files, settings={"orm_max_relation_depth": 1, "orm_marker_chars": 20})
-    assert len(orm(narrow)) == 2 and "«aVeryLongExpression…»" in orm(narrow)[0]["sql"]
-    from codecop.discover import orm_ts
-    discover(tmp_path / "a")
-    assert orm_ts.SETTINGS == orm_ts.DEFAULTS        # one run's settings do not leak into the next

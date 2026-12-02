@@ -501,7 +501,7 @@ class Emitter:
 LAST_SUMMARY: dict = {}
 LAST_TABLES: list = []
 # cheap test that a project uses one of the ORMs at all: without it nothing is parsed
-_ANY_ORM = re.compile(rb"\bdjango\b|\bsqlalchemy\b|\bsqlmodel\b|\balembic\b|\bprisma|\bpeewee\b|\bplayhouse\b")
+_ANY_ORM = re.compile(rb"\bdjango\b|\bsqlalchemy\b|\bsqlmodel\b|\balembic\b|\bprisma|\bpeewee\b|\bplayhouse\b|\bsupabase\b|\bpostgrest\b")
 
 
 def extract(root: Path, sources: dict[str, bytes], settings: dict | None = None, *, consume: bool = False) -> list[RawSite]:
@@ -525,12 +525,12 @@ def extract(root: Path, sources: dict[str, bytes], settings: dict | None = None,
             tests_skipped += 1
             continue
         project.add(rel, data.decode("utf-8", "replace"))
-    from . import orm_django, orm_py_peewee, orm_py_prisma, orm_sqlalchemy
+    from . import orm_django, orm_py_peewee, orm_py_prisma, orm_py_supabase, orm_sqlalchemy
 
     sites: list[RawSite] = []
     calls: dict = {}
     tables: list = []
-    for lib in (orm_django, orm_sqlalchemy, orm_py_prisma, orm_py_peewee):
+    for lib in (orm_django, orm_sqlalchemy, orm_py_prisma, orm_py_peewee, orm_py_supabase):
         got, stats, tabs = lib.run(root, project)
         sites.extend(got)
         tables.extend(tabs)

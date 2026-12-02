@@ -327,6 +327,16 @@ def set_limits(cpus=None, memory=None, blkio_weight=None, write_bps=None) -> Non
             LIMITS[k] = str(v).strip()
 
 
+# One engine's share of the sandbox budget when the engines of a multi-engine scan measure at the same time
+# (enginesplit.py): cpus, memory and the CPUs to pin to (--cpuset-cpus). Wins over LIMITS and the environment.
+SHARE: dict = {}
+
+
+def set_share(cpus: str = "", memory: str = "", cpuset: str = "") -> None:
+    SHARE.clear()
+    SHARE.update({k: v for k, v in (("cpus", cpus), ("memory", memory), ("cpuset", cpuset)) if v})
+
+
 def _default_cpus() -> str:
     import os
     n = os.cpu_count() or 2
@@ -340,7 +350,7 @@ def limit_args() -> list[str]:
     import os
 
     def pick(key: str, env: str, default: str) -> str:
-        return LIMITS.get(key) or os.environ.get(env, "").strip() or default
+        return SHARE.get(key) or LIMITS.get(key) or os.environ.get(env, "").strip() or default
     cpus = pick("cpus", "CODECOP_SANDBOX_CPUS", _default_cpus())
     memory = pick("memory", "CODECOP_SANDBOX_MEMORY", "")
     weight = pick("blkio_weight", "CODECOP_SANDBOX_BLKIO_WEIGHT", DEFAULT_BLKIO_WEIGHT)
@@ -354,6 +364,8 @@ def limit_args() -> list[str]:
         out += ["--blkio-weight", weight]
     if write and write not in ("0", "none"):
         out += ["--device-write-bps", write]
+    if SHARE.get("cpuset"):
+        out += ["--cpuset-cpus", SHARE["cpuset"]]
     return out
 
 
@@ -384,6 +396,9 @@ def start_container(cmd: list[str], log=None) -> subprocess.CompletedProcess:
     return again
 
 
+GIVEN_VOLUME: dict = {}     # {"volume": name}: the next sandbox mounts this volume instead of a new one of its own
+
+
 def sandbox_run_args(runtime: str, name: str, data_dir: str, image: str | None = None) -> list[str]:
     """`run` arguments that label the container with its owner and give it a labelled data volume (created here) on the
     image's data directory (the first volume it declares; any other gets an anonymous one, which `rm -v` removes), and
@@ -391,6 +406,10 @@ def sandbox_run_args(runtime: str, name: str, data_dir: str, image: str | None =
     import os
     if image:
         data_dir = image_volumes(runtime, image, data_dir)[0]
+    given = GIVEN_VOLUME.pop("volume", "")
+    if given:
+        # saved test data (testdata.attach): a copy made for this run, kept by its owner; never removed with the sandbox
+        return ["--label", SANDBOX_LABEL, "--label", f"{OWNER_LABEL}={os.getpid()}", "-v", f"{given}:{data_dir}", *limit_args()]
     vol = volume_name(name)
     subprocess.run([runtime, "volume", "create", "--label", SANDBOX_LABEL, "--label", f"{CONTAINER_LABEL}={name}",
                     "--label", f"{OWNER_LABEL}={os.getpid()}", vol], capture_output=True)

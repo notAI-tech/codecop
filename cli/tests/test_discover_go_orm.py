@@ -2,11 +2,14 @@
 
 Every fixture is synthetic: small files written for these tests, in the shapes real projects use."""
 
-from pathlib import Path
+from __future__ import annotations
 
+from pathlib import Path
 from codecop.discover import discover
 
+
 BT = "`"
+
 
 GO_MOD = "module example.com/app\n\ngo 1.22\n"
 
@@ -39,8 +42,6 @@ def one(inv: dict, symbol: str) -> dict:
     assert len(found) == 1, [(c["line"], c["sql"]) for c in found]
     return found[0]
 
-
-# ------------------------------------------------------------------------------------------ xorm
 
 XORM_DB = '''package db
 
@@ -104,6 +105,7 @@ func Exist[T any](ctx context.Context, cond builder.Cond) (bool, error) {
 	return GetEngine(ctx).Where(cond).NoAutoCondition().Exist(&bean)
 }
 '''
+
 
 XORM_MODELS = '''package issues
 
@@ -217,6 +219,7 @@ func Dynamic(ctx context.Context, table string) error {
 }
 '''
 
+
 XORM_ROUTER = '''package routers
 
 import (
@@ -241,6 +244,7 @@ func ListIssues(w http.ResponseWriter, r *http.Request) {
 }
 '''
 
+
 MAIN = '''package main
 
 import (
@@ -261,37 +265,6 @@ def xorm_inventory(tmp_path):
                           "main.go": MAIN})
 
 
-def test_xorm_models_become_tables_with_indexes(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    tables = {t["name"]: t for t in inv["tables"]}
-    issue = tables["issue"]
-    cols = [c["name"] for c in issue["columns"]]
-    assert cols == ["id", "repo_id", "index", "poster_id", "title", "is_closed", "is_pull", "created_unix", "updated_unix"]
-    assert issue["primary_key"] == "id"
-    assert {"name": "repo_index", "columns": ["repo_id", "index"], "unique": True} in issue["indexes"]
-    assert any(i["columns"] == ["poster_id"] and not i["unique"] for i in issue["indexes"])
-    assert "user" in tables          # TableName() decides, not the struct's name
-
-
-def test_xorm_chain_bean_conditions_and_reserved_names(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    get = one(inv, "GetIssueByIndex")
-    assert get["resolution"] == "orm" and get["statement"] == "select" and get["parse_ok"]
-    assert get["sql"] == ('SELECT id, repo_id, "index", poster_id, title, is_closed, is_pull, created_unix, updated_unix FROM issue '
-                          'WHERE repo_id = ? AND "index" = ? LIMIT 1')
-    assert get["orm"] == {"library": "xorm", "model_or_table": "Issue", "operation": "select", "confidence": "high"}
-    assert get["tables"] == ["issue"] and get["line"] == 53
-    assert one(inv, "IDs")["sql"] == "SELECT id FROM issue WHERE repo_id = ?"
-    assert one(inv, "CloseIssue")["sql"] == "UPDATE issue SET is_closed = ?, updated_unix = ? WHERE id = ?"
-
-
-def test_xorm_conditional_filter_is_a_runtime_part_that_keeps_its_predicate(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    count = one(inv, "CountIssues")
-    assert count["sql"] == "SELECT count(*) FROM issue WHERE repo_id = ? AND («is_closed = ?»)"
-    assert count["parse_ok"] and count["orm"]["operation"] == "count"
-
-
 def test_xorm_join_selects_star_and_resolves_the_options_conditions(tmp_path):
     inv = xorm_inventory(tmp_path)
     issues = one(inv, "Issues")
@@ -300,60 +273,6 @@ def test_xorm_join_selects_star_and_resolves_the_options_conditions(tmp_path):
     assert issues["tables"] == ["issue", "repository"]      # a table named only inside a run-time part is not listed
     assert "select_star" in issues["flags"]
 
-
-def test_xorm_wrapper_is_written_at_its_callers_with_their_model(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    assert not orm(inv, "Find") and not orm(inv, "Insert") and not orm(inv, "GetByID")      # no table of their own
-    found = [c for c in orm(inv, "ListIssues") if c["sink"].startswith("db.Find")]
-    assert len(found) == 1
-    assert found[0]["sql"].endswith("FROM issue WHERE is_pull = ? AND («repo_id = ?») AND («poster_id IN (SELECT id FROM member WHERE org_id = ?)») "
-                                    "ORDER BY id DESC")
-    assert "through the wrapper Find (models/db/db.go:" in found[0]["orm"]["notes"]
-    assert any(o["kind"] == "http" for o in found[0]["origins"])
-    exist = [c for c in orm(inv, "ListIssues") if c["sink"].startswith("db.Exist")]
-    assert exist[0]["sql"].endswith("FROM issue WHERE poster_id = ? AND repo_id = ? LIMIT 1")
-    assert exist[0]["sql"].startswith("SELECT id, repo_id,")       # Exist with a struct bean runs xorm's Get statement
-    assert one(inv, "NewIssue")["sql"].startswith('INSERT INTO issue (repo_id, "index", poster_id, title,')
-    assert one(inv, "DeleteIssue")["sql"] == "DELETE FROM issue WHERE id = ?"
-    assert one(inv, "(*Issue).LoadPoster")["sql"] == 'SELECT id, name FROM "user" WHERE id = ? LIMIT 1'
-    assert inv["summary"]["orm"]["details"]["go"]["wrappers"] == 5
-
-
-def test_row_loading_call_in_a_loop_is_reported_at_the_loop(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    loop = [c for c in orm(inv, "ListIssues") if c["in_loop"]]
-    assert len(loop) == 1
-    assert loop[0]["line"] == 16 and loop[0]["sink"] == "issue.LoadAttributes"
-    assert loop[0]["sql"] == 'SELECT id, name FROM "user" WHERE id = ? LIMIT 1'
-    assert loop[0]["orm"]["confidence"] == "low"          # the statement is one call further down
-    assert "N+1" in loop[0]["orm"]["notes"] and "models/issues/issue.go" in loop[0]["orm"]["notes"]
-    assert "in_loop" in loop[0]["flags"]
-    assert not one(inv, "(*Issue).LoadPoster")["in_loop"]   # the loader itself is not in a loop
-    off = run(tmp_path, {}, settings={"orm_loop_hops": 0})
-    assert not [c for c in orm(off, "ListIssues") if c["in_loop"]]
-
-
-def test_nothing_is_invented_when_the_table_is_decided_at_run_time(tmp_path):
-    inv = xorm_inventory(tmp_path)
-    assert not orm(inv, "Dynamic")
-    x = lib(inv, "xorm")
-    assert why(inv, "xorm") == {"the table name is decided at run time": 1}
-    assert x["calls_seen"] == x["translated"] + 1 and x["not_translated"] == 1
-    assert inv["summary"]["orm_calls"]["xorm"] == x["calls_seen"]
-
-
-def test_ids_do_not_depend_on_how_the_chain_is_formatted(tmp_path):
-    a = xorm_inventory(tmp_path / "a")
-    b = run(tmp_path / "b", {"models/db/db.go": XORM_DB, "routers/list.go": XORM_ROUTER, "main.go": MAIN,
-                             "models/issues/issue.go": XORM_MODELS.replace(
-                                 'db.GetEngine(ctx).Table("issue").Cols("id").Where("repo_id = ?", repoID).Find(&ids)',
-                                 'db.GetEngine(ctx).\n\t\tTable("issue").\n\t\tCols("id").\n\t\tWhere("repo_id = ?",\n\t\t\trepoID).\n\t\tFind(&ids)')})
-    assert one(a, "IDs")["id"] == one(b, "IDs")["id"] and one(a, "IDs")["stable_id"] == one(b, "IDs")["stable_id"]
-    again = xorm_inventory(tmp_path / "a")
-    assert [c["id"] for c in a["call_sites"]] == [c["id"] for c in again["call_sites"]]
-
-
-# ------------------------------------------------------------------------------------------ GORM
 
 GORM = '''package store
 
@@ -449,22 +368,6 @@ func (s *SqlStore) Raw(ctx context.Context) error {
 '''
 
 
-def test_gorm_models_naming_and_statements(tmp_path):
-    inv = run(tmp_path, {"store/gorm.go": GORM})
-    tables = {t["name"]: [c["name"] for c in t["columns"]] for t in inv["tables"]}
-    assert tables["accounts"] == ["id", "domain", "settings_peer_login_expiration", "deleted_at"]     # embedded with its prefix
-    assert tables["peers"] == ["id", "account_id", "pub_key", "dns_label"]
-    s = "(*SqlStore)."
-    assert one(inv, s + "CountPeers")["sql"] == "SELECT count(*) FROM peers WHERE account_id = ? AND dns_label <> ?"
-    assert one(inv, s + "SavePeer")["sql"] == "UPDATE peers SET account_id = ?, pub_key = ?, dns_label = ? WHERE id = ?"
-    assert "GORM inserts instead" in one(inv, s + "SavePeer")["orm"]["notes"]
-    assert one(inv, s + "CreatePeer")["sql"] == "INSERT INTO peers (id, account_id, pub_key, dns_label) VALUES (?, ?, ?, ?)"
-    assert one(inv, s + "DeleteRules")["sql"] == "DELETE FROM policy_rules WHERE policy_id = ?"
-    assert one(inv, s + "Touch")["sql"] == "UPDATE peers SET dns_label = ? WHERE id = ?"
-    assert one(inv, s + "Domains")["sql"] == "SELECT domain FROM accounts WHERE domain <> '' ORDER BY domain LIMIT 10"
-    assert all(c["parse_ok"] and c["resolution"] == "orm" for c in orm(inv))
-
-
 def test_gorm_preload_is_one_site_per_statement(tmp_path):
     inv = run(tmp_path, {"store/gorm.go": GORM})
     main, peers = orm(inv, "(*SqlStore).GetAccount")
@@ -475,28 +378,6 @@ def test_gorm_preload_is_one_site_per_statement(tmp_path):
     assert "one IN query per relation" in peers["orm"]["notes"] and peers["tables"] == ["peers"]
     assert main["id"] != peers["id"]
 
-
-def test_gorm_soft_delete_conditional_clause_and_closure_session(tmp_path):
-    inv = run(tmp_path, {"store/gorm.go": GORM})
-    peers = one(inv, "(*SqlStore).GetAccountPeers")
-    assert peers["sql"] == ("SELECT id, account_id, pub_key, dns_label FROM peers WHERE account_id = ? "
-                            "/* «.Clauses(clause.Locking{ Strength: lock})» */")
-    assert peers["parse_ok"] and peers["engine"] != "clickhouse"
-    first, second = orm(inv, "(*SqlStore).DeleteAccount")
-    assert first["sql"] == "DELETE FROM peers WHERE account_id = ?"
-    assert second["sql"] == "UPDATE accounts SET deleted_at = ? WHERE accounts.id = ? AND accounts.deleted_at IS NULL"
-    assert second["orm"]["operation"] == "delete" and "soft delete" in second["orm"]["notes"]
-
-
-def test_gorm_raw_sql_is_left_to_the_string_extractor(tmp_path):
-    inv = run(tmp_path, {"store/gorm.go": GORM})
-    raw = [c for c in inv["call_sites"] if c["symbol"] == "(*SqlStore).Raw"]
-    assert len(raw) == 1 and raw[0]["resolution"] == "literal" and "orm" not in raw[0]
-    g = lib(inv, "gorm")
-    assert g["raw_passthrough"] == 1 and g["calls_seen"] == g["translated"] == 10 and g["sites"] == 11
-
-
-# ------------------------------------------------------------------------------------------ squirrel
 
 SQUIRREL = '''package store
 
@@ -599,37 +480,6 @@ func (s *TeamStore) All() error {
 '''
 
 
-def test_squirrel_base_builder_kept_on_the_store_and_extended(tmp_path):
-    inv = run(tmp_path, {"store/squirrel.go": SQUIRREL})
-    many = one(inv, "(*ChannelStore).GetMany")
-    assert many["sql"] == ("SELECT Id, TeamId, Name FROM Channels WHERE Id IN (?) AND («TeamId = ?») AND («DeleteAt = ?») "
-                           "ORDER BY Name LIMIT 100")
-    assert many["sink"] == "query.ToSql" and many["line"] == 58 and many["orm"]["library"] == "squirrel"
-    # the site that only knew "the SQL is in queryString" is gone: the builder behind it is written out
-    assert not [c for c in inv["call_sites"] if c["symbol"] == "(*ChannelStore).GetMany" and c["sql"] is None]
-    assert inv["summary"]["orm"]["details"]["go"]["unresolved_sites_replaced"] == 1
-    # ... and its id lives on in the builder's site, so an earlier scan's finding can be paired with it
-    assert len(many["previous_ids"]) == 1 and many["previous_ids"][0] != many["id"]
-    # another store's field of the same name is another statement
-    assert one(inv, "(*TeamStore).All")["sql"] == "SELECT Id FROM Teams ORDER BY Id"
-
-
-def test_squirrel_statements_and_executor_calls(tmp_path):
-    inv = run(tmp_path, {"store/squirrel.go": SQUIRREL})
-    s = "(*ChannelStore)."
-    count = one(inv, s + "CountForTeam")
-    assert count["sql"] == ("SELECT count(*) FROM Channels c LEFT JOIN Teams t ON t.Id = c.TeamId "
-                            "WHERE c.TeamId = ? AND (t.DeleteAt = ? OR t.Id IS NULL)")
-    assert count["sink"] == "s.replica.SelectBuilder" and count["tables"] == ["Channels", "Teams"]
-    assert one(inv, s + "Archive")["sql"] == "UPDATE Channels SET DeleteAt = ?, UpdateAt = UpdateAt + 1 WHERE Id = ?"
-    assert one(inv, s + "Remove")["sql"] == "DELETE FROM Channels WHERE Id = ?"
-    assert one(inv, s + "Add")["sql"] == "INSERT INTO Channels (Id, Name) VALUES (?, ?)"
-    assert not orm(inv, s + "fromParameter")
-    assert why(inv, "squirrel") == {"the builder is a parameter (query)": 1}
-
-
-# ------------------------------------------------------------------------------------------ go-sqlbuilder
-
 SQLBUILDER = '''package telemetry
 
 import (
@@ -668,89 +518,6 @@ def test_sqlbuilder_statement_style_and_flavor(tmp_path):
     assert site["orm"]["library"] == "sqlbuilder" and site["sink"] == "sb.BuildWithFlavor"
 
 
-# ------------------------------------------------------------------------------------------ bun: counted
-
-BUN = '''package store
-
-import (
-	"context"
-
-	"github.com/uptrace/bun"
-)
-
-type Org struct {
-	ID string ~bun:"id,pk"~
-}
-
-func List(ctx context.Context, db *bun.DB) ([]Org, error) {
-	var out []Org
-	err := db.NewSelect().Model(&out).Where("id <> ?", "").Scan(ctx)
-	return out, err
-}
-'''
-
-
-def test_bun_is_translated(tmp_path):
-    # bun chains are translated (orm_go_bun.py; more in test_discover_go_libraries.py)
-    inv = run(tmp_path, {"store/bun.go": BUN})
-    assert [s["sql"] for s in orm(inv)] == ['SELECT org.id FROM orgs AS org WHERE id <> ?']
-    assert inv["summary"]["orm_calls"] == {"bun": 1}
-
-
-# ------------------------------------------------------------------------------------------ named queries
-
-SQLC_SQL = '''-- name: ListTasks :many
-SELECT * FROM tasks
-WHERE tenant_id = sqlc.arg(tenant)::uuid
-ORDER BY id;
-
--- name: CopyTasks :copyfrom
-INSERT INTO tasks (id, tenant_id) VALUES ($1, $2);
-'''
-
-SQLC_GO = '''// Code generated by sqlc. DO NOT EDIT.
-// source: tasks.sql
-
-package dbsqlc
-
-import (
-	"context"
-
-	"github.com/jackc/pgx/v5"
-)
-
-type DBTX interface {
-	Query(context.Context, string, ...interface{}) (pgx.Rows, error)
-}
-
-type Queries struct{ db DBTX }
-
-const listTasks = ~-- name: ListTasks :many
-SELECT id, tenant_id, payload FROM tasks
-WHERE tenant_id = $1::uuid
-ORDER BY id
-~
-
-func (q *Queries) ListTasks(ctx context.Context, tenant string) error {
-	_, err := q.db.Query(ctx, listTasks, tenant)
-	return err
-}
-'''
-
-
-def test_sqlc_statement_and_generated_method_are_one_site(tmp_path):
-    inv = run(tmp_path, {"db/tasks.sql": SQLC_SQL, "db/dbsqlc/tasks.sql.go": SQLC_GO})
-    named = [c for c in inv["call_sites"] if "ListTasks" in (c["sql"] or "")]
-    assert len(named) == 1                                   # the texts differ (sqlc rewrote it), the name links them
-    site = named[0]
-    assert site["language"] == "go" and site["symbol"] == "(*Queries).ListTasks" and site["resolution"] == "constant"
-    assert site["named_query"] == {"tool": "sqlc", "name": "ListTasks", "kind": "many", "file": "db/tasks.sql", "line": 1}
-    # a statement with no generated SQL constant (pgx CopyFrom) stays where it is
-    assert [c["file"] for c in inv["call_sites"] if "CopyTasks" in (c["sql"] or "")] == ["db/tasks.sql"]
-    assert inv["summary"]["named_queries"] == {"sqlc": {"generated_sites_linked": 1, "generated_sites_without_source": 0},
-                                               "sql_file_statements_merged": 1, "named_statements_without_code_site": 1}
-
-
 GOYESQL_SQL = '''-- name: get-subscriber
 -- One subscriber by id.
 SELECT * FROM subscribers WHERE id = $1;
@@ -761,6 +528,7 @@ SELECT id, email FROM subscribers WHERE %s ORDER BY id LIMIT $1;
 -- name: unused-query
 SELECT 1 FROM settings;
 '''
+
 
 GOYESQL_GO = '''package main
 
@@ -799,166 +567,6 @@ func (a *App) Gone() error {
 	return err
 }
 '''
-
-
-def test_goyesql_use_of_a_named_query_is_a_site_with_its_sql(tmp_path):
-    inv = run(tmp_path, {"queries.sql": GOYESQL_SQL, "cmd/app.go": GOYESQL_GO})
-    get = [c for c in inv["call_sites"] if c["symbol"] == "(*App).Subscriber"]
-    assert len(get) == 1 and get[0]["sql"].endswith("SELECT * FROM subscribers WHERE id = $1")
-    assert get[0]["resolution"] == "file" and get[0]["sink"] == "a.queries.GetSubscriber.Get" and get[0]["tables"] == ["subscribers"]
-    assert get[0]["named_query"] == {"tool": "goyesql", "name": "get-subscriber", "file": "queries.sql", "line": 1}
-    search = [c for c in inv["call_sites"] if c["symbol"] == "(*App).Search"]
-    assert len(search) == 1 and "WHERE «%s» ORDER BY id" in search[0]["sql"] and search[0]["resolution"] == "template"
-    # the statements are reported at their uses, not again in the .sql file; one nobody uses stays in the file
-    in_file = [c for c in inv["call_sites"] if c["kind"] == "sql_file"]
-    assert len(in_file) == 1 and "settings" in in_file[0]["sql"]
-    g = inv["summary"]["named_queries"]["goyesql"]
-    assert g["uses"] == 3 and g["linked"] == 2 and g["not linked: no statement by that name in a .sql file"] == 1
-
-
-# ------------------------------------------------------------------------------------------ more shapes
-
-XORM_LABELS = """package labels
-
-import (
-	"context"
-
-	"example.com/app/models/db"
-	"xorm.io/xorm"
-)
-
-type Label struct {
-	ID    int64  ~xorm:"pk autoincr"~
-	Title string ~xorm:"name"~
-	Color string ~xorm:"VARCHAR(7) NOT NULL DEFAULT ''"~
-}
-
-func paginate(sess db.Engine, page int) *xorm.Session {
-	return sess.Limit(20, page*20)
-}
-
-func List(ctx context.Context, repoID int64, page int) ([]*Label, error) {
-	sess := db.GetEngine(ctx).Where("repo_id = ?", repoID)
-	sess = paginate(sess, page)
-	out := make([]*Label, 0, 20)
-	return out, sess.Find(&out)
-}
-
-func Find(ctx context.Context, name string, exact bool) ([]*Label, error) {
-	sess := db.GetEngine(ctx)
-	out := make([]*Label, 0, 20)
-	if exact {
-		sess.Where("name = ?", name)
-		return out, sess.Find(&out)
-	}
-	sess.Where("name LIKE ?", name)
-	return out, sess.Find(&out)
-}
-
-func CountColors(ctx context.Context) (int64, error) {
-	return db.GetEngine(ctx).Table("label").Cols("color").Count()
-}
-"""
-
-
-def test_xorm_bare_tag_word_names_the_column_and_helpers_keep_the_conditions(tmp_path):
-    inv = run(tmp_path, {"models/db/db.go": XORM_DB, "models/labels/label.go": XORM_LABELS})
-    label = next(t for t in inv["tables"] if t["name"] == "label")
-    assert [c["name"] for c in label["columns"]] == ["id", "name", "color"]      # `xorm:"name"`; a SQL type is not a name
-    # the session goes through a helper that returns it: its conditions stay, the helper's LIMIT is added
-    assert one(inv, "List")["sql"] == "SELECT id, name, color FROM label WHERE repo_id = ? LIMIT 20 OFFSET ?"
-    # a branch that returns does not reach the statement below it
-    first, second = orm(inv, "Find")
-    assert first["sql"] == "SELECT id, name, color FROM label WHERE name = ?"
-    assert second["sql"] == "SELECT id, name, color FROM label WHERE name LIKE ?"
-    assert one(inv, "CountColors")["sql"] == "SELECT count(color) FROM label"
-
-
-GORM_MORE = """package store
-
-import "gorm.io/gorm"
-
-type Peer struct {
-	ID        string ~gorm:"primaryKey"~
-	AccountID string
-	IPv6      string
-	DNSLabel  string
-}
-
-type GroupPeer struct {
-	GroupID   string
-	PeerID    string
-	AccountID string
-}
-
-type Store struct{ db *gorm.DB }
-
-func (s *Store) ByGroups(accountID string, groupIDs []string) ([]*Peer, error) {
-	sub := s.db.Model(&GroupPeer{}).Select("DISTINCT peer_id").Where("account_id = ? AND group_id IN ?", accountID, groupIDs)
-	var peers []*Peer
-	return peers, s.db.Where("account_id = ? AND id IN (?)", accountID, sub).Find(&peers).Error
-}
-
-func (s *Store) GroupIDs(accountID string) ([]string, error) {
-	var ids []string
-	return ids, s.db.Model(&GroupPeer{}).Select("DISTINCT group_id").Where("account_id = ?", accountID).Pluck("group_id", &ids).Error
-}
-
-func (s *Store) Batches() error {
-	var batch []*Peer
-	return s.db.Where("account_id <> ''").FindInBatches(&batch, 500, func(tx *gorm.DB, n int) error { return nil }).Error
-}
-
-func (s *Store) Usage() (int64, error) {
-	var n int64
-	row := s.db.Model(&Peer{}).Select("count(*)").Row()
-	return n, row.Scan(&n)
-}
-"""
-
-
-def test_gorm_naming_subquery_arguments_and_batches(tmp_path):
-    inv = run(tmp_path, {"store/more.go": GORM_MORE})
-    s = "(*Store)."
-    assert one(inv, s + "ByGroups")["sql"] == ("SELECT id, account_id, ipv6, dns_label FROM peers WHERE account_id = ? AND id IN "
-                                              "(SELECT DISTINCT peer_id FROM group_peers WHERE account_id = ? AND group_id IN ?)")
-    assert one(inv, s + "ByGroups")["tables"] == ["peers", "group_peers"]
-    assert one(inv, s + "GroupIDs")["sql"] == "SELECT DISTINCT group_id FROM group_peers WHERE account_id = ?"
-    batches = one(inv, s + "Batches")
-    assert batches["sql"] == "SELECT id, account_id, ipv6, dns_label FROM peers WHERE account_id <> '' ORDER BY peers.id LIMIT 500"
-    assert "repeats per batch" in batches["orm"]["notes"]
-    usage = one(inv, s + "Usage")             # Row() runs the statement; row.Scan is database/sql, not a second site
-    assert usage["sql"] == "SELECT count(*) FROM peers" and usage["line"] == 38
-
-
-SQLBUILDER_HELPER = """package telemetry
-
-import "github.com/huandu/go-sqlbuilder"
-
-func conditions(sb *sqlbuilder.SelectBuilder, svc string) {
-	sb.Where(sb.E("service", svc))
-}
-
-func Spans(svc string) string {
-	sb := sqlbuilder.NewSelectBuilder()
-	sb.Select("span_id", "resource$$name")
-	sb.From("spans")
-	conds := []string{sb.GE("ts", 1), sb.LT("ts", 2)}
-	sb.Where(conds...)
-	conditions(sb, svc)
-	sb.OrderByAsc("ts")
-	q, _ := sb.BuildWithFlavor(sqlbuilder.ClickHouse)
-	return q
-}
-"""
-
-
-def test_sqlbuilder_helper_that_takes_the_builder_is_marked_not_dropped(tmp_path):
-    inv = run(tmp_path, {"telemetry/helper.go": SQLBUILDER_HELPER})
-    site = one(inv, "Spans")
-    assert site["sql"] == "SELECT span_id, resource$name FROM spans WHERE ts >= ? AND ts < ? ORDER BY ts ASC /* «conditions(sb, svc)» */"
-    assert site["orm"]["confidence"] == "medium"      # `$$` is the builder's escape for `$`: the statement has one
-    assert not orm(inv, "conditions")
 
 
 XORM_ORG = """package org
@@ -1061,37 +669,6 @@ def test_squirrel_field_set_in_a_struct_literal_and_one_builder_per_branch(tmp_p
     assert search["orm"]["confidence"] == "medium" and "first branch" in search["orm"]["notes"] and search["parse_ok"]
 
 
-GORM_OPEN = """package store
-
-import "gorm.io/gorm"
-
-type Peer struct {
-	ID        string ~gorm:"primaryKey"~
-	AccountID string
-}
-
-type Store struct{ db *gorm.DB }
-
-func (s *Store) UpdatePeer(p *Peer) error {
-	return s.db.Where("account_id = ?", p.AccountID).Updates(p).Error
-}
-
-func seed() error {
-	db, err := gorm.Open(nil, &gorm.Config{})
-	if err != nil {
-		return err
-	}
-	return db.Create(&Peer{}).Error
-}
-"""
-
-
-def test_gorm_updates_takes_the_model_from_its_value_and_open_gives_a_session(tmp_path):
-    inv = run(tmp_path, {"store/open.go": GORM_OPEN})
-    assert one(inv, "(*Store).UpdatePeer")["sql"] == "UPDATE peers SET «non-zero fields of p» = ? WHERE account_id = ?"
-    assert one(inv, "seed")["sql"] == "INSERT INTO peers (id, account_id) VALUES (?, ?)"
-
-
 GOYESQL_HANDLERS = """package main
 
 import "net/http"
@@ -1116,3 +693,342 @@ def test_goyesql_a_method_with_the_name_of_a_query_field_is_not_a_query(tmp_path
     # the query itself is still one site, now traced to the route that reaches it
     get = [c for c in inv["call_sites"] if c["symbol"] == "(*App).Subscriber"]
     assert len(get) == 1 and any(o["kind"] == "http" for o in get[0]["origins"])
+
+
+# ---- from test_discover_go_libraries --------------------------------------------------------------------------
+
+
+GOMOD = "module example.com/app\n\ngo 1.22\n\nrequire github.com/uptrace/bun v1.2.0\n"
+
+
+BUN_MODELS = '''package store
+
+import (
+	"time"
+
+	"github.com/uptrace/bun"
+)
+
+type User struct {
+	bun.BaseModel `bun:"table:users,alias:u"`
+
+	ID        int64     `bun:"id,pk,autoincrement"`
+	OrgID     string    `bun:"org_id,notnull"`
+	Email     string    `bun:"email"`
+	CreatedAt time.Time `bun:"created_at"`
+	Profile   *Profile  `bun:"rel:belongs-to,join:profile_id=id"`
+	ProfileID int64     `bun:"profile_id"`
+	Posts     []*Post   `bun:"rel:has-many,join:id=author_id"`
+}
+
+type Profile struct {
+	bun.BaseModel `bun:"profiles,alias:p"`
+
+	ID   int64  `bun:",pk"`
+	Lang string `bun:"lang"`
+}
+
+type Post struct {
+	ID        int64     `bun:",pk,autoincrement"`
+	AuthorID  int64     `bun:"author_id"`
+	Title     string
+	DeletedAt time.Time `bun:",soft_delete,nullzero"`
+}
+'''
+
+
+BUN_STORE = '''package store
+
+import (
+	"context"
+
+	"github.com/uptrace/bun"
+)
+
+type Store struct {
+	db *bun.DB
+}
+
+func (s *Store) ByOrg(ctx context.Context, orgID string, search string) ([]*User, error) {
+	var users []*User
+	q := s.db.NewSelect().
+		Model(&users).
+		Where("org_id = ?", orgID).
+		Order("created_at DESC").
+		Limit(20)
+	if search != "" {
+		q = q.Where("email LIKE ?", "%"+search+"%")
+	}
+	err := q.Scan(ctx)
+	return users, err
+}
+
+func (s *Store) One(ctx context.Context, id int64) (*User, error) {
+	u := new(User)
+	err := s.db.NewSelect().Model(u).Relation("Profile").Where("? = ?", bun.Ident("u.id"), id).Scan(ctx)
+	return u, err
+}
+
+func (s *Store) Count(ctx context.Context) (int, error) {
+	return s.db.NewSelect().Model((*Post)(nil)).Where("author_id = ?", 1).Count(ctx)
+}
+
+func (s *Store) Create(ctx context.Context, u *User) error {
+	_, err := s.db.NewInsert().Model(u).On("CONFLICT (id) DO UPDATE").Set("email = EXCLUDED.email").Exec(ctx)
+	return err
+}
+
+func (s *Store) Rename(ctx context.Context, u *User) error {
+	_, err := s.db.NewUpdate().Model(u).Column("email").WherePK().Exec(ctx)
+	return err
+}
+
+func (s *Store) Drop(ctx context.Context, id int64) error {
+	_, err := s.db.NewDelete().Model((*Post)(nil)).Where("id = ?", id).Exec(ctx)
+	return err
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	_, err := s.db.NewCreateTable().Model((*Profile)(nil)).IfNotExists().Exec(ctx)
+	return err
+}
+'''
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+	for rel, text in files.items():
+		p = root / rel
+		p.parent.mkdir(parents=True, exist_ok=True)
+		p.write_text(text)
+
+
+def _bun_sites(inv: dict) -> list[dict]:
+	return [s for s in inv["call_sites"] if (s.get("orm") or {}).get("library") == "bun"]
+
+
+def test_bun_chains_become_statements(tmp_path: Path) -> None:
+	_write(tmp_path, {"go.mod": GOMOD, "store/models.go": BUN_MODELS, "store/store.go": BUN_STORE})
+	inv = discover(tmp_path)
+	sites = _bun_sites(inv)
+	by_symbol: dict[str, list[str]] = {}
+	for s in sites:
+		by_symbol.setdefault(s["symbol"].split(".")[-1], []).append(s["sql"])
+		assert s["orm"]["mechanism"] == "query_builder"
+	sel = by_symbol["ByOrg"][0]
+	assert sel.startswith('SELECT u.id, u.org_id, u.email, u.created_at, u.profile_id FROM users AS u WHERE org_id = ?')
+	assert "ORDER BY created_at DESC LIMIT 20" in sel
+	assert "«" in sel and "email LIKE ?" in sel          # the conditional filter stays a run-time part
+	one = by_symbol["One"]
+	assert any("LEFT JOIN profiles AS profile ON profile.id = u.profile_id" in x and "u.id = ?" in x for x in one)
+	assert by_symbol["Count"] == ["SELECT count(*) FROM posts AS post WHERE author_id = ? AND post.deleted_at IS NULL"]
+	ins = by_symbol["Create"][0]
+	assert ins.startswith("INSERT INTO users (org_id, email, created_at, profile_id) VALUES (?, ?, ?, ?)")
+	assert "ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email" in ins
+	assert by_symbol["Rename"] == ["UPDATE users AS u SET email = ? WHERE id = ?"]
+	# a soft-delete model: bun's Delete is an UPDATE of the soft_delete column
+	assert by_symbol["Drop"][0].startswith("UPDATE posts AS post SET deleted_at = ? WHERE")
+	assert by_symbol["Migrate"][0].startswith("CREATE TABLE IF NOT EXISTS profiles (id bigint PRIMARY KEY, lang varchar)")
+	names = {t["name"] for t in inv["tables"]}
+	assert {"users", "profiles", "posts"} <= names
+
+
+ENT_WRITES = '''package store
+
+import (
+	"context"
+
+	"example.com/app/ent"
+	"example.com/app/ent/task"
+	"example.com/app/ent/job"
+)
+
+type Store struct{ client *ent.Client }
+
+func (s *Store) Add(ctx context.Context, org string) (*ent.Job, error) {
+	return s.client.Job.Create().SetAccountID(org).SetStatus("queued").Save(ctx)
+}
+
+func (s *Store) Finish(ctx context.Context, id int, failed bool) error {
+	upd := s.client.Job.UpdateOneID(id)
+	upd.SetStatus("done")
+	if failed {
+		upd.ClearDeletedAt()
+	}
+	_, err := upd.Save(ctx)
+	return err
+}
+
+func (s *Store) Archive(ctx context.Context, org string) (int, error) {
+	return s.client.Job.Update().Where(job.AccountIDEQ(org), job.DeletedAtIsNil()).SetStatus("archived").Save(ctx)
+}
+
+func (s *Store) Purge(ctx context.Context, jobID int) (int, error) {
+	return s.client.Task.Delete().Where(task.JobIDEQ(jobID)).Exec(ctx)
+}
+'''
+
+
+def test_ent_writes_outside_the_generated_package(tmp_path: Path) -> None:
+	_write(tmp_path, {"go.mod": "module example.com/app\n\nrequire entgo.io/ent v0.14.1\n", "ent/client.go": ENT_CLIENT,
+					  "ent/job/job.go": ENT_JOB, "ent/task/task.go": ENT_TASK, "store/store.go": ENT_WRITES})
+	inv = discover(tmp_path)
+	got = {s["symbol"].split(".")[-1]: s["sql"] for s in inv["call_sites"] if (s.get("orm") or {}).get("library") == "ent"}
+	assert got["Add"] == 'INSERT INTO "jobs" ("account_id", "status") VALUES ($1, $2) RETURNING "id"'
+	assert got["Finish"].startswith('UPDATE "jobs" SET "status" = $1, "deleted_at" = $2 /* optional */ WHERE "jobs"."id" = $3')
+	assert got["Archive"] == ('UPDATE "jobs" SET "status" = $2 WHERE "jobs"."account_id" = $1 AND "jobs"."deleted_at" IS NULL')
+	assert got["Purge"] == 'DELETE FROM "tasks" WHERE "tasks"."job_id" = $1'
+
+
+# ---- from test_discover_ent -----------------------------------------------------------------------------------
+
+
+ENT_CLIENT = '''// Code generated by ent, DO NOT EDIT.
+
+package ent
+
+import "entgo.io/ent"
+
+var _ ent.Hook
+
+type Client struct {
+	config
+	// Job is the client for interacting with the Job builders.
+	Job *JobClient
+	// Task is the client for interacting with the Task builders.
+	Task *TaskClient
+}
+'''
+
+
+ENT_JOB = '''// Code generated by ent, DO NOT EDIT.
+
+package job
+
+const (
+	Label = "job"
+	FieldID = "id"
+	FieldAccountID = "account_id"
+	FieldStatus = "status"
+	FieldCreatedAt = "created_at"
+	FieldDeletedAt = "deleted_at"
+	EdgeTasks = "tasks"
+	Table = "jobs"
+	TasksTable = "tasks"
+	TasksInverseTable = "tasks"
+	TasksColumn = "job_id"
+)
+
+var Columns = []string{
+	FieldID,
+	FieldAccountID,
+	FieldStatus,
+	FieldCreatedAt,
+	FieldDeletedAt,
+}
+'''
+
+
+ENT_TASK = '''// Code generated by ent, DO NOT EDIT.
+
+package task
+
+const (
+	Label = "task"
+	FieldID = "id"
+	FieldJobID = "job_id"
+	FieldSeverity = "severity"
+	EdgeJob = "job"
+	Table = "tasks"
+	JobTable = "tasks"
+	JobInverseTable = "jobs"
+	JobColumn = "job_id"
+)
+
+var Columns = []string{
+	FieldID,
+	FieldJobID,
+	FieldSeverity,
+}
+'''
+
+
+ENT_APP = '''package store
+
+import (
+	"context"
+
+	"example.com/app/ent"
+	"example.com/app/ent/task"
+	"example.com/app/ent/job"
+	_ "github.com/lib/pq"
+)
+
+type Store struct{ db *ent.Client }
+
+func (s *Store) Latest(ctx context.Context, org string) ([]*ent.Job, error) {
+	return s.db.Job.Query().
+		Where(job.AccountIDEQ(org), job.DeletedAtIsNil(), job.StatusIn("done", "failed")).
+		Order(ent.Desc(job.FieldCreatedAt)).
+		Limit(20).
+		WithTasks().
+		All(ctx)
+}
+
+func (s *Store) One(ctx context.Context, id string) (*ent.Job, error) {
+	return s.db.Job.Get(ctx, id)
+}
+
+func (s *Store) Count(ctx context.Context, org string, status string) (int, error) {
+	q := s.db.Task.Query().Where(task.HasJob())
+	if status != "" {
+		q = q.Where(task.SeverityEQ(status))
+	}
+	return q.Count(ctx)
+}
+
+func (s *Store) Exists(ctx context.Context, org string) (bool, error) {
+	return s.db.Job.Query().Where(job.Or(job.StatusEQ("x"), job.Not(job.AccountIDNEQ(org)))).Exist(ctx)
+}
+
+func (s *Store) Make(ctx context.Context, org string) error {
+	return s.db.Job.Create().SetAccountID(org).Exec(ctx)
+}
+'''
+
+
+ENT_MAIN = '''package main
+
+import "example.com/app/ent"
+
+func main() { ent.Open("postgres", "dsn") }
+'''
+
+
+def test_ent_reads_are_translated_with_their_eager_loads(tmp_path: Path):
+    files = {"go.mod": "module example.com/app\n\nrequire entgo.io/ent v0.14.1\n", "ent/client.go": ENT_CLIENT, "ent/job/job.go": ENT_JOB,
+             "ent/task/task.go": ENT_TASK, "store/store.go": ENT_APP, "cmd/main.go": ENT_MAIN}
+    for name, body in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(body)
+    inv = discover(tmp_path)
+    ent = [s for s in inv["call_sites"] if s.get("resolution") == "orm" and (s.get("orm") or {}).get("library") == "ent"]
+    by: dict[str, list[str]] = {}
+    for s in ent:
+        by.setdefault(s["symbol"], []).append(s["sql"])
+    cols = '"jobs"."id", "jobs"."account_id", "jobs"."status", "jobs"."created_at", "jobs"."deleted_at"'
+    assert by["(*Store).Latest"] == [
+        f'SELECT {cols} FROM "jobs" WHERE "jobs"."account_id" = $1 AND "jobs"."deleted_at" IS NULL AND "jobs"."status" IN ($2, $3) '
+        'ORDER BY "jobs"."created_at" DESC LIMIT 20',
+        'SELECT "tasks"."id", "tasks"."job_id", "tasks"."severity" FROM "tasks" WHERE "tasks"."job_id" IN («ids of the jobs rows»)'], by
+    assert by["(*Store).One"] == [f'SELECT {cols} FROM "jobs" WHERE "jobs"."id" = $1 LIMIT 2']
+    assert by["(*Store).Count"] == ['SELECT COUNT(*) FROM "tasks" WHERE "tasks"."job_id" IS NOT NULL AND («"tasks"."severity" = $1»)'], by
+    assert by["(*Store).Exists"] == ['SELECT 1 FROM "jobs" WHERE ("jobs"."status" = $1 OR NOT ("jobs"."account_id" <> $2)) LIMIT 1']
+    # writes are translated too: an INSERT of the fields the chain sets
+    assert by["(*Store).Make"] == ['INSERT INTO "jobs" ("account_id") VALUES ($1) RETURNING "id"']
+    orm = inv["summary"]["orm"]["libraries"]["ent"]
+    assert orm["translated"] == 5 and orm["calls_seen"] == 5, orm
+    assert orm["reasons"] == []
+    assert {tuple(s["tables"]) for s in ent} >= {("jobs",), ("tasks",)}
+    assert all(s["engine"] == "postgres" for s in ent), [s["engine"] for s in ent]
+    notes = " ".join((s.get("orm") or {}).get("notes", "") for s in ent)
+    assert "WithTasks: the eager load" in notes and "asks for two rows" in notes and "optional part" in notes

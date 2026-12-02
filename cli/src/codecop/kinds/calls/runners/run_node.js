@@ -172,6 +172,30 @@ async function hang(r) {
   out({ returned: true, seconds: (now() - t) / 1000, error: err });
 }
 
+// outbound calls in a loop: `items` fetches one after another (as written) or at most `bound` in flight (the fix), results kept
+// in item order and hashed; Node's own fetch (undici) against the stand-in
+async function inloop(r) {
+  const verb = (r.verb || 'get').toUpperCase();
+  const results = new Array(r.items).fill(null);
+  if (r.cafile) process.env.NODE_EXTRA_CA_CERTS = r.cafile;
+  let now_ = 0, peak = 0;
+  const one = async (i) => {
+    now_++; peak = Math.max(peak, now_);
+    const res = await fetch(`${r.base}/k${i}`, { method: verb, ...(verb === 'POST' ? { body: JSON.stringify({ q: i }), headers: { 'content-type': 'application/json' } } : {}) });
+    results[i] = await res.text();
+    now_--;
+  };
+  const t = now();
+  if (r.mode === 'as_written') { for (let i = 0; i < r.items; i++) await one(i); }
+  else {
+    let next = 0;
+    const worker = async () => { while (next < r.items) { const i = next++; await one(i); } };
+    await Promise.all(Array.from({ length: Math.min(r.bound, r.items) }, worker));
+  }
+  const wall = now() - t;
+  out({ wall_ms: wall, hash: crypto.createHash('sha256').update(JSON.stringify(results)).digest('hex'), answered: results.filter((x) => x !== null).length, peak_in_flight: peak });
+}
+
 let input = '';
 process.stdin.on('data', (d) => { input += d; });
 process.stdin.on('end', async () => {
@@ -181,6 +205,7 @@ process.stdin.on('end', async () => {
     else if (r.op === 'client') await client(r);
     else if (r.op === 'block') await block(r);
     else if (r.op === 'hang') await hang(r);
+    else if (r.op === 'inloop') await inloop(r);
     else out({ error: 'unknown op ' + r.op });
   } catch (e) { out({ error: String(e && e.message || e) }); }
 });

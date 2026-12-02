@@ -42,6 +42,7 @@ class Limits:
     sandbox_cpus: float = 6.0
     sandbox_memory_bytes: int = 10 * GIB
     timeout_seconds: int = 14400
+    sandbox_cpuset: str = ""        # the CPUs the job's sandboxes are pinned to (the runner's slot, never the job document)
 
     @classmethod
     def from_doc(cls, doc: dict | None, default_timeout: int = 14400) -> "Limits":
@@ -67,10 +68,12 @@ class Limits:
         f_mem = min(1.0, memory_bytes / self.memory_bytes) if self.memory_bytes else 1.0
         return Limits(job_cpus=round(self.job_cpus * f_cpu, 2), sandbox_cpus=round(self.sandbox_cpus * f_cpu, 2),
                       job_memory_bytes=int(self.job_memory_bytes * f_mem),
-                      sandbox_memory_bytes=int(self.sandbox_memory_bytes * f_mem), timeout_seconds=self.timeout_seconds)
+                      sandbox_memory_bytes=int(self.sandbox_memory_bytes * f_mem), timeout_seconds=self.timeout_seconds,
+                      sandbox_cpuset=self.sandbox_cpuset)
 
     def to_dict(self) -> dict:
-        return dict(self.__dict__)
+        # the job document's limits (schemas/job.schema.json): the CPU set is the runner's, never part of a document
+        return {k: v for k, v in self.__dict__.items() if k != "sandbox_cpuset"}
 
 
 def safe_name(text: str, n: int = 40) -> str:
@@ -190,7 +193,7 @@ class JobOptions:
     docker_socket: str = "/var/run/docker.sock"
     sandbox_runtime: str = "runc"
     sandbox_allow: list[str] = field(default_factory=lambda: ["clickhouse/clickhouse-server", "postgres"])
-    sandbox_max_containers: int = 2
+    sandbox_max_containers: int = 4
     gateway_networks: list[str] = field(default_factory=list)
     io_device: str = ""
     io_write_bps: int = 0
@@ -203,6 +206,10 @@ class JobOptions:
     local_source: str = ""              # `local --repo PATH`: bind-mounted read-only into fetch only
     artifacts_dir: Path | None = None   # `local`: the whole out dir is copied here
     use_state_volume: bool = True
+    testdata_dir: str = ""              # the work directory: saved test data records live under it (testdata.Store)
+    testdata_budget_bytes: int = 0      # the runner's own cap on all saved test data (runner.toml testdata_budget_gb)
+    runner_name: str = ""
+    attribution_depth: int = 0          # runner.toml attribution_depth: 0 the whole history, else a shallow fetch
 
 
 class JobContext:
@@ -242,6 +249,11 @@ class JobContext:
         self.oom_roles: list[str] = []      # phase containers the kernel stopped for memory (State.OOMKilled)
         self.out_is_state = False           # /out is the repository's state volume: it outlives the job
         self.input_bundle = None            # prove: a callable returning input.tar.gz (the worker downloads it)
+        self.testdata = None                # testdata.JobTestData: the repository's saved test data for this job
+        if opts.testdata_dir and self.job.get("kind") in ("scan", "pr_scan") and self.job.get("repo"):
+            from . import testdata as td
+            self.testdata = td.JobTestData(self, td.Store(Path(opts.testdata_dir), opts.runner_id), opts.testdata_budget_bytes,
+                                           opts.runner_name)
         self._cli_help: dict[str, bool] = {}
 
     # ---- cancel and timeout ------------------------------------------------------------------------------------
@@ -380,6 +392,13 @@ class JobContext:
             self.docker.network_create(self.networks["db"], labels, internal=True)
         self.networks["egr"] = f"qj-{jid}-egr"
         self.docker.network_create(self.networks["egr"], labels, internal=False)
+        ex = self.job.get("exec") if isinstance(self.job.get("exec"), dict) else {}
+        if self.job.get("kind") in ("scan", "pr_scan") and ex.get("level") in ("snippets", "functions") and ex.get("install", True) \
+                and not ex.get("fork") and not (self.job.get("pr") or {}).get("fork"):
+            # the exec container's install step (pip, wheels only, a command the Docker filter checks): the only container
+            # of the job with a way out besides the gateway; the run container itself has no network
+            self.networks["pip"] = f"qj-{jid}-pip"
+            self.docker.network_create(self.networks["pip"], labels, internal=False)
         vlabels = {**self.labels}
         self.volumes["src"] = f"qj-{jid}-src"
         self.docker.volume_create(self.volumes["src"], {**vlabels, dk.ROLE_LABEL: "src"})
@@ -437,9 +456,10 @@ class JobContext:
                         "console": self.secrets.get("console") or {}},
             "routes": [],
             "docker": {"job_id": self.job["id"], "runner_id": self.opts.runner_id, "org_id": str(self.job.get("org_id", "")),
-                       "network": self.networks["sbx"],
+                       "network": self.networks["sbx"], "install_network": self.networks.get("pip", ""),
                        "sandbox_allow": (self.doc.get("images") or {}).get("sandbox_allow") or self.opts.sandbox_allow,
                        "nano_cpus": int(self.limits.sandbox_cpus * 1e9), "memory_bytes": int(self.limits.sandbox_memory_bytes),
+                       "cpuset": self.limits.sandbox_cpuset,
                        "pids_limit": self.opts.pids_limit, "runtime": self.opts.sandbox_runtime,
                        "max_containers": self.opts.sandbox_max_containers,
                        "io_device": self.opts.io_device, "io_write_bps": self.opts.io_write_bps,
@@ -613,6 +633,7 @@ class Job:
                    **({"retry": True} if getattr(self, "retry", False) and state == "failed" else {}),
                    "exit_code": exit_code, "fetched": self.ctx.fetched, "agent_mode": self.ctx.agent_mode,
                    "limits": self.ctx.limits.to_dict(), "steps": self.ctx.step_exits,
+                   **({"test_data": self.ctx.testdata.report} if self.ctx.testdata and self.ctx.testdata.report else {}),
                    "gateway": (self.ctx.gateway.stats if self.ctx.gateway else {})}
         self.artifacts["summary.json"] = json.dumps(summary, indent=1).encode()
         self.sink.event("publish", f"job.{state}", message=reason)
