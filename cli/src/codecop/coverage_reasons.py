@@ -68,6 +68,7 @@ register("does_not_parse", "plans", "Does not parse", "report the statement: Cod
 register("does_not_plan", "plans", "Does not plan against the schema", "check the table definitions CodeCop built", "fix_definitions")
 register("table_not_pulled", "plans", "Table in a database that was not pulled",
          "pull its database: codecop db pull --database <name> (repeatable; each database is kept)", "pull_database")
+register("reads_a_view", "plans", "Reads a view the repository defines", "views are not built in the sandbox yet", "build_views")
 register("piece_whole_not_found", "plans", "Piece of a longer statement whose whole was not found",
          "tag the query at the client helper · or allow builder evaluation", "add_query_tag")
 # the baseline pass and its plan gate: a placeholder nothing types; the pass's own statement limit
@@ -89,6 +90,7 @@ register("sandbox_could_not_run", "runs", "Reached the sandbox and failed there"
 register("sandbox_lost", "runs", "Sandbox stopped during the run", "run bench again", "rerun_bench")
 register("baseline_timed_out", "runs", "Baseline timed out", "raise the bench timeout", "raise_timeout")
 register("bench_not_run", "runs", "Bench not run", "run codecop bench", "run_bench")
+register("time_budget", "runs", "Not measured yet: time budget", "continue: codecop scan --continue", "continue_scan")
 register("assembled_needs_pull", "runs", "Assembled at run time: needs the query log", "connect a read-only pull", "connect_read_only_pull")
 register("assembled_not_seen", "runs", "Assembled at run time: not seen in the query log", "longer production window · or add a query tag",
          "longer_window_or_add_tag")

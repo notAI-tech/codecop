@@ -10,6 +10,8 @@ ops:
                                    `handlers` concurrent asyncio handlers doing the blocking call on the event loop
                                    (before) or off it (after); a heartbeat task measures how late the loop runs
   hang    {call, url, timeout_s}   one call against a listener that never answers; returns when the call returns
+  inloop  {lib, verb, sdk, base, items, bound, mode: as_written|fix, batch, item_ms, cafile}
+                                   calls one after another against at most `bound` in flight (or one batched call)
 """
 
 import asyncio
@@ -188,6 +190,134 @@ def client(req):
     out({"ms_per_call": total * 1000 / n, "per_call_ms": [round(x * 1000, 3) for x in per], "hash": h.hexdigest()})
 
 
+# --- outbound calls one after another in a loop, against a bounded gather or one batched call ------------------------------
+
+def inloop(req):
+    """`items` calls as written (one after another) or as the fix (at most `bound` in flight, results in the same order; or
+    one call with every input for an embeddings API), the same request bodies in the same order. Answers the wall time and
+    each answer's hash in item order."""
+    lib, verb, base, items, bound, mode = req["lib"], req.get("verb") or "get", req["base"], int(req["items"]), int(req["bound"]), req["mode"]
+    sdk, cafile = req.get("sdk") or "", req.get("cafile") or ""
+    batch = bool(req.get("batch"))
+    path = {"embeddings": "/e/%g/embeddings" % float(req.get("item_ms") or 0), "chat": "/chat/completions", "completions": "/completions",
+            "messages": "/messages", "responses": "/responses"}.get(sdk, "")
+
+    def body(i):
+        if sdk == "embeddings":
+            return {"model": "m", "input": "text %d" % i}
+        if sdk:
+            return {"model": "m", "messages": [{"role": "user", "content": "text %d" % i}]}
+        return {"q": i} if verb in ("post", "put", "patch") else None
+
+    def url(i):
+        return base + path if sdk else "%s/k%d" % (base, i)
+
+    def answer(raw):
+        """What the caller gets per item: an embeddings answer's vectors, else the body."""
+        if sdk == "embeddings":
+            return [d["embedding"] for d in json.loads(raw)["data"]]
+        return [raw.decode("latin-1")]
+    results = [None] * items
+    flight = {"now": 0, "peak": 0}
+    import threading as _th
+    lock = _th.Lock()
+
+    def enter():
+        with lock:
+            flight["now"] += 1
+            flight["peak"] = max(flight["peak"], flight["now"])
+
+    def leave():
+        with lock:
+            flight["now"] -= 1
+    t0 = time.perf_counter()
+    if lib in ("httpx", "openai", "anthropic") and req.get("async", True):
+        import httpx
+        kw = {"verify": _ssl_ctx(cafile)} if cafile else {}
+
+        async def run():
+            async with httpx.AsyncClient(timeout=60, **kw) as c:
+                async def one(i):
+                    enter()
+                    r = await c.request("POST" if sdk else verb.upper(), url(i), json=body(i))
+                    leave()
+                    results[i] = answer(r.content)[0]
+                if mode == "as_written":
+                    for i in range(items):
+                        await one(i)
+                elif batch:
+                    for lo in range(0, items, int(req.get("batch_max") or 2048)):
+                        hi = min(items, lo + int(req.get("batch_max") or 2048))
+                        enter()
+                        r = await c.post(url(0), json={"model": "m", "input": ["text %d" % i for i in range(lo, hi)]})
+                        leave()
+                        for k, v in enumerate(answer(r.content)):
+                            results[lo + k] = v
+                else:
+                    sem = asyncio.Semaphore(bound)
+
+                    async def limited(i):
+                        async with sem:
+                            await one(i)
+                    await asyncio.gather(*[limited(i) for i in range(items)])
+        asyncio.run(run())
+    elif lib == "aiohttp":
+        import aiohttp
+
+        async def run():
+            ctx = _ssl_ctx(cafile)
+            async with aiohttp.ClientSession() as s:
+                async def one(i):
+                    enter()
+                    async with s.request(verb.upper(), url(i), json=body(i), ssl=ctx if ctx else None) as r:
+                        results[i] = answer(await r.read())[0]
+                    leave()
+                if mode == "as_written":
+                    for i in range(items):
+                        await one(i)
+                else:
+                    sem = asyncio.Semaphore(bound)
+
+                    async def limited(i):
+                        async with sem:
+                            await one(i)
+                    await asyncio.gather(*[limited(i) for i in range(items)])
+        asyncio.run(run())
+    elif lib in ("requests", "httpx"):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        local = threading.local()
+
+        def session():
+            if not hasattr(local, "s"):
+                if lib == "requests":
+                    import requests
+                    local.s = requests.Session()
+                    local.s.verify = cafile or True
+                else:
+                    import httpx
+                    local.s = httpx.Client(verify=_ssl_ctx(cafile) if cafile else True, timeout=60)
+            return local.s
+
+        def one(i):
+            enter()
+            r = session().request(verb.upper(), url(i), json=body(i))
+            leave()
+            results[i] = answer(r.content)[0]
+        if mode == "as_written":
+            for i in range(items):
+                one(i)
+        else:
+            with ThreadPoolExecutor(max_workers=bound) as ex:
+                list(ex.map(one, range(items)))
+    else:
+        out({"error": f"no loop replay for {lib}"})
+        return
+    wall = (time.perf_counter() - t0) * 1000
+    out({"wall_ms": wall, "hash": hashlib.sha256(json.dumps(results).encode()).hexdigest(), "answered": sum(1 for r in results if r is not None),
+         "peak_in_flight": flight["peak"]})
+
+
 # --- blocking call in an async handler -----------------------------------------------------------------------------------
 
 def _blocking(req):
@@ -311,6 +441,8 @@ def main():
         block(req)
     elif op == "hang":
         hang(req)
+    elif op == "inloop":
+        inloop(req)
     else:
         out({"error": f"unknown op {op}"})
 

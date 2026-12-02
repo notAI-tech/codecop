@@ -20,12 +20,12 @@ import re
 import threading
 from pathlib import Path
 
-from .. import Kind, finding, handoff_text, measure as kmeasure, outcome, proof, register, sameness
-from . import extract, measure as M, rules
+from .. import Kind, finding, handoff_text, measure as kmeasure, negligible_ms, outcome, proof, register, sameness
+from . import extract, measure as M, perrequest, rules, transport
 from .harness import Unavailable
 
 PROMPT_VERSION = "calls-1"
-SCENARIOS = ("client_per_call", "blocking_in_async", "no_timeout")
+SCENARIOS = ("client_per_call", "blocking_in_async", "no_timeout", "calls_in_loop")
 ANSWER_SCHEMA = {"type": "object", "properties": {"answers": {"type": "array", "items": {"type": "object", "properties": {
     "id": {"type": "string"},
     "answer": {"type": ["boolean", "null"], "description": "client_per_call: true if the function runs many times while the process "
@@ -53,11 +53,16 @@ class Calls(Kind):
         "calls.has_default_timeout": ("nothing_to_gain", "returns by itself before the deadline (a library default)"),
         "calls.runtime_not_available": ("not_judged", "runtime not available"),
         "calls.no_stand_in": ("not_judged", "no stand-in for this library or protocol yet"),
+        "calls.timeout_not_visible": ("not_judged", "timeout not visible in this repository: the client's transport is built outside the code read"),
+        "calls.per_call_on_purpose": ("nothing_to_gain", "built per call on purpose (the code or a note says why)"),
+        "calls.independence_not_shown_flag_only": ("not_judged", "calls one after another, not shown independent: flagged, not measured"),
     }
     measures = {"connections_opened": ("connections opened", "count"), "tls_handshakes": ("TLS handshakes", "count"),
                 "time_per_call": ("time per call at the stated round trip", "ms"), "time_per_call_loopback": ("time per call on loopback", "ms"),
                 "loop_stall_ms": ("longest event-loop stall", "ms"), "handlers_wall_ms": ("time for the concurrent handlers", "ms"),
-                "returned_by_deadline": ("returned by the deadline", "runs"), "seconds_until_return": ("seconds until the call returned", "s")}
+                "returned_by_deadline": ("returned by the deadline", "runs"), "seconds_until_return": ("seconds until the call returned", "s"),
+                "loop_wall_ms": ("time for the loop's calls", "ms"), "requests_sent": ("requests sent", "count"),
+                "peak_in_flight": ("most calls in flight at once", "count")}
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -74,9 +79,21 @@ class Calls(Kind):
 
     # --- rules -----------------------------------------------------------------------------------------------------------
     def rules(self, ctx, sites):
-        cands, counts = rules.classify(sites, int(M.settings_of(ctx.settings)["max_loop_hops"]))
+        cands, counts = rules.classify(sites, int(M.settings_of(ctx.settings)["max_loop_hops"]), ctx.root)
+        notes = _purpose_notes(ctx)
         for c in cands:
             c["shape"] = rules.REPLAY_CLIENT.get((c["runtime"], c["call"]), c["call"])
+            if c["call"] == "boto3.client" and c.get("service") != "s3":
+                c["shape"] = "boto3.build"
+            if c["scenario"] == "client_per_call" and not c.get("on_purpose"):
+                hit = notes.get(f"{c.get('file')}#{c.get('function')}") or notes.get(c.get("file") or "")
+                if hit:
+                    c["on_purpose"], c["purpose_note"] = hit
+            if c["scenario"] == "no_timeout" and c.get("call") == "http.Client{}":
+                # a transport from a dependency, the caller or a field: its timeouts are not in the code read (transport.py)
+                where, words = transport.go_client_transport(ctx.root, c.get("file") or "", c.get("line") or 0)
+                if where:
+                    c["transport"] = {"from": where, "words": words}
         self._save(ctx, "calls-rules.json", counts)
         return cands
 
@@ -94,12 +111,15 @@ class Calls(Kind):
         with self._lock:
             if mk in self._memo:
                 return self._memo[mk]
-        if not c.get("replay"):
+        if not c.get("replay") and not c.get("on_purpose") and not (c["scenario"] == "calls_in_loop" and not c.get("independent")):
             j = {"error": "no_stand_in"}
         else:
             ms = self._measurer(ctx)
             try:
-                if c["scenario"] == "client_per_call":
+                got = perrequest.judge(self, ctx, c, ms)
+                if got is not None:
+                    j = got
+                elif c["scenario"] == "client_per_call":
                     m = ms.client(c)
                     j = {"m": m, "verdict": M.client_verdict(m, float(ms.st["min_gain"]))}
                 elif c["scenario"] == "blocking_in_async":
@@ -170,6 +190,7 @@ class Calls(Kind):
         try:
             for c in cands:
                 out.append(self._finding(ctx, c))
+            out = group_per_function(out)
         finally:
             with self._lock:
                 m = self._memo.pop(("m", str(ctx.out_dir)), None)
@@ -179,12 +200,29 @@ class Calls(Kind):
 
     def _finding(self, ctx, c) -> dict:
         sc = c["scenario"]
-        j = self.judge(ctx, c)
         site = {"file": c.get("file"), "line": c.get("line"), "symbol": c.get("symbol") or ""}
         harm = "correctness" if sc == "no_timeout" else "speed"
         info = {"scenario": sc, "call": c["call"], "runtime": c.get("runtime"), "code": c.get("code"), "function": c.get("function"),
                 "gate": c.get("gate") or {}}
         title = self._title(c)
+        tr = c.get("transport") or {}
+        if tr.get("from"):
+            # a flag, never a verified hang: the transport may carry its own timeouts
+            info["transport"] = tr
+            o = outcome(self.name, "not_judged", "calls.timeout_not_visible", source="claimed", evidence={"transport": tr["words"][:120]},
+                        next_step="check_the_transport_timeouts")
+            return finding(self.name, id=c["id"], title=f"{c['call']} without a Timeout in {c.get('function') or 'a function'}: timeout not "
+                           "visible in this repository", site=site, outcome=o, harm=harm, severity="low", confidence="low",
+                           summary=f"The client sets no Timeout; its transport is {tr['words']}, so whether a call can hang depends on "
+                                   "timeouts CodeCop did not read. Check that transport, or set Timeout on the client.",
+                           fix={"change": "add_timeout", "before": c.get("code") or c["call"], "after": timeout_text(c, {})}, extra={"calls": info})
+        j = self.judge(ctx, c)
+        if sc == "calls_in_loop":
+            title = perrequest.title(c)
+            info.update({k: c.get(k) for k in ("lib", "sdk", "mode", "batch", "independent", "items_code") if c.get(k) is not None})
+        got = perrequest.special(self, ctx, c, j, info, site, title)
+        if got is not None:
+            return got
         if j.get("error") == "no_stand_in":
             o = outcome(self.name, "not_judged", "calls.no_stand_in", source="claimed", evidence={"library": c.get("lib") or c["call"]},
                         next_step="replay this library's protocol on a stand-in")
@@ -200,12 +238,21 @@ class Calls(Kind):
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, harm=harm, severity="low", confidence="low",
                            summary=(j.get("why") or "")[:300], extra={"calls": info})
         m, verdict = j["m"], j["verdict"]
-        pr, fix, panel = {"client_per_call": self._client_proof, "blocking_in_async": self._block_proof,
-                          "no_timeout": self._hang_proof}[sc](ctx, c, m)
+        if j.get("how"):
+            pr, fix, panel = perrequest.measured(self, ctx, c, j, info)
+        else:
+            pr, fix, panel = {"client_per_call": self._client_proof, "blocking_in_async": self._block_proof,
+                              "no_timeout": self._hang_proof}[sc](ctx, c, m)
+        if sc == "client_per_call" and c["call"] in rules.SDK_AS_HTTPX:
+            pr["runtime"]["settings"]["replayed as"] = f"the {c['shape']} the SDK builds inside (its own set-up not counted: a lower bound)"
         info.update(panel)
-        o = self._outcome(ctx, c, m, verdict, info)
+        if sc == "calls_in_loop":
+            o = perrequest.loop_outcome(self, ctx, c, m, verdict, info, pr)
+        else:
+            o = self._outcome(ctx, c, m, verdict, info)
         state = o["state"]
-        sev = "high" if state == "fixed" and (sc != "client_per_call" or (info.get("per_call") or {}).get("saved_ms", 0) >= 20) else \
+        sev = perrequest.severity(c, info, state) if (sc == "calls_in_loop" or j.get("how")) else \
+            "high" if state == "fixed" and (sc != "client_per_call" or (info.get("per_call") or {}).get("saved_ms", 0) >= 20) else \
             "medium" if state == "fixed" else "low"
         return finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, harm=harm, severity=sev,
                        confidence="high" if state in ("fixed", "nothing_to_gain") else "medium",
@@ -236,6 +283,14 @@ class Calls(Kind):
         if verdict != "gain":
             return outcome(self.name, "blocked", "no_gain_measured", next_step="measure another fix")
         g = c.get("gate") or {}
+        if sc == "client_per_call":
+            saved = (info.get("per_call") or {}).get("saved_ms")
+            limit = negligible_ms(ctx.root)
+            if isinstance(saved, (int, float)) and saved < limit:
+                # verified, and it saves under the one threshold of a Low value fix per call: never Fixed
+                return outcome(self.name, "nothing_to_gain", "negligible_gain",
+                               evidence={"verified": True, "worth": {"saved_ms": saved, "thresholds": {"negligible_saved_ms": limit},
+                                                                     "words": f"saves {saved:.2f} ms per call"}})
         if sc == "no_timeout" or g.get("known"):
             info["gate"] = {**g, "by": "code"}
             return outcome(self.name, "fixed", "verified", evidence={"gate": g.get("basis", "")[:120]})
@@ -325,6 +380,13 @@ class Calls(Kind):
     @staticmethod
     def _summary(c, m, o, info) -> str:
         sc = c["scenario"]
+        if sc == "calls_in_loop" or (info.get("per_call") and not info.get("conns")) or c.get("call") in rules.DB_POOL_CALLS:
+            if sc == "calls_in_loop":
+                return perrequest.summary(c, info)
+            pc = info.get("per_call") or {}
+            what = perrequest.DB_WORDS if c.get("call") in rules.DB_POOL_CALLS else "the client built on every call"
+            return (f"{what}: {pc.get('before') or 0:.2f} -> {pc.get('after') or 0:.2f} ms per call. "
+                    f"{(info.get('gate') or {}).get('basis', '')}")[:300]
         if sc == "client_per_call":
             cn, pc = info.get("conns") or {}, info.get("per_call") or {}
             return (f"{cn.get('calls')} calls opened {cn.get('before'):g} connections as written, {cn.get('after'):g} with one client; "
@@ -337,7 +399,8 @@ class Calls(Kind):
         b, a = info.get("before") or {}, info.get("after") or {}
         before = f"returned after {b.get('seconds'):.1f} s" if b.get("returned") else f"still waiting at {info.get('deadline_s'):g} s"
         after = f"{a.get('error') or 'returned'} at {a.get('seconds'):.1f} s" if a.get("returned") else "still waiting"
-        return f"Against an upstream that never answers: as written {before}; with a {info.get('fix_timeout_s'):g} s timeout {after}."[:300]
+        return (f"Against an upstream that never answers: as written {before}; with a {info.get('fix_timeout_s'):g} s timeout {after}. "
+                "A guard against hangs (one line), not a speed gain.")[:300]
 
     # --- report and hand-off -------------------------------------------------------------------------------------------------
     def report_html(self, ctx, found):
@@ -366,6 +429,8 @@ class Calls(Kind):
         elif cl.get("scenario") == "blocking_in_async":
             add.append("Fix: move the call off the event loop (asyncio.to_thread / the library's async API; Node: the async form). "
                        "Python's default thread pool runs min(32, CPUs + 4) calls at once.")
+        elif cl.get("scenario") == "calls_in_loop":
+            add += perrequest.handoff_lines(cl)
         else:
             add.append("Fix: set a timeout on the call or the client; the value is yours to choose (from the upstream's p99 when known).")
         lines = text.split("\n")
@@ -382,6 +447,55 @@ class Calls(Kind):
             p.write_text(json.dumps(doc, indent=1))
         except OSError:
             pass
+
+
+def _purpose_notes(ctx) -> dict:
+    """{'file#function' or 'file': (words, note id)}: active decision or ruled-out learnings about a symbol or a file that say
+    its client is built per call on purpose (the capture rule's own template, or a person's note saying so)."""
+    try:
+        from ... import learnings as L
+        entries = L.Store(Path(ctx.root), Path(ctx.out_dir)).entries()
+    except Exception:       # noqa: BLE001 -- no store: no notes
+        return {}
+    out = {}
+    for e in entries:
+        if e.get("status", "active") != "active" or e.get("kind") not in ("decision", "ruled_out"):
+            continue
+        text = f"{e.get('title') or ''} {e.get('text') or ''}"
+        if not (extract.PURPOSE.search(text) or extract.PER_CALL_WORDS.search(text)):
+            continue
+        for a in e.get("about") or []:
+            a = str(a)
+            if a.startswith("symbol:"):
+                out[a[len("symbol:"):]] = (text.strip()[:200], str(e.get("id") or ""))
+            elif a.startswith("file:"):
+                out[a[len("file:"):]] = (text.strip()[:200], str(e.get("id") or ""))
+    return out
+
+
+def group_per_function(found: list[dict]) -> list[dict]:
+    """One finding per function: sites of the same scenario in the same function with the same outcome (a function's
+    branches that each build the same client) become one finding with the sites listed (`calls.sites`)."""
+    out, by = [], {}
+    for f in found:
+        cl, o, site = f.get("calls") or {}, f.get("outcome") or {}, f.get("site") or {}
+        fn = cl.get("function") or ""
+        key = (cl.get("scenario"), site.get("file"), fn, o.get("state"), o.get("reason")) if fn and fn != "an inline handler" else None
+        if key is None or key not in by:
+            if key is not None:
+                by[key] = f
+            out.append(f)
+            continue
+        first = by[key]
+        sites = first["calls"].setdefault("sites", [{"line": first["site"].get("line"), "code": first["calls"].get("code")}])
+        sites.append({"line": site.get("line"), "code": cl.get("code")})
+    for f in out:
+        n = len((f.get("calls") or {}).get("sites") or [])
+        if n > 1:
+            lines = ", ".join(str(s["line"]) for s in f["calls"]["sites"])
+            f["title"] = f"{f['title']} ({n} sites)"[:200]
+            f["summary"] = f"{n} sites in this function (lines {lines}). {f.get('summary') or ''}"[:300]
+    return out
 
 
 def blocking_stand_in(c) -> str:

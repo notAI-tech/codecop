@@ -306,6 +306,8 @@ def _generic_spec(col: str, declared: str, rows: int, rowid: bool) -> dict:
         spec.update(kind="key", distinct=max(rows // 10, 20)) if KEY_NAME.search(col) else spec.update(kind="int", min=0, max=1000)
     elif re.search(r"bool", t):
         spec.update(kind="categorical", values=[{"value": "true"}, {"value": "false"}])
+    elif t.startswith("uuid"):
+        spec.update(kind="key", distinct=max(rows // 10, 20))      # generated text never parses as a uuid
     elif re.search(r"real|double|float|numeric|decimal", t):
         spec.update(kind="float", min=0, max=1000)
     elif KEY_NAME.search(col) or KIND_NAME.search(col):

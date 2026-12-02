@@ -154,6 +154,8 @@ def touch(sb, table: str, share: float) -> dict:
     pct = max(min(share * 100.0, 100.0), 0.0)
     for name in list((getattr(sb, "loaded", None) or {})):
         if A.short(name) == A.short(table):
+            from . import testdata
+            testdata.preserve(sb, name, sb.loaded)  # saved test data: the table as loaded is kept aside, a copy is rewritten
             sb.loaded.pop(name, None)       # rewritten rows: a later bench of the run loads it again (bench.load_tables)
     sb.execute(f"UPDATE {q} SET {c} = {c} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {q} TABLESAMPLE SYSTEM ({pct:g}) REPEATABLE (7)))")
     sb.execute(f"ANALYZE {q}")
@@ -161,6 +163,23 @@ def touch(sb, table: str, share: float) -> dict:
     pages = int(vm.get("pages") or 0)
     return {"touched": True, "share_setting": share, "pages": pages, "all_visible_pages": int(vm.get("all_visible") or 0),
             "all_visible_share": round(int(vm.get("all_visible") or 0) / pages, 4) if pages else None, "column_rewritten": cols[0]["name"]}
+
+
+def plan_shapes(sb, forms: list[dict]) -> list[str | None]:
+    """The plan each runnable form gets now, without running it (EXPLAIN (COSTS OFF), one psql call for all): a stable
+    text per form, None when it could not be planned. Two equal shapes are one plan: the same pages and rows are read."""
+    if not forms or not hasattr(sb, "_psql") or getattr(sb, "engine", "") != "postgres":
+        return [None] * len(forms)
+    from .engines.postgres import MARK, render_params
+    import json as _json
+    script = sb.SESSION + "".join(f"\\echo {MARK}\nEXPLAIN (COSTS OFF, FORMAT JSON) "
+                                  f"{sb.frozen(render_params(f['sql'].strip().rstrip(';'), f['params']))};\n" for f in forms)
+    try:
+        chunks = [c.strip() for c in sb._psql(script).split(MARK)[1:]]
+        got = [_json.dumps(_json.loads(c)[0]["Plan"], sort_keys=True) for c in chunks]
+    except (QueryError, ValueError, KeyError, IndexError, TypeError):
+        return [None] * len(forms)
+    return got if len(got) == len(forms) else [None] * len(forms)
 
 
 def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict, by_hash: dict, profile: dict, loaded: set[str], runs: int,
@@ -190,6 +209,7 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             compares[ref] = bench_mod.Comparison(sb, {"baseline_sql": f["sql"]}, bases[ref], f["params"])
         return bases[ref]
 
+    base_shapes: dict[str, str | None] = {}       # the plan of each measured statement without any suggested index
     vm_wanted: list[tuple[dict, list[str]]] = []
     for s in suggestions:
         started = time.monotonic()
@@ -207,6 +227,9 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             b = baseline(ref)
         measured_refs = [r for r in refs if r in bases and bases[r].ok]
         failed = [r for r in refs if r in bases and not bases[r].ok]
+        unshaped = [r for r in measured_refs if r not in base_shapes]
+        if unshaped and cfg["same_plan_reuse"]:
+            base_shapes.update(zip(unshaped, plan_shapes(sb, [form(r)[0] for r in unshaped])))
         name = s["name"]
         variant = {"sql": "", "setup_sql": s["ddl"], "same_results": True}
         try:
@@ -223,9 +246,14 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
                            f"SELECT relid FROM pg_partition_tree(c.oid)) x WHERE c.relname = '{name.lower()}' AND c.relkind IN ('i', 'I')")
             rec["index_bytes"] = int(size[0]["bytes"]) if size else None
             afters, pending = {}, {}
+            # a statement whose plan the index leaves as it was reads what its baseline read: its baseline stands for the
+            # run with the index (`same_plan`), and only the statements whose plan changed are run again
+            shaped = [r for r in measured_refs if base_shapes.get(r)]
+            now = dict(zip(shaped, plan_shapes(sb, [form(r)[0] for r in shaped]))) if shaped else {}
+            same_plan = {r for r in shaped if now.get(r) is not None and now[r] == base_shapes[r]}
             for ref in measured_refs:
                 f, _ = form(ref)
-                m = sb.measure(f["sql"], f["params"], runs)
+                m = bases[ref] if ref in same_plan else sb.measure(f["sql"], f["params"], runs)
                 afters[ref] = m
                 pending[ref] = compares[ref].with_setup({**variant, "sql": f["sql"]}, m)
         finally:
@@ -240,6 +268,7 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
                    **({"values_from": f["values_from"]} if f.get("values_from") else {}),
                    "before": _numbers(base), "after": _numbers(m), "verdict": v, "reason": reason, "results_match": match if m.ok else None,
                    "compared": compared, "uses_index": _uses(m, name), "index_only": _index_only(m, name),
+                   **({"same_plan": True} if ref in same_plan else {}),
                    # local only: what `codecop apply` confirms the index with (never uploaded)
                    "run_sql": f["sql"], "run_params": f["params"]}
             if ref not in served and m.ok and base.read_bytes > sb.floor_bytes and m.read_bytes > cfg["regression_ratio"] * base.read_bytes:
@@ -354,7 +383,17 @@ def after_scale(doc: dict, rank: dict, runs: int, largest: float, settings: dict
                 results[_key(s)] = {**_ident(s), "skip": "sandbox_table_not_loaded", "error_class": _error_class(failed[t].get("error") or "")}
             elif t in loaded:
                 by_table.setdefault(t, []).append(s)
-        for t, suggs in by_table.items():
+        from . import benchorder
+        heat_t: dict[str, float] = {}
+        for c in (rank or {}).get("candidates") or []:
+            for tn in c.get("tables") or []:
+                heat_t[A.short(tn)] = max(heat_t.get(A.short(tn), -1e9), float(benchorder.HEAT.get(c.get("finding") or "", 0.0)))
+        stop = False
+        # hottest table first: the time budget (max_bench_seconds, the scan's) leaves the coldest unmeasured
+        for t, suggs in sorted(by_table.items(), key=lambda kv: -heat_t.get(kv[0], 0.0)):
+            stop = stop or benchorder.checkpoint()
+            if stop:
+                continue        # the scan's time budget, mode "stop": these stay not benchmarked
             if budget and spent[0] >= budget:
                 for s in suggs:
                     results.setdefault(_key(s), {**_ident(s), "skip": "advisor_time_budget", "error_class": "time_budget"})
@@ -387,12 +426,12 @@ def bench_record(results: dict[str, dict], largest: float, loaded: set[str] | No
             "loaded": sorted(loaded) if loaded is not None else None}
 
 
-def apply_record(doc: dict, record: dict | None, insert_settings: dict | None = None) -> dict:
+def apply_record(doc: dict, record: dict | None, insert_settings: dict | None = None, worth_inputs: dict | None = None) -> dict:
     """advisor.json with a bench record's measurements (`bench_record`, from bench.json or the record written while a
     bench ran). Without a record every suggestion is "not benchmarked yet". A record of a bench that did not finish
     judges what it measured; the rest stays not benchmarked."""
     if not record:
-        return results_into(doc, {}, bench_ran=False, insert_settings=insert_settings)
+        return results_into(doc, {}, bench_ran=False, insert_settings=insert_settings, worth_inputs=worth_inputs)
     results: dict[str, dict] = {}
     for sc in record.get("scales") or []:
         for r in sc.get("results") or []:
@@ -404,7 +443,7 @@ def apply_record(doc: dict, record: dict | None, insert_settings: dict | None = 
     # a record rebuilt from an older advisor.json covers the suggestions of that file only: one it does not know was not run
     complete = record.get("complete") is not False and record.get("from") != "advisor.json"
     loaded = set(record["loaded"]) if complete and isinstance(record.get("loaded"), list) else None
-    return results_into(doc, results, bench_ran=complete, insert_settings=insert_settings, loaded=loaded)
+    return results_into(doc, results, bench_ran=complete, insert_settings=insert_settings, loaded=loaded, worth_inputs=worth_inputs)
 
 
 def record_of_doc(doc: dict | None) -> dict | None:
@@ -434,7 +473,7 @@ def chain(*hooks):
 
 
 def results_into(doc: dict, results: dict[str, dict], bench_ran: bool, insert_settings: dict | None = None,
-                 loaded: set[str] | None = None) -> dict:
+                 loaded: set[str] | None = None, worth_inputs: dict | None = None) -> dict:
     """advisor.json with each suggestion's measurements, gain, cost and verdict. `loaded`: the tables the bench built at
     its largest scale (a suggestion on a table the profile does not describe was never built)."""
     for s in doc.get("table_suggestions") or []:
@@ -465,10 +504,33 @@ def results_into(doc: dict, results: dict[str, dict], bench_ran: bool, insert_se
             for x in s.get("serves") or []:
                 x["role"] = "claimed"
                 x["why_not_measured"] = (rec or {}).get("skip") or ("no_runnable_form" if bench_ran else "bench_not_run")
-        s["verdict"] = A.verdict_of(s, rec, insert_settings, bench_ran)
+        s["verdict"] = A.verdict_of(s, rec, insert_settings, bench_ran, doc.get("settings"), _write_class(s, worth_inputs),
+                                    (worth_inputs or {}).get("settings"))
+    # alternatives of one index count once, and a negligible saving is not a fix (advisor_worth.py); an index a statement
+    # finding already proposes and won with (a permutation of it, a covering twin, a prefix) is that finding's fix
+    from . import advisor_worth
+    doc["worth"] = advisor_worth.apply(doc, (worth_inputs or {}).get("settings"), (worth_inputs or {}).get("plausible"),
+                                       (worth_inputs or {}).get("measured_rows"), (worth_inputs or {}).get("frequency"),
+                                       (worth_inputs or {}).get("statement_indexes"))
     doc["summary"] = A.summarize(doc)
     doc["bench"] = {"ran": bench_ran}
     return doc
+
+
+def _write_class(s: dict, worth_inputs: dict | None) -> dict | None:
+    """worth.write_class of the suggestion's table, from the inputs the report weighs statement findings with; None
+    without an inventory (the flat limit then)."""
+    wi = worth_inputs or {}
+    if wi.get("inventory") is None or not s.get("table"):
+        return None
+    from . import worth
+    from .blockers import settings_of
+    cache = wi.setdefault("_write_classes", {})
+    t = worth.short(s["table"])
+    if t not in cache:
+        cache[t] = worth.write_class(s["table"], wi["inventory"], None, "postgres", (wi.get("plausible") or {}).get(t),
+                                     settings_of(wi.get("settings")))
+    return cache[t]
 
 
 def read_gain(s: dict) -> dict | None:

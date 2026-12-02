@@ -104,7 +104,32 @@ class Stage:
         self.out = Path(out_dir)
         self.repo = Path(repo) if repo else None
         self._stamp: tuple = ()
+        self.learn_root: Path | None = None     # the repository whose learnings are read (set by `codecop mcp`)
+        self._learnings: Any = None
         self.refresh()
+
+    @property
+    def learnings(self):
+        """The repository's learnings store (learnings.py), made on first use; None when there is no repository to read."""
+        if self._learnings is None:
+            root = self.learn_root or self.repo or (self.out.parent if self.out.name == ".codecop" else None)
+            import os
+            from . import learnings as learnings_mod
+            if root is None and not os.environ.get(learnings_mod.ENV_DIR):
+                return None
+            self._learnings = learnings_mod.Store(root, self.out)
+        return self._learnings
+
+    def notes_lines(self, **match) -> list[str]:
+        """Up to `attach_lines` learnings matching a table, file, statement or finding (never raises)."""
+        try:
+            st = self.learnings
+            if st is None or not st.settings["enabled"]:
+                return []
+            from . import learnings as learnings_mod
+            return learnings_mod.attach_lines(st.load(), st.settings, **match)
+        except Exception:       # noqa: BLE001 -- an answer stands without its notes
+            return []
 
     def _stamps(self) -> tuple:
         out = []
@@ -288,15 +313,29 @@ def priorities(st: Stage, limit: int = 10, state: str = "") -> str:
             site = f.get("site") or {}
             out.append(f"- {f.get('finding')} {site.get('file')}:{site.get('line')} {site.get('symbol') or ''}".rstrip()
                        + f" | {f.get('title', '')} | state: {STATE.get(s, s)}" + (f" ({why})" if why else ""))
-        return "\n".join(out + ["", _tail(st, ["findings.json", "inventory.json"], "[claimed] CodeCop's order (static score, severity); no production figures")])
+        return "\n".join(out + _flagged_lines(st, limit) + ["", _tail(st, ["findings.json", "inventory.json"], "[claimed] CodeCop's order (static score, severity); no production figures")])
     rows.sort(key=lambda r: -r[0])
     total = sum(1 for _ in rows)
     out = [f"{total} statement{'s' if total != 1 else ''} with measured load; top {min(limit, total)} by share of all bytes read "
            f"({st.window()['text']}):"]
     for i, (_, line) in enumerate(rows[:limit], 1):
         out.append(f"{i}. {line}")
-    return "\n".join(out + ["", "Next: `statement` with a file:line or id for the evidence; `not_asked` for what CodeCop has not asked yet.",
+    return "\n".join(out + _flagged_lines(st, limit) + ["", "Next: `statement` with a file:line or id for the evidence; `not_asked` for what CodeCop has not asked yet.",
                             _tail(st, files, "[production] the pulled query log; states from CodeCop's sandbox and rules")])
+
+
+def _flagged_lines(st: Stage, limit: int) -> list[str]:
+    """Flagged (flagged.py): worth a look and not verified wins, by estimated impact at the plausible size, each with its next step."""
+    from . import flagged
+    fl = (st.docs.get("findings.json") or {}).get("flagged") or {}
+    items = fl.get("items") or []
+    if not items:
+        return []
+    out = ["", flagged.headline(fl) + " (estimates are said as estimates; none of these is a verified win):"]
+    for i, x in enumerate(items[:limit], 1):
+        out.append(f"{i}. [{flagged.GROUP_WORDS[x['group']]}] {x['file']}:{x['line']} | {x['finding']} | {x['title'][:100]}"
+                   f"\n   {(x['estimate'] or x['evidence'])[:300]}\n   next: {x['next_step']['words'][:200]}")
+    return out
 
 
 def _prio_line(st: Stage, place: str, f: dict | None, s: str, why: str, load: str, sid: str) -> str:
@@ -355,6 +394,13 @@ def statement(st: Stage, at: str) -> str:
         out += _site_block(st, sid)
     for f in fs[:4]:
         out += _finding_block(st, f)
+    shown = [st.sites[i] for i in ids[:8] if i in st.sites]
+    notes = st.notes_lines(tables=[t for x in shown + fs[:4] for t in x.get("tables") or []],
+                           files=[x.get("file") or (x.get("site") or {}).get("file") for x in shown + fs[:4]],
+                           statement=next((x.get("sql_hash") for x in shown if x.get("sql_hash")), ""),
+                           finding=next((str(f.get("finding")) for f in fs[:1]), ""))
+    if notes:
+        out += [""] + notes
     return "\n".join(out + ["", _tail(st, files, "[production] the pulled query log; [sandbox] ratios measured on generated data; "
                                                   "[claimed] rules and code, not measured")])
 
@@ -482,13 +528,17 @@ def _handoff(f: dict, judged: bool) -> str:
 
 # --- findings of any kind ---------------------------------------------------------------------------------------------
 
-def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20) -> str:
+def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, agent: str = "") -> str:
     """Findings of one kind (query, regex, transaction, ...) or of every kind, with their state, harm and best measure."""
     from .kinds import STATE_WORDS, harm_words, proof_lines, reason_words
+    from . import attribution
     st.refresh()
     limit = max(1, min(int(limit or 20), 200))
+    index = attribution.site_index(st.docs["inventory.json"])
+    by = {id(f): attribution.of_finding(f, index) for f in st.findings + st.other}
     rows = [f for f in st.findings + st.other if (not kind or (f.get("kind") or "query") == kind)
-            and (not state or (f.get("outcome") or {}).get("state") == state)]
+            and (not state or (f.get("outcome") or {}).get("state") == state)
+            and (not agent or ((by[id(f)] or {}).get("agent") or "unknown").lower() == agent.lower())]
     if not kind:
         # every kind together: proven gain first, then how hot the code path is × the gain (heat.py); a finding without
         # heat keeps its place after those that have it
@@ -505,7 +555,8 @@ def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20) -
                    f"{STATE_WORDS.get(o.get('state'), 'no state')}" + (f" ({reason_words(k, o['reason'])})" if o.get("reason") else "")
                    + (f" | {harm_words(k, f['harm'])}" if f.get("harm") in ("correctness", "both") else "")
                    + (f" | {best}" if best else "")
-                   + (f" | heat: {f['heat'].get('words')} [{f['heat'].get('source')}]" if isinstance(f.get("heat"), dict) else ""))
+                   + (f" | heat: {f['heat'].get('words')} [{f['heat'].get('source')}]" if isinstance(f.get("heat"), dict) else "")
+                   + (f" | written by: {attribution.label(by[id(f)])} [best effort]" if by[id(f)] else ""))
     return "\n".join(out + ["", "Next: `statement` with a finding id for its proof and hand-off.",
                             _tail(st, ["findings.json"], "[sandbox] proof measured on generated inputs or schedules; [claimed] not measured")])
 
@@ -572,6 +623,9 @@ def table(st: Stage, name: str) -> str:
     fs = [f for f in st.findings if key in {short(x) for x in f.get("tables") or []}]
     if fs:
         out.append("Findings on it: " + ", ".join(f"{f.get('finding')} ({STATE.get((f.get('outcome') or {}).get('state') or '', '?')})" for f in fs[:12]))
+    notes = st.notes_lines(tables=[key])
+    if notes:
+        out += [""] + notes
     return "\n".join(out + ["", _tail(st, files, "[production] the real catalog and query log; [sandbox] measured changes; [claimed] the code's definition")])
 
 
@@ -681,7 +735,9 @@ TOOLS = [
      "description": "What to fix first: the application's database statements ranked by their MEASURED share of all bytes "
                     "the production database read (from the pulled query log), each with its file:line and its state "
                     "(Fixed = verified in the sandbox, Needs another fix, Not judged, Nothing to gain, Not examined). Use "
-                    "it before choosing database work; code alone cannot rank statements by cost.",
+                    "it before choosing database work; code alone cannot rank statements by cost. "
+                    "Then the Flagged list: risks, savings that matter only at a larger size (estimates), trade-offs, "
+                    "what a rule noticed and did not prove, ordered by estimated impact, each with its next step; never verified wins.",
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "How many statements (default 10)."},
          "state": {"type": "string", "enum": ["", "fixed", "blocked", "not_judged", "nothing_to_gain"],
@@ -713,12 +769,17 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "kind": {"type": "string", "description": "query, regex, transaction, ... (empty: every kind)."},
          "state": {"type": "string", "enum": ["", "fixed", "blocked", "not_judged", "nothing_to_gain"]},
+         "agent": {"type": "string", "description": "Best effort, from git history: the coding agent that wrote the line (Claude, "
+                                                    "Codex, Cursor, ...), `none` (no agent signal) or `unknown`."},
          "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, "additionalProperties": False}},
     {"name": "not_asked",
      "description": "What CodeCop has not asked its agent about yet (the run's budget stopped before it) and the statements "
                     "waiting for a variant, with the command that asks them. Use it when a statement is Not judged.",
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False}},
 ]
+from .learnmcp import READ_TOOL as _LEARNINGS_TOOL  # noqa: E402
+
+TOOLS.append(_LEARNINGS_TOOL)
 
 
 def call(st: Stage, name: str, args: dict) -> str:
@@ -740,6 +801,10 @@ def call(st: Stage, name: str, args: dict) -> str:
         return call_patterns(st, str(args["at"]))
     if name == "not_asked":
         return not_asked(st, int(args.get("limit") or 15))
+    if name == "learnings":
+        from . import learnmcp
+        return learnmcp.read(st, args)
     if name == "findings":
-        return findings_list(st, str(args.get("kind") or ""), str(args.get("state") or ""), int(args.get("limit") or 20))
+        return findings_list(st, str(args.get("kind") or ""), str(args.get("state") or ""), int(args.get("limit") or 20),
+                             str(args.get("agent") or ""))
     raise ValueError(f"unknown tool {name!r}")

@@ -29,6 +29,9 @@ clickhouse_driver = "clickhouse"
 chdb = "clickhouse"
 sqlite3 = "sqlite"
 aiosqlite = "sqlite"
+libsql = "sqlite"
+libsql_client = "sqlite"
+libsql_experimental = "sqlite"
 psycopg = "postgres"
 psycopg2 = "postgres"
 psycopg_pool = "postgres"
@@ -54,6 +57,13 @@ engine = "postgres"
 args = [0]
 kwargs = []
 
+# libsql_client (Turso): client.execute(Statement::with_args(sql, args!(..)))
+[[rust.sink]]
+names = ["libsql_client::Statement::with_args", "libsql_client::Statement::new"]
+engine = "sqlite"
+args = [0]
+kwargs = []
+
 # tokio_postgres, rusqlite, sqlx Executor and similar: the SQL text and the file's crates decide the engine.
 [[rust.sink]]
 names = ["execute", "execute_batch", "batch_execute", "simple_query", "query_one", "query_opt", "query_row",
@@ -69,6 +79,8 @@ tokio_postgres = "postgres"
 postgres = "postgres"
 deadpool_postgres = "postgres"
 rusqlite = "sqlite"
+libsql = "sqlite"
+libsql_client = "sqlite"
 
 [java]
 # Java names: a bare name is a method call matched on the method name alone
@@ -296,6 +308,10 @@ kwargs = []
 "slonik" = "postgres"
 "@vercel/postgres" = "postgres"
 "@neondatabase/serverless" = "postgres"
+"@supabase/supabase-js" = "postgres"
+"@supabase/postgrest-js" = "postgres"
+"@supabase/ssr" = "postgres"
+"@supabase/auth-helpers-nextjs" = "postgres"
 "@electric-sql/pglite" = "postgres"
 "@clickhouse/client" = "clickhouse"
 "@clickhouse/client-web" = "clickhouse"
@@ -310,6 +326,9 @@ kwargs = []
 "bun:sqlite" = "sqlite"
 "node:sqlite" = "sqlite"
 "@libsql/client" = "sqlite"
+"@libsql/kysely-libsql" = "sqlite"
+"@prisma/adapter-libsql" = "sqlite"
+"drizzle-orm/turso" = "sqlite"
 "drizzle-orm/pg-core" = "postgres"
 "drizzle-orm/node-postgres" = "postgres"
 "drizzle-orm/postgres-js" = "postgres"

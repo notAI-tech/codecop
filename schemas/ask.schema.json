@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeCop ask",
+  "description": "One question a coding agent asked CodeCop while it wrote code (check_query, plan_query), with its answer. Version 1. Written by the CLI to <out>/assist/asks/<id>.json; the hosted side stores and serves the same record unchanged. The MCP tools, the CLI (codecop check, codecop plan, codecop asks) and later the console and the management API are views of it. Sandbox figures are rows and pages read and ratios on generated data, never sandbox milliseconds. No row value of any table is in it.",
+  "type": "object",
+  "required": ["schema_version", "id", "kind", "repository", "inputs", "effort", "database", "verdict", "evidence", "candidates", "cost",
+               "created_at", "updated_at", "status"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "pattern": "^ask_[0-9a-f]{12}$"},
+    "kind": {"type": "string", "enum": ["check", "plan"]},
+    "session": {"type": "string", "description": "The MCP connection (ses_...) or `cli`."},
+    "repository": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "scan_commit": {"type": "string", "description": "The commit the scanned data was built at (short)."},
+        "commits_behind": {"type": ["integer", "null"], "description": "How far HEAD moved past it; null when not a git checkout."}
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "description": "What the agent asked: the statement or place (check), the intent and spec (plan), its own candidates, the wait.",
+      "properties": {
+        "sql": {"type": "string"},
+        "at": {"type": "string", "description": "file:line, finding id or call-site id."},
+        "intent": {"type": "string"},
+        "spec": {"type": "object"},
+        "writer": {"type": "string", "enum": ["caller", "codecop"]},
+        "reference": {"type": "string", "description": "plan: the statement the candidates were measured against."},
+        "candidates": {"type": "array", "items": {"$ref": "#/$defs/input_candidate"}},
+        "written_by_codecop": {"type": "array", "items": {"$ref": "#/$defs/input_candidate"}},
+        "wait_s": {"type": "number", "minimum": 0}
+      }
+    },
+    "resolved": {
+      "type": "object",
+      "description": "The statement as CodeCop read it: its text, the scan finding and call site it is, its tables and kind.",
+      "properties": {
+        "sql": {"type": "string"}, "finding": {"type": ["string", "null"]}, "site_id": {"type": ["string", "null"]},
+        "place": {"type": "string"}, "tables": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}
+      }
+    },
+    "effort": {
+      "type": "object",
+      "required": ["asked", "reached"],
+      "properties": {
+        "asked": {"type": "string", "enum": ["instant", "quick", "auto"]},
+        "reached": {"type": "string", "enum": ["instant", "quick"]}
+      }
+    },
+    "database": {
+      "type": "object",
+      "description": "The data a quick answer is measured on.",
+      "properties": {
+        "engine": {"type": "string"}, "version": {"type": "string"},
+        "data_source": {"type": "string", "enum": ["generated", "production_statistics"]},
+        "location": {"type": "string", "enum": ["laptop", "hosted"]},
+        "scan_at": {"type": "string"}, "scan_commit": {"type": "string"}, "tables": {"type": "integer"}, "label": {"type": "string"}
+      }
+    },
+    "verdict": {
+      "description": "The product's states. Instant answers are never better than could_not_be_judged; only a measured candidate with the same rows that reads less (and, for an index, costs inserts inside the rule) is verified_better.",
+      "type": ["object", "null"],
+      "properties": {
+        "state": {"type": "string", "enum": ["verified_better", "trade_off", "nothing_to_gain", "needs_another_fix", "could_not_be_judged"]},
+        "words": {"type": "string"},
+        "reason": {"type": "string", "description": "A reason code: the scan's outcome codes (blockers.py), or not_measured_yet, does_not_parse, table_not_in_schema, column_not_in_table, not_a_read, no_candidate_yet, ..."},
+        "level": {"type": "string"}
+      }
+    },
+    "verdict_detail": {"type": "string"},
+    "use": {
+      "type": ["object", "null"],
+      "description": "The statement and table change to use, when one is verified better. sql null: the statement as it is.",
+      "properties": {"sql": {"type": ["string", "null"]}, "setup": {"type": "array", "items": {"type": "string"}}, "from": {"type": "string"},
+                     "key": {"type": "string"}, "note": {"type": "string"}}
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "basis": {"type": "string", "enum": ["sandbox"]},
+        "runs": {"type": "integer"},
+        "baseline": {"type": "object", "properties": {
+          "ok": {"type": "boolean"}, "rows_read": {"type": ["integer", "null"]}, "pages_read": {"type": ["integer", "null"]},
+          "rows_returned": {"type": ["integer", "null"]}, "table_rows": {"type": ["integer", "null"]}}}
+      }
+    },
+    "candidates": {"type": "array", "items": {"$ref": "#/$defs/candidate"}},
+    "shapes": {"type": "array", "items": {"type": "object", "required": ["shape"], "properties": {
+      "shape": {"type": "string"}, "table": {"type": "string"}, "column": {"type": "string"}, "detail": {"type": "string"},
+      "from": {"type": "string", "enum": ["rule", "last scan"]}}}},
+    "problems": {"type": "array", "items": {"type": "object", "required": ["code"]}},
+    "facts": {"type": "array", "items": {"type": "object", "required": ["table"], "properties": {
+      "table": {"type": "string"},
+      "rows": {"$ref": "#/$defs/sourced_number"}, "sandbox_rows": {"$ref": "#/$defs/sourced_number"},
+      "indexes": {"type": "array", "items": {"type": "object"}}}}},
+    "last_scan": {"type": "object", "description": "The state the last scan gave the same statement (not re-measured)."},
+    "guide": {"type": "array", "description": "plan_query without candidates: what the agent needs to write one.", "items": {"type": "object"}},
+    "writer": {"type": "object", "description": "plan_query with writer = codecop: the model, cost (estimate) or why it was not asked."},
+    "real_database": {
+      "type": "object",
+      "description": "With a connection opted in ([assist.real_db.<name>]): the baseline's plan or read-only run there. Counts and timings only.",
+      "properties": {"mode": {"type": "string"}, "connection": {"type": "string"}, "summary": {"type": "string"}, "refused": {"type": "string"},
+                     "facts": {"type": "object"}, "basis": {"type": "string"}, "values_returned": {"const": false}}
+    },
+    "caveats": {"type": "array", "items": {"type": "string"}},
+    "next": {"type": "string"},
+    "sandbox": {"type": "object"},
+    "outcome": {"type": "object", "description": "The scan's own outcome (state, reason codes) the verdict was mapped from."},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "timing": {"type": "object", "properties": {"instant_s": {"type": "number"}, "quick_s": {"type": "number"}}},
+    "cost": {
+      "type": "object",
+      "required": ["agent_usd", "sandbox_s", "is_estimate"],
+      "properties": {"agent_usd": {"type": "number", "minimum": 0}, "sandbox_s": {"type": "number", "minimum": 0}, "is_estimate": {"const": true}}
+    },
+    "queued_for": {"type": "string"},
+    "error": {"type": "string"},
+    "created_at": {"type": "string"},
+    "updated_at": {"type": "string"},
+    "finished_at": {"type": ["string", "null"]},
+    "status": {"type": "string", "enum": ["queued", "running", "done", "failed", "cancelled"]}
+  },
+  "$defs": {
+    "input_candidate": {
+      "type": "object", "required": ["sql"],
+      "properties": {"sql": {"type": "string"}, "setup": {"type": "array", "items": {"type": "string", "pattern": "(?i)^\\s*CREATE\\s+(UNIQUE\\s+)?INDEX\\b"}},
+                     "note": {"type": "string"}}
+    },
+    "candidate": {
+      "type": "object", "required": ["key", "from", "state"],
+      "properties": {
+        "key": {"type": "string"}, "from": {"type": "string"}, "origin": {"type": "string", "enum": ["caller", "scan", "rule", "codecop"]},
+        "kind": {"type": ["string", "null"]}, "sql": {"type": ["string", "null"]}, "setup": {"type": "array", "items": {"type": "string"}},
+        "verdict": {"type": "string", "description": "The bench's verdict: win, mixed, no_change, slower, rejected, failed, untested."},
+        "state": {"type": "string"},
+        "same_rows": {"type": ["boolean", "null"]}, "compared": {"type": "string"}, "why": {"type": "string"},
+        "rows_read_ratio": {"type": ["number", "null"]}, "pages_ratio": {"type": ["number", "null"]},
+        "rows_read": {"type": ["integer", "null"]}, "rows_returned": {"type": ["integer", "null"]},
+        "insert_cost": {"type": "object", "properties": {"measured": {"type": "boolean"}, "time_ratio": {"type": ["number", "null"]},
+                                                          "storage_ratio": {"type": ["number", "null"]}, "within": {"type": ["boolean", "null"]},
+                                                          "reason": {"type": "string"}}}
+      }
+    },
+    "sourced_number": {"type": "object", "required": ["value", "source"], "properties": {"value": {"type": "number"}, "source": {"type": "string"}}}
+  }
+}

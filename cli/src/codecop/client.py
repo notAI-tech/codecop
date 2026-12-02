@@ -205,8 +205,29 @@ class Client:
     def me(self) -> dict:
         return self.request("GET", "/api/v1/me")
 
+    def org_slug(self, org: str | None) -> str:
+        if org:
+            return org
+        token_org = ((self.me() or {}).get("token") or {}).get("org")
+        if not token_org:
+            raise ApiError(400, "org_required", "Pass --org or log in with a default organisation.")
+        return token_org
+
+    def project_call(self, method: str, project: str, path: str = "", body=None, org: str | None = None, query: str = ""):
+        """A multi-repository project route: /orgs/{org}/projects/{project}{path}."""
+        from urllib.parse import quote
+        url = f"/api/v1/orgs/{quote(self.org_slug(org))}/projects/{quote(project, safe='')}{path}{('?' + query) if query else ''}"
+        return self.request(method, url, body)
+
+    def project_schema(self, project: str, exclude_repo: str = "", names: list[str] | None = None, org: str | None = None) -> dict:
+        from urllib.parse import urlencode
+        q = {"exclude_repo": exclude_repo, **({"names": ",".join(names)} if names else {})}
+        return self.project_call("GET", project, "/schema", org=org, query=urlencode(q))
+
     def create_run(self, bundle: dict, org: str | None, *, timeout: int = 120, heartbeat_s: int | None = None) -> dict:
-        body = {"project": bundle["repo"]["name"], "commit": bundle["repo"].get("commit", ""),
+        import os
+        body = {"project": bundle.get("project") or os.environ.get("CODECOP_PROJECT") or bundle["repo"]["name"],
+                "repo": bundle["repo"]["name"], "commit": bundle["repo"].get("commit", ""),
                 "branch": bundle["repo"].get("branch", ""), "engine": bundle["engine"],
                 "engine_version": bundle.get("engine_version", ""), "tool_version": bundle["tool_version"],
                 "agent": (bundle.get("agent") or {}).get("runner", "")}
@@ -470,12 +491,13 @@ def _without_real_definitions(findings: dict) -> dict:
 
 
 OBSERVED_TEXT_KEPT = "-- the statement production ran stays on the machine that ran the scan ([push] observed_text = false)"
-PUSH_DEFAULTS = {"observed_text": True, "observed_text_max_chars": 20_000}
+PUSH_DEFAULTS = {"observed_text": True, "observed_text_max_chars": 20_000, "learnings": True}
 
 
 def push_settings(config: dict | None) -> dict:
     """The `[push]` table of codecop.toml: observed_text (upload the normalized text of the statements production ran, default
-    true), observed_text_max_chars (each text is cut at this many characters in the upload, default 20000)."""
+    true), observed_text_max_chars (each text is cut at this many characters in the upload, default 20000), learnings (upload
+    the repository's learnings, .codecop-learnings/, default true)."""
     out = dict(PUSH_DEFAULTS)
     for key, default in PUSH_DEFAULTS.items():
         value = (config or {}).get(key)
@@ -548,7 +570,7 @@ def _with_repository(cov: dict | None, out_dir: Path) -> dict | None:
 
 
 def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observed_text: bool = True,
-                 observed_text_max_chars: int = 20_000) -> tuple[dict, list[dict]]:
+                 observed_text_max_chars: int = 20_000, learnings_root: Path | None = None) -> tuple[dict, list[dict]]:
     """The run bundle and the stage events, from the files a run left on disk.
 
     From a real database (`codecop db pull`) the bundle carries counts and sizes, the call-site tags, and (unless
@@ -672,10 +694,29 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
     if bundle.get("findings"):
         # findings.json carries the same suggestions; the bundle sends them once, at the top
         bundle["findings"] = {k: v for k, v in bundle["findings"].items() if k not in ("table_suggestions", "advisor", "agent_budget")}
+        from .attribution import attach      # best effort: the coding agent that wrote the finding's line (attribution.py)
+        bundle["findings"]["findings"] = attach(bundle["findings"].get("findings") or [], inventory)
     from .live import load_scan_id
     scan_id = load_scan_id(out_dir)
     if scan_id:
         bundle["scan_id"] = scan_id
+    from .learnings import bundle_section
+    notes = bundle_section(learnings_root, out_dir)       # None when [push] learnings = false or there are none
+    if notes:
+        bundle["learnings"] = notes
+    from .expected import load_questions
+    asked = load_questions(out_dir)         # open questions: sizes the loop and setup kinds assumed (names and numbers only)
+    if asked:
+        bundle["questions"] = {"schema_version": 1, "items": [{**{k: q.get(k) for k in ("id", "key", "about", "default", "findings", "why_code")},
+                                                               # schema_source: the table names and their statement counts
+                                                               **{k: q[k] for k in ("tables", "table_statements") if k in q}}
+                                                             for q in asked][:200]}
+    from . import testdata
+    if testdata.mode() == "local":
+        # this machine's saved test data, as metadata (names, counts, sizes; never rows): the console lists it as laptop only
+        saved = [{**testdata.public(r), "location": "laptop"} for r in testdata.records(out_dir)]
+        if saved:
+            bundle["test_data"] = saved
     return bundle, events
 
 
@@ -693,6 +734,9 @@ def describe_upload(bundle: dict, packed: "Packed | None" = None) -> list[str]:
         f = bundle["findings"]
         lines.append(f"{len(f['findings'])} findings: the agent's explanation, the benchmarked SQL, setup statements, plans and measurements")
         lines.append(f"The data profile for {len(f.get('profile', []))} tables (estimated sizes and value distributions, no rows)")
+    if bundle.get("test_data"):
+        lines.append(f"Saved test data on this machine: {len(bundle['test_data'])} record(s) of generated data (table names, row "
+                     "counts, sizes, when made; no rows)")
     db = bundle.get("database")
     if db:
         lines.append(f"From the real database: rows and bytes of {len(db.get('tables', []))} tables (names, no definitions)")
@@ -723,6 +767,10 @@ def describe_upload(bundle: dict, packed: "Packed | None" = None) -> list[str]:
     if bundle.get("groups"):
         lines.append(f"{len(bundle['groups']['groups'])} scan groups: call-site ids and places, shared filters as normalized text (every value ?), "
                      "load, the combined statements' normalized text and the group benchmark's numbers; no parameter values")
+    if bundle.get("learnings"):
+        n = len(bundle["learnings"]["entries"])
+        lines.append(f"{n} learning{'s' if n != 1 else ''} of .codecop-learnings/ (the notes' text, about, basis, source and the last "
+                     "history lines; never rows or connection details): [push] learnings = false keeps them here")
     packed = packed or pack(bundle)
     lines.append(f"About {packed.raw_bytes / 1e6:.1f} MB, sent compressed as {len(packed.body) / 1e6:.1f} MB")
     lines.append("Not sent: source files, row data, connection strings, agent credentials. Your machine's absolute paths are removed.")

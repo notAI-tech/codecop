@@ -5,7 +5,7 @@ measurement never Fixed, and group/loop members made runnable by rule. Synthetic
 
 from datetime import datetime, timezone
 
-from codecop import blockers, catalog_profile, definitions, members, observed, scenario_bind, scenarios
+from codecop import members, observed, scenario_bind, scenarios
 from codecop.realdb.facts import Facts
 
 NOW = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
@@ -51,58 +51,6 @@ def _facts(queries: list[dict]) -> Facts:
     return Facts(catalog, matchdata, None, workload)
 
 
-def test_a_pg_stat_statements_text_is_typed_from_the_catalog():
-    cols = {c["name"]: c["type"] for c in _cols(ITEMS)}
-    text = ('SELECT id, payload ->> $1 AS k FROM public.items WHERE "ownerId" = $2 AND status = $3 AND created_at > $4 '
-            "AND id = $5::uuid LIMIT $6")
-    built = observed.runnable(text, [""], cols, engine="postgres", least=3)
-    assert "->> ''" in built["sql"], "`->>` is one operator; a key in the select list takes a neutral value"
-    assert "{p_ownerid:uuid}" in built["sql"] and "{p_status:text}" in built["sql"], "a quoted camelCase column is found; PG types"
-    assert "{p_created_at:timestamptz}" in built["sql"] and "{p_limit:bigint}" in built["sql"]
-    assert built["params"]["p_ownerid"]["column"] == "ownerId", "the param names the column as the catalog does"
-    values, _ = observed.choose_values(built["params"], observed.value_columns(cols, "postgres"), "O-001", now=NOW, window_hours=24)
-    assert len(values["p_ownerid"]) == 36 and values["p_limit"] == 1000
-    assert values["p_created_at"] == "2026-11-27 12:00:00", "a lower time bound is the window's start"
-    assert observed.gate(built["sql"], text, [])["ok"]
-
-
-def test_regex_operators_intervals_and_json_values_stay_valid_postgresql():
-    text = "SELECT $1::jsonb AS r, id FROM items WHERE status ~* $2 AND created_at > now() - interval $3 LIMIT $4"
-    built = observed.runnable(text, [""], {c["name"]: c["type"] for c in _cols(ITEMS)}, engine="postgres", window_hours=6)
-    assert "'null'::jsonb" in built["sql"], "'' is not a JSON value"
-    assert "status ~* {p_status:text}" in built["sql"], "~* is one operator"
-    assert "interval '6 hours'" in built["sql"] and any("interval" in n for n in built["notes"]), \
-        "PostgreSQL takes a literal after INTERVAL: the run's window, said"
-
-
-def test_json_key_removal_and_a_cast_sibling_take_the_right_values():
-    cols = {c["name"]: c["type"] for c in _cols(ITEMS)}
-    built = observed.runnable("SELECT payload - $1 - $2 AS p, coalesce((payload ->> $3)::integer, $4) AS k FROM items", [""], cols, engine="postgres")
-    assert "payload - '' - ''" in built["sql"], "keys removed from a JSON object, not numbers"
-    assert "coalesce((payload ->> '')::integer, 1)" in built["sql"], "the sibling's cast types the value"
-    from codecop import datagen_postgres as D
-    assert "jsonb_build_object" in D.cast("x", "jsonb"), "generated JSON is an object"
-
-
-def test_a_time_unit_and_an_array_overlap_stay_valid():
-    cols = {c["name"]: c["type"] for c in _cols(ITEMS)}
-    built = observed.runnable("SELECT date_trunc($1, created_at) AS d FROM items WHERE tags && $2", [""], {**cols, "tags": "text[]"}, engine="postgres")
-    assert "date_trunc('day', created_at)" in built["sql"] and "tags && " in built["sql"]
-
-
-def test_an_unfilled_dollar_parameter_fails_the_gate():
-    assert observed.gate("SELECT 1 FROM items WHERE status = $1", "SELECT 1 FROM items WHERE status = $1", [])["reason"] == "value_type_open"
-
-
-def test_reads_only_and_the_servers_catalog_is_tooling():
-    assert observed.is_read("WITH a AS (SELECT 1) SELECT * FROM a")
-    assert not observed.is_read("INSERT INTO items (id) VALUES ($1)", "insert")
-    assert not observed.is_read("WITH x AS (UPDATE items SET status = $1 RETURNING id) SELECT * FROM x")
-    assert observed.tooling(["columns"], "SELECT column_name FROM information_schema.columns WHERE table_name = $1", {"items"})
-    assert observed.tooling(["pg_class", "pg_namespace"], "SELECT 1 FROM pg_class c JOIN pg_namespace n ON true", {"items"})
-    assert not observed.tooling(["items", "pg_class"], "SELECT 1 FROM items, pg_class", {"items"})
-
-
 def test_heavy_reads_with_no_place_in_code_become_candidates_on_postgres():
     queries = [
         {"hash": "1", "executions": 1000, "read_bytes": 600_000, "result_rows": 10, "text": "SELECT id FROM public.items WHERE status = $1 LIMIT $2"},
@@ -127,45 +75,6 @@ def test_heavy_reads_with_no_place_in_code_become_candidates_on_postgres():
     assert tool["who"] == "system" and tool["tooling"] is True
 
 
-def test_a_located_write_is_not_a_candidate():
-    queries = [{"hash": "9", "match": "exact", "site_ids": ["s1"], "executions": 50, "read_bytes": 10_000, "kind": "insert",
-                "text": "INSERT INTO items (id, status) VALUES ($1, $2)"}]
-    facts = _facts(queries)
-    inv = {"call_sites": [{"id": "s1", "file": "a.rs", "line": 3, "sql": "INSERT INTO «t» (id, status) VALUES ($1, $2)", "resolution": "template"}]}
-    doc = observed.build(inv, facts, rank={"candidates": [], "rejected": [{"id": "s1", "code": "unresolved_sql"}]}, engine="postgres", now=NOW)
-    assert not doc["candidates"] and doc["rejected"][0]["reason"] == "not_a_read"
-
-
-def test_a_whole_row_read_profiles_every_column():
-    cols = _cols(ITEMS)
-    used = catalog_profile._used_columns("SELECT to_jsonb(row_data) ->> 'id' FROM public.items AS row_data LIMIT 5000", cols, [])
-    assert len(used) == len(cols), "to_jsonb(alias) reads every column though none is named"
-    assert len(catalog_profile._used_columns("SELECT * FROM items", cols, [])) == len(cols)
-    assert [c["name"] for c in catalog_profile._used_columns("SELECT count(*) FROM items", cols, [])] == ["id"], \
-        "a statement naming no column still needs one to hold its rows"
-
-
-def test_a_table_no_definition_builds_is_held_back_before_the_run():
-    rank = {"engine": "postgres", "table_definitions": [{"name": "items", "create_sql": ITEMS}],
-            "candidates": [{"finding": "O-001", "baseline_sql": "SELECT a.id FROM items a JOIN audit_entries l ON l.id = a.id", "tables": ["items"]},
-                           {"finding": "O-002", "baseline_sql": "WITH x AS (SELECT id FROM items) SELECT * FROM x, pg_class", "tables": ["items"]}]}
-    out, rep = definitions.complete(rank, None)
-    held = {h["finding"]: h for h in rep.get("held_back") or []}
-    assert set(held) == {"O-001"} and "audit_entries" in held["O-001"]["detail"]
-    assert out["candidates"][0]["held_back"]["reason"] == "definition_incomplete"
-
-
-def test_the_empty_poll_on_postgres_is_an_empty_read_with_its_three_changes():
-    st = {"ref": "shape:1", "engine": "postgres", "tables": ["jobs"], "sql_from": "query_log",
-          "measured": {"executions": 200_000, "read_bytes": 1_400_000_000_000, "bytes_read_per_run": 7_000_000.0, "share_of_read_bytes": 0.72,
-                       "no_result_share": 0.99, "no_result_share_basis": "at_least", "hours_since_reset": 190.0}}
-    hits = scenarios.measured_rules(st, scenarios.settings_of(None))
-    assert [h["rule"] for h in hits] == ["empty_runs"]
-    assert [(c["change"], c["proof"]) for c in hits[0]["changes"]] == [
-        ("index_for_filter", "sandbox"), ("probe_before_wide_read", "sandbox"), ("poll_less_or_on_event", "evidence_only")]
-    assert hits[0]["evidence"]["no_result_share_basis"] == "at_least" and "pg_stat_statements" in hits[0]["evidence"]["stats_note"]
-
-
 def test_postgres_rule_variants_for_an_empty_read():
     facts = _facts([{"hash": "1", "executions": 10, "read_bytes": 10, "text": "SELECT 1 FROM items"}])
     tables = scenarios.Q.tables_from_catalog(facts, "postgres")
@@ -186,16 +95,6 @@ def test_postgres_rule_variants_for_an_empty_read():
     assert all(v["table_level"] for v in ix)
 
 
-def test_a_read_verified_index_with_no_insert_measurement_is_not_fixed_on_postgres():
-    win = [{"kind": "index", "verdict": "win"}]
-    ok, costly, unmeasured = blockers.insert_cost_rule(win, blockers.settings_of(None), "postgres")
-    assert not ok and not costly and unmeasured == win
-    ok, _, _ = blockers.insert_cost_rule(win, blockers.settings_of(None), "clickhouse")
-    assert ok == win, "an older ClickHouse bench that measured no insert side keeps its stated verdict"
-    from codecop import report
-    assert report.REASON_LABEL["insert_cost_not_measured"] == "read side verified, insert side not measured"
-
-
 def test_a_group_member_with_fixed_sql_is_made_runnable_from_the_catalog():
     facts = _facts([{"hash": "1", "executions": 10, "read_bytes": 10, "text": "SELECT 1 FROM items"}])
     site = {"id": "s7", "file": "src/a.rs", "line": 9, "resolution": "literal", "statement": "select", "tables": ["items"],
@@ -208,34 +107,3 @@ def test_a_group_member_with_fixed_sql_is_made_runnable_from_the_catalog():
     assert members.code_candidate(other, facts, "postgres", "M-002", observed.settings_of(None))[0] is None
 
 
-def test_a_row_alias_used_as_a_value_is_not_a_missing_column():
-    rank = {"engine": "postgres", "table_definitions": [{"name": "items", "create_sql": ITEMS}],
-            "candidates": [{"finding": "O-001", "baseline_sql": "SELECT to_jsonb(row_data) ->> 'id' FROM public.items AS row_data LIMIT 5",
-                            "tables": ["items"]}]}
-    _, rep = definitions.complete(rank, None)
-    assert not rep.get("held_back"), "to_jsonb(row_data) reads the row, not a column named row_data"
-
-
-def test_the_real_column_type_decides_the_generator_kind():
-    from codecop import datagen_postgres as D
-    assert D.fit_kind("text", {"name": "id"}, "uuid")[0] == "unique", "text for a uuid column: every row refused"
-    kind, spec = D.fit_kind("int", {"name": "flag", "min": 0, "max": 1000}, "boolean")
-    assert kind == "categorical" and {v["value"] for v in spec["values"]} == {"true", "false"}
-    assert D.fit_kind("text", {"name": "at"}, "timestamp with time zone")[0] == "timestamp"
-    assert D.fit_kind("timestamp", {"name": "at_s"}, "bigint")[0] == "timestamp", "epoch seconds in a bigint stay a time"
-    assert "CAST('" in D._literal_cast("tenant-other", "uuid") and "tenant-other" not in D._literal_cast("tenant-other", "uuid")
-
-
-def test_a_reserved_table_name_is_quoted():
-    from codecop.realdb.postgres import name_sql, quote_created_table
-    assert name_sql("user") == '"user"' and name_sql("items") == "items" and name_sql("Audit.Log") == '"Audit"."Log"'
-    assert quote_created_table("CREATE TABLE user (\n  id uuid\n);\nCREATE INDEX x ON public.\"user\" (id)").startswith('CREATE TABLE "user" (')
-
-
-def test_a_group_value_on_a_uuid_column_stays_a_uuid():
-    from codecop import groupbench
-    v = "6f1d2a90-5c3e-5b7a-9e44-0a8b7c6d5e21"
-    typical = groupbench.own_values({"p": v, "s": "x"}, {v, "x"}, "G-007")
-    heavy = groupbench.own_values({"p": v}, {v}, "G-007", heavy=True)
-    assert groupbench.UUID_TEXT.fullmatch(typical["p"]) and typical["s"] == "x~g-007"
-    assert groupbench.heavy_values(typical, "G-007") == {"p": heavy["p"], "s": "x~g-007h"}

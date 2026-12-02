@@ -86,18 +86,26 @@ def cmd_gc(args) -> int:
     d = dk.Docker(cfg.docker_bin)
     runner = cfg.runner_key
     live = set()        # this command runs beside no worker of its own: a live worker's jobs are in its process
-    removed = d.remove_labelled({dk.RUNNER_LABEL: runner}, keep_roles=("state",)) if args.yes else None
+    removed = d.remove_labelled({dk.RUNNER_LABEL: runner}, keep_roles=("state", "testdata")) if args.yes else None
     if removed is None:
         for kind in ("container", "network", "volume"):
             for name in d.labelled(kind, {dk.LABEL: "1", dk.RUNNER_LABEL: runner}):
                 role = d.labels_of(kind, name).get(dk.ROLE_LABEL, "")
-                if role != "state" and name not in live:
+                if role not in ("state", "testdata") and name not in live:
                     print(f"would remove {kind} {name} ({role})")
         print("(run with --yes to remove; stop the worker first)")
     else:
         print({k: len(v) for k, v in removed.items()})
     for name in d.labelled("volume", {dk.LABEL: "1", dk.ROLE_LABEL: "state"}):
         print(f"state volume {name}: repository {d.labels_of('volume', name).get(dk.REPO_LABEL, '?')}")
+    from . import testdata as td
+    store = td.Store(cfg.work_path, runner)
+    if args.yes:
+        for g in td.sweep(d, store, runner_budget_bytes=int(cfg.testdata_budget_gb * 2**30)):
+            print(f"saved test data removed: {g.get('id') or '-'} ({g['why']})")
+    for _, engine, rec in store.all():
+        print(f"saved test data {rec.get('id')}: repository {rec.get('repo_id')}, {engine}, {rec.get('state')}, "
+              f"{int(rec.get('size_bytes') or 0) / 1e6:,.0f} MB, last used {rec.get('last_used_at')}")
     return 0
 
 

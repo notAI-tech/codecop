@@ -89,7 +89,8 @@ def _grouped(sites: list[dict], key) -> dict:
 
 def _tables(inventory: dict, sites: list[dict]) -> dict:
     definitions = inventory.get("tables") or []
-    defined = {t["name"].split(".")[-1] for t in definitions if not unresolved_name(t["name"])}
+    defined = {t["name"].split(".")[-1] for t in definitions if not unresolved_name(t["name"])} | \
+        {v["name"].split(".")[-1] for v in inventory.get("views") or []}
     referenced: set[str] = set()
     unresolved: set[str] = set()
     by_engine: dict[str, set[str]] = {}

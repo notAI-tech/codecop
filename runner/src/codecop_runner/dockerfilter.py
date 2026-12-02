@@ -5,12 +5,17 @@ daemon; this filter lets it do exactly that and nothing else:
 
 - reads: /_ping, /version, /info, /images/{name}/json, and container and volume list/inspect/logs/stats, the lists
   narrowed to objects labelled codecop.job=<this job>, single objects refused unless they carry that label;
-- POST /images/create: only images in the job's sandbox_allow list;
+- POST /images/create: only images in the job's sandbox_allow list and the isolated images (the exec container's stock
+  python image);
 - POST /containers/create: the body is rewritten, not trusted (labels, network, no ports, no privilege, no host
-  paths, the job's CPU, memory and pids limits, the runner's sandbox runtime);
-- start/stop/restart/kill/wait/exec/delete of this job's containers, exec start/resize/inspect of their execs (the
-  hijacked stream is passed through), volume create (labels forced, local driver, no driver options) and delete of
-  this job's volumes;
+  paths, the job's CPU, memory and pids limits (a smaller memory limit the caller asked for is kept: the transaction and
+  connection sandboxes ask for 512 MB and 256 MB), the runner's sandbox runtime); an isolated container (label
+  codecop.isolated=1: the exec container, the families' builders) gets no network, a read-only root, no capabilities and
+  a non-root user; an install container (label codecop.install=1) runs only CodeCop's pip program (wheels only, one
+  requirement) on the job's install network with only its cache volume;
+- start/stop/restart/kill/wait/exec/delete of this job's containers (not attach: a throwaway `docker run` is run
+  detached, then wait and logs), exec start/resize/inspect of their execs (the hijacked stream is passed through),
+  volume create (labels forced, local driver, no driver options) and delete of this job's volumes;
 - anything else: 403, reported as the job event security.docker_denied.
 
 An object that is not this job's answers 404, the same as one that does not exist: the filter does not tell a job
@@ -50,13 +55,17 @@ class FilterContext:
     memory_bytes: int = 16 * 2**30
     pids_limit: int = 4096
     runtime: str = "runc"
-    max_containers: int = 2
+    max_containers: int = 4                 # every engine's sandbox of a multi-engine scan, plus the small transaction /
+                                            # connection sandbox and a throwaway `docker run` (saved test data)
     # images an isolated builder run (codecop families: pure slice, agent-written driver) may use; forced to no network
-    isolated_allow: list[str] = field(default_factory=lambda: ["codecop-isolated-go", "codecop-isolated-rust", "codecop-isolated-python"])
+    isolated_allow: list[str] = field(default_factory=lambda: ["codecop-isolated-go", "codecop-isolated-rust", "codecop-isolated-python",
+                                                                "python"])
+    install_network: str = ""               # qj-<id>-pip: the exec container's install step (pip, wheels only); "" : no install
     io_device: str = ""
     io_write_bps: int = 0
     io_read_bps: int = 0
     io_weight: int = 0
+    cpuset: str = ""                        # the CPUs this job's sandboxes may be pinned to ("" : none, CpusetCpus dropped)
 
     @property
     def labels(self) -> dict[str, str]:
@@ -150,6 +159,46 @@ DROP_HOST_KEYS = ("PidMode", "IpcMode", "UsernsMode", "UTSMode", "Cgroup", "Cgro
                   "KernelMemory", "KernelMemoryTCP", "MemoryReservation", "MemorySwappiness")
 
 
+def cpu_set(spec: str) -> set[int]:
+    """"0-3,6" -> {0, 1, 2, 3, 6}; malformed -> empty."""
+    out: set[int] = set()
+    for part in str(spec or "").replace(" ", "").split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m or int(m.group(2) or m.group(1)) < int(m.group(1)):
+            return set()
+        out |= set(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+    return out
+
+
+# The exec container's install step (cli: codecop/exec.py INSTALL_SCRIPT, the same text: a test holds them equal). The only
+# container of a job that may have a network besides the sandbox network, and only to run exactly this program.
+INSTALL_SCRIPT = (
+    "import os,subprocess,sys\n"
+    "t,i,s=sys.argv[1:4]\n"
+    "rc=subprocess.call([sys.executable,'-m','pip','install','--only-binary=:all:','--no-input','--disable-pip-version-check',"
+    "'--no-cache-dir','--index-url',i,'--target',t,s])\n"
+    "for d,ds,fs in os.walk(t):\n"
+    " for n in ds+fs:\n"
+    "  p=os.path.join(d,n)\n"
+    "  if not os.path.islink(p):os.chmod(p,0o755 if os.path.isdir(p) or os.stat(p).st_mode&0o111 else 0o644)\n"
+    "os.path.isdir(t) and os.chmod(t,0o755)\n"
+    "sys.exit(rc)\n")
+INSTALL_TARGET = re.compile(r"^/cache/[A-Za-z0-9._=@+-]{1,160}$")
+INSTALL_SPEC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(==[0-9][A-Za-z0-9.+!-]{0,39})?$")
+INSTALL_INDEX = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._/-]*$")
+INSTALL_ENV = ("HOME=", "PIP_NO_CACHE_DIR=", "PYTHONDONTWRITEBYTECODE=")
+
+
+def install_cmd_ok(cmd) -> bool:
+    """The install container's command is exactly CodeCop's install program with a cache target, an https index and one
+    requirement (a name and an optional exact version: no URL, path, VCS or option)."""
+    return isinstance(cmd, list) and len(cmd) == 6 and cmd[:3] == ["python", "-c", INSTALL_SCRIPT] \
+        and all(isinstance(x, str) for x in cmd) and bool(INSTALL_TARGET.match(cmd[3])) and ".." not in cmd[3] \
+        and bool(INSTALL_INDEX.match(cmd[4])) and bool(INSTALL_SPEC.match(cmd[5]))
+
+
 def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
     """The body Docker receives for POST /containers/create, and the named volumes it mounts (each must be this
     job's: the caller checks). Raises Denied."""
@@ -157,9 +206,21 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         raise Denied("malformed body", 400)
     image = str(body.get("Image") or "")
     isolated = (body.get("Labels") or {}).get("codecop.isolated") == "1"
-    if not isolated and not image_allowed(image, ctx.sandbox_allow):
+    install = (body.get("Labels") or {}).get("codecop.install") == "1" and not isolated
+    if not isolated and not install and not image_allowed(image, ctx.sandbox_allow):
         raise Denied(f"image {image_repo(image) or '?'} is not allowed")
     host = dict(body.get("HostConfig") or {})
+    asked_memory = host.get("Memory")
+    asked_memory = int(asked_memory) if isinstance(asked_memory, int) and not isinstance(asked_memory, bool) and asked_memory > 0 else 0
+    memory = min(asked_memory, int(ctx.memory_bytes)) if asked_memory else int(ctx.memory_bytes)
+    # a smaller CPU quota the caller asked for is kept too (the engines of a scan measuring at the same time split the
+    # job's share); CPUs to pin to only within the job's CPU set, else the job's whole set
+    asked_cpus = host.get("NanoCpus")
+    asked_cpus = int(asked_cpus) if isinstance(asked_cpus, int) and not isinstance(asked_cpus, bool) and asked_cpus > 0 else 0
+    nano = min(asked_cpus, int(ctx.nano_cpus)) if asked_cpus else int(ctx.nano_cpus)
+    allowed = cpu_set(ctx.cpuset)
+    asked_set = cpu_set(str(host.get("CpusetCpus") or ""))
+    cpuset = (str(host.get("CpusetCpus")) if asked_set and asked_set <= allowed else ctx.cpuset) if allowed else ""
     volumes, mounts = _job_volume_names(host.get("Binds") or [], host.get("Mounts") or [])
     if host.get("VolumesFrom"):
         raise Denied("volumes-from is not allowed")
@@ -171,7 +232,7 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         "Privileged": False, "CapAdd": [], "SecurityOpt": ["no-new-privileges"],
         "Devices": [], "DeviceRequests": [], "DeviceCgroupRules": [], "Links": [], "ExtraHosts": [],
         "VolumesFrom": [], "OomKillDisable": False, "CgroupnsMode": "private",
-        "NanoCpus": int(ctx.nano_cpus), "Memory": int(ctx.memory_bytes), "MemorySwap": int(ctx.memory_bytes),
+        "NanoCpus": nano, "Memory": memory, "MemorySwap": memory,
         "PidsLimit": int(ctx.pids_limit), "Runtime": ctx.runtime,
         # I/O: the runner's caps, never the caller's
         "BlkioWeight": int(ctx.io_weight or 0), "BlkioWeightDevice": [], "BlkioDeviceReadIOps": [], "BlkioDeviceWriteIOps": [],
@@ -179,6 +240,8 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         "BlkioDeviceReadBps": [{"Path": ctx.io_device, "Rate": int(ctx.io_read_bps)}] if ctx.io_device and ctx.io_read_bps else [],
         "RestartPolicy": {"Name": "no"}, "AutoRemove": bool(host.get("AutoRemove")),
     })
+    if cpuset:
+        host["CpusetCpus"] = cpuset
     shm = int(host.get("ShmSize") or 0)
     if shm > ctx.memory_bytes // 2:
         host["ShmSize"] = int(ctx.memory_bytes // 2)
@@ -195,6 +258,27 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         host.update({"NetworkMode": "none", "ReadonlyRootfs": True, "CapDrop": ["ALL"]})
         out["NetworkingConfig"] = {"EndpointsConfig": {}}
         out["Labels"] = {**out["Labels"], "codecop.isolated": "1"}
+    if isolated:
+        # the caller's pids cap when lower than the job's; the exec container (label codecop.exec=1) never runs as root
+        # (the families' builder images write their root-owned scratch and keep their user)
+        asked_pids = (body.get("HostConfig") or {}).get("PidsLimit")
+        if isinstance(asked_pids, int) and not isinstance(asked_pids, bool) and 0 < asked_pids < int(ctx.pids_limit):
+            host["PidsLimit"] = asked_pids
+        if (body.get("Labels") or {}).get("codecop.exec") == "1":
+            out["User"] = "65534:65534"
+    if install:
+        if not ctx.install_network:
+            raise Denied("this job has no install step")
+        if not image_allowed(image, ctx.isolated_allow):
+            raise Denied(f"image {image_repo(image) or '?'} is not allowed for an install")
+        if not install_cmd_ok(body.get("Cmd")) or body.get("Entrypoint") not in (None, [], ""):
+            raise Denied("an install runs only CodeCop's install program")
+        if len(volumes) != 1 or mounts or not all(str(b).split(":")[1:2] == ["/cache"] for b in host.get("Binds") or []):
+            raise Denied("an install mounts only its cache volume at /cache")
+        out["Env"] = [e for e in body.get("Env") or [] if isinstance(e, str) and e.startswith(INSTALL_ENV)]
+        host.update({"NetworkMode": ctx.install_network, "ReadonlyRootfs": True, "CapDrop": ["ALL"]})
+        out["NetworkingConfig"] = {"EndpointsConfig": {ctx.install_network: {}}}
+        out["Labels"] = {**out["Labels"], "codecop.install": "1"}
     out.pop("Volumes", None) if out.get("Volumes") is None else None
     return out, volumes
 
@@ -225,6 +309,7 @@ class Route:
 
 
 CONTAINER_READ = {"json", "logs", "stats", "top", "changes"}
+ACTIVE = ("created", "running", "restarting", "paused")    # the states counted against max_containers
 CONTAINER_POST = {"start", "stop", "restart", "kill", "wait", "resize"}
 
 
@@ -395,10 +480,17 @@ class DockerFilter:
         cid = (json.loads(body or b"{}") or {}).get("ContainerID") or ""
         return bool(cid) and await self.owns("containers", cid)
 
-    async def job_container_count(self) -> int:
-        q = urllib.parse.urlencode({"all": "1", "filters": json.dumps({"label": [self.ctx.job_label, SANDBOX_ROLE]})})
+    async def job_container_count(self, besides: str = "") -> int:
+        """This job's sandbox containers that hold or may take CPU and memory (created, running, paused: not those that
+        exited, such as an engine's sandbox stopped for its saved test data), other than `besides` (a name or id)."""
+        q = urllib.parse.urlencode({"all": "1", "filters": json.dumps({"label": [self.ctx.job_label, SANDBOX_ROLE],
+                                                                       "status": list(ACTIVE)})})
         status, body = await self.upstream("GET", f"/containers/json?{q}")
-        return len(json.loads(body or b"[]")) if status == 200 else 0
+        if status != 200:
+            return 0
+        rows = json.loads(body or b"[]")
+        b = besides.lstrip("/")
+        return sum(1 for r in rows if not b or not (str(r.get("Id", "")).startswith(b) or b in [n.lstrip("/") for n in r.get("Names") or []]))
 
     async def decide(self, req: Request) -> tuple[str, bytes, bool]:
         """(target, body, hijack) to send upstream, or Denied."""
@@ -411,7 +503,7 @@ class DockerFilter:
             query = with_job_filter(query, self.ctx)
         elif r.kind == "pull":
             params = dict(urllib.parse.parse_qsl(query))
-            if params.get("fromSrc") or not image_allowed(params.get("fromImage", ""), self.ctx.sandbox_allow):
+            if params.get("fromSrc") or not image_allowed(params.get("fromImage", ""), self.ctx.sandbox_allow + self.ctx.isolated_allow):
                 raise Denied(f"image {image_repo(params.get('fromImage', '')) or '?'} is not allowed")
         elif r.kind == "create":
             try:
@@ -433,6 +525,9 @@ class DockerFilter:
         elif r.kind in ("container", "exec_create"):
             if not await self.owns("containers", r.obj):
                 raise Denied(f"No such container: {r.obj}", 404)
+            if req.method == "POST" and path.endswith(("/start", "/restart")) and \
+                    await self.job_container_count(besides=r.obj) >= self.ctx.max_containers:
+                raise Denied(f"a job may run at most {self.ctx.max_containers} sandbox containers at once", 409)
             if r.kind == "exec_create":
                 try:
                     body = json.dumps(rewrite_exec(json.loads(body or b"{}"))).encode()

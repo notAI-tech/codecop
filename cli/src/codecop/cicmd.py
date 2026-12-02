@@ -322,13 +322,13 @@ def verified_sites(results: list[dict]) -> int:
     return len({s for g in _fix_groups(results).values() for s in g["sites"]})
 
 
-def headline(results: list[dict]) -> str:
-    """The comment's heading, counts first: `### CodeCop · 2 new · 1 worse · 1 verified fix · 2 call sites`, or
-    `· No new findings`."""
+def headline(results: list[dict], flagged: int = 0) -> str:
+    """The comment's heading, counts first: `### CodeCop · 2 flagged · 2 new · 1 worse · 1 verified fix · 2 call sites`, or
+    `· No new findings`. Flagged (prflags.py): new-code problems with evidence, not sandbox-verified."""
     new = sum(len(r["new"]) for r in results)
     worse = sum(len(r["worse"]) for r in results)
     fixes = verified_fixes(results)
-    parts = ([f"{new} new"] if new else []) + ([f"{worse} worse"] if worse else [])
+    parts = ([f"{flagged} flagged"] if flagged else []) + ([f"{new} new"] if new else []) + ([f"{worse} worse"] if worse else [])
     if not parts:
         parts = ["No new findings"]
     if fixes:
@@ -363,7 +363,8 @@ def context_line(head_commit: str, base_branch: str, behind: dict | None, scope:
 
 
 def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | None], scope: dict | None, agent: dict,
-           fail_on: str, reasons: list[str], project: str, head_commit: str = "", behind: dict | None = None) -> str:
+           fail_on: str, reasons: list[str], project: str, head_commit: str = "", behind: dict | None = None,
+           flags: list[dict] | None = None) -> str:
     """The pull-request comment. Its first line is the marker `codecop ci comment` finds it again by; the second the counts
     (new, worse, verified fixes), the third what was compared with what. `behind`: {commit, commits} of the base run."""
     new = [f for r in results for f in r["new"]]
@@ -379,7 +380,7 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         lines.append(f"The console has no completed run of `{base_branch}` for `{project}` yet, so nothing can be called new. "
                      f"This scan reported {total} finding{'s' if total != 1 else ''}. A scheduled scan of `{base_branch}` creates the base.")
     else:
-        lines.append(headline(results))
+        lines.append(headline(results, len(flags or [])))
         lines.append(context_line(head_commit, base_branch, behind, scope, agent))
         against = []
         for r in compared:
@@ -401,10 +402,13 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
                      + (f", {by.get('table_definition_changed', 0):,} reading {len(tables):,} table{'s' if len(tables) != 1 else ''} "
                         f"whose definition changed" if tables else "")
                      + "). The rest of the repository was not ranked.")
+    from . import prflags        # new-code problems first: flagged with evidence, apart from what the sandbox verified
+    lines += prflags.lines(flags or [], several, _cell, _where, MAX_ROWS)
     if new:
         lines += ["", "#### New findings", "", "| Finding | Severity | Where | What | Sandbox result |", "|---|---|---|---|---|"]
         for f in new[:MAX_ROWS]:
-            verdict = STATUS_WORDS.get(f["status"], f["status"]) + (f": {f['summary'][:110]}" if f.get("summary") else "")
+            verdict = (fixgroups.PROOF_WORDS.get(f.get("proof") or "", "") if f["status"] == "verified" and f.get("proof") not in (None, "proven")
+                       else STATUS_WORDS.get(f["status"], f["status"])) + (f": {f['summary'][:110]}" if f.get("summary") else "")
             label = f["finding"] + (f" ({f['engine']})" if several and f["engine"] else "")
             lines.append(f"| {_cell(label)} | {_cell(f['severity'])} | {_where(f)} | {_cell(f['title'])} | {_cell(verdict)} |")
         if len(new) > MAX_ROWS:
@@ -536,6 +540,14 @@ def behind_of(root: Path, bases: dict[str, dict | None], scope: dict | None) -> 
     return {"commit": commit, "commits": behind, "ahead": ahead, "rule": run.get("base_rule") or "local", "run": run.get("id")}
 
 
+def _ci_settings(root: Path) -> dict:
+    try:
+        from .cli import load_config
+        return load_config(root).get("ci") or {}
+    except Exception:       # noqa: BLE001 -- a broken codecop.toml is said by the commands that read it
+        return {}
+
+
 @ci_app.command("compare")
 def compare_cmd(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
@@ -614,8 +626,15 @@ def compare_cmd(
     reasons = threshold(results, fail_on)
     head_commit = (runs[0]["findings"].get("repo") or {}).get("commit", "")
     behind = behind_of(root, bases, scope)
+    from . import prflags
+    try:
+        ref = (scope.get("base") or scope.get("ref")) if scope else base_ref_of(root, base_branch)
+        hunks = pr_hunks(root, ref) if ref else None
+    except Exception:       # noqa: BLE001 -- no diff to read (not a git checkout): compare's new findings only
+        hunks = None
+    flags = prflags.collect(runs, hunks, {f.get("id") for r in results for f in r["new"]}, _ci_settings(root))
     body = render(results, base_branch=base_branch, bases=bases, scope=scope, agent=_agent(runs), fail_on=fail_on, reasons=reasons,
-                  project=name, head_commit=head_commit, behind=behind)
+                  project=name, head_commit=head_commit, behind=behind, flags=flags)
     head_cov = coverage_mod.from_out_dir(scan_dir)
     if head_cov:
         # a scan scoped to the change judges only what it touches: its share is not comparable with the base's full scan,
@@ -624,7 +643,7 @@ def compare_cmd(
         body = coverage_line(body, coverage_mod.one_line(head_cov, {"judged_share": base_share} if comparable else None))
     summary = {"schema_version": 1, "tool_version": __version__, "project": name, "base_branch": base_branch, "fail_on": fail_on,
                "failed": bool(reasons), "reasons": reasons, "exit_code": EXIT_THRESHOLD if reasons else 0,
-               "new": sum(len(r["new"]) for r in results), "worse": sum(len(r["worse"]) for r in results),
+               "new": sum(len(r["new"]) for r in results), "worse": sum(len(r["worse"]) for r in results), "flagged": flags,
                "verified_fixes": verified_fixes(results), "verified_call_sites": verified_sites(results),
                "head_commit": head_commit, "base": behind,
                "gone": sum(len(r["gone"]) for r in results), "compared": any(r["compared"] for r in results),

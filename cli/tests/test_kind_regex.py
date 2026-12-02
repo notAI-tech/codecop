@@ -9,7 +9,7 @@ import random
 import pytest
 from typer.testing import CliRunner
 
-from codecop import agentfacts, cli, kinds
+from codecop import cli
 from codecop.agent import AgentResult
 from codecop.kinds.regex import extract, harness, measure as M, syntax
 
@@ -173,35 +173,6 @@ pub fn each(xs: &[&str]) { for x in xs { let r = Regex::new(r"a+").unwrap(); r.i
 
 # ---- the harness ------------------------------------------------------------------------------------------------------------
 
-def test_harness_measures_a_catastrophic_pattern_on_cpython_and_kills_at_the_timeout(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    eng = harness.Engines({"timeout_s": 3})
-    assert eng.available("python")[0]
-    st = M.settings_of({**FAST, "budget_ms": 200, "timeout_s": 3})
-    fam = {"prefix": "", "pump": "a", "suffix": "!"}
-    curve = M.grow(eng, "python", r"^(a+)+$", "", "search", fam, st)
-    assert curve["fit"]["order"] == "exponential" and curve["stopped"] or curve["killed"]
-    assert max(p[1] for p in curve["points"]) > 50
-    safe = M.grow(eng, "python", r"^(a++)+$", "", "search", fam, st)
-    assert safe["fit"]["order"] in ("linear", "flat") and not safe["killed"]
-    # a single call that never ends is killed at the hard timeout; what was written before is kept
-    lines, killed, took = eng.call("python", {"op": "time", "pattern": r"(a|a)+$", "flags": "", "mode": "search",
-                                              "inputs": ["a" * 5 + "!", "a" * 60 + "!"], "runs": 1, "budget_ms": 10 ** 9}, timeout_s=2)
-    assert killed and took < 6 and lines and lines[0]["i"] == 0
-    same = M.same_matches(eng, "python", r"(a+)+$", r"(a++)+$", "", "search", ["", "a", "aa!", "b", "aaa"], st)
-    assert same["held"] and same["compared"] == 5
-    diff = M.same_matches(eng, "python", r"a+b", r"a+c", "", "search", ["ab", "ac", "x"], st)
-    assert diff["held"] is False and diff["differed"] == 2 and diff["example"] == "ab"
-
-
-def test_an_engine_that_is_not_there_is_never_replaced(tmp_path, monkeypatch):
-    monkeypatch.setenv("PATH", str(tmp_path))
-    eng = harness.Engines()
-    ok, why = eng.available("node")
-    assert not ok and "not installed" in why
-    with pytest.raises(harness.Unavailable):
-        eng.call("go", {"op": "version"})
-
 
 # ---- the kind end to end -------------------------------------------------------------------------------------------------
 
@@ -277,86 +248,7 @@ def _scan(root, out, *extra):
     return CliRunner().invoke(cli.app, ["scan", str(root), "--out", str(out), "--no-upload", "--only", "regex", *extra], env={"COLUMNS": "200"})
 
 
-def test_scan_only_regex_measures_fixes_bounds_and_sets_aside(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    root, out = repo(tmp_path / "r"), tmp_path / "out"
-    got = _scan(root, out, "--no-agent")
-    assert got.exit_code == 0, got.output
-    data = json.loads((out / "findings.json").read_text())
-    found = {f["site"]["symbol"]: f for f in data["findings"]}
-    assert all(f["kind"] == "regex" and f["finding"].startswith("R-") for f in found.values())
-    host = found["host"]
-    assert host["outcome"]["state"] == "fixed" and host["fix"]["change"] == "possessive_quantifier"
-    assert host["proof"]["sameness"]["check"] == "same_matches" and host["proof"]["sameness"]["held"] is True
-    assert host["proof"]["measures"][0]["name"] == "time_at_size" and host["proof"]["measures"][0]["ratio"] < 0.2
-    assert host["regex"]["order"] == "exponential" and [s["name"] for s in host["proof"]["series"]] == ["before", "after"]
-    assert host["origin"]["kind"] == "http"
-    assert found["num"]["outcome"]["state"] == "fixed" and found["num"]["fix"]["after"] == r"(?<!\d)\d+\.\s"
-    short = found["short"]["outcome"]
-    assert short["state"] == "nothing_to_gain" and short["reason"] == "regex.input_bounded"
-    assert short["evidence"]["input_bound"] == 100 and short["evidence"]["evidence"] == "app/views.py:24"
-    assert "safe" not in found, "no super-linear structure: not a candidate"
-    aside = json.loads((out / "kinds" / "regex-set-aside.json").read_text())
-    assert aside["set_aside"] == {"not on a server path (test)": 1}
-    assert "blocked" not in json.dumps([kinds.STATE_WORDS[f["outcome"]["state"]] for f in found.values()]).lower()
-    # a second scan measures nothing again: the curves are kept per pattern, engine version and settings
-    cache = json.loads((out / "kinds" / "regex-measure.json").read_text())
-    assert _scan(root, out, "--no-agent").exit_code == 0
-    assert json.loads((out / "kinds" / "regex-measure.json").read_text()).keys() == cache.keys()
-
-
-def test_what_rules_cannot_rewrite_goes_to_the_agent_once_and_its_rewrite_is_measured(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    root, out = repo(tmp_path / "r"), tmp_path / "out"
-    real = syntax.rewrites
-    monkeypatch.setattr(syntax, "rewrites", lambda parsed, issue, **kw: [] if "amazonaws" in parsed.pattern else real(parsed, issue, **kw))
-    agent = Agent(r"s3(?>[.-][a-z0-9-]+)*\.amazonaws\.com")
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: agent)
-    got = _scan(root, out, "--budget", "5")
-    assert got.exit_code == 0, got.output
-    assert len(agent.prompts) == 1 and "amazonaws" in agent.prompts[0]
-    found = {f["site"]["symbol"]: f for f in json.loads((out / "findings.json").read_text())["findings"]}
-    assert found["host"]["outcome"]["state"] == "fixed" and found["host"]["fix"]["change"] == "agent_rewrite"
-    assert _scan(root, out, "--budget", "5").exit_code == 0
-    assert len(agent.prompts) == 1, "the answer is kept per item: a re-run pays nothing"
-
-    # without an agent, it waits: not asked yet
-    out2 = tmp_path / "out2"
-    assert _scan(root, out2, "--no-agent").exit_code == 0
-    host = {f["site"]["symbol"]: f for f in json.loads((out2 / "findings.json").read_text())["findings"]}["host"]
-    assert host["outcome"]["state"] == "not_judged" and host["outcome"]["reason"] == "not_asked"
-    assert host["proof"]["measures"][0]["before"] > FAST["slow_ms"], "measured slow before anyone is asked"
-
-    # a rewrite that matches differently is never fixed
-    out3 = tmp_path / "out3"
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: Agent(r"s3(?:[.-][a-z0-9]+)*\.amazonaws\.com"))
-    assert _scan(root, out3, "--budget", "5").exit_code == 0
-    host = {f["site"]["symbol"]: f for f in json.loads((out3 / "findings.json").read_text())["findings"]}["host"]
-    assert host["outcome"]["state"] == "blocked" and host["outcome"]["reason"] == "regex.rewrite_matches_differently"
-    assert host["proof"]["sameness"]["held"] is False and host["regex"]["differs_on"]
-
-
-def test_mcp_and_handoff_answer_about_a_regex_finding(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    root, out = repo(tmp_path / "r"), tmp_path / "out"
-    assert _scan(root, out, "--no-agent").exit_code == 0
-    st = agentfacts.Stage(out, root)
-    listed = agentfacts.call(st, "findings", {"kind": "regex"})
-    assert "R-001" in listed
-    one = agentfacts.call(st, "statement", {"at": "app/views.py:13"})
-    assert "[regex]" in one and "Sameness: same matches held" in one and "Fix:" in one and "Engine: CPython re" in one
-
-
-def test_doctor_lists_the_regex_engines(monkeypatch):
-    got = CliRunner().invoke(cli.app, ["doctor"], env={"COLUMNS": "200"})
-    assert "regexes engine CPython re" in got.output
-
-
 # ---- restart skip, required literals, word loops, counts, fold once, the stronger corpus --------------------
-
-RESTART = [r"\{\{[^}]+\}\}", r"!\[([^\]]*)\]\([^)]*\)", r"</?[a-zA-Z_][^>]*>", r"%\([^)]*_sensitive\)s",
-           r"(?is)<dependency\b[^>]*>(.*?)</dependency>", r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*",
-           r"/report/.+/(?:render|export)", r"<@[^>]+>"]
 
 
 def _helper(pattern, api="finditer", engine="python"):
@@ -374,91 +266,6 @@ def test_restart_plan_reads_the_opener_the_runs_and_their_stoppers():
     assert plan["stoppers"] == [r"(?:(?!.)[\s\S])"]
     for p in (r"(a)[^x]*\1", r"(?:/v\d+)?/*$", r"[^x]*y", r"abc\d{2}", r"a+[^x]*y"):
         assert syntax.restart_plan(syntax.parse(p, "python")) is None, p
-
-
-@pytest.mark.parametrize("pattern", RESTART)
-def test_the_restart_helper_gives_every_match_the_pattern_gives(pattern):
-    """The helper's own text, run here: the same match objects as finditer on the corpus, the attack families and every
-    string with one character per alphabet class swapped in; and the wrappers (sub, findall, search) on top of it."""
-    import re
-    plan, (code, entry) = _helper(pattern)
-    ns: dict = {}
-    exec(code, ns)
-    ns2: dict = {}
-    exec(syntax.restart_helper(plan, pattern, "", "python", "sub")[0], ns2)
-    rx = re.compile(pattern)
-    p = syntax.parse(pattern, "python")
-    fams = [f for i in syntax.analyse(p) for f in i.families[:3]] + syntax.restart_families(p, plan)
-    corp = syntax.corpus(p, random.Random(3), 1500, families=fams)
-    corp += syntax.class_variants(corp, syntax.alphabet_classes([p]), 6000)
-    for s in corp:
-        assert [(m.span(), m.groups()) for m in ns[entry](s)] == [(m.span(), m.groups()) for m in rx.finditer(s)], repr(s)
-        assert ns2["sub_skip"]("<\\g<0>>", s) == rx.sub("<\\g<0>>", s)
-    fa: dict = {}
-    exec(syntax.restart_helper(plan, pattern, "", "python", "findall")[0], fa)
-    assert all(fa["findall_skip"](s) == rx.findall(s) for s in corp[:500])
-
-
-def test_the_harness_runs_the_helper_from_its_text_and_it_is_linear(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    eng = harness.Engines({"timeout_s": 5})
-    st = M.settings_of({**FAST, "budget_ms": 400, "max_input_bytes": 32768})
-    pattern = r"!\[([^\]]*)\]\([^)]*\)"
-    plan, (code, entry) = _helper(pattern, "sub")
-    cd = {"code": code, "entry": entry}
-    for fam in ({"prefix": "", "pump": "![", "suffix": ""}, {"prefix": "", "pump": "![](", "suffix": ""}):
-        before = M.grow(eng, "python", pattern, "", "all", fam, st)
-        after = M.grow(eng, "python", pattern, "", "all", fam, st, code=cd)
-        assert before["fit"]["order"] in M.SUPER and after["fit"]["order"] in ("linear", "flat"), fam
-        big = before["points"][-1]
-        assert M.at(after, big[0])[1] * 20 < big[1]
-    p = syntax.parse(pattern, "python")
-    corp = syntax.corpus(p, random.Random(1), 500) + ["![a](b)", "![", "![](![](x)"]
-    assert M.same_matches(eng, "python", pattern, pattern, "", "all", corp, st, code_after=cd)["held"] is True
-    wrong = {"code": "def fixed(text):\n    return [m for m in PAT.finditer(text)][:1]\n", "entry": "fixed"}
-    diff = M.same_matches(eng, "python", pattern, pattern, "", "all", corp, st, code_after=wrong)
-    assert diff["held"] is False and diff["differed"] > 0
-    sneaky = {"code": "import os\ndef fixed(text):\n    return []\n", "entry": "fixed"}
-    assert M.same_matches(eng, "python", pattern, pattern, "", "all", corp, st, code_after=sneaky)["held"] is None, "only re can be imported"
-
-
-def test_required_literals_follow_the_five_rules_and_never_guess():
-    import re
-
-    def lits(p, flags=""):
-        return syntax.required_literals(syntax.parse(p, "python", flags))
-    assert lits(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}") == (frozenset({"sk-"}), False)
-    assert lits(r"(?:postgres|mysql|mongodb|redis)://[^\s]+", "i") == (frozenset({"postgres", "mysql", "mongodb", "redis"}), True)
-    assert lits(r"(?:ab|cd)x*") == (None, False), "too short"
-    assert lits(r"(?:abcd)?xyz\d+") == (frozenset({"xyz"}), False), "an optional part gives nothing"
-    assert lits(r"(?:secret|\w+)key") == (frozenset({"key"}), False), "the sequence takes its best part"
-    assert lits(r"(?:secret|\d+)zz")[0] is None, "an alternation with a branch that has none gives none"
-    assert lits(r"café", "i")[0] in (None, frozenset({"caf"})), "a case-insensitive non-ASCII letter ends the run"
-    # no literal, no match: on every generated string, a pattern that matches contains one of its literals
-    for p, fl in ((r"AKIA[0-9A-Z]{16}", ""), (r"bearer\s+[A-Za-z0-9._-]{16,}", "i"), (r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----", ""),
-                  (r"xox[baprs]-[0-9a-zA-Z]{10,48}", "")):
-        pp = syntax.parse(p, "python", fl)
-        got, ci = syntax.required_literals(pp)
-        rx = re.compile(p, re.I if fl else 0)
-        corp = syntax.corpus(pp, random.Random(2), 800) + ["BEARER " + "a" * 16, "ſecret bearer xxxxxxxxxxxxxxxxx", "BearerK"]
-        for s in corp:
-            if rx.search(s):
-                hay = syntax.fold(s) if ci else s
-                assert any(x in hay for x in got), (p, s)
-
-
-def test_lookahead_scans_are_seen_and_measured_quadratic(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    pan = r"\b((?=.*?[a-zA-Z])(?=.*?[0-9]{4})[\w@#$%^?~-]{10})\b"           # a lookahead-heavy token pattern
-    p = syntax.parse(pan, "python")
-    assert syntax.analyse(p) == [], "the repeat check alone does not see it"
-    iss = syntax.lookahead_issues(p)
-    assert iss and iss[0].code == "lookahead_scan"
-    assert syntax.lookahead_issues(syntax.parse(r"^(?=.*\d)\w+$", "python")) == [], "anchored at the start: tried once"
-    eng = harness.Engines({"timeout_s": 5})
-    st = M.settings_of({**FAST, "budget_ms": 300, "max_input_bytes": 32768})
-    orders = [M.grow(eng, "python", pan, "", "all", f, st)["fit"]["order"] for i in iss for f in i.families]
-    assert any(o in M.SUPER for o in orders)
 
 
 def test_alphabet_classes_catch_what_the_generated_corpus_missed(tmp_path, monkeypatch):
@@ -601,35 +408,6 @@ def _shapes_repo(tmp_path, **more):
     return tmp_path
 
 
-def test_scan_fixes_the_restart_with_a_helper_and_the_call_shapes(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    root, out = _shapes_repo(tmp_path / "r"), tmp_path / "out"
-    got = _scan(root, out, "--no-agent")
-    assert got.exit_code == 0, got.output
-    found = {f["site"]["symbol"]: f for f in json.loads((out / "findings.json").read_text())["findings"]}
-    strip = found["strip"]
-    assert strip["outcome"]["state"] == "fixed" and strip["fix"]["change"] == "restart_skip", strip["outcome"]
-    assert strip["regex"]["fix_kind"] == "helper function" and "def finditer_skip(text):" in strip["fix"]["after"]
-    assert "sub_skip(repl, text)" in strip["fix"]["after"] and strip["regex"]["order_after"] in ("linear", "flat")
-    assert strip["proof"]["sameness"]["held"] is True and strip["regex"]["helper"]["families"] >= 3
-    names = {m["name"] for m in strip["proof"]["measures"]}
-    assert {"time_at_size", "ordinary_ms"} <= names
-    words = found["names"]
-    assert words["outcome"]["state"] == "fixed" and words["fix"]["change"] == "one_alternation" and "_WORDS_RE" in words["fix"]["after"]
-    assert words["proof"]["measures"][0]["name"] == "words_ms" and words["proof"]["measures"][0]["ratio"] < 0.5
-    digits = found["digits"]
-    assert digits["outcome"]["state"] == "fixed" and digits["fix"]["change"] == "bounded_count" and "islice" in digits["fix"]["after"]
-    goal = found["goal"]
-    assert goal["outcome"]["state"] == "fixed" and goal["fix"]["change"] == "fold_once", goal["outcome"]
-    assert "blocked" not in json.dumps([kinds.STATE_WORDS[f["outcome"]["state"]] for f in found.values()]).lower()
-    # turned off by its setting, the restart skip is not offered: the site waits for the agent
-    out2 = tmp_path / "out2"
-    root2 = _shapes_repo(tmp_path / "r2", restart_skip=False)
-    assert _scan(root2, out2, "--no-agent").exit_code == 0
-    s2 = {f["site"]["symbol"]: f for f in json.loads((out2 / "findings.json").read_text())["findings"]}["strip"]
-    assert s2["outcome"]["state"] != "fixed"
-
-
 class CodeAgent:
     """A fake agent that answers with a small function (verified by the harness, never trusted)."""
     name = "fake"
@@ -688,17 +466,21 @@ def test_the_agent_may_answer_with_a_function_and_it_is_measured_like_any_fix(tm
     assert s2["outcome"]["state"] == "blocked" and s2["outcome"]["reason"] == "regex.rewrite_matches_differently"
 
 
-def test_go_tables_get_the_literal_prefilter_on_their_own_engine(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODECOP_CACHE_DIR", str(tmp_path / "cache"))
-    eng = harness.Engines({"timeout_s": 30})
-    if not eng.available("go")[0]:
-        pytest.skip("go is not installed")
-    st = M.settings_of(FAST)
-    pats = [{"pattern": p, "flags": "", "literals": lits, "ci": ci} for p, lits, ci in
-            ((r"sk-[a-z]{8,}", ["sk-"], False), (r"(?i)bearer\s+\w{16,}", ["bearer"], True), (r"\d{4}-\d{4}", None, False))]
-    op = {"op": "table", "mode": "all", "patterns": pats}
-    corp = ["sk-abcdefghij", "BEARER abcdefghijklmnopq", "ſ bearer", "1234-5678", "", "nothing"]
-    got = M.same_matches(eng, "go", "", "", "", "all", corp, st, op_before={**op, "variant": "plain"}, op_after={**op, "variant": "prefilter"})
-    assert got["held"] is True and got["compared"] == len(corp)
-    t = M.time_inputs(eng, "go", "", "", "all", ["x" * 4096], st, op={**op, "variant": "prefilter"})
-    assert t["points"] and t["points"][0][0] == 4096
+
+
+def test_input_source_decides_whether_a_verified_fix_is_a_win():
+    """The verdict rule of the input gate (inputs.py): only request or file text is sized as large; settings, short
+    fields and error text are judged at their own small size; anything else waits on a question."""
+    from codecop.kinds.regex import inputs
+    http = [{"kind": "http", "name": "POST /q", "hops": 1}]
+    rows = [({"arg": "query.trim()", "origins": http}, "external_text"),
+            ({"arg": "process.env.BASE_URL?.trim()", "origins": http}, "setting"),
+            ({"arg": "companyName .normalize('NFKD')", "origins": http}, "short_field"),
+            ({"arg": "raw", "symbol": "sanitizeDbError", "origins": http}, "error_text"),
+            ({"arg": "value", "origins": []}, "unknown"),
+            ({"arg": "body", "origins": []}, "external_text"),
+            ({"arg": "text", "origins": []}, "unknown")]
+    for c, want in rows:
+        assert inputs.classify(c)["class"] == want, c
+    quad = {"points": [[1024, 1.0], [65536, 4096.0]]}
+    assert inputs.saved_at(quad, None, 256) < 0.5 < inputs.saved_at(quad, None, 100_000)

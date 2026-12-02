@@ -261,11 +261,46 @@ def heavy_values(params: dict, plan_id: str) -> dict:
             for k, v in params.items()}
 
 
-def _pinned(cands: list[dict], profile: dict) -> set[str]:
+TEXT_TYPE = re.compile(r"^(?:text|varchar|character varying|citext|string|name|json|jsonb|uuid)\b|^(?:string)$", re.I)
+TAG_ROOM = 12          # the longest tag a group gives a value: `~` + the group id + `h`
+TYPED_LOOKING = re.compile(r"^(?:true|false|t|f|yes|no|on|off|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|\d{4}-\d{2}-\d{2}(?:[ t][\d:.+-]+z?)?)$", re.I)
+
+
+def taggable(value: str, col_type: str | None) -> bool:
+    """Whether a pinned value can take the group's tag in its column: a text-like column only (a UUID is replaced by a
+    derived UUID, never suffixed). A boolean, number, date, enum or a fixed-length string (char(n), FixedString(N))
+    refuses `value~g-001`, so it keeps the members' value. Without a known type a value that reads as a boolean, a
+    number or a date is left alone too."""
+    if col_type:
+        from .typedparams import _base
+        t = _base(col_type).strip()
+        if UUID_TEXT.fullmatch(value):
+            return bool(re.match(r"(?i)uuid\b|text\b|varchar|character varying|string$", t))
+        n = re.search(r"\((\d+)\)\s*$", t)
+        if n and len(value) + TAG_ROOM > int(n.group(1)):
+            return False            # varchar(n): the tagged value would not fit
+        return bool(TEXT_TYPE.match(t)) and not re.match(r"(?i)uuid\b", t)
+    return not TYPED_LOOKING.match(value.strip())
+
+
+def _pinned(cands: list[dict], profile: dict, columns: dict[str, dict[str, str]] | None = None) -> set[str]:
+    """The values the members' fixtures pin that can take the group's tag: a value pinned in any column that cannot
+    hold a tagged value (taggable) stays the members' own everywhere, so the group's rows never carry `true~g-001` in
+    a boolean column."""
     from . import fidelity
+    from .typedparams import _bare
     ids = {c["finding"] for c in cands}
-    return {str(v.get("value")) for t in profile.get("tables") or [] for f in t.get("fixtures") or []
-            if ids & set(fidelity._fixture_ids(f.get("id"))) for v in f.get("values") or []}
+    ok: dict[str, bool] = {}
+    for t in profile.get("tables") or []:
+        cols = (columns or {}).get(_bare(t.get("name") or "")) or {}
+        for f in t.get("fixtures") or []:
+            if not ids & set(fidelity._fixture_ids(f.get("id"))):
+                continue
+            for v in f.get("values") or []:
+                value = str(v.get("value"))
+                typ = cols.get(str(v.get("column") or "").lower())
+                ok[value] = ok.get(value, True) and taggable(value, typ)
+    return {v for v, good in ok.items() if good}
 
 
 def prepare(groups_doc: dict, rank: dict, profile: dict, settings: dict | None = None) -> tuple[dict, list[dict]]:
@@ -274,6 +309,11 @@ def prepare(groups_doc: dict, rank: dict, profile: dict, settings: dict | None =
     cfg = settings_of(settings)
     profile = copy.deepcopy(profile)
     plans = []
+    from .typedparams import columns_from_definitions
+    try:
+        columns = columns_from_definitions(rank.get("table_definitions") or [])
+    except Exception:       # a definition that does not parse leaves the value-shape rule (taggable without a type)
+        columns = {}
     for g in groups_doc.get("groups") or []:
         cands = candidates_of(g, rank.get("candidates") or [])
         runnable = [m for m in g["members"] if m["key"] in cands]
@@ -292,7 +332,7 @@ def prepare(groups_doc: dict, rank: dict, profile: dict, settings: dict | None =
             continue
         ordered = sorted(runnable, key=lambda m: -int((m.get("measured") or {}).get("read_bytes") or 0))
         values = unify([cands[m["key"]] for m in ordered], profile)
-        pinned = _pinned([cands[m["key"]] for m in ordered], profile)
+        pinned = _pinned([cands[m["key"]] for m in ordered], profile, columns)
         for m, v in zip(ordered, values):
             plan["members"].append({"key": m["key"], "finding": cands[m["key"]]["finding"], "cand": cands[m["key"]],
                                     "params": own_values(v, pinned, g["id"]), "heavy_params": own_values(v, pinned, g["id"], heavy=True)})

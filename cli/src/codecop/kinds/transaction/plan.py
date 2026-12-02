@@ -27,7 +27,7 @@ def facts_for(cand: dict, inventory: dict, catalog: dict | None, settings: dict)
                 base[key] = settings[key]
     fn = {"poll_then_mark": _poll, "queue_claim": _queue, "read_modify_write": _rmw, "call_in_transaction": _call,
           "fk_without_index": _fk, "lock_order": _order, "sqlite_deferred_begin": _sqlite_begin,
-          "sqlite_no_wal_timeout": _sqlite_open}[code]
+          "sqlite_no_wal_timeout": _sqlite_open, "row_lock_order": _rows_order}[code]
     try:
         got = fn(cand, inventory, catalog, engine, settings)
         kind = "extracted" if got.get("_extracted") else "schema" if got.get("_schema") else "modelled"
@@ -449,6 +449,11 @@ def _order(cand: dict, inventory: dict, catalog: dict | None, engine: str, setti
     return {"_extracted": True, "table": T, "key": key, "update_sql": usql.replace(f":{kp}", ":k"), "params": params, "setup": setup,
             "keys_sql": f'SELECT "{key}" FROM {quote(T)} ORDER BY 1', "rows": rows,
             "sum_sql": f"SELECT count(*) FROM {quote(T)}"}
+
+
+def _rows_order(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
+    from .rows_order import facts
+    return facts(cand, inventory, catalog, engine, settings)
 
 
 def _sqlite_begin(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:

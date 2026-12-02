@@ -48,11 +48,14 @@ RUN = None
 # The engines of a multi-engine scan side by side ([scan] engines_side_by_side): one budget.Pool (one gate, one budget, one
 # sandbox at a time) made before their processes start. None otherwise.
 POOL = None
+# Set by `codecop scan` while its bench runs: writes the report of what is measured so far when the time budget is reached.
+REPORT_SO_FAR = None
 # What measures on this machine (the bench's sandbox, a kind's verifier) runs one at a time, so the steps and engines that
 # run side by side never load or time two things at once; the pool's lock when engines run side by side.
 import threading as _threading  # noqa: E402
 MEASURE_LOCK = _threading.RLock()
 MEASURE_WAITED: dict = {}           # what waited for MEASURE_LOCK -> seconds (timings.json: not the sandbox's own time)
+KIND_SANDBOX_LOCK = _threading.Lock()   # a kind whose verifier has a sandbox of its own (transaction): one at a time
 
 
 class _measuring:
@@ -62,7 +65,9 @@ class _measuring:
         self.what = what
 
     def __enter__(self):
-        lock = POOL.sandbox if POOL is not None else MEASURE_LOCK
+        from . import enginesplit
+        # engines measuring at the same time (enginesplit.py): this engine's own turn only
+        lock = POOL.sandbox if POOL is not None and not enginesplit.together() else MEASURE_LOCK
         t = time.monotonic()
         lock.acquire()
         MEASURE_WAITED[self.what] = MEASURE_WAITED.get(self.what, 0.0) + time.monotonic() - t
@@ -137,6 +142,8 @@ class _paid_step:
 
 
 SCAN_CHOICE: str | None = None      # the over-budget answer of the last single-engine scan (a multi-engine scan reuses it)
+SCAN_SET_ASIDE: set = set()         # call sites this scan's sandbox set aside (fixed by rule): never "not asked"
+SCAN_CHEAP_SMALL: set = set()       # call sites measured cheap at the baseline pass's small scale: asked last, while budget remains
 
 
 def _confirm_budget(root: Path, typed: bool, budget_usd: float | None, where: str, *, yes: bool) -> tuple[float | None, str]:
@@ -400,6 +407,24 @@ def _cost(agent: dict) -> str:
     return f"est. cost {amount} (API rates" + ("; plan login, not billed per token)" if agent.get("billing") == "plan" else ")")
 
 
+def _learn_expect(root: Path, out_dir: Path, engine: str = "") -> tuple[dict, object]:
+    """(table -> a person's expect learning, the notes block function) for the profile step."""
+    from . import learnings as learnings_mod
+    st = learnings_mod.reader(root, out_dir)
+    if st is None:
+        return {}, None
+    entries = st.entries()
+    allowed = set(st.settings["prompt_basis"])
+    return ({k: e for k, e in learnings_mod.expects(entries).items() if e["basis"] in allowed},
+            (lambda tables: learnings_mod.prompt_block(entries, tables, st.settings, engine)) if entries else None)
+
+
+def _learn_notes(root: Path, out_dir: Path, engine: str = ""):
+    """tables -> the learnings block for CodeCop's own prompts (learnings.py), or None."""
+    from . import learnings as learnings_mod
+    return learnings_mod.notes_for(root, out_dir, engine)
+
+
 def _facts(out_dir: Path, engine: str | None = None):
     """The pulled real-database files for this out dir (or, for one engine of a multi-engine scan, its parent). None without them."""
     from .realdb import WORKLOAD_FILE, facts as facts_mod
@@ -538,10 +563,18 @@ def _with_baseline(root: Path, out_dir: Path, rank_data: dict | None, prof: dict
     inv = changed_mod.restrict(json.loads((out_dir / "inventory.json").read_text()))     # --changed-since: its sites only
     from .families.coverage_hook import load as families_of
     fams = families_of(out_dir) if (out_dir / "families.json").exists() else families_of(out_dir.parent)
-    rank_aug, prof_aug, doc = baseline_mod.extend(rank_data, prof, inv, engine, _facts(out_dir, engine), cfg,
+    from . import siblings as siblings_mod
+    sibs = siblings_mod.load(root, out_dir, load_config(root))
+    rank_aug, prof_aug, doc = baseline_mod.extend(rank_data, prof, sibs.into(inv), engine, _facts(out_dir, engine), cfg,
                                                   gate=baseline_mod.gate_of(out_dir), families=fams)
     if save:
         baseline_mod.save(out_dir, doc)
+        gap = siblings_mod.gap_question(doc, out_dir, sibs, load_config(root))
+        if gap:
+            console.print(f"Tables without a definition ({len(gap['findings'])} statements): "
+                          + ", ".join(f"{t} ({n})" for t, n in zip(gap["tables"][:8], gap["table_statements"]))
+                          + ". Connect the repository that defines them (`codecop project add-repo`, or --sibling PATH) "
+                          "or a read-only database (`codecop db`).", markup=False)
     if rank_data is None and not (rank_aug or {}).get("candidates"):
         return None, prof, doc
     if rank_aug is not None and not rank_aug.get("engine_version"):
@@ -549,6 +582,11 @@ def _with_baseline(root: Path, out_dir: Path, rank_data: dict | None, prof: dict
         version = next((c.get("version") for c in ((facts.catalog.get("connections") or {}).values() if facts else [])
                         if c.get("engine") == engine), "") or ""
         rank_aug["engine_version"] = ".".join(str(version).split(".")[:2])
+    if rank_aug is not None and not rank_aug.get("engine_version") and not rank_aug.get("engine_version_requested"):
+        # no agent and no pulled catalog: the version the repository targets, read the way `codecop doctor` reads it
+        requested, source = _target_version(root, inv, engine, None)
+        if requested:
+            rank_aug["engine_version_requested"], rank_aug["engine_version_source"] = requested, source
     return rank_aug, prof_aug, doc
 
 
@@ -877,8 +915,50 @@ def _advisor_outcomes(root: Path, out_dir: Path, engine: str, doc: dict, previou
         return False
     if rec is None:
         rec = advisor_bench.record_of_doc(previous)
-    advisor_bench.apply_record(doc, rec, load_config(root).get("bench"))
+    advisor_bench.apply_record(doc, rec, load_config(root).get("bench"), _advisor_worth_inputs(root, out_dir, rec))
     return True
+
+
+def _advisor_worth_inputs(root: Path, out_dir: Path, rec: dict | None) -> dict:
+    """What advisor_worth weighs a suggestion's saving with: the table's plausible size (the profile's estimate, the real
+    catalog's rows) and its rows at the scale the advisor measured (bench.json)."""
+    from . import worth
+    plausible: dict = {}
+    frequency: dict = {}
+    try:
+        for c in json.loads((out_dir / "rank.json").read_text()).get("candidates") or []:
+            fr = (c.get("origin") or {}).get("frequency")
+            if isinstance(fr, dict) and c.get("id"):
+                frequency[str(c["id"])] = fr
+    except (OSError, ValueError):
+        pass
+    try:
+        for t in json.loads((out_dir / "profile.json").read_text()).get("tables") or []:
+            if t.get("rows"):
+                plausible[worth.short(t.get("name"))] = (int(t["rows"]), "profile estimate")
+    except (OSError, ValueError):
+        pass
+    try:
+        for d in json.loads((out_dir / "rank.json").read_text()).get("table_definitions") or []:
+            if d.get("source") == "real catalog" and d.get("rows"):
+                plausible[worth.short(d.get("name"))] = (int(d["rows"]), "real catalog")
+    except (OSError, ValueError):
+        pass
+    measured: dict = {}
+    try:
+        fracs = [sc.get("fraction") for sc in (rec or {}).get("scales") or []]
+        for sc in json.loads((out_dir / "bench.json").read_text()).get("scales") or []:
+            if sc.get("fraction") in fracs or not fracs:
+                measured = {worth.short(t.get("name")): int(t.get("rows") or 0) for t in sc.get("tables") or [] if t.get("ok")}
+    except (OSError, ValueError):
+        pass
+    from . import advisor_worth     # the indexes statement findings won with: a suggestion that is one of them is the same fix
+    try:        # how busy each table is with inserts (worth.write_class): one insert rule for statement findings and the advisor
+        inventory = json.loads((out_dir / "inventory.json").read_text())
+    except (OSError, ValueError):
+        inventory = None
+    return {"settings": load_config(root).get("blockers"), "plausible": plausible, "measured_rows": measured, "frequency": frequency,
+            "statement_indexes": advisor_worth.statement_indexes_of(out_dir), "inventory": inventory}
 
 
 def _advisor_engines(out_dir: Path, rank_data: dict | None, requested: str | None = None) -> list[str]:
@@ -973,7 +1053,7 @@ def _advisor_after_bench(root: Path, out_dir: Path, engine: str, doc: dict, reco
         advisor_ch.outcomes(doc, {"advisor": record}, load_config(root).get("bench"))
     else:
         from . import advisor_bench
-        advisor_bench.apply_record(doc, record, load_config(root).get("bench", {}))
+        advisor_bench.apply_record(doc, record, load_config(root).get("bench", {}), _advisor_worth_inputs(root, out_dir, record))
     stage["engines"][engine] = doc
     advisors.save(out_dir, stage)
     for line in advisor_view.summary_lines({"engines": {engine: doc}}, 5):
@@ -1257,7 +1337,14 @@ def _with_writes(root: Path, out_dir: Path, rank_data: dict | None, prof: dict |
     if not inv_path.exists() or not engine:
         return rank_data, prof
     cfg = load_config(root)
-    rank2, prof2, doc = writes_mod.extend(rank_data, prof, json.loads(inv_path.read_text()), engine, _facts(out_dir, engine),
+    inv_w = json.loads(inv_path.read_text())
+    from . import loopbench as loopbench_mod
+    agent_sql = {sid: st["sql"] for sid, st in ((loopbench_mod.load(out_dir) or {}).get("agent_statements") or {}).items()
+                 if isinstance(st, dict) and st.get("write") and st.get("sql")}
+    for s in inv_w.get("call_sites") or []:
+        if str(s.get("id")) in agent_sql:
+            s["agent_write_sql"] = agent_sql[str(s["id"])]      # the paid step's per-item write: run when rules have no text
+    rank2, prof2, doc = writes_mod.extend(rank_data, prof, inv_w, engine, _facts(out_dir, engine),
                                           cfg.get("writes"), cfg.get("loopschema"))
     s = doc.get("summary") or {}
     if s.get("write_sites"):
@@ -1381,6 +1468,9 @@ def _loops_after_bench(root: Path, out_dir: Path, pats: dict, plans: list[dict],
     for k in LOOP_AGENT_KEYS:
         if old.get(k):
             doc[k] = old[k]
+    from . import loopworth     # what the loop does besides the read, and how much the batch saves for its items
+    loopworth.apply(doc, pats, root, out_dir, json.loads((out_dir / "inventory.json").read_text()) if (out_dir / "inventory.json").exists() else None,
+                    load_config(root).get("blockers"))
     (out_dir / loopbench.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
     _patterns_stage(root, out_dir)
     return doc
@@ -1438,6 +1528,59 @@ def _with_members(root: Path, out_dir: Path, rank_data: dict, prof: dict | None)
     rank2, prof2, _ = catalog_profile.augment(rank_data, prof, {"candidates": cands}, facts, engine)
     rank2["members_why"] = rep["why_by_site"]
     return rank2, prof2, catalog_profile.production({"candidates": cands})
+
+
+def _yesno_for_bench(root: Path, out_dir: Path, rank_data: dict):
+    """(plans, the bench hook) for the reads whose result the code only tests (yesno.py); ([], None) when there are none."""
+    from . import yesno
+    inv_path = out_dir / "inventory.json"
+    if not inv_path.exists():
+        return [], None
+    plans = yesno.prepare(json.loads(inv_path.read_text()), rank_data, load_config(root).get("yesno"))
+    if not plans:
+        return [], None
+    active = [p for p in plans if not p.get("skip")]
+    err.print(f"[dim]  yes/no reads: {len(plans)} read(s) whose result the code only tests; {len(active)} with an EXISTS / LIMIT "
+              f"form by rule to benchmark[/dim]")
+    return plans, (yesno.Collector(plans, load_config(root).get("yesno"), lambda msg: err.print(f"[dim]  {msg}[/dim]")) if active else None)
+
+
+def _yesno_after_bench(out_dir: Path, plans: list[dict], collector, engine: str | None) -> dict:
+    from . import yesno
+    doc = yesno.results_doc(plans, collector, engine)
+    (out_dir / yesno.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
+    st = doc["outcomes"]["states"]
+    console.print(f"Yes/no reads: {len(plans)}; fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged "
+                  f"{st['not_judged']}, nothing to gain {st['nothing_to_gain']}. Yes/no: [bold]{out_dir / yesno.FILE}[/bold]")
+    return {"file": yesno.FILE, "sites": len(plans), "outcomes": doc["outcomes"]}
+
+
+def _shapes_for_bench(root: Path, out_dir: Path, rank_data: dict):
+    """(plans, the bench hook) for the statement-shape rules (shapes/: counts, substring search, keyset, bulk writes)."""
+    from . import shapes
+    inv_path = out_dir / "inventory.json"
+    cfg = load_config(root).get("shapes")
+    if not inv_path.exists() or (isinstance(cfg, dict) and cfg.get("enabled") is False):
+        return [], None
+    plans = shapes.prepare(json.loads(inv_path.read_text()), rank_data, cfg, root)
+    if not plans:
+        return [], None
+    active = [p for p in plans if not p.get("skip")]
+    by = {}
+    for p in plans:
+        by[p["rule"]] = by.get(p["rule"], 0) + 1
+    err.print(f"[dim]  statement shapes: {len(plans)} ({', '.join(f'{k} {v}' for k, v in by.items())}); {len(active)} to benchmark[/dim]")
+    return plans, (shapes.Collector(plans, cfg, lambda msg: err.print(f"[dim]  {msg}[/dim]")) if active else None)
+
+
+def _shapes_after_bench(out_dir: Path, plans: list[dict], collector, engine: str | None) -> dict:
+    from . import shapes
+    doc = shapes.results_doc(plans, collector, engine)
+    (out_dir / shapes.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
+    st = doc["outcomes"]["states"]
+    console.print(f"Statement shapes: {len(plans)}; fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged "
+                  f"{st['not_judged']}, nothing to gain {st['nothing_to_gain']}. Shapes: [bold]{out_dir / shapes.FILE}[/bold]")
+    return {"file": shapes.FILE, "plans": len(plans), "outcomes": doc["outcomes"]}
 
 
 def _groups_for_bench(root: Path, out_dir: Path, rank_data: dict, prof: dict | None, runs: int, only: set[str] | None = None):
@@ -1607,7 +1750,8 @@ def _loops_plan(root: Path, out_dir: Path, engine: str | None = None, *, fresh=F
             "engine": engine, "todo": loopbench.needs_agent(ldoc, data), "sync": synced, "answers": answers}
 
 
-LOOP_AGENT_KEYS = ("agent_variants", "agent", "agent_statements", "agent_paths", "agent_asked_sites", "agent_answer_keys")
+LOOP_AGENT_KEYS = ("agent_variants", "agent", "agent_statements", "agent_paths", "agent_asked_sites", "agent_answer_keys",
+                   "agent_write_batches")
 
 
 def _loops_ask(root: Path, out_dir: Path, plan: dict, agent: str, model: Optional[str], *, only: set[str] | None = None,
@@ -1831,24 +1975,44 @@ def mcp(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned (for the line saying how far HEAD moved since the scan)."),
     out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: <path>/.codecop"),
     print_config: bool = typer.Option(False, "--print-config", help="Print the JSON for Claude Code (.mcp.json) or Cursor (.cursor/mcp.json) and exit."),
+    remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", help="Also serve the console tools of the server you are signed in to. Default: [mcp] remote, true."),
+    server: Optional[str] = typer.Option(None, "--server", help="The CodeCop server for the console tools. Default: the one of `codecop login`."),
+    org: Optional[str] = typer.Option(None, "--org", help="Default organisation for the console tools. Default: the one chosen at login."),
+    project: Optional[str] = typer.Option(None, "--project", help="Default project for the console tools. Default: this repository's name."),
+    http: bool = typer.Option(False, "--http", help="With --print-config: the config that reaches the server directly over HTTP."),
 ) -> None:
-    """A local, read-only MCP server (stdio) for coding agents: CodeCop's measured evidence from the stage files of one out
-    dir. Tools: priorities, statement, table, call_patterns, not_asked. No network, no database, no agent call, nothing
-    that runs SQL. See docs/mcp.md."""
+    """A local MCP server (stdio) for coding agents: CodeCop's measured evidence from the stage files of one out
+    dir. Tools: priorities, statement, table, call_patterns, not_asked, learnings; the assist tools check_query, plan_query,
+    result, sandbox, which measure statements on a warm sandbox of generated data on this laptop; and learn, which writes
+    one note to .codecop-learnings/ (basis claimed). These touch no network. When you are signed in (`codecop login` or
+    CODECOP_TOKEN), the console_* tools of the server are listed too and called with that login; only their arguments
+    leave the laptop. --no-remote or [mcp] remote = false turns them off. See docs/mcp.md."""
     import shutil
-    from . import agentfacts, mcpserver
+    from . import agentfacts, client, mcpremote, mcpserver
 
     root, out_dir = _stage_dir(path, out)
     out_dir = out_dir.resolve()
     repo = root if (root / ".git").exists() else None
     if print_config:
         command = shutil.which("codecop") or "codecop"
-        print(json.dumps(mcpserver.client_config(out_dir, repo, command), indent=2))
+        print(json.dumps(mcpserver.client_config(out_dir, repo, command, client.server_url(server) if http else ""), indent=2))
         return
-    if not out_dir.is_dir():
+    settings = mcpremote.settings_of(load_config(root))
+    if remote is not None:
+        settings["remote"] = remote
+    has_stage = out_dir.is_dir()
+    if not has_stage and not settings["remote"]:
         err.print(f"[red]No out dir {out_dir}.[/red] Run `codecop scan` first, or pass --out.")
         raise typer.Exit(2)
-    mcpserver.serve(agentfacts.Stage(out_dir, repo))
+    stage = None
+    if has_stage:
+        stage = agentfacts.Stage(out_dir, repo)
+        stage.learn_root = root
+    console = None
+    if settings["remote"]:
+        console = mcpremote.Remote(server, org, project, settings,
+                                   repo_name=mcpremote.project_of(out_dir if has_stage else None))
+    mcpserver.serve(stage, remote=console)
 
 
 def _tier(out_dir: Path, rank_data: dict, measured_tier: str) -> str:
@@ -2052,8 +2216,11 @@ def rank(
         if p.batches:
             first_known = [{**d, "note": facts_now.table_note(engine, d["name"])} for d in facts_now.definitions(
                 engine, {rank_mod.canonical_table(t, engine) for c in p.batches[0] for t in c["tables"]})] if facts_now else None
+            notes = _learn_notes(root, out_dir, engine)
             prompt = rank_mod.build_prompt(inv_now, p.batches[0], p.select_sites, engine, prompt_version, top, first_known, (1, len(p.batches)),
-                                           p.max_sql_chars, focus=p.focus)
+                                           p.max_sql_chars, focus=p.focus,
+                                           notes=notes({t.split(".")[-1] for c in p.batches[0] for t in c["tables"]},
+                                                       {c.get("file") for c in p.batches[0]}) if notes else "")
             (out_dir / "rank_prompt.md").write_text(prompt)
             err.print(f"[dim]  the first prompt is about {len(prompt) // 4:,} tokens[/dim]")
         return est
@@ -2100,6 +2267,10 @@ def rank(
             console.print("Nothing to write out: the earlier rank left no query built at run time. rank.json is unchanged.")
             return
         if queue_ids is not None:
+            if SCAN_SET_ASIDE:
+                # what the scan's sandbox set aside (measured cheap, fixed by rule) is neither asked nor "not asked yet"
+                kept = [c for c in plan.items if c["id"] not in SCAN_SET_ASIDE]
+                plan.batches = rank_mod.value_batches(kept, plan.batch_size) if plan.depth != "top" else ([kept] if kept else [])
             rank_mod.restrict(plan, queue_ids)          # `codecop scan` chose these within the run budget; the rest is not asked yet
         est = say_plan(plan, facts, inv_s)
         if queue_ids is None and est["batches"]:
@@ -2137,7 +2308,8 @@ def rank(
             result = rank_mod.run_plan(inv_s, root, runner, plan, engine_version=version, top=top, model=model, max_budget_usd=limit,
                                        out_dir=out_dir, resume=resume is True, concurrency=concurrency, on_event=on_batch, facts=facts,
                                        prompt_version=prompt_version, other_costs={"areas": spent} if spent else None, keep_earlier=keep,
-                                       full_inventory=inv_full, fresh=fresh, store=store, tell=getattr(runner, "tell", None))
+                                       full_inventory=inv_full, fresh=fresh, store=store, tell=getattr(runner, "tell", None),
+                                       notes=_learn_notes(root, out_dir, engine))
         except AgentError as e:
             err.print(f"[red]Rank failed:[/red] {e}")
             raise typer.Exit(1)
@@ -2468,13 +2640,15 @@ def profile(
     if not rank_data["candidates"]:
         err.print("[yellow]rank.json has no candidates: nothing to profile.[/yellow]")
         raise typer.Exit(0)
+    rank_data = _profile_rank(root, out_dir, rank_data)
     limit = max_budget if isinstance(max_budget, (int, float)) and not isinstance(max_budget, bool) else None
     if dry_run is True:
         # the plan, the estimate and the prompt the agent would be given; no agent is started
         earlier = json.loads(target.read_text()) if target.exists() else None
         est = profile_mod.estimate(rank_data, earlier)
         prompt_path = out_dir / "profile_prompt.md"
-        prompt_path.write_text(profile_mod.build_prompt(rank_data, _facts(out_dir, rank_data["engine"]), db_sizes is not False))
+        expect, notes = _learn_expect(root, out_dir, rank_data["engine"])
+        prompt_path.write_text(profile_mod.build_prompt(rank_data, _facts(out_dir, rank_data["engine"]), db_sizes is not False, expect, notes))
         console.print(f"[bold]Profile plan[/bold]: {len(est['tables'])} table(s) to describe ({', '.join(est['tables'])}) for "
                       f"{est['candidates']} candidate(s). Est. cost at API rates ${est['cost_low_usd']:.2f} to ${est['cost_high_usd']:.2f} "
                       f"({est['basis']})" + (f"; limit ${limit:.2f}." if limit else "; no spend limit set (--max-budget-usd)."))
@@ -2483,8 +2657,11 @@ def profile(
     # A table described before, on the same definition, is not asked again (`definition_fp`); only the others are.
     earlier = json.loads(target.read_text()) if target.exists() and fresh is not True else None
     need, reused = _profile_need(rank_data, earlier)
+    expect, notes = _learn_expect(root, out_dir, rank_data["engine"])
     if earlier and not need:
         prof = _profile_stamp(earlier, rank_data)
+        for t in prof.get("tables") or []:
+            profile_mod.apply_expect(t, expect)
         target.write_text(json.dumps(prof, indent=1, ensure_ascii=False))
         console.print(f"Every table the candidates read ({len(rank_data['table_definitions'])}) was described before: nothing asked, nothing paid. "
                       f"Profile: [bold]{target}[/bold]")
@@ -2502,7 +2679,7 @@ def profile(
             _event("profile", "progress", "agent_started", "Agent proposing table sizes",
                    {"tables": len(sub["table_definitions"]), "candidates": len(sub["candidates"]), "answered_before": reused})
             got = profile_mod.propose(sub, root, runner, model=model, max_budget_usd=None if RUN is not None else limit,
-                                      facts=_facts(out_dir, rank_data["engine"]), db_sizes=db_sizes)
+                                      facts=_facts(out_dir, rank_data["engine"]), db_sizes=db_sizes, expect=expect, notes=notes)
     except AgentError as e:
         err.print(f"[red]Profile failed:[/red] {e}")
         raise typer.Exit(1)
@@ -2640,7 +2817,11 @@ def bench(
     # the baseline pass (baseline.py): every valid SELECT of the engine, no agent; not in a follow-up or a narrowed proof
     narrowed = isinstance(loop_sites, str) or isinstance(group_ids, str) or advisor_only is True or scenarios_only is True \
         or (isinstance(only, str) and bool(only.strip()))
-    base_engine = None if narrowed else _baseline_engine(root, out_dir, rank_first, engine if isinstance(engine, str) else None)
+    # a proof at the larger scale of baseline statements the first look showed something on (provelarge.py): their
+    # candidates are made as the pass made them, nothing else of the pass is redone (no plan gate, baseline.json kept)
+    only_ids = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
+    base_proof = narrowed and advisor_only is not True and scenarios_only is not True and any(x.startswith("B-") for x in only_ids)
+    base_engine = None if narrowed and not base_proof else _baseline_engine(root, out_dir, rank_first, engine if isinstance(engine, str) else None)
     global ADVISOR_CAP
     from . import baseline as _bl
     ADVISOR_CAP = int(_bl.settings_of(load_config(root).get("baseline"))["advisor_indexes_per_table"]) or None if base_engine else None
@@ -2671,7 +2852,7 @@ def bench(
         rank_data, prof, observed_production, _ = _with_observed(root, out_dir, rank_data, prof,
                                                                  (rank_data or {}).get("engine") or base_engine or "clickhouse")
     if base_engine:
-        rank_data, prof, base_doc = _with_baseline(root, out_dir, rank_data, prof, base_engine)
+        rank_data, prof, base_doc = _with_baseline(root, out_dir, rank_data, prof, base_engine, save=not narrowed)
         if base_doc:
             from . import baseline as baseline_mod
             bs = baseline_mod.summary(base_doc)
@@ -2719,8 +2900,10 @@ def bench(
     if rank_data and loops is not False and not schema_loops and scenarios_only is not True and advisor_only is not True:
         rank_data, prof = _loops_with_schema(root, out_dir, rank_data, prof)
     writes_only = writes_only is True
-    if (writes is not False or writes_only) and scenarios_only is not True and advisor_only is not True and not (
-            isinstance(loop_sites, str) or isinstance(group_ids, str)):
+    if (writes is not False or writes_only) and scenarios_only is not True and advisor_only is not True \
+            and (not isinstance(group_ids, str) or any(x.startswith("W-") for x in only_ids)):
+        # a follow-up proof of loop members too: a write loop's member is runnable only as a write candidate (the paid
+        # step's per-item write among them); _follow_up_rank keeps just the chosen members' candidates
         rank_data, prof = _with_writes(root, out_dir, rank_data, prof, engine if isinstance(engine, str) else None)
     previous_for_writes = None
     if writes_only and rank_data:
@@ -2753,7 +2936,8 @@ def bench(
         again = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
         rank_data, wanted_tables = _follow_up_rank(root, out_dir, rank_data, sel_loops or set(), sel_groups or set(), again)
         adv_doc, joins = None, False
-        err.print(f"[dim]  follow-up proof: {len(again)} statement(s) answered in this run, {len(sel_loops or ())} loop member(s), "
+        err.print(f"[dim]  follow-up proof: {len(again)} statement(s) to prove (answered in this run, or shown something by the first "
+                  f"look), {len(sel_loops or ())} loop member(s), "
                   f"{len(sel_groups or ())} scan group(s); {len(rank_data['candidates'])} statements on "
                   f"{len(rank_data['table_definitions'])} tables[/dim]")
         if not rank_data["candidates"] and not rank_data["table_definitions"]:
@@ -2839,13 +3023,57 @@ def bench(
                     out = _g(sb, tables, profile, fraction, findings=findings) if _g is not None else None
                     _l(sb, tables, profile, fraction, findings=findings)
                     return out
+        # reads whose result the code only tests for being there: their EXISTS / LIMIT form (yesno.py)
+        yes_plans, yes_hook = _yesno_for_bench(root, out_dir, rank_data) if not follow_up and not retry else ([], None)
+        if yes_hook is not None:
+            def hook(sb, tables, profile, fraction, findings=None, _p=hook, _y=yes_hook):
+                out = _p(sb, tables, profile, fraction, findings=findings) if _p is not None else None
+                _y(sb, tables, profile, fraction, findings=findings)
+                return out
+        # statement shapes: counts, substring search, keyset paging, bulk writes (shapes/)
+        shape_plans, shape_hook = _shapes_for_bench(root, out_dir, rank_data) if not follow_up and not retry else ([], None)
+        if shape_hook is not None:
+            def hook(sb, tables, profile, fraction, findings=None, _p=hook, _s=shape_hook):
+                out = _p(sb, tables, profile, fraction, findings=findings) if _p is not None else None
+                _s(sb, tables, profile, fraction, findings=findings)
+                return out
         adv_record = None
         if adv_doc and adv_doc.get("table_suggestions"):
             adv_hook, adv_record = _advisor_hook(root, out_dir, adv_engine, adv_doc, rank_data, rank_first, facts, runs,
                                                  tuple(float(x) for x in scales.split(",")))
             from . import advisor_ch
             hook = advisor_ch.chain(hook, adv_hook)
+        # hottest first (benchorder.py): production's executions when pulled, else what the code says of each call site
+        from . import benchorder
+        try:
+            from . import heat as heat_mod
+            per_day = {sid: float(r.get("per_day") or 0) for sid, r in heat_mod.load(out_dir, root=root).measured.items()}
+        except Exception:       # noqa: BLE001 -- the order is a convenience: without it, the code's reading alone
+            per_day = {}
+        site_heat = benchorder.site_scores(inv_for_defs, per_day)
+        heat = {c["finding"]: benchorder.candidate_score(c, site_heat, production) for c in rank_data["candidates"]}
+        # the follow-up proof of a paid scan (loop and group answers, the statements answered since the free pass) runs under
+        # the same time budget: when it is reached the report so far is written from what is measured
+        deadline = bench_mod.DEADLINE
+
+        def on_budget(partial: dict) -> None:
+            """The time budget is reached: the report so far (bench.json as it stands, then the report)."""
+            if follow_up and previous_bench is not None:
+                pass        # bench.json holds the earlier passes whole; this pass's results join them when it ends
+            else:
+                (out_dir / "bench.json").write_text(json.dumps(_joined_bench(resumed_from, partial) if resumed_from is not None else partial,
+                                                               indent=1, ensure_ascii=False))
+            tb = partial.get("time_budget") or {}
+            _event("bench", "progress", "results_so_far", f"Results so far; {tb.get('not_measured_yet', 0)} statement(s) still to measure",
+                   {"not_measured_yet": tb.get("not_measured_yet", 0), "mode": tb.get("mode"), "elapsed_s": tb.get("elapsed_s"),
+                    "outcomes": dict(Counter(o.get("state") for o in (partial.get("outcomes") or {}).values()))})
+            if REPORT_SO_FAR is not None:
+                REPORT_SO_FAR()
         result = bench_mod.run(rank_data, prof, max_rows=max_rows, scales=tuple(float(x) for x in scales.split(",")), runs=runs,
+                               deadline=deadline, on_budget=on_budget, heat=heat,
+                               # a proof after the first look: its tables sized by what a row took there (provelarge.py)
+                               row_bytes={t["name"]: t["bytes_on_disk"] / t["rows"] for t in ((previous_bench or {}).get("scales") or [{}])[-1].get("tables") or []
+                                          if t.get("ok") and t.get("rows") and t.get("bytes_on_disk")} if follow_up else None,
                                realism=wanted, production=production, real_tables=real_tables, fit_rounds=fit_rounds,
                                sandbox=sandbox, settings=load_config(root).get("bench", {}), blocker_settings=load_config(root).get("blockers"),
                                log=lambda msg: err.print(f"[dim]  {msg}[/dim]"),
@@ -2857,7 +3085,7 @@ def bench(
                                production_settings=facts.pg_settings() if facts and rank_data["engine"] == "postgres" else None,
                                # what the groups, loops and the advisor send besides the candidates: the columns they name are read
                                statement_docs=[group_plans, loop_plans, bench_mod.advisor_statements(adv_doc)],
-                               before_load=_plan_gate_hook(out_dir) if base_engine else None)
+                               before_load=_plan_gate_hook(out_dir) if base_engine and not narrowed else None)
     except SandboxError as e:
         err.print(f"[red]Sandbox failed:[/red] {e}")
         if adv_record is not None:
@@ -2908,6 +3136,10 @@ def bench(
         console.print(f"Loop patterns: {len(ldoc['patterns'])}; members benchmarked {sum(1 for p in loop_plans if not p.get('skip'))}: "
                       f"fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged {st['not_judged']}, "
                       f"nothing to gain {st['nothing_to_gain']}. Loops: [bold]{out_dir / 'loops.json'}[/bold]")
+    if yes_plans:
+        result["yes_no"] = _yesno_after_bench(out_dir, yes_plans, yes_hook, rank_data.get("engine"))
+    if shape_plans:
+        result["shapes"] = _shapes_after_bench(out_dir, shape_plans, shape_hook, rank_data.get("engine"))
     if adv_record is not None:
         built = {t["name"].replace('"', "").split(".")[-1].lower() for t in ((result.get("scales") or [{}])[-1].get("tables") or []) if t.get("ok")}
         result["advisor"] = adv_record(True, built)
@@ -2919,6 +3151,8 @@ def bench(
         # the follow-up measured only what the loops and groups need: bench.json keeps the earlier findings and records
         # this pass (its time, its loop and group results); the group records of its largest scale replace theirs
         merged = dict(previous_bench)
+        # a proof at a larger --max-rows than the first look's (provelarge.py): the largest table it may build
+        merged["max_rows"] = max(int(previous_bench.get("max_rows") or 0), int(result.get("max_rows") or 0))
         if result.get("loops"):
             merged["loops"] = result["loops"]
         again = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
@@ -3107,7 +3341,7 @@ def _partial_bench(out_dir: Path, rank_data: dict, scales: str, adv_doc: dict | 
         largest = max(float(x) for x in str(scales).split(",") if x.strip())
     except ValueError:
         return None
-    lost = ("sandbox_lost",)
+    lost = ("sandbox_lost", "time_budget")      # time_budget: not measured yet (benchorder.py), measured now
     ids = {c["finding"] for c in rank_data.get("candidates") or []}
     done = {f["finding"] for sc in prev.get("scales") or [] if abs(float(sc.get("fraction") or 0) - largest) < 1e-9
             for f in sc.get("findings") or [] if f.get("finding") in ids and not f.get("could_not_judge")
@@ -3180,17 +3414,38 @@ def _with_incomplete(out_dir: Path, data: dict) -> dict:
         data["could_not_finish"] = missed
         if isinstance(data.get("coverage"), dict):
             data["coverage"]["could_not_finish"] = missed
+    try:
+        bench_doc = json.loads((out_dir / "bench.json").read_text()) if (out_dir / "bench.json").exists() else {}
+    except (OSError, ValueError):
+        bench_doc = {}
+    tb = bench_doc.get("time_budget") if bench_doc.get("partial") else None
+    if isinstance(tb, dict):
+        # the time budget was reached (benchorder.py): the results so far, and how many statements are still to measure
+        data["results_so_far"] = {"not_measured_yet": int(tb.get("not_measured_yet") or sum(
+            1 for o in (bench_doc.get("outcomes") or {}).values() if o.get("reason") == "time_budget")), "mode": tb.get("mode"),
+            "next_step": "continue: codecop scan --continue" if tb.get("mode") == "stop" else ""}
     return data
 
 
 def _incomplete_html(data: dict, page: str) -> str:
     missed = data.get("could_not_finish") or []
+    sofar = data.get("results_so_far") or {}
+    if sofar:
+        n = int(sofar.get("not_measured_yet") or 0)
+        page = _banner(page, "<div style='border:2px solid #9a6700;padding:10px 14px;margin:12px 0;border-radius:6px'><b>Results so far.</b> "
+                       f"The time budget was reached: {n:,} statement(s) are not measured yet"
+                       + (" and are being measured now; this report is written again when they are."
+                          if sofar.get("mode") != "stop" else ". Next: <code>codecop scan --continue</code>.") + "</div>")
     if not missed:
         return page
     from html import escape
     box = ("<div style='border:2px solid #b3261e;padding:10px 14px;margin:12px 0;border-radius:6px'><b>This scan is incomplete.</b> "
            "The report covers what finished; tracebacks are in errors.log beside findings.json.<ul>"
            + "".join(f"<li>{escape(m)}</li>" for m in missed) + "</ul></div>")
+    return _banner(page, box)
+
+
+def _banner(page: str, box: str) -> str:
     at = page.find("<body")
     end = page.find(">", at) if at >= 0 else -1
     return page[:end + 1] + box + page[end + 1:] if end >= 0 else box + page
@@ -3272,6 +3527,8 @@ def report(
     from . import kinds as kinds_mod
     from .kinds import pipeline as kinds_pipeline
     kind_names = kinds_mod.parse_list(kinds) if isinstance(kinds, str) else None
+    from . import loopworth     # loops.json judged again: what the loop does besides the read, what the batch saves
+    loopworth.reweigh_file(out_dir, root if root.is_dir() else None, load_config(root).get("blockers"))
     pats = _patterns_of(root, out_dir)
     detail = int(((load_config(root).get("patterns") or {}).get("report_detail")) or 30)
     groups_html = groups_view.html_section(_groups_stage(root, out_dir), detail)
@@ -3345,10 +3602,14 @@ def report(
     # the join candidates bench added, and every join statement CodeCop flagged (joins.py)
     rank_data, prof, joins_doc = _with_joins(root, out_dir, rank_data, prof, (rank_data or {}).get("engine") or engine)
     rank_data = _writes_saved(out_dir, rank_data)        # the write statements the last bench measured (writes.json)
+    from . import yesno_merge       # the yes/no proofs (yesno.json): a proven EXISTS / LIMIT form is the finding's verified variant
+    yesno_merge.attach(rank_data, bench_data, yesno_merge.load(out_dir))
+    from . import flips as flips_mod
     data = report_mod.build_findings(rank_data, prof, bench_data, optional("inventory"),
                                      _facts(out_dir, rank_data["engine"]), settings=load_config(root).get("blockers"),
                                      gates=(obs or {}).get("gates"), observed=obs, joins=joins_doc or None,
-                                     bench_settings=load_config(root).get("bench"), report_settings=load_config(root).get("report"))
+                                     bench_settings=load_config(root).get("bench"), report_settings=load_config(root).get("report"),
+                                     previous=flips_mod.load_previous(out_dir))
     if base_doc is not None:
         # the statements of the pass that were not measured: one reason and one next step per call site
         base_doc = baseline_mod.load(out_dir) or base_doc
@@ -3387,6 +3648,10 @@ def report(
         un.extend({"id": r["site_id"], "state": "not_judged", "reason": r["reason"], "next_step": writes_mod.REASONS.get(r["reason"], "none"),
                    "kind": "write"} for r in wdoc.get("sites") or []
                   if r.get("reason") and r["reason"] != "write_same_as_another" and not r.get("finding") and r.get("site_id") not in have)
+    from . import flagged, mattersfrom       # worth a look, not verified wins: first class beside the fixes (flagged.py)
+    data["flagged"] = flagged.build(data, out_dir, (load_config(root).get("report") or {}).get("flagged_skip_dirs"))
+    mattersfrom.questions(data.get("findings") or [], mattersfrom.known_sizes(data.get("profile"), data.get("table_definitions")), out_dir)
+    flagged.loop_questions(data["flagged"], out_dir)
     (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
     if _repository_coverage(root, out_dir, data):     # the judged share of the query and write sites, counted from the files just written
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
@@ -3406,12 +3671,25 @@ def report(
                       f"[{colour}]{report_mod.status_label(f)}[/{colour}]", f["summary"][:110])
     console.print(table)
     from . import fixgroups
+    if flagged.headline(data.get("flagged")):
+        console.print(f"[yellow]{flagged.headline(data['flagged'])}[/yellow]", highlight=False)
+        for i in data["flagged"]["items"][:5]:
+            console.print(f"  {flagged.GROUP_WORDS[i['group']]:<29} {i['finding']} {i['file'].split('/')[-1]}:{i['line']}  "
+                          f"{(i['estimate'] or i['evidence'])[:110]}", markup=False, highlight=False)
     fx = fixgroups.summary([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("engine") or "")
-    if fx["fixes"]:
+    hl = fixgroups.headline([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("table_suggestions"), data.get("engine") or "")
+    if hl["fixes"]:
         # findings that share one fix count once (the same index, key, layout or rewrite); only proven findings count
-        # (fixgroups.proof_state): a trade-off or reads verified with the insert side not measured never do
-        console.print(f"[green]Verified: {fixgroups.words(fx['fixes'], fx['call_sites'])}[/green] ({fx['findings']} proven "
-                      f"finding{'s' if fx['findings'] != 1 else ''}; trade-offs and unmeasured insert sides not counted).")
+        # (fixgroups.proof_state): a trade-off, reads verified with the insert side not measured or a Low value fix never do.
+        # The index advisor's Fixed suggestions count too: the report header's one number (fixgroups.headline)
+        console.print(f"[green]Verified: {fixgroups.words(hl['fixes'], hl['call_sites'])}[/green] ({hl['statement_fixes']} from statements, "
+                      f"{hl['advisor_fixes']} from the index advisor; trade-offs, unmeasured insert sides and Low value fixes not counted).")
+    wo = data.get("worth") or {}
+    if any(wo.get(k) for k in ("negligible_gain", "already_indexed", "same_as_another")):
+        # verified in the sandbox and taken out of Fixed (worth.py), said with the count so the drop is visible
+        console.print(f"Low value fixes (verified, not counted as fixes): {wo.get('negligible_gain', 0)} saving little at a plausible size · "
+                      f"{wo.get('already_indexed', 0)} already indexed · {wo.get('same_as_another', 0)} the same fix as another finding"
+                      + (f" · {wo['index_ignores_other_filters']} doubtful (an index that ignores a joined filter)" if wo.get("index_ignores_other_filters") else ""))
         for g in fx["shared"][:5]:
             console.print(f"  {g['label']}: {g['text'][:120]}  ·  {len(g['sites'])} call sites", markup=False, highlight=False)
     _print_kinds(data)
@@ -3635,7 +3913,8 @@ def _start_live(root: Path, out_dir: Path, engine: str, agent: str, resume: bool
                             state={**state, "scan_id": state.get("scan_id") or scan_id},
                             seq=int(state.get("next_seq") or 0), continued=True, log=warn)
     try:
-        run = c.create_run({"repo": {"name": root.name, **git_info(root)}, "engine": engine, "tool_version": __version__,
+        from .siblings import project_name
+        run = c.create_run({"repo": {"name": root.name, **git_info(root)}, "project": project_name(root, load_config(root)), "engine": engine, "tool_version": __version__,
                             "agent": {"runner": agent}, "scan_id": scan_id, "heartbeat_s": live.HEARTBEAT_S},
                            api.org_setting(settings), timeout=live.POST_TIMEOUT_S)
     except api.ApiError as e:
@@ -3646,9 +3925,46 @@ def _start_live(root: Path, out_dir: Path, engine: str, agent: str, resume: bool
                         state={"server": url, "project": root.name, "scan_id": scan_id}, log=warn)
 
 
+def _upload_so_far(run, out_dir: Path) -> None:
+    """The results so far, uploaded when the time budget is reached ([scan] upload_results_so_far): the bundle as the out dir
+    holds it, sent as `status: running` with `results_so_far` (statements still to measure). The final upload replaces it.
+    A server that does not take a running bundle refuses it: said, and the scan goes on."""
+    from . import client as api
+    try:
+        bundle, _ = api.build_bundle(out_dir)
+        bench_doc = json.loads((out_dir / "bench.json").read_text()) if (out_dir / "bench.json").exists() else {}
+        tb = bench_doc.get("time_budget") or {}
+        bundle["status"] = "running"
+        bundle["results_so_far"] = {"not_measured_yet": int(tb.get("not_measured_yet") or 0), "elapsed_s": tb.get("elapsed_s")}
+        if api.find_forbidden(bundle):
+            return
+    except (api.ApiError, OSError, ValueError, KeyError) as e:
+        err.print(f"[yellow]  The results so far were not uploaded ({e}); the final upload sends everything.[/yellow]")
+        return
+
+    def send() -> None:
+        try:
+            run.client.upload_bundle(run.run_id, bundle)
+            console.print("  Results so far uploaded; the rest follows when it is measured.", markup=False, highlight=False)
+        except (api.ApiError, OSError, ValueError, KeyError) as e:
+            err.print(f"[yellow]  The results so far were not uploaded ({e}); the final upload sends everything.[/yellow]")
+    # the bundle is read now (what is measured so far); it is sent beside the measuring, which goes on meanwhile; the
+    # final upload waits for it (_upload_live), so the final bundle is the one that stays
+    import threading
+    t = threading.Thread(target=send, name="codecop-upload-so-far", daemon=True)
+    SO_FAR_UPLOADS.append(t)
+    t.start()
+
+
+SO_FAR_UPLOADS: list = []      # threads sending a results-so-far bundle (_upload_so_far)
+
+
 def _upload_live(run, out_dir: Path) -> None:
     """The final upload of a reported scan. A failure is a warning: the results are on disk and `codecop push` retries."""
     from . import client as api
+    for t in SO_FAR_UPLOADS:
+        t.join()                # a results-so-far upload still under way lands first; the final bundle replaces it
+    SO_FAR_UPLOADS.clear()
 
     try:
         bundle, _ = api.build_bundle(out_dir)
@@ -3710,6 +4026,12 @@ def scan(
     max_budget: Optional[float] = typer.Option(None, "--max-budget-usd", hidden=True, help="Deprecated name of --budget."),
     concurrency: Optional[int] = typer.Option(None, "--concurrency", hidden=True, help="Default: [agent] concurrency in codecop.toml, 6."),
     resume: bool = typer.Option(False, "--resume", hidden=True, help="Skip stages whose output file exists. Agent answers are always reused."),
+    time_budget: Optional[float] = typer.Option(None, "--time-budget", metavar="MIN", help="Minutes after which the report is written "
+                                                "with what is measured so far, hottest statements first (0: none). Default: "
+                                                "time_budget_min under [scan] in codecop.toml, 10. What is left is then measured "
+                                                "(after_time_budget \"continue\", the default) or left for --continue (\"stop\")."),
+    continue_: bool = typer.Option(False, "--continue", help="Go on with the last scan of this out dir: what it measured and the "
+                                   "answers it paid for are kept; only what is not measured yet runs."),
     skip_discover: bool = typer.Option(False, "--skip-discover", hidden=True, help="Set by a multi-engine scan: discover ran once for all."),
     over_choice: Optional[str] = typer.Option(None, "--over-choice", hidden=True, help="Set by a multi-engine scan: the answer the "
                                               "first engine got to the over-budget question (budget, all, none)."),
@@ -3717,6 +4039,13 @@ def scan(
     only: Optional[str] = typer.Option(None, "--only", metavar="KIND,...", help="Run only these kinds of finding: query (the database "
                                        "pipeline) and the other kinds (docs/kinds.md). Default: every kind on by default."),
     skip: Optional[str] = typer.Option(None, "--skip", metavar="KIND,...", help="Leave these kinds of finding out (query, ...)."),
+    exec_level: Optional[str] = typer.Option(None, "--exec-level", metavar="LEVEL", help="replay | snippets | functions: how far "
+                                             "a proof may run repository code (only in the exec container). Default: your config, "
+                                             "else snippets; the repository's codecop.toml can only lower it (`codecop exec level`)."),
+    project: Optional[str] = typer.Option(None, "--project", help="The project this repository uploads to (it may hold several "
+                                          "repositories). Default: name under [project] in codecop.toml, else the directory name."),
+    sibling: list[Path] = typer.Option([], "--sibling", help="Another repository of the project, read for its table definitions "
+                                       "(discovery only, its code never runs). Repeatable; [project] repos in codecop.toml too."),
 ) -> None:
     """Run the full pipeline under one budget: discover, measure, plan, ask, prove, follow up, report.
 
@@ -3749,9 +4078,23 @@ def scan(
     """
     global LIVE, LOCALITY_PULL, POOL
     root, out_dir = _stage_dir(path, out)
+    import os as _os
+    if isinstance(project, str) and project.strip():
+        _os.environ["CODECOP_PROJECT"] = project.strip()
+    if isinstance(sibling, list) and sibling:
+        _os.environ["CODECOP_SIBLINGS"] = _os.pathsep.join(str(p) for p in sibling)
+    if isinstance(exec_level, str) and exec_level.strip():
+        from .exec import LEVELS as _exec_levels
+        if exec_level.strip() not in _exec_levels:
+            err.print(f"[red]--exec-level:[/red] one of {', '.join(_exec_levels)}")
+            raise typer.Exit(2)
+        import os as _os
+        _os.environ["CODECOP_EXEC_LEVEL"], _os.environ["CODECOP_EXEC_LEVEL_BY"] = exec_level.strip(), "--exec-level"
     from .multi import scan_settings as _scan_settings
     scan_cfg = _scan_settings(load_config(root).get("scan"))
     engine = engine.strip() if isinstance(engine, str) and engine.strip() else str(scan_cfg["engine"] or "auto")
+    if continue_ is True:
+        resume = True           # finished stages, the bench checkpoint and the stored answers are kept
     if resume is not True and fresh is not True and not fresh_only and not changed_since and offline is not True and plan_only is not True \
             and not (isinstance(scan_id, str) and scan_id):
         # the same command again after a run that stopped: finished stages and stored answers are reused, a bench that did
@@ -3781,6 +4124,12 @@ def scan(
                 hours=db_hours if isinstance(db_hours, int) else 24, top=500, max_log_rows=20_000_000, workload=True, plans=False,
                 sample=False, sample_rows=1_000_000, sample_table=[], partition_detail=None, spread=None, dry_run=False,
                 tls_no_verify=False, tls_ca_file=None, locality=False, locality_only=False)
+    from . import bench as _bench_t, benchorder
+    owns_deadline = _bench_t.DEADLINE is None
+    if owns_deadline and offline is not True and plan_only is not True:
+        # one time budget for the whole scan, every engine (a multi-engine scan's engines are forked from here)
+        minutes = time_budget if isinstance(time_budget, (int, float)) and not isinstance(time_budget, bool) else scan_cfg["time_budget_min"]
+        _bench_t.DEADLINE = benchorder.Deadline.after(minutes, str(scan_cfg["after_time_budget"]))
     opts = dict(top=top, shortlist_size=shortlist_size, agent=agent, model=model, max_rows=max_rows, max_budget=max_budget, yes=yes,
                 depth=depth, concurrency=concurrency, upload=upload, changed_since=changed_since, budget=budget,
                 no_agent=no_agent is True, plan_only=plan_only is True, review_profile=review_profile is True, fresh=fresh is True,
@@ -3819,9 +4168,14 @@ def scan(
                                 include=include, resume=resume, offline=offline, console=console, options=opts, pool=POOL)
         finally:
             POOL = None
+            if owns_deadline:
+                _bench_t.DEADLINE = None
     # One id per scan: a resumed scan keeps its own, an engine of a multi-engine scan is handed the shared one.
     scan_id = scan_id or (live.load_scan_id(out_dir) if resume else "") or live.new_scan_id()
     live.save_scan_id(out_dir, scan_id)
+    if not resume:
+        from . import flips as flips_mod
+        flips_mod.keep_previous(out_dir)        # the last scan's verdicts: a win that flips on the same data stays cautious
     if changed_since:
         if upload:
             err.print("[yellow]--changed-since scans only what the change touches and is not uploaded:[/yellow] the console "
@@ -3833,6 +4187,9 @@ def scan(
         try:
             finished = _scan(path, out, out_dir, engine=engine, engine_version=engine_version, include=include, resume=resume is True,
                              offline=offline is True, scan_id=scan_id, skip_discover=skip_discover is True, **opts)
+            if finished:
+                from . import testdata as testdata_ok
+                testdata_ok.succeeded()     # the kept sandbox may be sealed as the saved test data
         except (typer.Exit, KeyboardInterrupt):
             raise
         except Exception as e:      # noqa: BLE001 -- outside any stage: the traceback is kept and the report made from what exists
@@ -3843,8 +4200,21 @@ def scan(
         from . import bench as bench_mod_, changed as changed_mod
         changed_mod.clear()
         bench_mod_.keep_sandbox(False)      # the sandbox the scan's benches shared: stopped, its container and volume removed
+        if owns_deadline:
+            bench_mod_.DEADLINE = None
+        from . import testdata as testdata_end
+        testdata_end.end()
     if run is not None and finished:
         _upload_live(run, out_dir)
+
+
+def _head_commit(root: Path) -> str:
+    """The checked-out commit, for the saved test data's record; "" outside a git checkout."""
+    try:
+        from .changed import _git
+        return _git(root, "rev-parse", "HEAD").strip()
+    except Exception:       # noqa: BLE001
+        return ""
 
 
 def _scan_crashed(path: Path, out: Optional[Path], out_dir: Path, e: Exception, kinds=None) -> None:
@@ -3927,6 +4297,12 @@ def _sandbox_set_aside(root: Path, out_dir: Path) -> tuple[dict[str, str], dict[
         if e.get("finding") and e.get("site_ids"):
             sites_of[e["finding"]] = [str(x) for x in e["site_ids"]]
     aside, notes = {}, {}
+    global SCAN_CHEAP_SMALL
+    SCAN_CHEAP_SMALL = set()
+    # "cheap at the baseline's small scale" is not "cheap in production": no table has its production size before the
+    # profile, so such a statement stays in the agent's queue, asked after the others while the budget lasts (and its
+    # tables are then sized by the profile). `[scan] set_aside_cheap_at_small_scale = true` sets them aside as before.
+    drop_cheap = bool((load_config(root).get("scan") or {}).get("set_aside_cheap_at_small_scale", False))
     for finding, m in measured.items():
         sids = sites_of.get(finding)
         if not sids or not m["ok"]:
@@ -3938,7 +4314,12 @@ def _sandbox_set_aside(root: Path, out_dir: Path) -> tuple[dict[str, str], dict[
                 aside[sid] = f"fixed by rule in the sandbox ({finding})"
             elif m.get("baseline_bytes") is not None and float(m["baseline_bytes"]) <= floor and "win" not in m["verdicts"] \
                     and (m["verdicts"] or base):
-                aside[sid] = f"measured cheap in the sandbox ({finding}: {float(m['baseline_bytes']):,.0f} bytes a run), nothing to gain"
+                if drop_cheap:
+                    aside[sid] = f"measured cheap in the sandbox ({finding}: {float(m['baseline_bytes']):,.0f} bytes a run), nothing to gain"
+                else:
+                    SCAN_CHEAP_SMALL.add(sid)
+                    notes[sid] = (f"sandbox (free, before any agent call): {what} {finding} read {float(m['baseline_bytes']):,.0f} bytes a run "
+                                  "at the baseline pass's small scale (cheap there; production sizes are not known yet)")
             else:
                 notes[sid] = (f"sandbox (free, before any agent call): {what} {finding} read {float(m['baseline_bytes'] or 0):,.0f} "
                               f"bytes a run; rule variants: {', '.join(v for v in m['verdicts'] if v) or 'none'}")
@@ -3961,6 +4342,33 @@ def _groups_todo(root: Path, out_dir: Path, fresh=False, version: str | None = N
     except typer.Exit:
         return None, []
     return (plan, plan["todo"]) if plan else (None, [])
+
+
+def _profile_rank(root: Path, out_dir: Path, rank_data: dict, per_table: int = 3) -> dict:
+    """rank.json as the profile sees it: with the table definitions of every statement the run ranks (the baseline pass's
+    statements too, not only the agent's candidates), so each table a ranked statement reads gets a production size,
+    and a few of those statements per added table (`per_table`) for the agent to read the table's use from."""
+    try:
+        aug, _, _ = _with_baseline(root, out_dir, rank_data, None, rank_data.get("engine"), save=False)
+    except Exception:       # noqa: BLE001 -- the agent's candidates alone, as before, rather than no profile
+        return rank_data
+    have = {d["name"] for d in rank_data.get("table_definitions") or []}
+    extra = [d for d in (aug or {}).get("table_definitions") or [] if d.get("name") not in have]
+    if not extra:
+        return rank_data
+    names = {d["name"] for d in extra}
+    known = {c.get("finding") for c in rank_data.get("candidates") or []}
+    per: Counter = Counter()
+    more = []
+    for c in (aug or {}).get("candidates") or []:
+        ts = set(c.get("tables") or []) & names
+        if c.get("finding") in known or not ts or all(per[t] >= per_table for t in ts):
+            continue
+        more.append(c)
+        per.update(ts)
+    err.print(f"[dim]  table sizes: {len(extra)} more table(s) read by ranked statements ({', '.join(sorted(names))})[/dim]")
+    return {**rank_data, "table_definitions": list(rank_data.get("table_definitions") or []) + extra,
+            "candidates": list(rank_data.get("candidates") or []) + more}
 
 
 def _profile_tables_todo(out_dir: Path, plan) -> tuple[int, bool]:
@@ -3990,6 +4398,7 @@ def _measured_excess(out_dir: Path, inv: dict) -> None:
     except (OSError, ValueError):
         return
     excess: dict[str, int] = {}
+    measured: dict[str, dict] = {}
     for st in base.get("statements") or []:
         ev = (outcomes.get(st.get("finding") or "") or {}).get("evidence") or {}
         if ev.get("read_rows") is None:
@@ -3997,9 +4406,22 @@ def _measured_excess(out_dir: Path, inv: dict) -> None:
         x = int(ev.get("read_rows") or 0) - 2 * int(ev.get("result_rows") or 0)
         for sid in st.get("site_ids") or []:
             excess[sid] = max(excess.get(sid, x), x)
+            # the rank prompt quotes it: a rejection for cheapness must cite what was measured at the largest scale
+            measured[sid] = {k: ev.get(k) for k in ("read_rows", "read_bytes", "result_rows") if ev.get(k) is not None}
+    from . import shapes as shapes_mod
+    shape_notes: dict[str, list[str]] = {}
+    for p in (shapes_mod.load(out_dir) or {}).get("plans") or []:
+        o = p.get("outcome") or {}
+        if p.get("site_id") and o.get("state") in ("fixed", "blocked", "nothing_to_gain"):
+            words = shapes_mod.REASONS.get(o.get("reason"), ("", o.get("reason"), ""))[1]
+            shape_notes.setdefault(p["site_id"], []).append(f"{p.get('rule')}: {words}" + (f" ({(p.get('result') or {}).get('summary')})"
+                                                                                       if (p.get("result") or {}).get("summary") else ""))
     for s in inv.get("call_sites") or []:
         if s.get("id") in excess:
             s["measured_excess"] = excess[s["id"]]
+            s["measured_baseline"] = measured[s["id"]]
+        if s.get("id") in shape_notes:
+            s["shape_notes"] = shape_notes[s["id"]][:3]
 
 
 def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth: str, include: list[str], fresh, estimator,
@@ -4029,7 +4451,8 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
     for c in plan.items:
         m = c.get("measured") or {}
         items.append(budget_mod.item("statement", c["id"], label=f"{c['file']}:{c['line']}", file=c["file"], line=c["line"],
-                                     share=float(m.get("share_of_read_bytes") or 0) or None, path=bool(c.get("on_path")), score=c.get("score", 0)))
+                                     share=float(m.get("share_of_read_bytes") or 0) or None, path=bool(c.get("on_path")), score=c.get("score", 0),
+                                     low=c["id"] in SCAN_CHEAP_SMALL))
     rank_path = out_dir / "rank.json"
     rank_data = json.loads(rank_path.read_text()) if rank_path.exists() else None
     from . import assemble as assemble_mod
@@ -4119,6 +4542,24 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
             "pulled": bool(facts and facts.site_load(engine))}
 
 
+def _retarget_sites(out_dir: Path, engine: str) -> None:
+    """A single engine typed for the scan takes the statements an ORM of several dialects writes, and the statements
+    that got the repository's engine only because nothing of their own decided (retarget.py)."""
+    from . import retarget
+    path = out_dir / "inventory.json"
+    try:
+        inv = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    moved = retarget.retarget(inv, engine)
+    if not moved["moved"]:
+        return
+    path.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
+    was = ", ".join(f"{n:,} from {e}" for e, n in sorted(moved["from"].items(), key=lambda x: -x[1]))
+    console.print(f"  [bold]--engine {engine}:[/bold] {moved['moved']:,} sites moved to {engine} ({was}): {moved['orm']:,} written by an "
+                  f"ORM of several dialects, {moved['project']:,} with no engine of their own. SQL that names its engine stays.")
+
+
 def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_version, include, resume, offline, scan_id: str = "",
           changed_since: str | None = None, skip_discover: bool = False, top=10, shortlist_size=40, agent=DEFAULT_AGENT, model=None,
           max_rows=2_000_000, max_budget=None, yes=False, depth=None, concurrency=None, upload=None, budget=None, no_agent=False,
@@ -4133,6 +4574,20 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     kinds = list(kinds) if isinstance(kinds, (list, tuple)) else kinds_mod.selection(None, None, load_config(path.resolve()).get("kinds"))
     query_on = kinds_mod.QUERY in kinds
     other_kinds = [n for n in kinds if n != kinds_mod.QUERY]
+    global REPORT_SO_FAR
+
+    def report_so_far() -> None:
+        """The time budget is reached in a bench, or a proof follows the first look: the report of what is measured so far
+        (written again at the end)."""
+        console.rule("[bold]report so far[/bold]", align="left")
+        try:
+            report(path=path, out=out, kinds=",".join(kinds))
+        except typer.Exit:
+            pass
+        console.print(f"  Report so far: {out_dir / 'report.html'} (written again when the rest is measured)", markup=False, highlight=False)
+        if _scan_cfg_of(root).get("upload_results_so_far") and isinstance(LIVE, live.LiveRun):
+            _upload_so_far(LIVE, out_dir)
+    REPORT_SO_FAR = report_so_far
     began = time.monotonic()
     MEASURE_WAITED.clear()
     stage_times: dict = {}          # stage -> seconds, and each bench pass's sandbox phases (timings.json, "where the time went")
@@ -4208,6 +4663,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         run_stage("discover", "1/7 discover", "inventory",
                   lambda: discover(path=path, out=out, fmt="table", engine=engine, include=include, limit=10,
                                    default_engine=None, max_file_bytes=None, kinds=",".join(kinds)))
+        _retarget_sites(out_dir, engine)
     if not (resume and (out_dir / "patterns.json").exists()):
         # how queries are called: static (and measured, when a database was pulled), no agent, seconds
         from . import patterns_view
@@ -4269,12 +4725,22 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if LOCALITY_PULL is not None and engine == "clickhouse" and not plan_only and not (resume and (out_dir / "db_locality.json").exists()):
         console.rule("[bold]locality: the advisor's candidates counted on production (read-only)[/bold]", align="left")
         step(lambda: _locality_stage(path, out, out_dir, LOCALITY_PULL))
+    # a scan that asks nothing: a kind whose verifier has a sandbox of its own (transaction) starts now, beside the first look,
+    # instead of after every bench of the scan (it needs no answer and no bench result)
+    early_kinds = _early_kinds(root, other_kinds) if no_agent and not plan_only and _scan_cfg_of(root).get("steps_side_by_side") else []
+    early_lane = _lane(lambda: _kind_stages(root, out_dir, early_kinds, {}, False, True, fresh_spec, agent, model), True) \
+        if early_kinds else None
     measured_first = False
     if not plan_only and query_on and (load_config(root).get("bench") or {}).get("keep_sandbox_between_passes") is not False:
         # one sandbox for every bench of this scan (the free measurements, the proof of the answers, the follow-up): a table
         # loaded with the same definition, profile and rows is not loaded again (bench.load_tables)
         from . import bench as bench_keep
         bench_keep.keep_sandbox(True)
+        bench_keep.KEPT["log"] = lambda msg: console.print(msg, highlight=False)
+        # saved test data (testdata.py): the kept sandbox starts on a copy of the saved database and is sealed at the end
+        from . import testdata as testdata_mod
+        testdata_mod.begin(out_dir, scan_id=scan_id or "", commit=_head_commit(root), settings=load_config(root).get("testdata"),
+                           seal=None if testdata_mod.mode() == "hosted" else not changed_since)
     from . import baseline as baseline_mod
     bcfg = baseline_mod.settings_of(load_config(root).get("baseline"))
     base_on = query_on and _baseline_engine(root, out_dir, None, engine) is not None
@@ -4299,6 +4765,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 _stage_time(stage_times, "baseline" if base_on else "measure_first", "baseline pass", out_dir,
                             time.monotonic() - started_first)
     aside, notes = _sandbox_set_aside(root, out_dir) if measured_first else ({}, {})
+    global SCAN_SET_ASIDE
+    SCAN_SET_ASIDE = set(aside)
     estimator = budget_mod.Estimator(cfg, budget_mod.load_ledger(out_dir))
     if query_on:
         queue = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=fresh_spec, estimator=estimator, cfg=cfg,
@@ -4306,11 +4774,30 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     else:
         queue = {"items": [], "answered_before": 0, "sandbox_set_aside": [], "set_aside": {"items": 0, "codes": {}}}
     # the other kinds' questions (kinds/): the same queue, the same budget, in the same value order
-    queue["items"] += kinds_pipeline.queue_items(root, out_dir, inv, other_kinds, load_config(root).get("kinds"),
+    # a multi-engine scan: the kinds that do not depend on the engine run once, in the first engine (sharedkinds.py)
+    from . import sharedkinds
+    own_kinds, taken_kinds = sharedkinds.split(other_kinds)
+    queue["items"] += kinds_pipeline.queue_items(root, out_dir, inv, own_kinds, load_config(root).get("kinds"),
                                                  verdicts=verdicts_mod.Store(out_dir), fresh=fresh_spec,
                                                  log=lambda t: err.print(f"[yellow]  {t}[/yellow]"))
     billing = budget_mod.billing_mode()
+    if POOL is not None and sharedkinds.active() and not sharedkinds.owner() and not no_agent:
+        # engines side by side: an engine after the first plans after the first engine's plan, with its over-budget answer
+        # (a scan that asks nothing has no such answer to wait for: its first look's results and its proof go on)
+        while not POOL.planned.wait(1.0):
+            pass
+        over_choice = over_choice if over_choice in ("budget", "all", "none") else (POOL.choice or "budget")
+    if POOL is not None and POOL.budget is not None and budget_usd is not None:
+        # engines side by side: --budget is the scan's total; this engine plans with what the engines before it left
+        scan_total, budget_usd = budget_usd, POOL.plan_share()
+        where = f"{where}; what is left of the scan's ${scan_total:,.2f} for every engine"
     p = budget_mod.plan(queue["items"], budget_usd, estimator, concurrency=concurrency, items_per_call=cfg["items_per_call"])
+    committed = 0.0
+    if POOL is not None and budget_usd is not None:
+        # what this engine expects to spend (the middle of its estimate, not the high end): the engines that plan after it
+        # share the rest, and what it does not spend is given back when its questions are asked (POOL.release)
+        committed = budget_mod.expected_spend(p)
+        POOL.commit(committed)
     console.rule("[bold]3/7 plan[/bold]", align="left")
     for line in budget_mod.plan_lines(p, billing, pulled=pulled, budget_basis=where, cached=queue["answered_before"],
                                       set_aside=queue["set_aside"]):
@@ -4385,8 +4872,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     # the other kinds of finding (their questions, their verifier, then heat) beside the whole query pipeline; the loop
     # questions beside the table sizes. Each writes its own files; what they measure takes the sandbox's turn (_measuring).
     beside = bool(_scan_cfg_of(root).get("steps_side_by_side"))
-    kinds_lane = _lane(lambda: (_kind_stages(root, out_dir, other_kinds, chosen, over, no_agent, fresh_spec, agent, model),
-                                _heat_stage(root, out_dir, other_kinds, no_agent, agent, model=model)), beside and bool(other_kinds))
+    kinds_lane = _lane(lambda: _kinds_lane(root, out_dir, own_kinds, taken_kinds, chosen, over, no_agent, fresh_spec, agent, model,
+                                           early=early_lane, early_kinds=early_kinds),
+                       beside and bool(other_kinds))
     loops_lane = None
     interrupted = False
     try:
@@ -4396,8 +4884,28 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                       lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
                                    agent=agent, model=model, include=include, budget=None, max_budget=None, dry_run=False, classify=True,
                                    depth=depth, batch_size=None, concurrency=concurrency, resume=resume, yes=True, use_db=True, keep=True,
-                                   require_sandbox=True, queue=chosen["statement"] if over else None,
+                                   require_sandbox=True, queue=chosen["statement"] if over or SCAN_SET_ASIDE else None,
                                    fresh_items=fresh_only if fresh_only else ("all" if fresh else None)))
+            def top_up_statements(finished: frozenset = frozenset()) -> None:
+                for _round in range(int(cfg.get("top_up_rounds") or 0) if over and RUN is not None and RUN.budget is not None else 0):
+                    # the plan cut the statements at its estimate; what was really spent may leave room: the next ones in value
+                    # order, priced at what the batches so far cost, while the money left (every engine's, with a pool) pays
+                    room = POOL.room_for(committed, RUN.spent) if POOL is not None and POOL.budget is not None else RUN.left()
+                    more = budget_mod.top_up(p, RUN, room, settings=cfg, finished=finished)
+                    if not more:
+                        break
+                    chosen["statement"] |= {it["ref"] for it in more}
+                    calls_before = sum(1 for c in RUN.calls if c.get("step") == "rank" and c.get("status") == "done")
+                    console.print(f"  Room in the budget: {len(more)} more statement(s) asked (spent so far {budget_mod.money(RUN.spent, RUN.billing)}, "
+                                  f"${room:,.2f} left to spend now)", markup=False, highlight=False)
+                    step(lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
+                                      agent=agent, model=model, include=include, budget=None, max_budget=None, dry_run=False, classify=False,
+                                      depth=depth, batch_size=None, concurrency=concurrency, resume=resume, yes=True, use_db=True, keep=True,
+                                      require_sandbox=True, queue=sorted(it["ref"] for it in more),
+                                      fresh_items=fresh_only if fresh_only else ("all" if fresh else None)))
+                    if sum(1 for c in RUN.calls if c.get("step") == "rank" and c.get("status") == "done") <= calls_before:
+                        return      # the pass asked nothing (it stopped, or every answer was stored): no more passes
+            top_up_statements()
             rank_data = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
             version_now = rank_data.get("engine_version") or version
             from . import assemble as assemble_mod
@@ -4445,6 +4953,13 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             asked_lg = _ask_loops_groups(root, out_dir, agent, model, chosen, over, step, engine=engine, version=version,
                                          concurrency=concurrency, fresh=fresh_spec, parts=("groups",))
             asked_lg["loops"] = set((loops_lane.join() or {}).get("loops") or ())
+            # what the loop, group and table-size questions did not spend of what was kept for them (those steps are done;
+            # the other kinds' questions may still be under way beside them and keep theirs)
+            top_up_statements(frozenset(budget_mod.STEP_OF[k] for k in ("assembled", "observed_variant", "scenario_variant", "loop", "group",
+                                                                              "table_profile", "areas")))
+        if POOL is not None and committed:
+            POOL.release(committed)     # asked: what this engine spent is counted as spent, the rest is free for the others
+            committed = 0.0
         # ---- prove ------------------------------------------------------------------------------------------------
         has_rank = (out_dir / "rank.json").exists() and bool(json.loads((out_dir / "rank.json").read_text()).get("candidates"))
         first_bench = json.loads((out_dir / "bench.json").read_text()) if measured_first and (out_dir / "bench.json").exists() else None
@@ -4456,15 +4971,32 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         cleared = lambda: _follow_up_pending(out_dir, {"loops": set(), "groups": set()})  # noqa: E731
         if query_on and first_bench is not None:
             # measured first: only what the agent answered since (statements, loop members, groups) is measured now, with the
-            # statements those need; the tables of everything else are not loaded again
-            if not changed_findings and not asked_lg["loops"] and not asked_lg["groups"]:
+            # statements those need; the tables of everything else are not loaded again. And what the first look showed
+            # something on (provelarge.py), at the larger scale only: its small scale is the first look's
+            from . import provelarge
+            larger = provelarge.showed_something(first_bench) if _scan_cfg_of(root).get("prove_at_larger_scale") else {}
+            if (larger or changed_findings or asked_lg["loops"] or asked_lg["groups"]) and REPORT_SO_FAR is not None \
+                    and _scan_cfg_of(root).get("results_after_first_look") and not (first_bench.get("time_budget") or {}).get("reached"):
+                # a proof follows: the first look's results are the report so far (uploaded as results so far), not held
+                # back until the proof ends; the time budget's report did that already when it was reached
+                _event("bench", "progress", "results_so_far", f"Results so far (first look); {len(larger) + len(changed_findings or ())} "
+                       "statement(s) to prove at the larger scale", {"not_measured_yet": 0, "mode": "first_look",
+                                                                    "to_prove": len(larger) + len(changed_findings or ())})
+                REPORT_SO_FAR()
+            if not changed_findings and not asked_lg["loops"] and not asked_lg["groups"] and larger:
+                run_stage("bench", provelarge.describe(larger), "bench",
+                          lambda: bench(path=path, out=out, max_rows=max_rows, scales="1", runs=3, realism=",".join(bench_mod_realism()),
+                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(larger)),
+                                        advisor=False, loop_sites=""))
+            elif not changed_findings and not asked_lg["loops"] and not asked_lg["groups"]:
                 console.print("Prove: nothing new to measure since the free measurements.", markup=False, highlight=False)
             else:
                 # at 0.1 and 1 whatever the free pass measured at: a rewrite can win only on the larger table, and the
                 # insert side of an index is measured at the largest scale; _merge_follow_up_scales keeps that scale
                 run_stage("bench", "5/7 prove on the sandbox (what the agent answered)", "bench",
                           lambda: (bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
-                                         fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(changed_findings or ())),
+                                         fit_rounds=1, engine_version=engine_version, fail_empty=False,
+                                         only=",".join(sorted(set(changed_findings or ()) | set(larger))),
                                          advisor=False, loop_sites=",".join(sorted(asked_lg["loops"])),
                                          group_ids=",".join(sorted(asked_lg["groups"]))), cleared()))
         elif query_on and (has_rank or base_on or _anything_to_bench(root, out_dir, engine)):
@@ -4525,13 +5057,14 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     finally:
         if not interrupted:
             # a stage stopped the scan: what the lanes started still finishes (and writes its files whole)
-            for lane in (kinds_lane, loops_lane):
+            for lane in (kinds_lane, loops_lane, early_lane):
                 if lane is not None:
                     lane.join(run=False, errors=False)
         if RUN is not None:
             RUN.save()
     if not has_rank and not (out_dir / "rank.json").exists() and not no_agent and RUN is not None and not RUN.calls:
         console.print("The agent found no candidates worth benchmarking.")
+    REPORT_SO_FAR = None
     console.rule("[bold]7/7 report[/bold]", align="left")
     started = time.monotonic()
     _event("report", "started", "started", "Report")
@@ -4550,10 +5083,11 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     _event("report", "finished", "finished", label, {**counts, "duration_s": round(time.monotonic() - started, 1)})
     # ---- after: what was spent and what it bought ------------------------------------------------------------------
     try:
-        after = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=False, estimator=estimator, cfg=cfg) \
-            if query_on else {"items": []}
+        # what the sandbox set aside before the agent (measured cheap, fixed by rule) is not "not asked yet"
+        after = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=False, estimator=estimator, cfg=cfg,
+                             set_aside=aside) if query_on else {"items": []}
         after["items"] = list(after["items"]) + kinds_pipeline.queue_items(
-            root, out_dir, json.loads((out_dir / "inventory.json").read_text()), other_kinds, load_config(root).get("kinds"),
+            root, out_dir, json.loads((out_dir / "inventory.json").read_text()), own_kinds, load_config(root).get("kinds"),
             verdicts=verdicts_mod.Store(out_dir))
         after_p = budget_mod.plan(after["items"], None, estimator, concurrency=concurrency, items_per_call=cfg["items_per_call"])
         findings = json.loads((out_dir / "findings.json").read_text()) if (out_dir / "findings.json").exists() else None
@@ -4570,7 +5104,11 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             # the report was written before this summary: its budget strip (spent, bought, not asked) is put in now
             from . import report as report_mod
             try:
-                page_path.write_text(report_mod.with_budget_strip(page_path.read_text(), _budget_after(out_dir)))
+                try:
+                    data_now = json.loads((out_dir / "findings.json").read_text())
+                except (OSError, ValueError):
+                    data_now = None
+                page_path.write_text(report_mod.with_budget_strip(page_path.read_text(), _budget_after(out_dir), data_now))
             except OSError:
                 pass
         console.rule("[bold]spent and bought[/bold]", align="left")
@@ -4595,6 +5133,10 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         err.print("[red]Nothing could be benchmarked.[/red] The report lists every candidate as not benchmarked, with the reason.")
         _event("run", "failed", "failed", "Nothing could be benchmarked", {"stage": "bench", "duration_s": round(time.monotonic() - began, 1)})
         raise typer.Exit(NOTHING_BENCHMARKED)
+    if not changed_since:
+        # the learnings store: the capture rules, then the free upkeep pass (learnings.py); never fails the scan
+        from . import learnings as learnings_mod
+        learnings_mod.after_scan(root, out_dir, log=lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True))
     missed = crashlog.lines(out_dir)
     if missed:
         for line in missed:
@@ -4698,6 +5240,44 @@ def _ask_loops_groups(root: Path, out_dir: Path, agent: str, model: Optional[str
     return asked
 
 
+def _kinds_lane(root: Path, out_dir: Path, own: list[str], taken: list[str], chosen: dict, over: bool, no_agent: bool, fresh,
+                agent: str, model: Optional[str], early=None, early_kinds: list[str] | None = None) -> None:
+    """The other kinds of finding and their heat; in a multi-engine scan the engine-independent ones (`taken`) are copied
+    from the engine that ran them (sharedkinds.py), or run here when it did not. `early`: the lane that started
+    `early_kinds` before the first look (_early_kinds); joined before their heat."""
+    from . import sharedkinds
+    from .kinds import pipeline as kinds_pipeline
+    try:
+        _kind_stages(root, out_dir, [k for k in own if k not in (early_kinds or ())], chosen, over, no_agent, fresh, agent, model)
+        if early is not None:
+            early.join(errors=False)
+        _heat_stage(root, out_dir, own, no_agent, agent, model=model)
+    finally:
+        sharedkinds.finished()
+    if not taken:
+        return
+    copied, missing = sharedkinds.take(out_dir, taken, log=lambda t: console.print(f"  {t}", markup=False, highlight=False))
+    for k in kinds_pipeline.selected_kinds(copied):
+        sm = (kinds_pipeline.load(out_dir, k.name) or {}).get("summary") or {}
+        _event("run", "progress", f"kind.{k.name}", f"{k.label}: {sm.get('findings', 0)} findings (run once, by the "
+               f"{sharedkinds.PLAN.get('owner')} engine)", {"kind": k.name, "sites": sm.get("sites"), "findings": sm.get("findings"),
+                                                            "states": sm.get("states"), "shared_from": sharedkinds.PLAN.get("owner")})
+    if missing:
+        _kind_stages(root, out_dir, missing, chosen, over, no_agent, fresh, agent, model)
+        _heat_stage(root, out_dir, missing, no_agent, agent, model=model)
+
+
+def _early_kinds(root: Path, other_kinds: list[str]) -> list[str]:
+    """The kinds this engine process runs whose verifier measures beside the benches (kind.beside_bench: a sandbox of its
+    own) and needs no bench result: started before the first look by a scan that asks nothing."""
+    from . import sharedkinds
+    from .kinds import pipeline as kinds_pipeline
+    own, _ = sharedkinds.split(other_kinds)
+    cfg = load_config(root).get("kinds") or {}
+    return [k.name for k in kinds_pipeline.selected_kinds(own) if getattr(k, "beside_bench", None) is not None
+            and k.beside_bench(kinds_pipeline.context(root, Path("."), k.name, inventory=None, settings=cfg))]
+
+
 def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over: bool, no_agent: bool, fresh, agent: str,
                  model: Optional[str]) -> None:
     """One stage per other kind of finding (kinds/pipeline.run_kind): its rules, the agent for the items the plan chose
@@ -4734,6 +5314,10 @@ def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over
         _event("run", "progress", f"kind.{k.name}", f"{k.label}: {sm['findings']} findings",
                {"kind": k.name, "sites": sm["sites"], "findings": sm["findings"], "states": sm["states"],
                 "duration_s": round(time.monotonic() - started, 1)})
+    if {"loop", "setup", "regex"} & set(names):
+        # sizes the loop, setup and regex kinds had to assume: each with the command that answers it (expected.py)
+        from . import expected as expected_mod
+        expected_mod.print_questions(out_dir, lambda t: console.print(f"  {t}", markup=False, highlight=False, soft_wrap=True))
 
 
 class _WithModel:
@@ -4766,6 +5350,9 @@ class _MeasuredKind:
         return getattr(self._kind, name)
 
     def verify(self, ctx, cands):
+        if getattr(self._kind, "beside_bench", None) is not None and self._kind.beside_bench(ctx):
+            with KIND_SANDBOX_LOCK:     # a kind with a sandbox of its own: beside the benches, one such kind at a time
+                return self._kind.verify(ctx, cands)
         with _measuring("verify"):
             return self._kind.verify(ctx, cands)
 
@@ -4826,7 +5413,10 @@ def _asked_findings(out_dir: Path, run) -> set[str]:
     except (OSError, ValueError):
         rank_data = {}
     measured = set(_bench_findings(out_dir))
-    for c in rank_data.get("candidates") or []:
+    # a scan that asked nothing (free, --no-agent) answered nothing: the rank.json an earlier paid scan left in the out
+    # dir (a hosted repository's state volume) is not this run's answer, and the first look measured it already. Counted,
+    # every free scan proved the earlier answers again at two scales (provelarge.py proves what showed something instead)
+    for c in rank_data.get("candidates") or [] if run is not None else []:
         if not c.get("answered_before") or c["finding"] not in measured:
             out.add(c["finding"])
     if run is not None and any(c.get("step") == "observed" and c.get("status") == "done" for c in run.calls):
@@ -4922,7 +5512,12 @@ def _budget_after(out_dir: Path) -> dict | None:
         return None
     if not isinstance(s, dict):
         return None
-    return {k: v for k, v in s.items() if k != "not_asked_items"} | {"not_asked_items": (s.get("not_asked_items") or [])[:200]}
+    plan = json.loads((out_dir / "agent_plan.json").read_text())
+    aside = plan.get("sandbox_set_aside") or []
+    # what the free sandbox pass set aside before any spend, by why (the bench's finding name left out of the reason)
+    why = Counter(str(x.get("why") or "").split(" (")[0] for x in aside if isinstance(x, dict))
+    return {k: v for k, v in s.items() if k != "not_asked_items"} | {"not_asked_items": (s.get("not_asked_items") or [])[:200],
+                                                                      "sandbox_set_aside": {"items": len(aside), "why": dict(why)}}
 
 
 def _write_budget_summary(out_dir: Path, s: dict, plan_doc: dict) -> None:
@@ -5312,7 +5907,8 @@ def push(
         push_cfg["observed_text"] = False
     try:
         bundle, events = api.build_bundle(out_dir, include_unmatched_queries=include_unmatched_queries is True,
-                                          observed_text=push_cfg["observed_text"], observed_text_max_chars=push_cfg["observed_text_max_chars"])
+                                          observed_text=push_cfg["observed_text"], observed_text_max_chars=push_cfg["observed_text_max_chars"],
+                                          learnings_root=path.resolve())
     except FileNotFoundError as e:
         err.print(f"[red]{e}[/red]")
         raise typer.Exit(2)
@@ -5372,7 +5968,9 @@ def push(
                 if e.status != 404:     # the run was deleted on the server: start a new one
                     raise
         if run is None:
-            run = c.create_run(bundle, org or api.org_setting(settings), heartbeat_s=api.UPLOAD_HEARTBEAT_S)
+            from .siblings import project_name
+            run = c.create_run({**bundle, "project": project_name(path.resolve(), load_config(path.resolve()))},
+                               org or api.org_setting(settings), heartbeat_s=api.UPLOAD_HEARTBEAT_S)
             if events:
                 c.send_events(run["run_id"], events)
             done = send(run["run_id"], run.get("url", ""))
@@ -5396,10 +5994,22 @@ def push(
 from .dbcli import db_app  # noqa: E402
 
 app.add_typer(db_app, name="db")
+from .projectcli import project_app, repos_app  # noqa: E402
+app.add_typer(project_app, name="project")
+app.add_typer(repos_app, name="repos")
 
 from .heatcli import heat_app  # noqa: E402
+from .attributioncli import attribution_cmd  # noqa: E402
+
+app.command("attribution")(attribution_cmd)
 
 app.add_typer(heat_app, name="heat")
+from .learncli import learn_app  # noqa: E402
+
+app.add_typer(learn_app, name="learn")
+from .datacli import data_app  # noqa: E402
+
+app.add_typer(data_app, name="data")
 
 from .apply.cli import apply as _apply  # noqa: E402
 from .grantscript import grant_script as _grant_script  # noqa: E402
@@ -5415,6 +6025,12 @@ app.add_typer(ci_app, name="ci")
 from .families.cli import families_app  # noqa: E402
 
 app.add_typer(families_app, name="families")
+from .execcli import exec_app  # noqa: E402
+
+app.add_typer(exec_app, name="exec")
+from .assist_cli import register as _assist_register  # noqa: E402
+
+_assist_register(app)       # check, plan, asks, sandbox (agent assist, docs/mcp.md)
 
 
 if __name__ == "__main__":

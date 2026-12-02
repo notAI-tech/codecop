@@ -34,18 +34,36 @@ LANG_BY_EXT.update(dict.fromkeys((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", 
 LANG_BY_EXT.update({".rb": "ruby", ".ex": "elixir", ".exs": "elixir", ".kt": "kotlin"})
 LIBRARY_LANGUAGES = ("ruby", "elixir", "kotlin", "xml")
 MODULE_BY_LANG = {"xml": "xml_mapper"}        # `xml` would shadow nothing, but reads as the standard library
-TEXT_EXTS = {".py", ".rs", ".go", ".java", ".sql", ".yml", ".yaml", ".md", ".toml", ".json", ".sh", ".tf", ".env", ".txt", ".kt", ".ts", ".js",
+TEXT_EXTS = {".py", ".rs", ".go", ".java", ".sql", ".yml", ".yaml", ".md", ".toml", ".json", ".sh", ".tf", ".txt", ".kt", ".ts", ".js",
              # templates that hold SQL (Go text/template, Jinja) and files that name the project's database driver
              ".tmpl", ".tpl", ".gotmpl", ".j2", ".jinja", ".jinja2", ".mod", ".gradle", ".kts", ".cfg", ".properties", ".conf", ".ini"}
 TEXT_NAMES = ("Dockerfile", "Jenkinsfile", "docker-compose")
+# Environment files hold secrets: none is ever read (`.env`, `.env.local`, `.env.production`, `.env.vault`, `app.env`),
+# except the committed examples a project keeps for its developers, read for version evidence only (an image tag).
+ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+
+
+def _env_file(base: str) -> bool:
+    low = base.lower()
+    if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+        return True
+    return ".env." in low and os.path.splitext(low)[1] not in LANG_BY_EXT    # `app.env.local`, not `config.env.ts`
+
+
 MANIFEST_NAMES = {"pom.xml", "Pipfile", "persistence.xml", "hibernate.cfg.xml"}
 # The engines a project default may name. Anything else in codecop.toml is a typo, not a dialect.
 ENGINES = ("postgres", "clickhouse", "mysql", "sqlite", "mssql", "oracle")
 # Statement-level evidence for an engine: the only kind a file's other statements may be judged by.
 DIRECT_BASES = ("sql", "hint", "receiver", "table", "handle", "package")
 SKIP_DIRS = {".git", "node_modules", "target", ".venv", "venv", "__pycache__", "dist", "build", ".codecop", formerly.OLD_OUT_DIR, ".tox", ".mypy_cache",
-             "site-packages", "vendor", ".trail", ".next", ".idea"}
+             "site-packages", "vendor", ".trail", ".next", ".idea", ".codecop-learnings"}
 TEXT_EXTS |= {".tsx", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".rb", ".ex", ".exs"}
+
+
+def _learnings_dir(root: Path) -> str:
+    """The learnings directory ([learnings] dir): notes are never read back as source."""
+    from ..learnings import dir_name
+    return dir_name(root)
 
 
 def list_files(root: Path) -> list[str]:
@@ -54,12 +72,14 @@ def list_files(root: Path) -> list[str]:
         try:
             out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
             files = [f for f in out.decode("utf-8", "replace").split("\0") if f]
-            return [f for f in files if not any(part in SKIP_DIRS for part in f.split("/"))]
+            skip = SKIP_DIRS | {_learnings_dir(root)}
+            return [f for f in files if not any(part in skip for part in f.split("/"))]
         except (OSError, subprocess.CalledProcessError):
             pass
     found = []
+    notes_dir = _learnings_dir(root)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != notes_dir]
         for name in filenames:
             found.append(os.path.relpath(os.path.join(dirpath, name), root))
     return found
@@ -74,8 +94,12 @@ def git_info(root: Path) -> dict:
     return {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD")}
 
 
+DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_]\w*)?\$")
+
+
 def _split_statements(text: str) -> list[tuple[int, str]]:
-    """Split a .sql file on semicolons outside quotes. Returns (line, statement)."""
+    """Split a .sql file on semicolons outside quotes, comments and dollar-quoted bodies (`$$ ... $$`, `$fn$ ... $fn$`:
+    a PostgreSQL function's body is one statement with the CREATE FUNCTION). Returns (line, statement)."""
     out, start, quote, i, n = [], 0, "", 0, len(text)
     while i < n:
         c = text[i]
@@ -84,6 +108,14 @@ def _split_statements(text: str) -> list[tuple[int, str]]:
                 quote = ""
         elif c in "'\"`":
             quote = c
+        elif c == "$" and (m := DOLLAR_TAG.match(text, i)) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            close = text.find(m.group(0), m.end())
+            i = n if close < 0 else close + len(m.group(0))
+            continue
+        elif c == "/" and text.startswith("/*", i):
+            close = text.find("*/", i + 2)
+            i = n if close < 0 else close + 2
+            continue
         elif c == "-" and text.startswith("--", i):
             i = text.find("\n", i)
             if i < 0:
@@ -103,6 +135,11 @@ def _split_statements(text: str) -> list[tuple[int, str]]:
     return result
 
 
+def _seed_file(rel: str) -> bool:
+    from .supabase_sql import is_seed
+    return is_seed(rel)
+
+
 def _sql_file_sites(rel: str, text: str) -> list[RawSite]:
     sites = []
     for line, stmt in _split_statements(text):
@@ -113,7 +150,24 @@ def _sql_file_sites(rel: str, text: str) -> list[RawSite]:
     return sites
 
 
-def _outside_evidence(r: RawSite, engine: str, basis: str) -> tuple[str, str]:
+# Prisma's migrations/migration_lock.toml names the provider every migration.sql beside it is written for. Filled per run
+# (directory -> engine) by the schema pass, read by _outside_evidence.
+MIGRATION_LOCK = re.compile(r'^\s*provider\s*=\s*"(\w+)"', re.M)
+LOCK_PROVIDERS = {"postgresql": "postgres", "postgres": "postgres", "cockroachdb": "postgres", "sqlite": "sqlite",
+                  "mysql": "mysql", "sqlserver": "mssql"}
+_lock_dirs: dict[str, str] = {}
+
+
+def _lock_engine(rel: str) -> str:
+    d = os.path.dirname(rel)
+    while d:
+        if d in _lock_dirs:
+            return _lock_dirs[d]
+        d = os.path.dirname(d)
+    return ""
+
+
+def _outside_evidence(r: RawSite, engine: str, basis: str, tables: list[str] | None = None) -> tuple[str, str]:
     """Engine evidence from around the statement, applied after the statement's own analysis so that the SQL
     fingerprint (and with it the call-site id) does not move: the receiver of the call
     (`s.chConn.Select`), then a directory that names an engine (`sqlplugin/sqlite/`).
@@ -122,12 +176,12 @@ def _outside_evidence(r: RawSite, engine: str, basis: str) -> tuple[str, str]:
     the SQL text only when everything that guess rested on is syntax the receiver's engine shares."""
     if engine in NON_SQL:
         return engine, basis
-    named = receiver_engine(r.sink) if r.kind == "call" and r.sink else ""
+    named = receiver_engine(r.sink, tables or ()) if r.kind == "call" and r.sink else ""
     if named and named != engine:
         if basis != "sql" or r.sql is None or guess_engine(r.sql, named, by_receiver=True)[0] == named:
             return named, "receiver"
     if not engine:
-        by_path = path_engine(r.file)
+        by_path = (_lock_engine(r.file) if r.kind == "sql_file" else "") or path_engine(r.file)
         if by_path:
             return by_path, "path"
     return engine, basis
@@ -147,6 +201,8 @@ def apply_settings(settings: dict | None) -> None:
     go_mod.MAX_VARIANTS = int(settings.get("max_variants", go_mod.DEFAULT_MAX_VARIANTS))
     python_mod.MAX_VARIANTS = int(settings.get("max_variants", python_mod.DEFAULT_MAX_VARIANTS))
     go_mod.MAX_FIELD_VALUES = int(settings.get("max_field_values", go_mod.DEFAULT_MAX_FIELD_VALUES))
+    from . import go_methods
+    go_methods.MAX_IMPLEMENTATIONS = int(settings.get("go_max_implementations", go_methods.DEFAULT_MAX_IMPLEMENTATIONS))
     schema_mod.MAX_TABLE_CHARS = int(settings.get("max_table_chars", schema_mod.DEFAULT_MAX_TABLE_CHARS))
     schema_mod.MAX_TABLE_TAIL_CHARS = int(settings.get("max_table_tail_chars", schema_mod.DEFAULT_MAX_TABLE_TAIL_CHARS))
     go_mod.MAX_DEPTH = int(settings.get("go_resolve_depth", go_mod.DEFAULT_MAX_DEPTH))
@@ -236,6 +292,11 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
         tell("files", f"{lang}: {len(lang_files):,} files", language=lang, files_scanned=files_done, files_total=files_total,
              sites=len(raw), by_language=dict(per_language))
 
+    from . import hasura          # Hasura / Nhost GraphQL operations: only with Hasura metadata in the repository
+    raw.extend(hasura.extract(root, files, lambda p: read_text(Path(p))))
+    for lib, row in orm_stats.unify("graphql", dict(hasura.LAST_SUMMARY)).items():
+        orm_libraries[lib] = row
+
     # one call, one site (a translator and a raw-string extractor may both see it), and the test-code rule
     # A site that lost keeps its place in the list as a ghost: it is given the id it always had, which its
     # replacement then carries as `previous_ids`, and it is not emitted (`ghosts`: id(site) -> replacement).
@@ -250,29 +311,48 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     tell("phase", "Schema and versions", phase="schema", files_total=len(files))
     tables, versions, renames = [], [], []
     index_defs: list[dict] = []        # CREATE INDEX statements, applied to the merged tables
+    index_drops: list[dict] = []       # DROP INDEX statements: an index a later migration drops is not the schema's
+    views: list[dict] = []             # CREATE [MATERIALIZED] VIEW: definitions, never tables to find
     sql_functions: list[dict] = []     # CREATE FUNCTION ... LANGUAGE sql in .sql files (schema.find_sql_functions)
     added_columns: list[dict] = []     # ALTER TABLE ... ADD COLUMN, applied in migration order
     texts: list[tuple[str, str]] = []
     name_consts: dict[str, set[str]] = {}
-    evidence = dialect.Evidence()
+    _lock_dirs.clear()
+    evidence = dialect.Evidence(dialect.skill_roots(files))
     files_read = 0
     for f in files:
         ext = os.path.splitext(f)[1]
         base = os.path.basename(f)
+        if _env_file(base):
+            # never read, it may hold secrets; a committed example only for an image tag (version evidence)
+            text = read_text(root / f) if base.lower() in ENV_EXAMPLES else None
+            if text is not None:
+                files_read += 1
+                versions.extend(schema_mod.find_versions(f, text))
+            continue
         if ext not in TEXT_EXTS and not base.startswith(TEXT_NAMES) and base not in MANIFEST_NAMES:
             continue
         text = read_text(root / f)
         if text is None:
             continue
         files_read += 1
+        if base == "migration_lock.toml":
+            lock = MIGRATION_LOCK.search(text)
+            if lock and lock.group(1).lower() in LOCK_PROVIDERS:
+                _lock_dirs[os.path.dirname(f)] = LOCK_PROVIDERS[lock.group(1).lower()]
         if ext in LANG_BY_EXT:
             for name, value in schema_mod.find_name_constants(text).items():
                 name_consts.setdefault(name, set()).add(value)
         if "CREATE" in text or "create table" in text:
             texts.append((f, text))
-            index_defs.extend(schema_mod.find_indexes(f, text))
+            if not schema_mod.is_down_migration(f):       # a down migration re-creates what an up migration dropped
+                index_defs.extend(schema_mod.find_indexes(f, text))
+            if ("VIEW" in text or "view" in text) and not is_test_path(f) and not schema_mod.is_down_migration(f):
+                views.extend(schema_mod.find_views(f, text))
             if ext == ".sql" and not is_test_path(f):
                 sql_functions.extend(schema_mod.find_sql_functions(f, text))
+        if ("DROP" in text or "drop index" in text) and not schema_mod.is_down_migration(f):
+            index_drops.extend(schema_mod.find_dropped_indexes(f, text))
         if "RENAME" in text or "rename" in text:
             renames.extend(schema_mod.find_renames(f, text))
         if "ALTER" in text or "alter table" in text:
@@ -283,7 +363,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
             versions.extend(schema_mod.find_versions(f, text))
         if ext not in (".md", ".txt", ".json", ".env") or dialect.MANIFEST.search(f):
             evidence.scan(f, text, is_test_path(f))
-        if ext == ".sql":
+        if ext == ".sql" and not _seed_file(f):       # a seed file's rows are data, never statements of the application
             raw.extend(_sql_file_sites(f, text))
     for f, text in texts:
         tables.extend(schema_mod.find_tables(f, text, name_consts))
@@ -353,7 +433,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
                 r.sql, info = rewritten, again
                 if resolved:
                     template_tables[id(r)] = resolved
-        info.engine, info.engine_basis = _outside_evidence(r, info.engine, info.engine_basis)
+        info.engine, info.engine_basis = _outside_evidence(r, info.engine, info.engine_basis, info.tables)
         if info.engine_basis == "hint" and (r.engine_evidence or {}).get("basis"):
             info.engine_basis = r.engine_evidence["basis"]      # the handle's type or source, or the package (engine_go)
         if r.resolution == "orm" and r.engine_hint and info.engine_basis != "receiver":
@@ -374,7 +454,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     referenced = {t.split(".")[-1] for _, info in live if info is not None for t in info.tables}
     app_reads = {t.split(".")[-1] for r, info in live if info is not None and not r.is_test and info.kind in ("select", "insert", "update", "delete")
                  for t in info.tables}
-    tables = schema_mod.merge_tables(tables, referenced, renames, index_defs, added_columns, app_reads=app_reads)
+    tables = schema_mod.merge_tables(tables, referenced, renames, index_defs, added_columns, app_reads=app_reads, dropped=index_drops)
     # `ENGINE=InnoDB` is a MySQL storage engine, not a ClickHouse table engine
     not_ch = ("innodb", "myisam", "aria", "ndb", "ndbcluster", "tokudb")
     ch_tables = {t.name.split(".")[-1] for t in tables if t.engine and t.engine.lower() not in not_ch}
@@ -477,8 +557,13 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     from ..kinds import pipeline as kinds_pipeline
     kind_raw = kinds_pipeline.raw_sites(root, by_lang, kinds, kind_settings, log=progress)
     proxies = kinds_pipeline.trace_proxies(kind_raw, is_test_path)
-    origin_info = origins.annotate(root, by_lang, sites, progress, settings=origin_settings, extra=proxies)
+    from . import outbound      # calls to other services (discover/outbound.py), traced like call sites
+    out_cfg = (settings or {}).get("outbound") or {}
+    out_raw, out_counted = outbound.find(root, by_lang, out_cfg) if out_cfg.get("enabled", True) is not False else ([], {})
+    out_proxies = outbound.proxies(out_raw)
+    origin_info = origins.annotate(root, by_lang, sites, progress, settings=origin_settings, extra=proxies + out_proxies)
     kinds_pipeline.take_trace(proxies)
+    outbound_calls, extras["outbound"] = outbound.section(out_proxies, out_counted)
 
     wrapper_counts = Counter(
         s["sink"].split("(")[0].split(".")[-1] for s in sites
@@ -496,6 +581,9 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     _mark_pass_through(sites)
     _mark_search_store(sites, root)
     probed = probes_mod.missed(root, sites) if (settings or {}).get("probes", True) is not False else None
+    # best effort: which coding agent wrote each site's line (git blame and commit signals; [discover.attribution])
+    from .. import attribution
+    summary["attribution"] = attribution.annotate(root, [sites, *kind_raw.values()], (settings or {}).get("attribution"), log=progress)
     return {
         **({"probes": probed} if probed is not None else {}),
         "schema_version": SCHEMA_VERSION,
@@ -512,7 +600,9 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
         # PostgreSQL functions the repository's .sql files define in plain SQL (LANGUAGE sql): the sandbox creates the
         # ones a candidate calls (definitions.complete), the last definition of a name winning
         "sql_functions": schema_mod.last_functions(sql_functions),
+        "views": list({v["name"].split(".")[-1].lower(): v for v in views}.values()),
         "entry_points": origin_info["entry_points"],
+        "outbound_calls": outbound_calls,
         "areas": origin_info["areas"],
         "call_sites": sites,
     }
@@ -524,7 +614,7 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
     In order: the file's other statements (all of those with direct evidence agree), then the project's engine:
     `default` when configured, `inferred` when the project's drivers and configuration name one engine. In a
     project with ClickHouse and one other server engine, a statement whose tables are all defined as plain SQL
-    tables belongs to the other engine. `engine_scope` on a site is file | tables | project."""
+    tables belongs to the other engine. `engine_scope` on a site is file | folder (the .sql files beside it) | tables | project."""
     schema_dialect = Counter(
         s["engine"] for s in sites
         if not s["is_test"] and s["engine"] and s["engine_basis"] == "sql" and (s["kind"] == "sql_file" or s["statement"] == "ddl"))
@@ -553,12 +643,22 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
         if s.get("engine_candidates"):
             return engine not in s["engine_candidates"]
         return bool(s.get("engine_unsure"))
+    # .sql files of one directory (a migrations folder) are written for one engine: when every statement of theirs with
+    # direct evidence names the same one, a statement with none (COMMENT ON, GRANT, a plain CREATE INDEX) is that engine's
+    by_sql_dir: dict[str, Counter] = {}
+    for f, c in by_file.items():
+        if f.endswith(".sql"):
+            by_sql_dir.setdefault(os.path.dirname(f), Counter()).update(c)
     for s in sites:
         if s["engine"] or s["sql"] is None:
             continue
         near = by_file.get(s["file"])
         names = {t.split(".")[-1] for t in s["tables"]}
-        if near and len(near) == 1 and sum(near.values()) >= 2 and s["kind"] != "sql_file":
+        folder = by_sql_dir.get(os.path.dirname(s["file"])) if s["kind"] == "sql_file" else None
+        if s["kind"] == "sql_file" and folder and len(folder) == 1 and sum(folder.values()) >= 2 and \
+                (not near or len(near) == 1):
+            s["engine"], s["engine_basis"], s["engine_scope"] = next(iter(folder)), "inferred", "file" if near else "folder"
+        elif near and len(near) == 1 and sum(near.values()) >= 2 and s["kind"] != "sql_file":
             if s.get("binds") == "qmark" and next(iter(near)) == "postgres":
                 continue
             s["engine"], s["engine_basis"], s["engine_scope"] = next(iter(near)), "inferred", "file"
@@ -623,7 +723,7 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
     return {
         "engine": engine, "basis": basis,
         "reason": "set in codecop.toml or --default-engine" if configured else reason,
-        "sites": counts.get("project", 0), "sites_from_file": counts.get("file", 0),
+        "sites": counts.get("project", 0), "sites_from_file": counts.get("file", 0), "sites_from_folder": counts.get("folder", 0),
         "sites_from_tables": counts.get("tables", 0),
         "choice": choice,
         "evidence": evidence.to_dict(),

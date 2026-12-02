@@ -1,0 +1,247 @@
+# Calls a repository makes to other services (discover/outbound.py). General client libraries only.
+# `match` ends at the call's opening parenthesis (or a struct literal's brace with `field`).
+# kind: http | publish | workflow | activity | task
+# arg: position of the URL, topic or name (`first_name`: the first argument that reads as a constant name)
+# kw: keyword or object keys that may hold it instead; method: "$N" (group N), a verb, or `method_arg`
+# recv_not: a receiver that is a route registration, not a client; needs: text the file must hold
+
+# ---- HTTP, Python
+[[rule]]
+lang = ["python"]
+kind = "http"
+match = '\b(?:requests|httpx)\.(get|post|put|patch|delete|head|options)\s*\('
+method = "$1"
+kw = ["url"]
+
+[[rule]]
+lang = ["python"]
+kind = "http"
+match = '\b(?:requests|httpx)\.request\s*\('
+method_arg = 0
+arg = 1
+kw = ["url"]
+
+[[rule]]
+lang = ["python"]
+kind = "http"
+match = '(?i)\b((?:self\.)?\w*(?:session|client|http)\w*)\.(get|post|put|patch|delete|head|options)\s*\('
+method = "$2"
+kw = ["url"]
+
+[[rule]]
+lang = ["python"]
+kind = "http"
+match = '(?i)\b((?:self\.)?\w*(?:session|client|http)\w*)\.request\s*\('
+method_arg = 0
+arg = 1
+kw = ["url"]
+
+# ---- HTTP, TypeScript and JavaScript
+[[rule]]
+lang = ["typescript"]
+kind = "http"
+match = '(?<![\w.])\$?o?fetch\s*\('
+method = "GET"
+options = 1
+
+[[rule]]
+lang = ["typescript"]
+kind = "http"
+match = '\b(?:axios|ky|got|superagent)\.(get|post|put|patch|delete|head)\s*(?:<[^>()]*>)?\s*\('
+method = "$1"
+
+[[rule]]
+lang = ["typescript"]
+kind = "http"
+match = '(?<![\w.])request(?:\.(get|post|put|patch|delete))?\s*\('
+method = "$1"
+needs = 'require\(\s*.request.\s*\)|from\s+.request.'
+
+[[rule]]
+lang = ["typescript"]
+kind = "http"
+match = '\baxios(?:\.request)?\s*\(\s*\{'
+config = true
+kw = ["url"]
+method = "GET"
+
+[[rule]]
+lang = ["typescript"]
+kind = "http"
+match = '(?i)\b((?:this\.)?\w*(?:http|api|client|axios|instance|request|fetcher)\w*)\.(get|post|put|patch|delete)\s*(?:<[^>()]*>)?\s*\('
+method = "$2"
+recv_not = '(?i)(?:^|\.)(?:\w*router|app|server|route|routes|fastify|express)$'
+handler_not = true
+
+# ---- HTTP, Go
+[[rule]]
+lang = ["go"]
+kind = "http"
+match = '\bhttp\.(Get|Post|Head|PostForm)\s*\('
+method = "$1"
+
+[[rule]]
+lang = ["go"]
+kind = "http"
+match = '\bhttp\.NewRequest\s*\('
+method_arg = 0
+arg = 1
+
+[[rule]]
+lang = ["go"]
+kind = "http"
+match = '\bhttp\.NewRequestWithContext\s*\('
+method_arg = 1
+arg = 2
+
+[[rule]]
+lang = ["go"]
+kind = "http"
+match = '\b(\w*(?:[cC]lient|[hH]ttp)\w*)\.(Get|Post|Head)\s*\('
+method = "$2"
+
+[[rule]]
+lang = ["go"]
+kind = "http"
+match = '\.R\(\)(?:\s*\.\s*\w+\((?:[^()]|\([^()]*\))*\))*\s*\.\s*(Get|Post|Put|Patch|Delete)\s*\('
+method = "$1"
+
+# ---- HTTP, Rust
+[[rule]]
+lang = ["rust"]
+kind = "http"
+match = '\breqwest::(?:blocking::)?(get)\s*\('
+method = "$1"
+
+[[rule]]
+lang = ["rust"]
+kind = "http"
+match = '\b(\w*(?:client|http)\w*)\s*\.\s*(get|post|put|patch|delete|head)\s*\('
+method = "$2"
+
+# ---- HTTP, Java and Kotlin
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "http"
+match = '\b\w*[rR]estTemplate\w*\.(getForObject|getForEntity|postForObject|postForEntity|put|delete|patchForObject)\s*\('
+method = "$1"
+
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "http"
+match = '\b\w*[rR]estTemplate\w*\.exchange\s*\('
+method_arg = 1
+
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "http"
+match = '\.(get|post|put|patch|delete)\(\)\s*\.uri\s*\('
+method = "$1"
+
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "http"
+match = '\bURI\.create\s*\('
+method = "ANY"
+needs = 'HttpRequest'
+
+# ---- messages: Kafka
+[[rule]]
+lang = ["python"]
+kind = "publish"
+match = '(?i)\b((?:self\.)?\w*producer\w*)\.(?:send|send_and_wait|produce)\s*\('
+kw = ["topic"]
+
+[[rule]]
+lang = ["typescript"]
+kind = "publish"
+match = '(?i)\b((?:this\.)?\w*producer\w*)\.send(?:Batch)?\s*\(\s*\{'
+config = true
+kw = ["topic"]
+
+[[rule]]
+lang = ["go"]
+kind = "publish"
+match = '\b(?:sarama\.ProducerMessage|kafka\.Message|kafka\.Writer)\s*\{'
+field = "Topic"
+
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "publish"
+match = '\b\w*[kK]afkaTemplate\w*\.send\s*\('
+
+# ---- messages: Redis and NATS publish
+[[rule]]
+lang = ["python", "typescript", "go", "rust"]
+kind = "publish"
+match = '\b(\w+)\s*\.\s*(?:publish|Publish|PublishMsg|PublishAsync)\s*\('
+arg = "first_name"
+
+# ---- messages: SQS (only a literal queue URL or name is kept)
+[[rule]]
+lang = ["python"]
+kind = "publish"
+match = '\.send_message(?:_batch)?\s*\('
+kw = ["QueueUrl"]
+queue_url = true
+
+[[rule]]
+lang = ["typescript"]
+kind = "publish"
+match = '\bSendMessage(?:Batch)?Command\s*\(\s*\{'
+config = true
+kw = ["QueueUrl"]
+queue_url = true
+
+# ---- Temporal
+[[rule]]
+lang = ["python"]
+kind = "workflow"
+match = '\.(?:start_workflow|execute_workflow|start_child_workflow|execute_child_workflow)\s*\('
+
+[[rule]]
+lang = ["python"]
+kind = "activity"
+match = '\bworkflow\.(?:execute_activity|start_activity|execute_local_activity|start_local_activity|execute_activity_method|start_activity_method)\s*\('
+
+[[rule]]
+lang = ["go"]
+kind = "workflow"
+match = '\.ExecuteWorkflow\s*\('
+arg = 2
+
+[[rule]]
+lang = ["go"]
+kind = "workflow"
+match = '\bworkflow\.ExecuteChildWorkflow\s*\('
+arg = 1
+
+[[rule]]
+lang = ["go"]
+kind = "activity"
+match = '\bworkflow\.Execute(?:Local)?Activity\s*\('
+arg = 1
+
+[[rule]]
+lang = ["typescript"]
+kind = "workflow"
+match = '\.workflow\.(?:start|execute|signalWithStart)\s*\(|\b(?:startChild|executeChild)\s*\('
+
+[[rule]]
+lang = ["java", "kotlin"]
+kind = "workflow"
+match = '\bnewWorkflowStub\s*\(\s*(\w+)(?:\.class|::class\.java)'
+name = "$1"
+
+# ---- Celery
+[[rule]]
+lang = ["python"]
+kind = "task"
+match = '\.send_task\s*\('
+
+[[rule]]
+lang = ["python"]
+kind = "task"
+match = '\b(\w+)\.(?:delay|apply_async)\s*\('
+name = "$1"
+task_name = true

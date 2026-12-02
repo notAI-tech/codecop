@@ -174,6 +174,9 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
            "candidates": [{kk: v for kk, v in c.items() if kk not in ("origins",)} for c in cands], "asked": asked,
            "findings": found, "summary": summary(found, len(ctx.sites()))}
     save(ctx.out_dir, k.name, doc)
+    if k.name == "regex":
+        from .. import testdata
+        testdata.save_regex_inputs(ctx.out_dir, doc)       # saved test data, kind regex_inputs: what the inputs were
     return doc
 
 
@@ -216,7 +219,10 @@ def check(f: dict, kind: str) -> None:
 def summary(found: list[dict], sites: int) -> dict:
     states = Counter((f.get("outcome") or {}).get("state") for f in found)
     return {"sites": sites, "findings": len(found), "states": {s: states.get(s, 0) for s in STATES},
-            "harm": dict(Counter(f.get("harm") or "speed" for f in found)),
+            # a correctness harm counts only for a finding that shows it (fixed, or needs another fix); one never judged
+            # or with nothing to gain is "unconfirmed", so "N wrong results" never counts findings nobody judged
+            "harm": dict(Counter((f.get("harm") or "speed") if (f.get("harm") or "speed") == "speed"
+                                 or (f.get("outcome") or {}).get("state") in ("fixed", "blocked") else "unconfirmed" for f in found)),
             "reasons": [{"state": s, "reason": r, "findings": n} for (s, r), n in
                         Counter(((f.get("outcome") or {}).get("state"), (f.get("outcome") or {}).get("reason")) for f in found).most_common()]}
 

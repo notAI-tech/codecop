@@ -39,7 +39,12 @@ STRING_END = re.compile(r'"""|\'\'\'|"#|`\s*[;,)]|"\s*[;,)]\s*$|;\s*$', re.M)
 # the engine name, or the template token that stands for it (`ENGINE @merge_tree`, `ENGINE = {{ .Engine }}`)
 ENGINE = re.compile(r"\bENGINE\s*=?\s*(\w+|@\w+|\{\{[^{}]*\}\}|\$\{[^{}]*\}|«[^»]*»)\s*(\([^)]*\))?", re.I)
 CLAUSE = r"\b{kw}\s+(.+?)(?=\s+(?:PARTITION\s+BY|PRIMARY\s+KEY|ORDER\s+BY|SAMPLE\s+BY|TTL|SETTINGS|COMMENT)\b|$)"
-COLUMN = re.compile(r"^\s*[`\"]?(\w+)[`\"]?\s+((?:\w+)(?:\s*\((?:[^()]|\([^()]*\))*\))?)", re.S)
+# a quoted name may be a Nested subcolumn (`Events.Name`), and the quotes may be escaped inside a shell or YAML string
+COLUMN = re.compile(r"^\s*\\?[`\"]?(\w+(?:\.\w+)*)\\?[`\"]?\s+((?:\w+)(?:\s*\((?:[^()]|\([^()]*\))*\))?)", re.S)
+# Where the clauses after a column list stop when no `;` or string end does: a closing quote alone on its line (a
+# shell `--query "..."` in a YAML or script file) or the next CREATE statement in the same text.
+TAIL_END = re.compile(r"^\s*\\?[\"'`]\s*$|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?"
+                      r"(?:TABLE|DATABASE|VIEW|MATERIALIZED|DICTIONARY|INDEX|UNIQUE|FUNCTION)\b", re.M | re.I)
 NOT_COLUMNS = {"index", "projection", "constraint", "primary", "foreign", "unique", "check", "key"}
 
 
@@ -85,6 +90,14 @@ def _balanced(text: str, start: int) -> int:
                 i += 1
             elif c == quote:
                 quote = ""
+        elif c == "-" and text.startswith("--", i):     # a comment's apostrophe ("the user's id") opens no string
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        elif c == "/" and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
         elif c == "'":
             quote = c
         elif c == "(":
@@ -126,6 +139,17 @@ def _clause(tail: str, kw: str) -> str:
     return " ".join(m.group(1).split()).rstrip(";") if m else ""
 
 
+QUOTED_NAME = re.compile(r'(?:(?:"[^".]+"|`[^`.]+`|\w+)\.){0,2}(?:"[^".]+"|`[^`.]+`|\w+)')
+
+
+def unquote_name(raw: str) -> str:
+    """`"app"."orders"` -> `app.orders`, `` `db`.`t` `` -> `db.t`, `"orders"` -> `orders`: each dotted part loses its
+    quotes. A name that is not plain dotted identifiers (a template part in it) only loses the quotes at its ends."""
+    if QUOTED_NAME.fullmatch(raw):
+        return raw.replace('"', "").replace("`", "")
+    return raw.strip("`\"")
+
+
 def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) -> list[Table]:
     out: list[Table] = []
     local = find_name_constants(text) if "CREATE" in text.upper() else {}
@@ -134,7 +158,7 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
         close = _balanced(text, open_paren)
         if close < 0 or close - open_paren > MAX_TABLE_CHARS:
             continue
-        name = m.group(1).strip("`\"")
+        name = unquote_name(m.group(1))
         basis = "sql"
         # `{db}.events` / `«DB».events`: a run-time database prefix does not hide the table name
         prefixed = re.fullmatch(r"(?:\{\{[^{}]*\}\}|\{\w*\}|«[^»]*»|\$\{?\w+\}?)\.([A-Za-z_]\w*)", name)
@@ -153,6 +177,9 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
         end = STRING_END.search(tail)
         if end:
             tail = tail[: end.start()]
+        end = TAIL_END.search(tail)
+        if end:
+            tail = tail[: end.start()]
         tail = re.sub(r"--[^\n]*", " ", tail)
         table = Table(name=name, name_basis=basis, defined_at=[f"{rel}:{text.count(chr(10), 0, m.start()) + 1}"])
         eng = ENGINE.search(tail)
@@ -165,6 +192,8 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
             table.ttl = _clause(tail, "TTL")
         body = re.sub(r"--[^\n]*", "", text[open_paren + 1: close - 1])
         for part in _split_top(body):
+            if not table.engine:
+                table.indexes.extend(_unique_constraint(part, name, table.defined_at[0]))
             cm = COLUMN.match(part)
             # a quoted name is a column even when it is a keyword (`index` UInt64)
             if cm and (cm.group(1).lower() not in NOT_COLUMNS or part.lstrip()[:1] in "`\""):
@@ -180,9 +209,11 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
     return out
 
 
+# `export const NAME =\n  "value"` (TypeScript) as well as `pub const NAME: &str = "value"` (Rust), `NAME = 'value'` (Python)
 CONST_DEF = re.compile(
-    r"^[ \t]*(?:pub(?:\([a-z]+\))?\s+)?(?:const|static|final|var|let)?\s*([A-Z_][A-Z0-9_]{2,})\s*(?::\s*&?\s*(?:'static\s+)?[sS]tr(?:ing)?)?"
-    r"\s*:?=\s*[rfb]?#?\"([A-Za-z_][\w.]{1,80})\"",
+    r"^[ \t]*(?:export\s+)?(?:declare\s+)?(?:pub(?:\([a-z]+\))?\s+)?(?:const|static|final|var|let|readonly)?\s*([A-Z_][A-Z0-9_]{2,})"
+    r"\s*(?::\s*&?\s*(?:'static\s+)?[sS]tr(?:ing)?)?"
+    r"\s*:?=\s*[rfb]?#?([\"'`])([A-Za-z_][\w.]{1,80})\2",
     re.M,
 )
 
@@ -190,14 +221,14 @@ CONST_DEF = re.compile(
 # CONST_DEF from the name on, without the line start and the keywords before it: every match of CONST_DEF holds
 # a match of this, and this one is quick to rule out (CONST_DEF retries each indented line once per space).
 CONST_DEF_TAIL = re.compile(CONST_DEF.pattern[CONST_DEF.pattern.index("([A-Z_]"):])
-CONST_DEF_VALUE = re.compile(r"=\s*[rfb]?#?\"[A-Za-z_]")      # and the end of that: `= "name`, the cheapest to look for
+CONST_DEF_VALUE = re.compile(r"=\s*[rfb]?#?[\"'`][A-Za-z_]")      # and the end of that: `= "name`, the cheapest to look for
 
 
 def find_name_constants(text: str) -> dict[str, str]:
     """NAME = "identifier_like_value" in any language: enough to resolve table-name constants."""
     if not CONST_DEF_VALUE.search(text) or not CONST_DEF_TAIL.search(text):
         return {}
-    return {m.group(1): m.group(2) for m in CONST_DEF.finditer(text)}
+    return {m.group(1): m.group(3) for m in CONST_DEF.finditer(text)}
 
 
 def _source_rank(location: str) -> int:
@@ -223,6 +254,17 @@ def _order_key(location: str) -> tuple:
 
 def _bare(name: str) -> str:
     return name.replace("`", "").replace('"', "")
+
+
+CREATE_VIEW = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:RECURSIVE\s+)?(MATERIALIZED\s+)?VIEW\s+"
+                         r"(?:IF\s+NOT\s+EXISTS\s+)?([`\"\w.]+)(?:\s+TO\s+([`\"\w.]+))?", re.I)
+
+
+def find_views(rel: str, text: str) -> list[dict]:
+    """`CREATE [MATERIALIZED] VIEW name [TO target]` in any text: a definition the statements that read it have."""
+    return [{"name": _bare(m.group(2)), "materialized": bool(m.group(1)), **({"to": _bare(m.group(3))} if m.group(3) else {}),
+             "at": f"{rel}:{text.count(chr(10), 0, m.start()) + 1}"}
+            for m in CREATE_VIEW.finditer(text) if _bare(m.group(2)).split(".")[-1].upper() not in ("AS", "IF")]
 
 
 def find_renames(rel: str, text: str) -> list[dict]:
@@ -342,6 +384,46 @@ def find_indexes(rel: str, text: str) -> list[dict]:
     return out
 
 
+TABLE_UNIQUE = re.compile(r"^\s*(?:CONSTRAINT\s+[`\"]?(\w+)[`\"]?\s+)?UNIQUE\s*(?:KEY|INDEX)?\s*[`\"]?\w*[`\"]?\s*\(([^()]*)\)", re.I)
+COLUMN_UNIQUE = re.compile(r"\bUNIQUE\b(?!\s*\()", re.I)
+DROP_INDEX = re.compile(r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?((?:[`\"\w.]+\s*,\s*)*[`\"\w.]+)", re.I)
+# a migration's down side (`x.down.sql`, `down.sql`, `.../down/...`): what it creates is what an up migration dropped
+DOWN_MIGRATION = re.compile(r"(?:^|[/_.-])down(?:\.[a-z]+)*\.sql$|(?:^|/)down/", re.I)
+
+
+def is_down_migration(path: str) -> bool:
+    return bool(DOWN_MIGRATION.search(path))
+
+
+def _unique_constraint(part: str, table: str, at: str) -> list[dict]:
+    """A UNIQUE constraint of a CREATE TABLE column list as the index PostgreSQL builds for it: `UNIQUE (a, b)` (named or
+    not) and a column's own `UNIQUE`. Named as PostgreSQL names them (`<table>_<cols>_key`) when the text does not."""
+    m = TABLE_UNIQUE.match(part)
+    if m:
+        cols = [_bare(c.strip()) for c in m.group(2).split(",") if c.strip()]
+        if cols and all(re.fullmatch(r"\w+", c) for c in cols):
+            return [{"name": m.group(1) or f"{table.split('.')[-1]}_{'_'.join(cols)}_key", "unique": True, "columns": cols,
+                     "at": at, "constraint": True}]
+        return []
+    cm = COLUMN.match(part)
+    if cm and cm.group(1).lower() not in NOT_COLUMNS and COLUMN_UNIQUE.search(part[cm.end():]) \
+            and not re.search(r"\bCHECK\s*\(", part, re.I):
+        return [{"name": f"{table.split('.')[-1]}_{cm.group(1)}_key", "unique": True, "columns": [cm.group(1)], "at": at, "constraint": True}]
+    return []
+
+
+def find_dropped_indexes(rel: str, text: str) -> list[dict]:
+    """`DROP INDEX [CONCURRENTLY] [IF EXISTS] a[, b]` in any text, in file order: {name, at}."""
+    out = []
+    if "DROP" not in text.upper():
+        return out
+    for m in DROP_INDEX.finditer(text):
+        at = f"{rel}:{text.count(chr(10), 0, m.start()) + 1}"
+        for n in m.group(1).split(","):
+            out.append({"name": _bare(n.strip()).split(".")[-1], "at": at})
+    return out
+
+
 def find_added_columns(rel: str, text: str) -> list[dict]:
     """`ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] c type` in any text, in file order: {table, column, type, at}."""
     out = []
@@ -360,19 +442,25 @@ def _top_dir(location: str) -> str:
     return path.split("/", 1)[0] if "/" in path else ""
 
 
-def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], several: dict[str, set[str]]) -> None:
+def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], several: dict[str, set[str]],
+                 dropped: list[dict] | None = None) -> None:
     """Columns that later migrations add, then the secondary indexes the repository creates, onto the merged tables.
 
     A table name defined in several top-level directories (two services, each with its own database) takes a
     statement only from the directory of the definition that was kept. An index is kept only when every column it
-    names is a column of the table."""
-    by_name: dict[str, Table] = {}
+    names is a column of the table, and not when a later statement drops it (`dropped`: DROP INDEX, in migration order).
+    Two tables whose names differ only in case (a test fixture's `Users`, the application's `users`) are two tables: a
+    statement goes to the one of its own directory, application code first."""
+    by_name: dict[str, list[Table]] = {}
     for t in found:
         if t.name_basis != "unresolved":
-            by_name.setdefault(t.name.split(".")[-1].lower(), t)
+            by_name.setdefault(t.name.split(".")[-1].lower(), []).append(t)
 
     def target(table: str, at: str) -> Table | None:
-        t = by_name.get(table.split(".")[-1].lower())
+        cands = by_name.get(table.split(".")[-1].lower()) or []
+        exact = [c for c in cands if c.name.split(".")[-1] == table.split(".")[-1]]
+        cands = sorted(exact or cands, key=lambda c: (_top_dir(c.defined_at[0]) != _top_dir(at), c.test_only))
+        t = cands[0] if cands else None
         if t is None or t.engine:          # a ClickHouse table's skip indexes are part of its definition
             return None
         if len(several.get(t.name.split(".")[-1].lower(), ())) > 1 and _top_dir(at) != _top_dir(t.defined_at[0]):
@@ -385,10 +473,15 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
         if t is not None and not any(c["name"].lower() == a["column"].lower() for c in t.columns):
             t.columns.append({"name": a["column"], "type": a["type"]})
             t.added_columns.append(a["at"])
+    drops: dict[str, list[tuple]] = {}
+    for d in dropped or []:
+        drops.setdefault(d["name"].lower(), []).append(_order_key(d["at"]))
     for ix in indexes:
         t = target(ix["table"], ix["at"])
         if t is None:
             continue
+        if ix.get("name") and any(k > _order_key(ix["at"]) for k in drops.get(ix["name"].lower(), [])):
+            continue            # a later migration drops it
         have = {c["name"].lower() for c in t.columns}
         if ix.get("columns") and not all(c.lower() in have for c in ix["columns"]):
             continue
@@ -397,12 +490,28 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
                 or (i.get("columns") and i.get("columns") == rec.get("columns") and i.get("where") == rec.get("where"))]
         if not same:
             t.indexes.append(rec)
+    if drops:
+        for t in found:
+            t.indexes = [i for i in t.indexes if not (i.get("name") and i.get("at") and any(
+                k > _order_key(i["at"]) for k in drops.get(str(i["name"]).lower(), [])))]
+
+
+# Migration tools that give each migration a folder of its own with a fixed file name (`<stamp>_<name>/migration.sql`:
+# Drizzle, Prisma; `<stamp>_<name>/up.sql`: Diesel): the migrations directory is the folder above.
+MIGRATION_FILE_NAMES = {"migration.sql", "up.sql"}
+
+
+def _migration_dir(path: str) -> str:
+    d = path.rpartition("/")[0]
+    if path.rpartition("/")[2].lower() in MIGRATION_FILE_NAMES:
+        d = d.rpartition("/")[0]
+    return d
 
 
 def apply_renames(found: list[Table], renames: list[dict]) -> list[Table]:
     """Follow renames in migration order: a table created as `job` and renamed to `v2_job` is `v2_job`.
 
-    A rename applies to the definitions that come before it in the same directory: migration files run in
+    A rename applies to the definitions that come before it in the same migrations directory: migration files run in
     name order, and a statement after the ones above it. The same name created again later is a new table, and
     a rename in one module says nothing about a definition in another (two services that each migrate their
     own copy). The schema part of a name is kept from the new name, or from the old one when the new has none."""
@@ -411,7 +520,7 @@ def apply_renames(found: list[Table], renames: list[dict]) -> list[Table]:
     events = sorted(renames, key=lambda r: _order_key(r["at"]))
     for r in events:
         at = _order_key(r["at"])
-        r_dir = r["at"].rsplit(":", 1)[0].rpartition("/")[0]
+        r_dir = _migration_dir(r["at"].rsplit(":", 1)[0])
         r_test = _in_tests(r["at"].rsplit(":", 1)[0])
         old = r["table"].split(".")[-1]
         for t in found:
@@ -419,7 +528,7 @@ def apply_renames(found: list[Table], renames: list[dict]) -> list[Table]:
                 continue
             if "." in r["table"] and "." in t.name and r["table"] != t.name:
                 continue
-            if t.defined_at[0].rsplit(":", 1)[0].rpartition("/")[0] != r_dir:
+            if _migration_dir(t.defined_at[0].rsplit(":", 1)[0]) != r_dir:
                 continue
             if r_test and not _in_tests(t.defined_at[0].rsplit(":", 1)[0]):
                 continue      # a test that renames a table does not rename the application's
@@ -442,7 +551,8 @@ def _is_ch(t: "Table") -> bool:
 
 
 def merge_tables(found: list[Table], referenced: set[str] | None = None, renames: list[dict] | None = None,
-                 indexes: list[dict] | None = None, added: list[dict] | None = None, app_reads: set[str] | None = None) -> list[Table]:
+                 indexes: list[dict] | None = None, added: list[dict] | None = None, app_reads: set[str] | None = None,
+                 dropped: list[dict] | None = None) -> list[Table]:
     """One entry per table name: prefer application code, then the fullest
     definition, and remember every location. A definition whose name is built at
     run time stays separate; it takes its file's name when that is a table the
@@ -492,8 +602,8 @@ def merge_tables(found: list[Table], referenced: set[str] | None = None, renames
                 any(_source_rank(d) == 1 for d in t.defined_at):
             t.test_only, t.schema_source = False, "test_fixtures"
     merged = sorted(by_name.values(), key=lambda t: t.name)
-    if indexes or added:
-        apply_alters(merged, indexes or [], added or [], several)
+    if indexes or added or dropped:
+        apply_alters(merged, indexes or [], added or [], several, dropped)
     return merged
 
 

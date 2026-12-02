@@ -31,6 +31,8 @@ def scan_env(ctx) -> dict[str, str]:
         # the CLI's own sandbox caps, told the job's share (the Docker filter enforces it whatever the CLI asks)
         "CODECOP_SANDBOX_CPUS": f"{ctx.limits.sandbox_cpus:g}",
         "CODECOP_SANDBOX_MEMORY": f"{int(ctx.limits.sandbox_memory_bytes) // 2**20}m",
+        # the CPUs the job's sandboxes may be pinned to: the engines of a scan measuring at the same time split them
+        **({"CODECOP_SANDBOX_CPUSET": ctx.limits.sandbox_cpuset} if getattr(ctx.limits, "sandbox_cpuset", "") else {}),
         "PYTHONSAFEPATH": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -50,14 +52,44 @@ def scan_env(ctx) -> dict[str, str]:
         "NO_COLOR": "1",
         "COLUMNS": "160",
         "CODECOP_HOSTED": "1",                # hosted defaults: families evaluate builders (pure slice) in isolation
+        # the learnings store of a hosted scan: seeded from the job document, never the checkout's .codecop-learnings/
+        "CODECOP_LEARNINGS_DIR": "/out/learnings",
         # whose key the gateway puts on the agent calls (org, runner_key, or CodeCop's own): the comment says who paid
         "CODECOP_BILLING_SOURCE": str(ctx.job.get("billing_source") or ""),
+        # the project the run uploads to; it may hold several repositories, whose tables the scan reads from the server
+        "CODECOP_PROJECT": str(ctx.job.get("project") or ""),
     }
+    env.update(exec_env(ctx))
     if ctx.console:
         env.update({"CODECOP_SERVER": "http://gateway:8080/codecop", "CODECOP_TOKEN": "job"})
     if ctx.agent_mode == "agent":
         env.update({"ANTHROPIC_BASE_URL": "http://gateway:8080/anthropic", "ANTHROPIC_API_KEY": "job"})
     return env
+
+
+def exec_env(ctx) -> dict[str, str]:
+    """The execution level and the exec container's settings (job.exec). A fork pull request is `replay` here too, whatever
+    the document says; the install step's network and the cache volume are the job's own."""
+    ex = ctx.job.get("exec") if isinstance(ctx.job.get("exec"), dict) else {}
+    fork = bool(ex.get("fork")) or bool((ctx.job.get("pr") or {}).get("fork"))
+    level = str(ex.get("level") or "snippets")
+    out = {"CODECOP_EXEC_LEVEL": "replay" if fork or level not in ("replay", "snippets", "functions") else level,
+           "CODECOP_EXEC_LEVEL_BY": "the console", "CODECOP_EXEC_VOLUME": f"qj-{ctx.job['id']}-pip"}
+    if fork:
+        out["CODECOP_EXEC_FORK"] = "1"
+    if ctx.networks.get("pip"):
+        out["CODECOP_EXEC_INSTALL_NETWORK"] = ctx.networks["pip"]
+    if ex.get("runtime"):
+        out["CODECOP_EXEC_RUNTIME"] = str(ex["runtime"])
+    for key, var in (("cpus", "CODECOP_EXEC_CPUS"), ("timeout_seconds", "CODECOP_EXEC_TIMEOUT"), ("max_seconds", "CODECOP_EXEC_MAX_SECONDS"),
+                     ("max_runs", "CODECOP_EXEC_MAX_RUNS")):
+        if ex.get(key) is not None:
+            out[var] = f"{ex[key]:g}" if isinstance(ex[key], float) else str(ex[key])
+    if ex.get("memory_mb"):
+        out["CODECOP_EXEC_MEMORY"] = f"{int(ex['memory_mb'])}m"
+    if ex.get("install") is not None:
+        out["CODECOP_EXEC_INSTALL"] = "1" if ex["install"] else "0"
+    return out
 
 
 def scan_command(ctx) -> list[str]:
@@ -131,6 +163,22 @@ def wait_for_slot(ctx, slot) -> bool:
     return False
 
 
+SEED = "mkdir -p /out/learnings && cat > /out/learnings/seed.json"
+
+
+def seed_learnings(ctx, mounts) -> None:
+    """The console's learnings of the project (job.learnings) into /out/learnings/seed.json: the CLI imports them once, with
+    their basis. They travel in the job document: the job gateway lets only the run API through."""
+    entries = ctx.job.get("learnings")
+    if not isinstance(entries, list) or not entries:
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("learnings-seed", ["sh", "-c", SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=json.dumps({"schema_version": 1, "entries": entries}) + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "learnings.seed_failed", status="progress", message=f"the learnings seed was not written (exit {code})")
+
+
 class ScanPhase(Phase):
     name = "scan"
 
@@ -146,6 +194,7 @@ class ScanPhase(Phase):
             ctx.gateway.open(r)
         exits: dict[str, int] = {}
         try:
+            seed_learnings(ctx, mounts)
             steps = [("scan", scan_command(ctx), True)]
             i = 0
             while i < len(steps):
@@ -157,9 +206,23 @@ class ScanPhase(Phase):
                 if slot is not None and not wait_for_slot(ctx, slot):
                     return PhaseResult(False, None, "cancelled while waiting", state_reason=ctx.cancel_reason or "cancelled")
                 try:
-                    code = ctx.run_container(f"scan-{step}", argv, env=scan_env(ctx), mounts=mounts,
+                    env = scan_env(ctx)
+                    td = getattr(ctx, "testdata", None) if step == "scan" else None
+                    if td is not None:
+                        # saved test data: a copy of the repository's saved databases for this job (testdata.py); the
+                        # copy holds the load slot like a load does
+                        try:
+                            env.update(td.before_scan())
+                        except Exception as e:      # noqa: BLE001 - never fails the scan: it loads from empty as before
+                            ctx.sink.event("scan", "testdata.fallback", status="failed", message=f"saved test data not used: {e}"[:300])
+                    code = ctx.run_container(f"scan-{step}", argv, env=env, mounts=mounts,
                                              networks=[ctx.networks["ctl"], ctx.networks["sbx"]], user=ctx.SCAN_UID,
                                              tail_events=(step == "scan"), audit=ctx.audit_exec)
+                    if td is not None:
+                        try:
+                            td.after_scan(code == 0 and not ctx.cancelled())
+                        except Exception as e:      # noqa: BLE001
+                            ctx.sink.event("scan", "testdata.not_kept", status="failed", message=f"saved test data not kept: {e}"[:300])
                 finally:
                     if slot is not None:
                         slot.release()

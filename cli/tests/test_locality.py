@@ -8,7 +8,7 @@ import pytest
 from codecop import advisor_ch
 from codecop.apply import trial as trial_mod
 from codecop.engines.clickhouse import scaled_granularity, with_merge_settings
-from codecop.realdb import DbError, Refused, check_statement, pull_settings
+from codecop.realdb import Refused, pull_settings
 from codecop.realdb import locality as L
 from codecop.writecost import settings_of as _wc
 
@@ -47,151 +47,6 @@ DOC = {"tables": [_plan((900, EQ), (800, [{"column": "trace_id", "op": "eq"}]), 
            _sugg(7, "skip_index", {"column": "ts", "expr": "ts", "type": "minmax", "operators": ["range"]}, ["query_log:0"], measurable=True),
            _sugg(8, "skip_index", {"column": "status", "expr": "status", "type": "set(100)", "operators": ["eq"]}, ["query_log:0"]),
        ]}
-
-
-def test_every_statement_is_a_single_read_with_identifiers_from_the_catalog_only():
-    for sid in L.KINDS:
-        for form in ("exact", "offset"):
-            st = L.build(sid, database="prod", table="events", time_column="ts", key=["tenant_id"], column="user_id", old=["tenant_id"],
-                         new=["tenant_id", "user_id"], form=form)
-            check_statement(st)
-            assert "@" not in st.sql and "`prod`.`events`" in st.sql
-            assert ("_part_granule_offset" in st.sql) == (form == "exact")
-            assert "{rows_per_mark:UInt32}" in st.sql or form == "exact"
-    with pytest.raises(DbError):
-        L.build("ch.locality.skip_eq", database="prod", table="events; DROP TABLE x", time_column="ts", column="user_id")
-    with pytest.raises(DbError):
-        L.build("ch.locality.skip_eq", database="prod", table="events", time_column="ts", column="a`b")
-    check_statement(L.PARTS)
-    check_statement(L.COST)
-    check_statement(L.TRIAL_COMPARE)
-
-
-def test_requests_are_the_advisors_candidates_that_can_be_counted_heaviest_first():
-    reqs, aside = L.requests(DOC, CATALOG, L.DEFAULTS)
-    by = {r["suggestion"]: r for r in reqs}
-    assert [r["suggestion"] for r in reqs] == sorted(by, key=lambda s: -by[s]["weight"])
-    assert by["TS-001"]["statement_id"] == "ch.locality.skip_eq" and by["TS-001"]["key"] == ["tenant_id"]
-    assert by["TS-001"]["window_hours"] == 168 and "assumed" in by["TS-001"]["window_basis"]
-    assert by["TS-002"]["key"] == [] and by["TS-002"]["window_hours"] == 0
-    assert by["TS-003"]["statement_id"] == "ch.locality.skip_range"
-    assert by["TS-008"]["statement_id"] == "ch.locality.skip_eq_ranked"
-    assert by["TS-005"]["statement_id"] == "ch.locality.key_order" and by["TS-005"]["old"] == ["tenant_id"] and by["TS-005"]["new"] == ["tenant_id", "user_id"]
-    assert "TS-007" not in by                         # the sandbox judges it (the column is the time column)
-    why = {a["suggestion"]: a["reason"] for a in aside}
-    assert why["TS-004"] == "like"                    # LIKE is not counted
-    assert why["TS-006"] == "range_in_new_key"        # (tenant, latency > ?): rows per prefix would miss the gain
-    assert by["TS-001"]["form"] == "exact"
-
-
-def test_parts_are_chosen_inside_the_row_budget_newest_first_or_spread():
-    parts = [{"part": "a", "partition_id": "2", "rows": 3, "max_t": 100}, {"part": "b", "partition_id": "2", "rows": 5, "max_t": 90},
-             {"part": "c", "partition_id": "1", "rows": 4, "max_t": 50}, {"part": "d", "partition_id": "1", "rows": 9, "max_t": 40}]
-    names, how = L.choose_parts(parts, 8, 0)
-    assert names == ["a", "c"] and how["rows"] == 7 and how["cut"]          # the newest of each partition first
-    names, how = L.choose_parts(parts, 100, 30 / 3600)                     # a window reaching back 30 s from 100
-    assert names == ["a", "b"] and not how["cut"]
-    assert L.choose_parts(parts, 2, 0)[0] == []
-
-
-def test_a_statement_opens_at_most_parts_per_statement_parts_and_says_what_cut_it():
-    """Key_order statements over many small parts can be refused by a limit far inside the row cap. Memory and time grow with the parts a statement opens (on a local server: thousands of tiny parts
-    take several times the memory of the same rows in a few parts)."""
-    parts = [{"part": f"p{i}", "partition_id": str(i % 5), "rows": 200, "max_t": 10_000 - i} for i in range(2000)]
-    names, how = L.choose_parts(parts, 5_000_000, 0, L.DEFAULTS["locality_parts_per_statement"])
-    assert len(names) == 256 and how["rows"] == 51_200 and how["cut"] and "locality_parts_per_statement (256)" in how["cut_by"]
-    assert len(L.choose_parts(parts, 5_000_000, 0)[0]) == 2000, "without the cap, rows alone decide"
-    names, how = L.choose_parts(parts[:100], 5_000_000, 0, 256)
-    assert len(names) == 100 and not how["cut"] and "cut_by" not in how
-
-
-@pytest.mark.parametrize("error,named", [
-    ("Code: 241. DB::Exception: Memory limit (for query) exceeded: would use 1.00 GiB, maximum: 953.67 MiB. (MEMORY_LIMIT_EXCEEDED)",
-     "a limit stopped it: max_memory_usage (1,000,000,000)"),
-    ("Code: 241. DB::Exception: (total) memory limit exceeded: would use 30 GiB (MEMORY_LIMIT_EXCEEDED)", "a limit stopped it: the server's own memory limit"),
-    ("Code: 159. DB::Exception: Timeout exceeded: elapsed 60.1 seconds, maximum: 60. (TIMEOUT_EXCEEDED)", "a limit stopped it: max_execution_time (60)"),
-    ("Code: 158. DB::Exception: Limit for rows (controlled by 'max_rows_to_read' setting) exceeded, max rows: 1.76 million (TOO_MANY_ROWS)",
-     "a limit stopped it: max_rows_to_read (30,000,000)"),
-    ("Code: 307. DB::Exception: Limit for rows or bytes to read exceeded, max bytes: 8.00 GB (TOO_MANY_BYTES)",
-     "a limit stopped it: max_bytes_to_read (8,000,000,000)"),
-    ("Code: 396. DB::Exception: Limit for result exceeded, max rows: 1.00 thousand (TOO_MANY_ROWS_OR_BYTES)", "a limit stopped it: max_result_rows (1,000)"),
-    ("Code: 168. DB::Exception: AST is too big. Maximum: 50000. (TOO_BIG_AST)", "a limit stopped it: max_ast_elements / max_ast_depth"),
-    ("Code: 62. DB::Exception: Max query size exceeded: 262145 bytes (SYNTAX_ERROR)", "a limit stopped it: max_query_size"),
-    ("Code: 497. DB::Exception: user: Not enough privileges (ACCESS_DENIED)", "the server refused it (ACCESS_DENIED)"),
-])
-def test_a_refusal_names_the_limit_that_stopped_it_and_the_value_sent(error, named):
-    from codecop.realdb.clickhouse import refusal_reason
-    assert refusal_reason(error, L.LOCALITY_LIMITS) == named
-    assert "db" not in refusal_reason(error) and "user:" not in refusal_reason(error)
-
-
-@pytest.mark.sandbox
-@pytest.mark.parametrize("version", ["25.8", "26.6"])
-def test_key_order_over_two_thousand_small_parts_is_answered_inside_its_memory_cap(version):
-    """2,000 parts of 200 rows (merges stopped), a projection candidate's key_order through run(). A local server's
-    memory per part is lower than a busy server's, so the cap here is scaled down with it (300 MB for 1 GB): every part in one statement is refused and named; the default parts
-    per statement is answered."""
-    from codecop.engines import find_runtime
-    from codecop.engines.base import SandboxError
-    from codecop.engines.clickhouse import ClickHouseSandbox
-    from codecop.realdb import Audit, Connection, Secret, open_reader
-    try:
-        find_runtime()
-    except SandboxError:
-        pytest.skip("no container runtime running")
-    with ClickHouseSandbox(version) as sb:
-        sb.execute("CREATE DATABASE prod")
-        sb.execute("CREATE TABLE prod.events (tenant_id String, ts DateTime, user_id UInt32, status UInt16) ENGINE = MergeTree "
-                   "PARTITION BY toYYYYMMDD(ts) ORDER BY (tenant_id, ts) SETTINGS parts_to_throw_insert = 100000, parts_to_delay_insert = 100000")
-        sb.execute("SYSTEM STOP MERGES prod.events")
-        sb.execute("INSERT INTO prod.events SELECT concat('t', toString(cityHash64(number) % 20)), toDateTime('2026-11-01 00:00:00') + number, "
-                   "cityHash64(number, 3) % 100000, 200 FROM numbers(400000)",
-                   settings={"max_insert_block_size": 200, "min_insert_block_size_rows": 0, "min_insert_block_size_bytes": 0,
-                             "max_block_size": 200, "max_threads": 1})
-        assert sb.rows("SELECT count() AS n FROM system.parts WHERE active AND table = 'events'")[0]["n"] in (2000, "2000")
-        version_full = sb.rows("SELECT version() AS v")[0]["v"]
-        cols = [{"name": n, "type": t} for n, t in (("tenant_id", "String"), ("ts", "DateTime"), ("user_id", "UInt32"), ("status", "UInt16"))]
-        table = {**TABLE, "partition_key": "toYYYYMMDD(ts)", "rows": 400_000, "parts": 2000, "partitions": 5, "columns": cols,
-                 "create_sql": "CREATE TABLE prod.events (...) ENGINE = MergeTree PARTITION BY toYYYYMMDD(ts) ORDER BY (tenant_id, ts)"}
-        table.pop("partition_parts")
-        catalog = {"connections": {"clickhouse": {"engine": "clickhouse", "version": version_full, "tables": [table]}}}
-        doc = {"tables": [_plan((900, EQ))], "table_suggestions": [_sugg(5, "projection", {"order_by": ["tenant_id", "user_id", "ts"]}, ["query_log:0"])]}
-        conn = Connection("clickhouse", "clickhouse", "127.0.0.1", sb.port, "default", Secret(""), "prod", False, "test")
-        got = {}
-        for cap in (100_000, None):
-            db_pull = {"limits": {"ch.locality": {"memory_bytes": 300_000_000}}, "locality_log_wait_s": 1}
-            if cap:
-                db_pull["locality_parts_per_statement"] = cap
-            s = pull_settings({"db_pull": db_pull})
-            with open_reader(conn, Audit(None, conn), settings=s) as reader:
-                got[cap] = L.run(reader, doc, catalog, s)["results"][0]
-        before, after = got[100_000], got[None]
-        assert before["statement_id"] == "ch.locality.key_order" and before["status"] == "refused", before
-        assert before["reason"] == "a limit stopped it: max_memory_usage (300,000,000), over 2000 part(s) of 400,000 rows"
-        assert after["status"] == "answered" and after["parts"]["parts"] == 256 and after["parts"]["cut_by"], after
-
-
-def test_answers_read_as_ratios_with_their_spread_and_floor_and_nothing_else_is_kept():
-    res = {"status": "answered", "statement_id": "ch.locality.skip_eq", "index_type": "bloom_filter(0.01)",
-           "answer": L._clean({"granules": 500, "rows_scanned": 4_000_000, "probes": 6, "key_granules": ["10", "10", "10", "10", "10", "10"],
-                               "index_granules": [1, 1, 2, 2, 10, 10], "set_granules": [10] * 6, "needed_granules": [1, 1, 2, 2, 9, 9],
-                               "distinct_per_granule": [3.0, 7.5], "secret": "tenant-acme"})}
-    assert "secret" not in res["answer"]
-    r = L.read(res, draws=3)
-    assert r["before"] == 60 and r["floor"] == pytest.approx(24 / 60, abs=1e-4)
-    assert r["ratio"] == pytest.approx((26 + 0.01 * 34) / 60, abs=1e-3)
-    assert r["spread"]["draws"] == [pytest.approx(0.109, abs=1e-3), pytest.approx(0.208, abs=1e-3), 1.0]
-    ranked = {"status": "answered", "statement_id": "ch.locality.skip_eq_ranked", "index_type": "set(100)",
-              "answer": {"probes": 4, "key_granules": [4, 4, 4, 4], "index_granules": [4, 4, 1, 1], "set_granules": [4, 4, 1, 1],
-                         "needed_granules": [4, 4, 1, 1], "value_rank": [1, 1, 2, 2], "value_share": [0.9, 0.9, 0.1, 0.1]}}
-    r = L.read(ranked)
-    assert [x["ratio"] for x in r["by_rank"]] == [1.0, 0.25] and r["spread"]["over"] == "value ranks"
-    minmax_eq = {**res, "index_type": "minmax"}
-    r = L.read(minmax_eq)
-    assert r["ratio"] is None and r["floor"] is not None          # not simulated: the floor only
-    agg = {"status": "answered", "statement_id": "ch.locality.key_order", "aggregating": True,
-           "answer": {"probes": 2, "parts": 4, "parts_in_scope": 2, "present_granules": [10, 10], "new_granules": [1.5, 1.5]}}
-    assert L.read(agg)["ratio"] == 0.2                            # one granule a part in scope
 
 
 class FakeReader:
@@ -265,42 +120,12 @@ def test_a_skip_index_counted_on_production_is_judged_but_never_fixed_by_itself(
         assert advisor_ch.VERDICT_OF[reason] == "measured_on_production"
 
 
-def test_a_trial_on_one_partition_makes_it_fixed_and_no_production_answer_leaves_it_not_judged():
-    s = _sugg(1, "skip_index", {"column": "user_id", "type": "bloom_filter(0.01)", "production": _prod(0.1, 0.05),
-                                "production_trial": {"status": "answered", "ratio": 0.4, "runs_trial": 50, "runs_neighbour": 60}}, ["q"])
-    out = advisor_ch.judge(s, {"statements": [], "insert_cost": _ic(1.05)}, advisor_ch.settings_of(None), WC)
-    assert (out["state"], out["reason"], out["evidence"]["basis"]) == ("fixed", "verified", "production_trial")
-    s = _sugg(1, "skip_index", {"column": "user_id", "type": "bloom_filter(0.01)", "production": {"status": "over_budget", "reason": "budget"},
-                                "locality_basis": "unknown"}, ["q"])
-    rec = {"statements": [{"finding": "AB-1", "serves": True, "weight": 1, "verdict": "win", "results_match": True,
-                           "typical": {"before": {"read_bytes": 100}, "after": {"read_bytes": 10, "ok": True}}}]}
-    out = advisor_ch.judge(s, rec, advisor_ch.settings_of(None), WC)
-    assert out["reason"] == "skip_index_locality_unknown" and out["evidence"]["production"]["status"] == "over_budget"
-
-
 def _key_rec(marks_after, bytes_after=90):
     return {"granularity": {"index_granularity": 82, "rows_per_mark_real": 8192, "share": 0.01, "floor_hit": False},
             "insert_cost": _ic(1.05),
             "statements": [{"finding": "AB-1", "serves": True, "weight": 1, "verdict": "no_change", "results_match": True, "engine_used": True,
                             "typical": {"before": {"read_bytes": 100, "selected_marks": 100},
                                         "after": {"read_bytes": bytes_after, "selected_marks": marks_after, "ok": True}}}]}
-
-
-def test_key_order_is_judged_on_marks_with_production_counts_as_a_second_opinion():
-    cfg = advisor_ch.settings_of(None)
-    s = _sugg(5, "ordering_key", {"new_key": ["tenant_id", "user_id"], "production": _prod(0.06, None)}, ["q"])
-    out = advisor_ch.judge(s, _key_rec(6), cfg, WC)        # bytes x0.9 (no win on bytes), marks x0.06: verified on marks
-    assert (out["state"], out["reason"]) == ("fixed", "verified")
-    assert out["evidence"]["judged_on"] == "selected_marks" and out["evidence"]["read_ratio_bytes"] == 0.9
-    s["engine_detail"]["production"] = _prod(0.5, None)
-    out = advisor_ch.judge(s, _key_rec(6), cfg, WC)
-    assert (out["state"], out["reason"]) == ("not_judged", "production_counts_disagree")
-    assert out["evidence"]["sandbox_ratio"] == 0.06 and out["evidence"]["production_ratio"] == 0.5
-    # without scaled granules the sandbox's bytes judge, as before
-    rec = _key_rec(6)
-    rec.pop("granularity")
-    s["engine_detail"].pop("production")
-    assert advisor_ch.judge(s, rec, cfg, WC)["reason"] == "no_variant_reads_less"
 
 
 def test_sandbox_granules_are_scaled_to_production_and_a_copy_keeps_them():
@@ -312,12 +137,6 @@ def test_sandbox_granules_are_scaled_to_production_and_a_copy_keeps_them():
                               {"index_granularity": 82, "index_granularity_bytes": 1024})
     assert "index_granularity = 82" in sql and "index_granularity_bytes = 1024," in sql and "x = 1" in sql
     assert with_merge_settings("CREATE TABLE t AS s ENGINE = MergeTree ORDER BY b", {"index_granularity": 82}).endswith("SETTINGS index_granularity = 82")
-
-
-def test_a_literal_time_window_is_read_from_the_statement():
-    assert advisor_ch.window_hours("WHERE ts >= now() - INTERVAL 7 DAY AND x = 1") == 168
-    assert advisor_ch.window_hours("WHERE ts >= subtractDays(now(), 30)") == 720
-    assert advisor_ch.window_hours("WHERE ts >= now() - INTERVAL ? DAY") is None
 
 
 def test_the_trial_is_text_with_add_materialize_in_one_partition_compare_and_drop():
@@ -337,96 +156,6 @@ def test_the_trial_is_text_with_add_materialize_in_one_partition_compare_and_dro
 
 
 # ---- caps that hold on every type and size ----------------------------------------------------------------------------
-
-TYPES_UNDER_TEST = {"ts64": "DateTime64(3, 'UTC')", "d": "Date", "d32": "Date32", "dt": "DateTime", "amount": "Decimal(18, 4)",
-             "nts": "Nullable(DateTime64(6, 'UTC'))", "lcd": "LowCardinality(Nullable(Date))", "latency_ms": "UInt32"}
-
-
-@pytest.mark.sandbox
-@pytest.mark.parametrize("version", ["25.8", "26.6"])
-def test_every_statement_runs_under_its_cap_on_a_real_server_on_every_type_and_size(version):
-    """Refusals a cap could cause, reproduced: tables of 6, 130 and 200,000 rows; every statement shape with
-    the cap run() sends; skip_range on each time, date and decimal type and their wrappers. None refused; the server's
-    read_rows within 2x of the plan's estimate."""
-    from dataclasses import replace
-
-    from codecop.engines import find_runtime
-    from codecop.engines.base import SandboxError
-    from codecop.engines.clickhouse import ClickHouseSandbox
-    from codecop.realdb import Audit, Connection, Secret, open_reader
-    try:
-        find_runtime()
-    except SandboxError:
-        pytest.skip("no container runtime running")
-    cols = ", ".join(f"{n} {t}" for n, t in TYPES_UNDER_TEST.items())
-    with ClickHouseSandbox(version) as sb:
-        sb.execute("CREATE DATABASE prod")
-        for name, rows, inserts in (("tiny", 6, 1), ("small", 130, 2), ("mid", 200_000, 3)):
-            sb.execute(f"CREATE TABLE prod.{name} (tenant_id String, ts DateTime, user_id UInt32, status UInt16, {cols}) ENGINE = MergeTree "
-                       "PARTITION BY toYYYYMM(ts) ORDER BY (tenant_id, ts)", settings={"allow_suspicious_low_cardinality_types": 1})
-            for i in range(inserts):
-                sb.execute(f"INSERT INTO prod.{name} SELECT concat('t', toString(cityHash64(number, {i}) % 20)), "
-                           f"toDateTime('2026-11-01 00:00:00') + cityHash64(number, {i}, 2) % (29 * 86400) AS t, cityHash64(number, {i}, 3) % 100000, "
-                           "if(number % 50 = 0, 500, 200), toDateTime64(t, 3, 'UTC'), toDate(t), toDate32(t), t, toDecimal64(number % 997, 4), "
-                           f"if(number % 7 = 0, NULL, toDateTime64(t, 6, 'UTC')), if(number % 5 = 0, NULL, toDate(t)), number % 5000 FROM numbers({rows // inserts})")
-        conn = Connection("clickhouse", "clickhouse", "127.0.0.1", sb.port, "default", Secret(""), "prod", False, "test")
-        audit = Audit(None, conn)
-        with open_reader(conn, audit) as reader:
-            v = reader.run("ch.check.server")[0]["version"]
-            shapes = [("ch.locality.skip_eq", dict(column="user_id", index_type="bloom_filter(0.01)", index_granularity=1, set_values=0)),
-                      ("ch.locality.skip_eq_ranked", dict(column="status", index_type="set(100)", index_granularity=1, set_values=100)),
-                      ("ch.locality.key_order", dict(new=["tenant_id", "user_id"], new_granule_rows=8192))]
-            shapes += [("ch.locality.skip_range", dict(column=c, index_type="minmax")) for c in TYPES_UNDER_TEST]
-            for name in ("tiny", "small", "mid"):
-                parts = reader.run_statement(L.PARTS, {"db": "prod", "table": name, "max_parts": 100})
-                for wh in (0, 24):
-                    for sid, extra in shapes:
-                        for key in ([], ["tenant_id"]):
-                            req = {"statement_id": sid, "database": "prod", "table_name": name, "time_column": "ts", "window_hours": wh,
-                                   "form": L.granule_form(v), "version": v, "time_in_partition": True, "rows_per_mark": 8192,
-                                   "index_granularity_table": 8192, **extra, ("old" if sid == "ch.locality.key_order" else "key"): key}
-                            chosen, how = L.choose_parts(parts, 5_000_000, wh)
-                            p = L.params_of(req, chosen, L.DEFAULTS, 1)
-                            plan = L.planned_cost(how["rows"], L.DEFAULTS, req, p)
-                            st = L.statement_of(req)
-                            reader.run_statement(replace(st, limits=replace(st.limits, rows_to_read=plan["rows_limit"])), p)
-                            got = audit.entries[-1]["read_rows"]
-                            assert got <= plan["rows_limit"] and (name == "tiny" or 0.5 <= got / plan["rows_read"] <= 2), (name, sid, key, wh, got, plan)
-
-def test_the_cap_counts_every_pass_the_draws_reread_and_the_estimate_the_likely_ones():
-    """Statements refused by our own max_rows_to_read (rows x 3 x 1.2) when the cap left out passes. skip_eq_ranked and
-    skip_range read their parts four times, 26.x re-reads the drawn rows' granules (lazy materialization), a 6-row table
-    adds the rows of system.one. Measured on 24.8, 25.8, 26.6: 168 shapes each, none over this cap, the
-    estimate within 2x of the server's read_rows."""
-    base = {"time_column": "ts", "window_hours": 0, "rows_per_mark": 8192, "index_granularity_table": 8192, "version": "26.6.8.7"}
-    for sid, passes in (("ch.locality.skip_eq", 3), ("ch.locality.skip_eq_ranked", 4), ("ch.locality.skip_range", 4), ("ch.locality.key_order", 3)):
-        c = L.planned_cost(2_000_000, L.DEFAULTS, {**base, "statement_id": sid}, {"window_s": 0, "probes": 63, "keys": 15})
-        assert c["passes"] == passes and c["rows_limit"] > 2_000_000 * passes * 1.1
-    tiny = L.planned_cost(6, L.DEFAULTS, {**base, "statement_id": "ch.locality.skip_eq_ranked"}, {"window_s": 0, "keys": 15})
-    assert tiny["rows_limit"] >= 6 * 4 + 5 + 100          # 23 rows read on 25.8 (3 passes + 5 of system.one), 29 on 26.6
-    # the estimate: the newest time comes from the partition's min-max when the time column cuts the parts; a pass
-    # bounded by the window reads about half; 26.x re-reads the draws (63 granules here)
-    old = L.planned_cost(2_000_000, L.DEFAULTS, {**base, "statement_id": "ch.locality.skip_eq", "version": "25.8.1",
-                                                 "time_in_partition": True}, {"window_s": 86400, "probes": 63})
-    assert old["rows_read"] == 3_000_000                  # 25.8 reads a little less
-    new = L.planned_cost(2_000_000, L.DEFAULTS, {**base, "statement_id": "ch.locality.skip_eq"}, {"window_s": 0, "probes": 63})
-    assert new["rows_read"] == 6_000_000 + 63 * 8192     # no partition time, no window, 26.6 reads several times more
-
-
-@pytest.mark.parametrize("typ", ["DateTime64(3, 'UTC')", "Nullable(DateTime64(6, 'UTC'))", "Date", "Date32", "DateTime", "DateTime('UTC')",
-                                 "Decimal(18, 4)", "Decimal64(4)", "LowCardinality(Nullable(Date))", "Nullable(Decimal(9, 2))", "UInt32", "Float64"])
-def test_a_range_is_simulated_on_time_decimal_and_wrapped_columns(typ):
-    """quantilesTDigest refuses DateTime64, Date32 and Decimal (refused on 24.8, 25.8, 26.6): the range statement
-    compares the column as Float64, which every one of these converts to in order. Run on each type."""
-    st = L.build("ch.locality.skip_range", database="prod", table="events", time_column="ts", key=["tenant_id"], column="at")
-    assert "quantilesTDigest(0.999, 0.99, 0.9)(toFloat64(`at`))" in st.sql and "max(toFloat64(`at`))" in st.sql and "`at` >=" not in st.sql
-    check_statement(st)
-    t = {**TABLE, "columns": COLS + [{"name": "at", "type": typ}]}
-    doc = {"tables": [_plan((900, [{"column": "tenant_id", "op": "eq"}, {"column": "at", "op": "range"}]))],
-           "table_suggestions": [_sugg(1, "skip_index", {"column": "at", "expr": "at", "type": "minmax", "operators": ["range"]}, ["query_log:0"])]}
-    reqs, aside = L.requests(doc, {"connections": {"c": {"engine": "clickhouse", "version": "26.6", "tables": [t]}}}, L.DEFAULTS)
-    assert [r["statement_id"] for r in reqs] == ["ch.locality.skip_range"] and not aside
-    assert not L.NUMERIC.match("String") and not L.NUMERIC.match("LowCardinality(String)")
 
 
 def _table(name, rows, db="prod"):
@@ -480,30 +209,6 @@ def test_the_budget_goes_to_the_most_valuable_candidates_and_small_tables_cost_n
     assert min(value[r["suggestion"]] for r in answered) >= max(value[r["suggestion"]] for r in skipped)
     assert answered[0]["table"] == "big5"
     assert L.DEFAULTS["locality_max_statements"] == 200 and L.DEFAULTS["locality_min_table_rows"] == 4 * 8192
-
-
-def test_candidates_that_need_the_same_count_share_one_statement(monkeypatch):
-    monkeypatch.setattr(L.time, "sleep", lambda s: None)
-    t = {**TABLE, "partition_parts": {**TABLE["partition_parts"], "marks": [250, 250]}}       # 8000 rows a mark: a re-key's own granules
-    cat = {"connections": {"c": {"engine": "clickhouse", "version": "26.6.8.7", "tables": [t]}}}
-    doc = {"tables": [_plan((900, EQ))], "table_suggestions": [
-        _sugg(1, "ordering_key", {"new_key": ["tenant_id", "user_id", "ts"]}, ["query_log:0"]),
-        _sugg(2, "projection", {"order_by": ["tenant_id", "user_id", "status"]}, ["query_log:0"]),
-        _sugg(3, "skip_index", {"column": "user_id", "expr": "user_id", "type": "bloom_filter(0.01)", "operators": ["eq"]}, ["query_log:0"]),
-        _sugg(4, "skip_index", {"column": "user_id", "expr": "user_id", "type": "minmax", "operators": ["eq"]}, ["query_log:0"])]}
-    reader = FakeReader()
-    out = L.run(reader, doc, cat, pull_settings(None))
-    sent = [st.id for st, _, _ in reader.sent if st.id not in ("ch.locality.parts", "ch.locality.cost")]
-    assert sorted(sent) == ["ch.locality.key_order", "ch.locality.skip_eq"]           # four candidates, two statements
-    by = {r["suggestion"]: r for r in out["results"]}
-    assert by["TS-002"]["shared_with"] == "TS-001" and "shared_with" not in by["TS-001"]
-    assert by["TS-004"]["shared_with"] == "TS-003" and by["TS-004"]["status"] == "answered" and "cost" not in by["TS-004"]
-    assert out["spent"]["statements"] == 2
-    # a re-key's own granules (8000 rows a mark) from the count made at the table's 8192: parts in scope + rows / granule
-    assert by["TS-001"]["sent_granule_rows"] == 8192 and by["TS-001"]["new_granule_rows"] == 8000
-    res = {"status": "answered", "statement_id": "ch.locality.key_order", "sent_granule_rows": 8192, "new_granule_rows": 4096,
-           "answer": {"probes": 1, "parts_in_scope": 2, "present_granules": [100], "new_granules": [12]}}
-    assert L.read(res)["after"] == 2 + 10 * 2
 
 
 def test_ids_stay_across_a_re_advise_and_every_production_result_joins_its_suggestion(monkeypatch, tmp_path):

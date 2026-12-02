@@ -46,6 +46,11 @@ SETTINGS = {
     "max_loop_hops": 3,
     "rust_workers": 4,          # tokio worker threads of the blocking-in-async replay (a service's runtime has a few)
     "java_pool": 4,             # the JVM common pool's parallelism in the replay (CompletableFuture without an executor)         # a caller's per-item loop this many calls up shows the call repeats; further is not counted
+    "loop_items": 20,           # calls in a loop: the items replayed (the verdict's size; the item count judged at is a note, the code or a default)
+    "loop_bound": 8,            # calls in a loop: at most this many in flight in the fix (a bounded gather, a thread pool)
+    "loop_runs": 3,             # calls in a loop: runs per side, interleaved
+    "embed_item_ms": 1.0,       # the stand-in embeddings API's server time per input (batching saves round trips, not this)
+    "batch_max": 2048,          # inputs per batched embeddings call in the fix (the API's own limit)
 }
 
 
@@ -302,7 +307,96 @@ class Measurer:
             return res
 
 
+    # --- a database pool or engine per call (the dbconn kind's sandbox) ------------------------------------------------------
+    def db(self, c: dict, say=None) -> dict:
+        """A pool built per call opens a new connection per call: `SELECT 1` on a new connection each time against one reused
+        connection, in the PostgreSQL sandbox (dbconn's measurement, once per scan)."""
+        key = Cache.key("db_pool")
+        got = self.cache.get(key)
+        if got:
+            return got
+        from ..dbconn import _measure_connections, settings_of as db_settings
+        with self._lock:
+            m = _measure_connections(db_settings({}), say or (lambda t: None))
+        if m.get("error"):
+            raise RuntimeError(f"sandbox: {m['error']}"[:200])
+        self.cache.put(key, m)
+        return m
+
+    # --- calls in a loop -------------------------------------------------------------------------------------------------
+    def inloop(self, c: dict) -> dict:
+        """`loop_items` calls one after another (as written) against at most `loop_bound` in flight (or one batched
+        embeddings call), at the simulated round trip; the stand-in counts requests, the most in flight at once and
+        connections, the harness the most calls in flight at once; answers hashed in item order."""
+        rt, st = c["runtime"], self.st
+        lib = c.get("lib") or ""
+        pylib = "httpx" if lib in ("openai", "anthropic") else lib
+        label_lib = pylib if rt == "python" else ""
+        ok, version = self.rt.available(rt, label_lib)
+        if not ok:
+            raise Unavailable(version)
+        tls = bool(st["tls"]) and self.standin().tls_ok
+        items, bound = int(st["loop_items"]), int(st["loop_bound"])
+        batch = bool(c.get("batch"))
+        key = Cache.key("inloop", rt, pylib, c.get("verb") or "get", c.get("sdk") or "", c.get("mode") or "await", batch, version, tls,
+                        {k: st[k] for k in ("loop_items", "loop_bound", "loop_runs", "rtt_ms", "embed_item_ms", "batch_max")})
+        got = self.cache.get(key)
+        if got:
+            return got
+        with self._lock:
+            s = self.standin()
+            sides = {"before": {"ms": [], "peak": [], "requests": [], "conns": [], "hash": set()},
+                     "after": {"ms": [], "peak": [], "requests": [], "conns": [], "hash": set()}}
+            for _ in range(int(st["loop_runs"])):
+                for side in ("before", "after"):
+                    base = s.http(tls=tls, rtt_ms=float(st["rtt_ms"]))
+                    req = {"op": "inloop", "lib": pylib if rt == "python" else "fetch", "verb": c.get("verb") or "get", "sdk": c.get("sdk") or "",
+                           "base": base, "items": items, "bound": bound, "mode": "as_written" if side == "before" else "fix", "batch": batch,
+                           "item_ms": float(st["embed_item_ms"]), "batch_max": int(st["batch_max"]), "cafile": s.cafile if tls else "",
+                           "async": c.get("mode") != "sync"}
+                    a = s.counts()
+                    env = {"NODE_EXTRA_CA_CERTS": s.cafile} if rt == "node" and tls else None
+                    out, _, killed = self.rt.call(rt, req, lib=label_lib, timeout_s=float(st["child_timeout_s"]), env=env)
+                    b = s.counts()
+                    d = s.delta(a, b)
+                    if killed or out.get("error") or out.get("answered") != items:
+                        raise RuntimeError(f"harness: {out.get('error') or 'stopped at the timeout or answered too few'}"[:200])
+                    sd = sides[side]
+                    sd["ms"].append(float(out["wall_ms"]))
+                    sd["peak"].append(int(out.get("peak_in_flight") or 0))
+                    sd["requests"].append(d["requests"])
+                    sd["conns"].append(d["connections"])
+                    sd["hash"].add(out.get("hash"))
+            res = {"runtime": version, "tls": tls, "items": items, "bound": bound, "batch": batch, "rtt_ms": float(st["rtt_ms"]),
+                   "item_ms": float(st["embed_item_ms"]) if c.get("sdk") == "embeddings" else 0.0, "runs": int(st["loop_runs"]),
+                   "same": sides["before"]["hash"] == sides["after"]["hash"] and len(sides["before"]["hash"]) == 1,
+                   **{side: {"ms": med(v["ms"]), "spread": spread(v["ms"]), "peak_in_flight": max(v["peak"]), "requests": med(v["requests"]),
+                             "connections": med(v["conns"])} for side, v in sides.items()}}
+            self.cache.put(key, res)
+            return res
+
+
 # --- verdicts ----------------------------------------------------------------------------------------------------------------
+
+def time_verdict(m: dict, min_gain: float) -> str:
+    """'gain' when the fix is `min_gain` times faster with the runs' spreads apart, 'shared' when as fast (the library
+    shares it already), 'no_gain' between, 'differs' when the outputs differ."""
+    b, a = m.get("before") or {}, m.get("after") or {}
+    if not m.get("same", True):
+        return "differs"
+    sb, sa = b.get("spread") or [0, 0], a.get("spread") or [0, 0]
+    if a.get("ms") and b.get("ms") and b["ms"] / a["ms"] >= min_gain and sb[0] > sa[1]:
+        return "gain"
+    if a.get("ms") and b.get("ms") and b["ms"] / a["ms"] < 1.1:
+        return "shared"
+    return "no_gain"
+
+
+def db_verdict(m: dict, min_gain: float) -> str:
+    b, a = m.get("new_connection_ms") or [], m.get("pooled_ms") or []
+    if not b or not a:
+        return "no_gain"
+    return "gain" if min(b) > max(a) and statistics.median(b) / max(statistics.median(a), 1e-6) >= min_gain else "no_gain"
 
 def client_verdict(m: dict, min_gain: float) -> str:
     """'gain' | 'shared' (connections already reused: nothing to gain) | 'no_gain' | 'differs'."""

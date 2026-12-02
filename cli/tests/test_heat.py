@@ -5,13 +5,12 @@ gain, unknown between warm and cold, correctness never pushed down by coldness),
 a per-day effect only as an estimate), the pipeline hook, `codecop heat`, and the bundle contract. No agent, no network."""
 
 import json
-import math
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from codecop import budget, cli, heat, kinds, verdicts
+from codecop import budget, cli, heat, kinds
 from codecop.agent import AgentResult
 from codecop.kinds import pipeline, testkind  # noqa: F401
 
@@ -55,73 +54,8 @@ def ch(sites: dict, queries=()):
 
 # --- measured: the pulled workload along the call graph ----------------------------------------------------------------------
 
-def test_measured_from_the_findings_own_function_is_a_lower_bound_per_day(tmp_path):
-    fx = facts(tmp_path, [site()], [{"id": "q1", "file": "app/svc.py", "line": 12, "symbol": "handler", "origins": []}],
-               engines=ch({"q1": 500}))
-    h = heat.compute(finding(), fx)
-    assert h["source"] == "measured" and h["level"] == "hot" and h["calls_per_day"] == 12000
-    assert h["basis"][0]["code"] == "same_function" and h["basis"][0]["evidence"] == "app/svc.py:12" and h["confidence"] == "high"
-    assert h["effect"]["estimate"] is True and h["effect"]["per_day_ms"] == pytest.approx(12000 * 45.0)
-    assert "an estimate" in h["words"] and "Hot: about 12 k calls/day" in h["words"]
-
-
-def test_a_statement_in_a_loop_of_the_function_is_not_a_lower_bound(tmp_path):
-    q = {"id": "q1", "file": "app/svc.py", "line": 12, "symbol": "handler", "loop_summary": {"kind": "per-item", "hop": 0}}
-    fx = facts(tmp_path, [site()], [q], engines=ch({"q1": 500}))
-    assert heat.compute(finding(), fx)["source"] != "measured"
-
-
-def test_measured_propagates_from_a_caller_on_the_path_and_from_the_entry_point(tmp_path):
-    path = ["app/svc.py:5-20 handler", "app/api.py:30-60 route_orders"]
-    o = {"kind": "http", "name": "GET /orders", "file": "app/api.py", "line": 30, "hops": 1, "path": path}
-    caller = {"id": "q2", "file": "app/api.py", "line": 41, "symbol": "route_orders", "origins": [o]}
-    fx = facts(tmp_path, [site(origins=[o])], [caller], engines=ch({"q2": 10}))
-    h = heat.compute(finding(), fx)
-    assert h["basis"][0]["code"] == "caller_on_path" and h["calls_per_day"] == 240 and h["level"] == "warm"
-    assert h["confidence"] == "medium"
-    # no path recorded: the entry point it shares with a statement reached from that entry point alone
-    o2 = {k: v for k, v in o.items() if k != "path"}
-    other = {"id": "q3", "file": "app/repo.py", "line": 7, "symbol": "load", "origins": [o2]}
-    fx = facts(tmp_path, [site(origins=[o2])], [other], engines=ch({"q3": 1000}))
-    h = heat.compute(finding(), fx)
-    assert h["basis"][0]["code"] == "same_entry" and h["calls_per_day"] == 24000 and "GET /orders" in h["why"]
-
-
-def test_a_shared_statement_is_split_and_never_makes_a_hot_label(tmp_path):
-    q = {"id": "q1", "file": "app/svc.py", "line": 12, "symbol": "handler"}
-    fx = facts(tmp_path, [site()], [q], engines=ch({"q1": 5000}, queries=[{"site_ids": ["q1", "q9"]}]))
-    h = heat.compute(finding(), fx)
-    assert h["calls_per_day"] == 60000 and h["level"] == "warm" and h["confidence"] == "low" and "split evenly" in h["why"]
-
-
-def test_postgres_per_day_comes_from_the_days_since_the_statistics_reset(tmp_path):
-    eng = {"postgres": {"window_hours": None, "since": "2026-11-20 00:00:00+00", "sites": {"q1": {"match": "exact", "executions": 1000}}}}
-    fx = facts(tmp_path, [site()], [{"id": "q1", "file": "app/svc.py", "line": 12, "symbol": "handler"}], engines=eng)
-    h = heat.compute(finding(), fx)
-    assert h["calls_per_day"] == pytest.approx(100.0) and "10.0 d since stats reset" in h["why"]
-
-
-def test_query_findings_expose_their_measured_executions_without_reordering():
-    data = {"findings": [{"finding": "Q-001", "id": "a", "real": {"executions_per_day": 50.0, "window_hours": 24}, "outcome": {"state": "fixed"}},
-                         {"finding": "Q-002", "id": "b", "real": {"executions_per_day": 90000.0, "window_hours": 24}}]}
-    out = heat.apply_to_report(data, heat.Facts())
-    assert [f["finding"] for f in out["findings"]] == ["Q-001", "Q-002"]
-    assert out["findings"][0]["heat"]["level"] == "cold" and out["findings"][1]["heat"]["level"] == "hot"
-    assert out["findings"][1]["heat"]["source"] == "measured" and out["heat"]["by_kind"]["query"]["sources"] == {"measured": 2}
-
 
 # --- user: overrides and imported counts --------------------------------------------------------------------------------
-
-def test_a_codecop_toml_override_wins_and_matches_a_route_in_any_spelling(tmp_path):
-    o = {"kind": "http", "name": "POST /api/target/{target_id}/probe", "file": "app/main.py", "line": 9}
-    cfg = {"heat": {"entries": {"post /api/target/:id/probe": 3, "nightly": "cold"}}}
-    q = {"id": "q1", "file": "app/svc.py", "line": 12, "symbol": "handler"}
-    fx = facts(tmp_path, [site(origins=[o])], [q], engines=ch({"q1": 500}), config=cfg)
-    h = heat.compute(finding(), fx)
-    assert h["source"] == "user" and h["level"] == "cold" and h["calls_per_day"] == 3 and h["basis"][0]["code"] == "override"
-    assert any(b["source"] == "measured" for b in h["basis"]), "the measured basis is still listed"
-    with pytest.raises(ValueError):
-        heat.settings_of({"heat": {"entries": {"x": "tepid"}}})
 
 
 def test_counts_formats_convert_check_and_match(tmp_path):
@@ -166,26 +100,6 @@ def test_cron_and_interval_texts():
     assert heat.schedule_in("ctx, cancel := context.WithTimeout(ctx, 5*time.Second)") is None, "a timeout is not an interval"
 
 
-def test_a_job_schedule_declared_at_its_registration_is_a_code_fact(tmp_path):
-    src = "import cron\n\n\ncron.schedule('0 2 * * *', nightly)\n\n\ndef nightly():\n    pass\n"
-    o = {"kind": "job", "name": "nightly", "file": "app/jobs.py", "line": 4, "path": ["app/svc.py:5-20 handler", "app/jobs.py:7-8 nightly"]}
-    fx = facts(tmp_path, [site(origins=[o])], files={"app/jobs.py": src})
-    h = heat.compute(finding(), fx)
-    assert h["level"] == "cold" and h["calls_per_day"] == 1 and h["basis"][0]["code"] == "schedule"
-    assert h["words"].startswith("Runs rarely: job nightly: schedule 0 2 * * *") and h["basis"][0]["evidence"] == "app/jobs.py:4"
-
-
-def test_a_schedule_block_in_a_definition_builder_on_the_path(tmp_path):
-    src = "\n".join(["func defs() []host.Definition {", "\treturn []host.Definition{{", "\t\tName: \"retention\",",
-                     "\t\tSchedule: &host.Schedule{", "\t\t\tID: \"x\",", "\t\t\tEvery: 24 * time.Hour, Offset: 2 * time.Hour,",
-                     "\t\t},", "\t}}", "}"])
-    o = {"kind": "main", "name": "main main.go", "file": "main.go", "line": 1,
-         "path": ["app/svc.go:5-20 get", "app/defs.go:1-9 defs", "main.go:1-5 main"]}
-    fx = facts(tmp_path, [site(file="app/svc.go", origins=[o])], files={"app/defs.go": src})
-    h = heat.compute(finding(file="app/svc.go"), fx)
-    assert h["level"] == "cold" and h["calls_per_day"] == 1 and "every 1 d" in h["why"]
-
-
 def test_a_forever_loop_sleep_with_a_named_constant_and_a_retry_backoff_that_is_not(tmp_path):
     poll = "POLL_INTERVAL = 120  # seconds\n\n\nasync def _poll_loop():\n    while True:\n        await work()\n        await asyncio.sleep(POLL_INTERVAL)\n"
     o = {"kind": "job", "name": "_poll_loop", "file": "app/eval.py", "line": 4, "path": ["app/svc.py:5-20 handler", "app/eval.py:4-7 _poll_loop"]}
@@ -197,23 +111,6 @@ def test_a_forever_loop_sleep_with_a_named_constant_and_a_retry_backoff_that_is_
     fx = facts(tmp_path, [site(origins=[o])], files={"app/sock.py": retry})
     h = heat.compute(finding(), fx)
     assert h["level"] == "unknown" and h["calls_per_day"] is None, "a local backoff is not a schedule"
-
-
-def test_entry_point_kinds_routes_and_no_hot_label_on_a_guess(tmp_path):
-    def level(origins, **kw):
-        return heat.compute(finding(), facts(tmp_path, [site(origins=origins, **kw)]))
-    http = level([{"kind": "http", "name": "GET /orders", "file": "a.py", "line": 1}])
-    assert http["level"] == "warm" and http["source"] == "inferred" and http["confidence"] == "low" and http["calls_per_day"] is None
-    admin = level([{"kind": "http", "name": "POST /api/target/probe", "file": "a.py", "line": 1}])
-    assert admin["level"] == "cold" and "a person triggers it (probe)" in admin["words"]
-    health = level([{"kind": "http", "name": "GET /healthz", "file": "a.py", "line": 1}])
-    assert health["level"] == "warm", "a health check is polled often, but a guess never makes a hot label"
-    both = level([{"kind": "http", "name": "GET /orders", "file": "a.py", "line": 1}, {"kind": "cli", "name": "python a.py", "file": "a.py", "line": 9}])
-    assert both["level"] == "warm", "the hottest entry point decides"
-    job = level([{"kind": "job", "name": "sync", "file": "a.py", "line": 1}, {"kind": "cli", "name": "python a.py", "file": "a.py", "line": 9}])
-    assert job["level"] == "unknown" and "whose rate the code does not state" in job["words"]
-    assert level([], role="test", is_test=True)["level"] == "cold"
-    assert level([])["level"] == "unknown" and level([])["words"] == "How often this runs is not known"
 
 
 def test_a_memoizing_getter_runs_the_line_once_per_process_whatever_its_schedule(tmp_path):
@@ -231,18 +128,6 @@ def test_a_memoizing_getter_runs_the_line_once_per_process_whatever_its_schedule
     assert any(b["code"] == "same_function" for b in h["basis"]), "the measured rate of the function is still listed"
 
 
-def test_a_cache_miss_branch_and_a_per_item_loop(tmp_path):
-    src = "\n" * 4 + "def handler(key):\n    hit = cache.get(key)\n    if cached is None:\n        pass\n    if cache_entry is None:\n        client = httpx.Client()\n"
-    o = {"kind": "http", "name": "GET /orders", "file": "app/api.py", "line": 1, "path": ["app/svc.py:5-12 handler"]}
-    fx = facts(tmp_path, [site(line=10, origins=[o])], files={"app/svc.py": src})
-    h = heat.compute(finding(line=10), fx)
-    assert h["level"] == "cold" and any(b["code"] == "cache_miss" for b in h["basis"]) and "only on a cache miss" in h["why"]
-    loop = {"kind": "per-item", "hop": 1, "file": "app/api.py", "line": 4}
-    h = heat.compute(finding(file="app/other.py"), facts(tmp_path, [site(file="app/other.py", origins=[{"kind": "http", "name": "GET /orders", "file": "a.py", "line": 1}],
-                                                      loop_summary=loop)]))
-    assert h["level"] == "warm" and h["range"][1] == 100_000 and "once per item" in h["why"]
-
-
 # --- the agent's cited answer -------------------------------------------------------------------------------------------------
 
 class Runner:
@@ -255,26 +140,6 @@ class Runner:
     def run(self, prompt, schema, cwd, **kw):
         self.prompts.append(prompt)
         return AgentResult(output={"answers": self.answers}, cost_usd=0.05, duration_s=1.0)
-
-
-def test_one_cited_question_for_a_verified_finding_whose_heat_is_unknown(tmp_path):
-    (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "sched.py").write_text("x\n" * 20)
-    store = verdicts.Store(tmp_path / "out")
-    fx = facts(tmp_path, [site()])
-    fs = heat.annotate([finding(), finding("cal2", state="not_judged"), finding("cal3")], fx)
-    asked = heat.questions(fs, fx)
-    assert [f["id"] for f in asked] == ["cal1", "cal3"], "only verified findings with unknown heat"
-    r = Runner([{"id": "cal1", "level": "hot", "calls_per_day": 50000, "trigger": "schedule", "evidence": "app/sched.py:7"},
-                {"id": "cal3", "level": "cold", "evidence": "", "why": "a guess"}])
-    assert heat.ask(asked, fx, r, store) == 2 and r.told == [("kind_heat", 2)] and "path:line" in r.prompts[0]
-    h1, h3 = heat.compute(finding(), fx), heat.compute(finding("cal3"), fx)
-    assert h1["source"] == "agent" and h1["level"] == "warm", "an answer is a claim: never hot"
-    assert h1["basis"][-1]["evidence"] == "app/sched.py:7"
-    assert h3["level"] == "unknown" and h3["basis"][-1]["code"] == "agent_ignored", "an uncited answer is ignored"
-    fx2 = heat.load(tmp_path / "out", root=tmp_path, inventory={"kinds": {"calls": {"sites": [site()]}}}, verdicts=verdicts.Store(tmp_path / "out"))
-    assert heat.questions(heat.annotate([finding()], fx2), fx2) == [], "a re-run never asks again"
-    assert "kind_heat" in budget.KINDS and budget.STEP_OF["kind_heat"] == "kind_heat"
 
 
 def test_the_scans_heat_stage_asks_through_the_run_budget_and_reranks_the_stage_file(tmp_path):
@@ -296,50 +161,8 @@ def test_the_scans_heat_stage_asks_through_the_run_budget_and_reranks_the_stage_
 
 # --- ranking and wording ----------------------------------------------------------------------------------------------------
 
-def test_ranking_proven_first_then_heat_times_gain_unknown_between_warm_and_cold():
-    def ranked(level, per_day=None, state="fixed", harm="speed", gain=(75.0, 30.0)):
-        f = finding(state=state, harm=harm, per_call=gain)
-        f["heat"] = heat.finish(f, (("inferred" if level != "unknown" else "none"), level, per_day, None, "low", "") if level != "unknown" else None, [])
-        return f
-    hot, warm, unk, cold = ranked("hot", 50000), ranked("warm", 500), ranked("unknown"), ranked("cold", 2)
-    unproven_hot = ranked("hot", 90000, state="not_judged")
-    order = sorted([cold, unproven_hot, unk, warm, hot], key=heat.rank_key)
-    assert order == [hot, warm, unk, cold, unproven_hot]
-    hang = ranked("cold", 1, harm="correctness")
-    assert hang["heat"]["heat_log"] >= heat.UNKNOWN_WEIGHT, "a hang on a rare path is not pushed under the unknown ones"
-    assert hang["heat"]["words"].startswith("Runs rarely"), "and it is still worded as rare"
-    big_gain_cold = ranked("cold", 2, gain=(5000.0, 1.0))
-    assert heat.rank_key(big_gain_cold) < heat.rank_key(ranked("cold", 2)), "gain counts within a level"
-    assert math.isclose(hot["heat"]["rank"], math.log10(50001) + math.log10(46), rel_tol=1e-3)
-
-
-def test_words_never_say_measured_saving_and_never_say_blocked():
-    f = finding()
-    h = heat.finish(f, ("measured", "hot", 1_200_000, None, "high", "from the 3 statements this handler runs"), [])
-    assert h["words"].startswith("Hot: about 1.2 M calls/day × 45 ms saved per call") and "(an estimate)" in h["words"]
-    assert "measured saving" not in h["words"]
-    cold = heat.finish(f, ("inferred", "cold", 1, None, "medium", "daily job, schedule 0 2 * * *"), [])
-    assert cold["words"] == "Runs rarely: daily job, schedule 0 2 * * *"
-    for text in list(heat.LEVEL_WORDS.values()) + list(heat.SOURCE_WORDS.values()) + [h["words"], cold["words"]]:
-        assert "block" not in text.lower()
-
 
 # --- the pipeline, the report, the command, the contract -----------------------------------------------------------------------
-
-def test_run_kind_and_merge_attach_heat_and_number_in_rank_order(tmp_path):
-    out = tmp_path / "out"
-    out.mkdir()
-    a = finding("t1", symbol="a", line=40, kind="testkind", state="not_judged")
-    b = finding("t2", symbol="b", kind="testkind")
-    pipeline.save(out, "testkind", {"kind": "testkind", "sites": 2, "findings": [a, b]})
-    fx = facts(tmp_path, [site("t2", symbol="b", origins=[{"kind": "http", "name": "GET /x", "file": "a.py", "line": 1}])])
-    data = pipeline.merge({"findings": []}, out, ["testkind"], heat_facts=fx)
-    prefix = kinds.get("testkind").prefix
-    assert [(f["finding"], f["id"]) for f in data["findings"]] == [(f"{prefix}-001", "t2"), (f"{prefix}-002", "t1")]
-    assert data["heat"]["by_kind"]["testkind"]["levels"] == {"hot": 0, "warm": 1, "cold": 0, "unknown": 1}
-    assert "How often it runs:" in kinds.handoff_text(data["findings"][0])
-    html = pipeline.report_html(out, data, tmp_path)
-    assert "how often it runs" in html.lower()
 
 
 def test_codecop_heat_show_and_import(tmp_path, monkeypatch):

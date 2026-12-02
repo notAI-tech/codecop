@@ -575,10 +575,36 @@ def _format_shortlist(items: list[dict], max_sql: int = MAX_SQL_CHARS) -> str:
             f"role: {site_role(c)}  reached from: {_origins_text(c)}\n{_locations_text(c)}"
             f"resolved: {c['resolution']}  flags: {', '.join(c['flags']) or 'none'}  same SQL at {c['same_sql_sites'] - 1} other site(s)\n"
             + (f"{c['measured_text']}\n" if c.get("measured_text") else "")
+            + _path_and_use_text(c)
             + (f"{c['join_note']}\n" if c.get("join_note") else "") +
             f"tables: {', '.join(c['tables'])}\n```sql\n{sql}\n```"
         )
     return "\n\n".join(out)
+
+
+USE_WORDS = {"exists": "only tests whether there is a row", "at_least": "only tests whether there are at least n rows",
+             "length": "only counts the rows", "sample": "keeps a random sample of the rows", "value": "uses the values",
+             "returned_no_caller": "hands it on (no caller found)", "unused": "does not use it"}
+
+
+def _path_and_use_text(c: dict) -> str:
+    """What the inventory knows besides the SQL: the free pass's measured baseline (at the largest scale it ran), the loop
+    the path runs it in, what the callers do with the result, and what the statement-shape rules measured."""
+    lines = []
+    m = c.get("measured_baseline")
+    if m:
+        lines.append(f"measured (free baseline pass, largest scale): read {m.get('read_rows', 0):,} rows / {m.get('read_bytes', 0):,} bytes, "
+                     f"returned {m.get('result_rows', 0):,} rows")
+    loop = c.get("loop_summary") or {}
+    if loop:
+        lines.append(f"runs in a loop: {loop.get('kind') or 'loop'} at {loop.get('file')}:{loop.get('line')} ({loop.get('hop', 0)} call(s) up)")
+    uses = [u for u in (c.get("result_use") or {}).get("callers") or [] if u.get("use")]
+    if uses:
+        lines.append("result use: " + "; ".join(f"{u.get('file')}:{u.get('line')} {USE_WORDS.get(u['use'], u['use'])}"
+                                                 + (f" (`{u['test'][:60]}`)" if u.get("test") else "") for u in uses[:3]))
+    for n in c.get("shape_notes") or []:
+        lines.append(f"shape measured: {n}")
+    return "".join(x + "\n" for x in lines)
 
 
 def _fill(template: str, values: dict) -> str:
@@ -590,9 +616,11 @@ def _fill(template: str, values: dict) -> str:
 
 def build_prompt(inventory: dict, items: list[dict], select_count: int, engine: str, engine_version: str, top: int,
                  known: list[dict] | None = None, batch: tuple[int, int] | None = None, max_sql_chars: int = MAX_SQL_CHARS,
-                 focus: str = "") -> str:
+                 focus: str = "", notes: str = "") -> str:
     """`known`: table definitions earlier batches returned. `batch`: (number, of) when the run has several.
-    `max_sql_chars`: each query's SQL is shown up to this length (`[rank] max_sql_chars`)."""
+    `max_sql_chars`: each query's SQL is shown up to this length (`[rank] max_sql_chars`). `notes`: the learnings block
+    (learnings.prompt_block), put after the template so it is not part of rank_prompt_version: a new note does not make a
+    stored verdict be asked again."""
     names = {t.split(".")[-1] for c in items for t in c["tables"]}
     note = f"{len(items)} of {select_count} SELECT call sites, pre-filtered by static heuristics"
     if batch and batch[1] > 1:
@@ -615,6 +643,8 @@ def build_prompt(inventory: dict, items: list[dict], select_count: int, engine: 
     if focus == "assembled":
         from .assemble import FOCUS_TEXT as ASSEMBLE_TEXT
         prompt += "\n" + ASSEMBLE_TEXT
+    if notes:
+        prompt += "\n" + notes
     return prompt
 
 
@@ -930,7 +960,7 @@ def run_plan(inventory: dict, root: Path, runner: AgentRunner, plan: Plan, *, en
              model: str | None = None, max_budget_usd: float | None = None, out_dir: Path | None = None,
              resume: bool = False, concurrency: int = CONCURRENCY, on_event=lambda name, label, counts: None,
              facts=None, prompt_version: str | None = None, other_costs: dict | None = None, keep_earlier: bool = True,
-             full_inventory: dict | None = None, fresh=False, store=None, tell=None) -> dict:
+             full_inventory: dict | None = None, fresh=False, store=None, tell=None, notes=None) -> dict:
     """Run the plan's batches, a few at a time, and merge what the agent returned.
 
     With `facts` (a pulled database catalog) every batch is given the real definition of each table it reads,
@@ -1055,7 +1085,8 @@ def run_plan(inventory: dict, root: Path, runner: AgentRunner, plan: Plan, *, en
     def ask(items: list[dict], cap, known: list[dict], index: int):
         """One agent call about `items`: (result, error)."""
         prompt = build_prompt(inventory, items, plan.select_sites, engine, prompt_version or engine_version, top, known, (index + 1, total),
-                              plan.max_sql_chars, focus=plan.focus)
+                              plan.max_sql_chars, focus=plan.focus,
+                              notes=notes({t.split(".")[-1] for c in items for t in c["tables"]}, {c.get("file") for c in items}) if notes else "")
         if tell:
             lo, hi = plan.per_query_usd
             tell("assemble" if plan.focus == "assembled" else "rank", len(items), (round(lo * len(items), 2), round(hi * len(items), 2)))

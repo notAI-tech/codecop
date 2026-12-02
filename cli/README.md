@@ -10,6 +10,7 @@ codecop scan .                    # discover, rank, benchmark, report
 codecop coverage <out-dir>        # how many reads and writes were judged, and why the rest were not
 ```
 
-`pip install 'codecop[postgres]'` adds the driver for reading statistics from a real PostgreSQL. Sandboxes need Docker.
+The PostgreSQL driver (pg8000, pure Python) is installed with CodeCop: the transaction and connection sandboxes and
+`codecop db` use it. `codecop[postgres]` still works and adds nothing more. Sandboxes need Docker or Podman.
 
 Home: https://codecop.dev · Console: https://app.codecop.dev

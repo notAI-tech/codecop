@@ -27,33 +27,39 @@ KNOWN = ("postgres", "clickhouse", "mysql", "sqlite", "mssql", "oracle", "h2")
 
 # Dependency manifests: the driver a project ships with.
 MANIFEST = re.compile(
-    r"(^|/)(go\.mod|requirements[^/]*\.(?:txt|in)|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|Cargo\.toml|pom\.xml|"
+    r"(^|/)(go\.mod|package\.json|deno\.jsonc?|requirements[^/]*\.(?:txt|in)|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|Cargo\.toml|pom\.xml|"
     r"build\.gradle(?:\.kts)?|[^/]*\.gradle(?:\.kts)?|libs\.versions\.toml|constraints[^/]*\.txt)$")
 DRIVERS = {
     "postgres": re.compile(
         r"github\.com/lib/pq\b|github\.com/jackc/pgx|gorm\.io/driver/postgres|bun/driver/pgdriver|\bpsycopg|\basyncpg\b|\bpg8000\b|"
         r"org\.postgresql|<artifactId>postgresql</artifactId>|\btokio-postgres\b|\bdeadpool-postgres\b|"
-        r"\b(?:sqlx|diesel|sea-orm|diesel-async)\b[^\n]*\bpostgres|\bpostgres\s*=\s*[\"{]|\bpgdialect\b", re.I),
+        r"\b(?:sqlx|diesel|sea-orm|diesel-async)\b[^\n]*\bpostgres|\bpostgres\s*=\s*[\"{]|\bpgdialect\b|"
+        r"\"(?:pg|postgres|pg-promise|@neondatabase/serverless|@vercel/postgres|@supabase/supabase-js)\"\s*:|^\s*supabase\b", re.I | re.M),
     "mysql": re.compile(
         r"github\.com/go-sql-driver/mysql|gorm\.io/driver/mysql|\bpymysql\b|\bmysqlclient\b|\bmysql-connector|\baiomysql\b|"
-        r"mariadb-java-client|com\.mysql|<artifactId>mysql-connector|\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bmysql|\bmysql_async\b", re.I),
+        r"mariadb-java-client|com\.mysql|<artifactId>mysql-connector|\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bmysql|\bmysql_async\b|"
+        r"\"(?:mysql2?|mariadb|@planetscale/database)\"\s*:", re.I),
     "clickhouse": re.compile(
         r"github\.com/ClickHouse/(?:clickhouse-go|ch-go)|gorm\.io/driver/clickhouse|\bclickhouse[-_]connect\b|\bclickhouse[-_]driver\b|"
-        r"clickhouse-jdbc|com\.clickhouse|ru\.yandex\.clickhouse|\bclickhouse\s*=\s*[\"{]|\bclickhouse-rs\b|\bklickhouse\b", re.I),
+        r"clickhouse-jdbc|com\.clickhouse|ru\.yandex\.clickhouse|\bclickhouse\s*=\s*[\"{]|\bclickhouse-rs\b|\bklickhouse\b|"
+        r"\"@clickhouse/client(?:-web)?\"\s*:", re.I),
     "sqlite": re.compile(
         r"github\.com/mattn/go-sqlite3|modernc\.org/sqlite|gorm\.io/driver/sqlite|\baiosqlite\b|\brusqlite\b|sqlite-jdbc|"
-        r"\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bsqlite", re.I),
-    "mssql": re.compile(r"go-mssqldb|mssql-jdbc|\bpymssql\b|\bpyodbc\b|com\.microsoft\.sqlserver|\btiberius\b", re.I),
+        r"\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bsqlite|\"(?:better-sqlite3|sqlite3|@libsql/client)\"\s*:|\blibsql[-_](?:client|experimental)\b|"
+        r"^\s*libsql\s*=", re.I | re.M),
+    "mssql": re.compile(r"go-mssqldb|mssql-jdbc|\bpymssql\b|\bpyodbc\b|com\.microsoft\.sqlserver|\btiberius\b|\"(?:mssql|tedious)\"\s*:", re.I),
     "oracle": re.compile(r"\bojdbc\d*\b|\bcx_Oracle\b|\boracledb\b|github\.com/godror/godror|com\.oracle\.database", re.I),
     "h2": re.compile(r"com\.h2database", re.I),
 }
+# The dependency blocks of a package.json, where an npm driver is named (devDependencies: tooling and test databases).
+NPM_DEPS = re.compile(r'"(?:dependencies|peerDependencies|optionalDependencies)"\s*:\s*(\{[^{}]*\})', re.S)
 # Driver imports in source code, by language.
 IMPORTS = {
     ".py": [
         ("postgres", re.compile(r"^\s*(?:import|from)\s+(?:psycopg2?|psycopg_pool|asyncpg|pg8000)\b", re.M)),
         ("mysql", re.compile(r"^\s*(?:import|from)\s+(?:pymysql|MySQLdb|aiomysql|mysql\.connector)\b", re.M)),
         ("clickhouse", re.compile(r"^\s*(?:import|from)\s+(?:clickhouse_connect|clickhouse_driver|chdb)\b", re.M)),
-        ("sqlite", re.compile(r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite)\b", re.M)),
+        ("sqlite", re.compile(r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite|libsql_client|libsql_experimental|libsql)\b", re.M)),
         ("mssql", re.compile(r"^\s*(?:import|from)\s+(?:pymssql|pyodbc)\b", re.M)),
         ("oracle", re.compile(r"^\s*(?:import|from)\s+(?:cx_Oracle|oracledb)\b", re.M)),
     ],
@@ -77,7 +83,7 @@ IMPORTS = {
         ("postgres", re.compile(r"\b(?:tokio_postgres|deadpool_postgres|sqlx::(?:postgres|Postgres|PgPool)|diesel::pg|sea_orm::DbBackend::Postgres)\b")),
         ("mysql", re.compile(r"\b(?:mysql_async|sqlx::(?:mysql|MySql|MySqlPool)|diesel::mysql)\b")),
         ("clickhouse", re.compile(r"^\s*use\s+(?:clickhouse|klickhouse|clickhouse_rs)\b", re.M)),
-        ("sqlite", re.compile(r"\b(?:rusqlite|sqlx::(?:sqlite|Sqlite|SqlitePool)|diesel::sqlite)\b")),
+        ("sqlite", re.compile(r"\b(?:rusqlite|libsql|libsql_client|sqlx::(?:sqlite|Sqlite|SqlitePool)|diesel::sqlite)\b")),
     ],
 }
 # Services a compose file or Dockerfile starts.
@@ -132,13 +138,38 @@ ORM_HINT = re.compile(r"[Dd]ialect|database-platform|databasePlatform|db-kind|jp
 ORM_EXTS = CONFIG_EXTS | {".ts", ".js", ".xml", ".kts", ".gradle"}
 
 
+# Files that are not the application, whatever drivers they name: coding-agent tooling and its skills (`.claude/`,
+# `.agents/skills/x/scripts/check.py`), and instrumentation or telemetry packages that wrap other programs' drivers
+# (`instrumentation/psycopg/`). They say nothing about the database the project itself keeps data in.
+NOT_APP_PATH = re.compile(
+    r"(^|/)(?:\.agents?|\.claude|\.cursor|\.codex|\.windsurf|\.gemini|\.continue|\.roo|\.cline|\.kiro|\.aider[^/]*|"
+    r"\.github/(?:copilot[^/]*|prompts|agents|instructions)|instrumentations?|telemetry)(/|$)", re.I)
+
+
+def skill_roots(files: list[str]) -> set[str]:
+    """Directories of agent skills: a folder that holds a SKILL.md, with everything under it."""
+    return {os.path.dirname(f) for f in files if os.path.basename(f).lower() == "skill.md"}
+
+
+def not_app(rel: str, roots: set[str] | frozenset = frozenset()) -> bool:
+    if NOT_APP_PATH.search(rel):
+        return True
+    d = os.path.dirname(rel)
+    while d:
+        if d in roots:
+            return True
+        d = os.path.dirname(d)
+    return False
+
+
 class Evidence:
     """What the repository says about its databases: engine -> source -> the files that say it."""
 
     SOURCES = ("driver", "import", "compose", "config", "ci", "orm")
 
-    def __init__(self) -> None:
+    def __init__(self, skip_roots: set[str] | None = None) -> None:
         self.found: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+        self.skip_roots = skip_roots or set()
 
     def note(self, engine: str, source: str, rel: str) -> None:
         files = self.found[engine][source]
@@ -146,13 +177,16 @@ class Evidence:
             files.append(rel)
 
     def scan(self, rel: str, text: str, is_test: bool) -> None:
-        """Read one text file for evidence. Test code is skipped: a test suite brings its own databases."""
-        if is_test:
+        """Read one text file for evidence. Test code is skipped: a test suite brings its own databases. So are agent
+        tooling and instrumentation packages (not_app)."""
+        if is_test or not_app(rel, self.skip_roots):
             return
         ext = os.path.splitext(rel)[1]
         if MANIFEST.search(rel):
             if rel.endswith("go.mod"):      # a driver another module pulls in is not one this project uses
                 text = "\n".join(line for line in text.split("\n") if "// indirect" not in line)
+            if rel.endswith("package.json"):    # the npm packages it depends on, not its scripts or settings
+                text = "\n".join(m.group(1) for m in NPM_DEPS.finditer(text))
             for engine, rx in DRIVERS.items():
                 if rx.search(text):
                     self.note(engine, "driver", rel)

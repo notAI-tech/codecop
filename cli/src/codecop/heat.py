@@ -219,6 +219,7 @@ def load(out_dir: Path | None, *, root: Path | None = None, config: dict | None 
     """The facts of one out dir: the inventory's sites (kind sites with their paths, query sites with their trace), the
     pulled workload's executions per located statement, the imported counts and the agent's stored answers."""
     st = settings_of(config)
+    st["note_entries"] = note_entries(root, out_dir)
     fx = Facts(root=Path(root) if root else None, settings=st)
     if inventory is None and out_dir is not None and (Path(out_dir) / "inventory.json").exists():
         try:
@@ -1133,14 +1134,40 @@ def _counts_for(site: dict, f: dict, facts: Facts) -> dict | None:
                     + f" ({c0['source']}, {c0['window_hours']:g} h)", "evidence": c0["file"]}
 
 
+def note_entries(root: Path | None, out_dir: Path | None) -> dict:
+    """Active `expect` learnings with calls_per_day of a person or production, as heat targets: an entry point (the route
+    or job name), `file:symbol`, or a finding id -> (calls per day, the learning's id). codecop.toml's [heat.entries] win."""
+    if root is None:
+        return {}
+    try:
+        from . import learnings as L
+        st = L.reader(Path(root), Path(out_dir) if out_dir else None)
+        entries = st.entries() if st is not None else []
+    except Exception:       # noqa: BLE001 -- a note is never worth a failed heat
+        return {}
+    out: dict = {}
+    for e in entries:
+        v = e.get("value") or {}
+        if e["status"] != "active" or e["kind"] != "expect" or "calls_per_day" not in v or e["basis"] not in ("user", "production"):
+            continue
+        for a in e.get("about") or []:
+            k, _, rest = a.partition(":")
+            target = rest if k in ("entry", "finding") else rest.replace("#", ":", 1) if k == "symbol" else ""
+            if target and target not in out:
+                out[target] = (float(v["calls_per_day"]), e["id"])
+    return out
+
+
 def _override_for(site: dict, f: dict, facts: Facts) -> dict | None:
-    entries = facts.settings.get("entries") or {}
+    toml = facts.settings.get("entries") or {}
+    notes = facts.settings.get("note_entries") or {}
+    entries = {**{t: v for t, (v, _) in notes.items()}, **toml}
     if not entries:
         return None
     file = (f.get("site") or {}).get("file") or site.get("file") or ""
     symbol = (f.get("site") or {}).get("symbol") or site.get("symbol") or ""
     origins = [o for o in site.get("origins") or (f.get("origin") or {}).get("entry_points") or [] if isinstance(o, dict)]
-    for target, value in entries.items():
+    for target, value in sorted(entries.items(), key=lambda kv: kv[0] not in toml):
         t = norm_target(target)
         hit = None
         if target in (f.get("id"), f"{file}:{symbol}", f"{file}:{(f.get('site') or {}).get('line')}"):
@@ -1154,6 +1181,10 @@ def _override_for(site: dict, f: dict, facts: Facts) -> dict | None:
                     break
         if hit:
             n = _num(value)
+            if target not in toml:
+                lid = notes[target][1]
+                return {"per_day": n, "level": level_of(n, facts.settings), "code": "learning", "confidence": "high",
+                        "text": f"learning {lid}: {per_day_words(n)}/day for {target[:80]} ({hit})"[:200], "evidence": lid}
             return {"per_day": n, "level": level_of(n, facts.settings) if n is not None else str(value).lower(), "code": "override",
                     "confidence": "high", "text": f"codecop.toml [heat.entries] {target!r} = {value!r} ({hit})"[:200],
                     "evidence": "codecop.toml"}

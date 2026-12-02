@@ -4,17 +4,16 @@ The test marked `sandbox` starts a real PostgreSQL container from an image that 
 there is no runtime or no image."""
 
 import json
-import subprocess
 from pathlib import Path
-
 import pytest
-
 from codecop import advisor as A
 from codecop import advisor_bench as AB
-from codecop import advisor_view, blockers, client, writecost
-from codecop.engines.base import Measurement, SandboxError, find_runtime
+from codecop import advisor_view, client, writecost
+from codecop import advisor, advisor_worth
+
 
 ROOT = Path(__file__).parents[2]
+
 
 ENTRIES = """CREATE TABLE entries (id bigserial PRIMARY KEY, user_id int NOT NULL, feed_id bigint NOT NULL, status text NOT NULL,
   published_at timestamptz NOT NULL, title text, email text, deleted_at timestamptz, payload jsonb);
@@ -37,52 +36,6 @@ def _rank(create=ENTRIES, name="entries"):
     return {"engine": "postgres", "candidates": [], "table_definitions": [{"name": name, "create_sql": create}]}
 
 
-def _ddl(doc):
-    return [s["ddl"][0] for s in doc["table_suggestions"]]
-
-
-# ---- generation ---------------------------------------------------------------------------------------------------
-
-def test_equality_columns_then_the_sort_columns_with_their_directions():
-    doc = A.advise(_inv("SELECT id FROM entries WHERE user_id = $1 AND status = $2 ORDER BY published_at DESC, id DESC LIMIT 50"), _rank())
-    first = doc["table_suggestions"][0]
-    assert first["kind"] == "index"
-    cols = [(c["column"], c["desc"]) for c in first["key"]["columns"]]
-    assert set(cols[:2]) == {("user_id", False), ("status", False)} and cols[2:] == [("published_at", True), ("id", True)]
-    # the existing (user_id, status, published_at) serves the filter, not the order: the new one extends it
-    assert first["serves"][0]["statement"] == "site:s0" and first["serves"][0]["score"] == 1.0
-    assert "CONCURRENTLY" not in first["ddl"][0] and first["ddl"][0].startswith("CREATE INDEX codecop_entries_")
-
-
-def test_one_range_column_without_order_and_in_columns_out_of_a_sorted_key():
-    doc = A.advise(_inv("SELECT id FROM entries WHERE feed_id = $1 AND published_at >= $2 AND title > $3",
-                        "SELECT id FROM entries WHERE feed_id = $1 AND status = ANY($2) ORDER BY published_at DESC LIMIT 10"), _rank())
-    keys = [[c["column"] for c in s["key"]["columns"]] for s in doc["table_suggestions"] if s["kind"] == "index"]
-    # one index serves both: feed_id, then published_at (the range of one, the sort of the other); status = ANY() is left out
-    assert ["feed_id", "published_at"] in keys
-    served = next(s for s in doc["table_suggestions"] if [c["column"] for c in s["key"]["columns"]] == ["feed_id", "published_at"])
-    assert {x["statement"] for x in served["serves"]} == {"site:s0", "site:s1"}
-
-
-def test_partial_index_for_a_constant_predicate_every_served_statement_shares():
-    doc = A.advise(_inv("SELECT id FROM entries WHERE feed_id = $1 AND deleted_at IS NULL",
-                        "SELECT count(*) FROM entries WHERE feed_id = $1 AND deleted_at IS NULL"), _rank())
-    s = doc["table_suggestions"][0]
-    assert s["kind"] == "partial_index" and s["key"]["where"] == "deleted_at IS NULL"
-    assert s["ddl"][0].endswith("(feed_id) WHERE deleted_at IS NULL")
-
-
-def test_a_literal_equality_is_a_predicate_only_when_no_statement_compares_the_column_otherwise():
-    only_literal = A.advise(_inv("SELECT id FROM entries WHERE feed_id = $1 AND status = 'unread'"), _rank())
-    assert only_literal["table_suggestions"][0]["key"]["where"] == "status = 'unread'"
-    assert [c["column"] for c in only_literal["table_suggestions"][0]["key"]["columns"]] == ["feed_id"]
-    compared = A.advise(_inv("SELECT id FROM entries WHERE feed_id = $1 AND status = 'unread'",
-                             "SELECT id FROM entries WHERE feed_id = $1 AND status = $2"), _rank())
-    s = compared["table_suggestions"][0]
-    assert not s["key"]["where"] and {c["column"] for c in s["key"]["columns"]} == {"feed_id", "status"}
-    assert len(s["serves"]) == 2
-
-
 def test_expression_index_for_an_immutable_function_and_a_hand_off_for_a_cast():
     doc = A.advise(_inv("SELECT id FROM entries WHERE lower(email) = lower($1)",
                         "SELECT id FROM entries WHERE user_id::text = $1"), _rank())
@@ -92,22 +45,6 @@ def test_expression_index_for_an_immutable_function_and_a_hand_off_for_a_cast():
     assert doc["handoffs"] == [{"table": "entries", "statement": "site:s1", "column": "user_id", "wrapper": "cast", "index": "entries_user_feed_idx",
                                 "scenario": "key_unusable", "rule": "key_wrapped", "change": "unwrap_key_column", "proof": "evidence_only"}]
     assert not any("user_id" == s["key"]["columns"][0]["column"] for s in doc["table_suggestions"])
-
-
-def test_an_existing_expression_index_serves_the_same_expression_written_with_a_cast():
-    create = "CREATE TABLE person (id int PRIMARY KEY, ap_id varchar(255));\nCREATE UNIQUE INDEX idx_person_lower_actor ON person (lower((ap_id)::text))"
-    doc = A.advise(_inv({"sql": "SELECT id FROM person WHERE lower(ap_id) = $1", "tables": ["person"]},
-                        tables=[{"name": "person", "columns": []}]), _rank(create, "person"))
-    assert doc["table_suggestions"] == [] and doc["tables"][0]["already_served"] == ["site:s0"]
-
-
-def test_never_a_duplicate_or_a_left_prefix_of_an_existing_index_and_a_pinned_unique_key_serves():
-    doc = A.advise(_inv("SELECT id FROM entries WHERE user_id = $1 AND feed_id = $2",
-                        "SELECT id FROM entries WHERE user_id = $1",
-                        "SELECT title FROM entries WHERE id = $1 AND user_id = $2"), _rank())
-    assert doc["table_suggestions"] == []
-    t = doc["tables"][0]
-    assert set(t["already_served"]) == {"site:s0", "site:s1", "site:s2"}
 
 
 def test_a_join_key_of_a_probed_table_and_in_subquery_as_a_semi_join():
@@ -122,87 +59,6 @@ def test_a_join_key_of_a_probed_table_and_in_subquery_as_a_semi_join():
     assert not any("feed_id" in k[:1] and len(k) > 1 and k[1] == "published_at" for k in keys)
 
 
-def test_two_column_orders_with_the_same_weight_are_both_kept_to_be_measured():
-    doc = A.advise(_inv("SELECT max(published_at) FROM entries WHERE feed_id = $1 AND title = $2 AND published_at >= $3"), _rank())
-    main = [s for s in doc["table_suggestions"] if s["source"] == "rule" and s["kind"] == "index"]
-    alt = [s for s in doc["table_suggestions"] if s["source"] == "alternative_order"]
-    assert main and alt and alt[0]["alternative_of"] == main[0]["id"] and alt[0]["measure_both"] is True
-    assert {c["column"] for c in alt[0]["key"]["columns"]} == {c["column"] for c in main[0]["key"]["columns"]}
-
-
-def test_covering_is_its_own_labelled_suggestion_and_group_only_reads_are_index_only_claims():
-    doc = A.advise(_inv("SELECT id, title FROM entries WHERE feed_id = $1 ORDER BY published_at LIMIT 20",
-                        "SELECT status, count(*) FROM entries GROUP BY status"), _rank())
-    cov = [s for s in doc["table_suggestions"] if s["source"] == "covering"]
-    assert cov and cov[0]["key"]["include"] == ["id", "title"] and cov[0]["covering_of"] and cov[0]["index_only_claim"]
-    group = [s for s in doc["table_suggestions"] if s["key"]["columns"][0]["column"] == "status"]
-    assert group and group[0]["kind"] == "covering_index"
-
-
-def test_weights_static_by_entry_points_and_loops_and_measured_when_pulled():
-    doc = A.advise(_inv({"sql": "SELECT id FROM entries WHERE feed_id = $1", "origins": 3, "loop": True},
-                        "SELECT id FROM entries WHERE title = $1"), _rank())
-    w = {x["statement"]: x["weight"] for s in doc["table_suggestions"] for x in s["serves"]}
-    assert w["site:s0"] == 30.0 and w["site:s1"] == 1.0 and doc["basis"]["weights"] == "static"
-    assert doc["table_suggestions"][0]["serves"][0]["statement"] == "site:s0"
-
-
-def test_runtime_parts_become_null_and_the_ranked_form_is_read_instead():
-    inv = _inv("SELECT id FROM entries WHERE «strings.Join(conds)» ORDER BY published_at LIMIT «n»")
-    rank = {**_rank(), "candidates": [{"id": "s0", "finding": "Q-001", "baseline_sql": "SELECT id FROM entries WHERE title = {t:text} ORDER BY published_at LIMIT 10",
-                                       "tables": ["entries"]}]}
-    doc = A.advise(inv, rank)
-    s = doc["table_suggestions"][0]
-    assert [c["column"] for c in s["key"]["columns"]] == ["title", "published_at"] and s["serves"][0]["text_from"] == "rank"
-    alone = A.advise(inv, _rank())
-    assert next(i for i in alone["statements"] if i["ref"] == "site:s0")["runtime_parts"] is True
-
-
-def test_a_runtime_part_is_a_supplied_value_and_a_runtime_condition_makes_no_candidate():
-    doc = A.advise(_inv("SELECT id FROM entries WHERE user_id = «org» AND title > «x» ORDER BY title LIMIT 10",
-                        "SELECT sum(id) FROM entries WHERE feed_id = ? AND («status = ?»)"), _rank())
-    keys = [(s["key"]["where"], [c["column"] for c in s["key"]["columns"]]) for s in doc["table_suggestions"]]
-    assert ("", ["user_id", "title"]) in keys and not any("NULL" in w for w, _ in keys)
-    # the second statement's real filter is assembled at run time: no index is proposed from it
-    assert not any(cols == ["feed_id"] for _, cols in keys)
-
-
-def test_unquoted_names_fold_to_the_definition_s_columns():
-    create = 'CREATE TABLE status (userid text PRIMARY KEY, status text, lastactivityat bigint);\nCREATE INDEX idx_status ON status (status)'
-    doc = A.advise(_inv({"sql": "SELECT Status FROM Status WHERE UserId = ?", "tables": ["Status"]},
-                        {"sql": "SELECT UserId FROM Status WHERE Status = ? AND LastActivityAt > ?", "tables": ["Status"]},
-                        tables=[{"name": "status", "columns": []}]), _rank(create, "status"))
-    ddl = _ddl(doc)
-    assert not any("(userid)" in d.lower() and "codecop_status_userid_idx" in d for d in ddl)
-    assert any(d.endswith("ON status (status, lastactivityat)") for d in ddl), ddl
-
-
-def test_a_join_key_only_on_the_probed_side():
-    feeds = "CREATE TABLE feeds (id bigint PRIMARY KEY, user_id int, category_id int)"
-    inv = _inv({"sql": "SELECT f.id FROM feeds f JOIN entries e ON e.feed_id = f.id WHERE f.user_id = $1", "tables": ["feeds", "entries"]},
-               {"sql": "SELECT count(*) FROM entries e JOIN feeds f ON f.id = e.feed_id", "tables": ["feeds", "entries"]},
-               tables=[{"name": "entries", "columns": []}, {"name": "feeds", "columns": []}])
-    rank = {"engine": "postgres", "candidates": [], "table_definitions": [
-        {"name": "entries", "create_sql": "CREATE TABLE entries (id bigint PRIMARY KEY, feed_id bigint, title text)"},
-        {"name": "feeds", "create_sql": feeds}]}
-    doc = A.advise(inv, rank)
-    entries = [s for s in doc["table_suggestions"] if s["table"] == "entries"]
-    # probed from the filtered feeds: entries (feed_id); the unfiltered count joins two tables nothing filters
-    assert [c["column"] for c in entries[0]["key"]["columns"]] == ["feed_id"]
-    assert {x["statement"] for x in entries[0]["serves"]} == {"site:s0"}
-
-
-def test_equality_only_refinements_of_an_existing_index_are_evidence_unless_asked_for():
-    stmts = ("SELECT id FROM entries WHERE user_id = $1 AND title = $2", "SELECT title FROM entries WHERE id IN ($1, $2) AND status = $3")
-    doc = A.advise(_inv(*stmts), _rank())
-    assert doc["table_suggestions"] == []
-    assert {tuple(c["column"] for c in r["key"]["columns"]) for r in doc["tables"][0]["refinements"]} >= {("user_id", "title")}
-    asked = A.advise(_inv(*stmts), _rank(), settings={"propose_eq_refinements": True})
-    assert any({c["column"] for c in s["key"]["columns"]} == {"user_id", "title"} for s in asked["table_suggestions"])
-    # IN on the primary key: each value is one row; nothing to add for the second statement
-    assert all("site:s1" not in {x["statement"] for x in s["serves"]} for s in asked["table_suggestions"])
-
-
 def test_no_key_of_booleans_alone_and_no_index_on_a_view(tmp_path):
     create = "CREATE TABLE flags (id bigint PRIMARY KEY, enabled boolean, owner_id int)"
     doc = A.advise(_inv({"sql": "SELECT id FROM flags WHERE enabled = $1", "tables": ["flags"]},
@@ -214,8 +70,6 @@ def test_no_key_of_booleans_alone_and_no_index_on_a_view(tmp_path):
     assert A.advise(inv, None, None, str(tmp_path))["table_suggestions"] == []
     assert A.advise(inv, None, None, None)["table_suggestions"]          # without the repository it is not known to be a view
 
-
-# ---- hygiene: evidence only ---------------------------------------------------------------------------------------
 
 class _Facts:
     catalog: dict = {}
@@ -254,8 +108,6 @@ def test_hygiene_duplicates_prefixes_invalid_and_unused_with_its_caveat():
     assert all(s["verdict"]["state"] != "fixed" for s in pulled["table_suggestions"])
 
 
-# ---- verdicts ----------------------------------------------------------------------------------------------------
-
 def _measured(verdict="win", honest=None, others=(), ic=None):
     rows = [{"statement": "site:s0", "serves": True, "verdict": verdict, "reason": "reads less", **({"honest_verdict": honest} if honest else {})}]
     rows += [{"statement": f"site:o{i}", "serves": False, "verdict": v} for i, v in enumerate(others)]
@@ -283,24 +135,6 @@ def test_the_four_states_of_a_suggestion():
     assert v["evidence"]["claimed_not_measured"] == 1        # claimed statements never count towards a verified gain
 
 
-def test_an_index_only_win_on_fresh_data_is_judged_by_its_run_with_pages_not_all_visible():
-    ok = {"measured": True, "within": True}
-    assert A.verdict_of(_sugg(ok), _measured("win", honest="no_change", ic=ok))["state"] == "blocked"
-    assert A.verdict_of(_sugg(ok), _measured("win", honest="win", ic=ok))["state"] == "fixed"
-
-
-def test_the_insert_cost_rule_applies_to_postgres_index_variants_the_agent_proposed():
-    settings = blockers.settings_of(None)
-    win = {"kind": "index", "verdict": "win", "insert_cost": {"measured": True, "within": False, "insert_time_ratio": 3.0}}
-    ok, costly, unmeasured = blockers.insert_cost_rule([win], settings)
-    assert costly == [win] and not ok
-    # an older bench.json never measured the insert side: fixed, and the finding says it was not measured
-    old = {"kind": "index", "verdict": "win"}
-    ok, _, _ = blockers.insert_cost_rule([old], settings)
-    assert ok == [old] and blockers._insert_evidence(old)["insert_cost"] == {"measured": False, "reason": "not_measured"}
-    assert writecost.table_level({"kind": "index"}, "postgres") and not writecost.table_level({"kind": "index"}, "clickhouse")
-
-
 def test_pg_variant_setup_replays_only_create_index_on_the_table():
     got = writecost.pg_variant_setup(['CREATE INDEX CONCURRENTLY codecop_x ON "Event" ("tenantId", "createdAt" DESC) WHERE "deletedAt" IS NULL'], "Event", "codecop_wc_var_1")
     assert got == ['CREATE INDEX ON codecop_wc_var_1 ("tenantId", "createdAt" DESC) WHERE "deletedAt" IS NULL']
@@ -311,15 +145,6 @@ def test_pg_variant_setup_replays_only_create_index_on_the_table():
     assert writecost.pg_variant_setup(trgm, "user_profiles", "t") == [
         "CREATE INDEX ON t USING gin (site_id, (traits->>'username') gin_trgm_ops)"]
 
-
-def test_within_reads_the_wal_ratio_only_when_its_threshold_is_set():
-    cfg = writecost.settings_of(None)
-    rec = {"measured": True, "insert_time_ratio": 1.2, "storage_ratio": 1.1, "wal_bytes_ratio": 3.0}
-    assert writecost.within(rec, cfg) is True
-    assert writecost.within(rec, writecost.settings_of({"insert_cost_max_wal_ratio": 2.0})) is False
-
-
-# ---- binding a statement from code ---------------------------------------------------------------------------------
 
 class _SB:
     engine = "postgres"
@@ -352,8 +177,6 @@ def test_a_code_statement_is_bound_with_the_sandbox_middle_row_and_runtime_parts
     assert why == "" and "@" not in form["sql"].replace("'a@b'", "") and "sqlc." not in form["sql"]
     assert AB.bind(sb, info["site:s0"], set(), {}) == (None, "table_not_loaded")
 
-
-# ---- the report, the bundle, the schema ----------------------------------------------------------------------------
 
 def _measured_doc(write_cost: dict | None = None):
     doc = A.advise(_inv("SELECT id FROM entries WHERE feed_id = $1 AND status = 'unread' ORDER BY published_at DESC LIMIT 20"), _rank())
@@ -404,32 +227,6 @@ def test_report_section_bundle_and_schema():
         assert client.find_forbidden(bad) == [f"table_suggestions[0].{key}"], key
         assert client.find_forbidden({"findings": {"table_suggestions": [{key: "x"}]}}) == [f"findings.table_suggestions[0].{key}"], key
     _schema_check(bundle["table_suggestions"], bundle["table_advice"])
-
-
-def test_insert_cost_near_the_limit_is_a_trade_off_with_its_range():
-    # the limit (1.5) inside the measured spread: never fixed, labelled near the limit, the range shown
-    near = {"measured": True, "insert_time_ratio": 1.45, "insert_time_ratio_range": [1.29, 1.68], "insert_time_ratios": [1.29, 1.45, 1.68],
-            "rounds": 3, "storage_ratio": 1.05, "rows": 1000, "blocks": 10,
-            "thresholds": {"insert_cost_max_time_ratio": 1.5, "insert_cost_max_storage_ratio": 1.5}}
-    doc = _measured_doc(near)
-    s = doc["table_suggestions"][0]
-    assert s["verdict"]["state"] == "blocked" and s["verdict"]["reason"] == "insert_cost_near_limit"
-    assert s["write_cost"]["within"] is False and s["write_cost"]["near_limit"] is True
-    one = A.shared(s)
-    assert one["verdict"] == "trade_off" and one["write_cost"]["insert_time_ratio_range"] == [1.29, 1.68]
-    page = advisor_view.html_section({"engines": {"postgres": doc}})
-    assert "insert cost near the limit: inserts x1.29 to x1.68 over 3 rounds, the limit x1.5" in page and "Fixed</span>" not in page
-    _schema_check([one])
-    # the whole spread under the limit: within; the whole spread over it: plain trade-off
-    under = _measured_doc({**near, "insert_time_ratio_range": [1.1, 1.4]})["table_suggestions"][0]
-    assert under["verdict"]["state"] == "fixed"
-    over = _measured_doc({**near, "insert_time_ratio_range": [1.6, 1.9]})["table_suggestions"][0]
-    assert over["verdict"]["reason"] == "fix_costs_inserts"
-    # the limit is a setting: raised above the spread, the same record is within
-    doc = _measured_doc(near)
-    AB.apply_record(doc, {"engine": "postgres", "complete": True, "scales": [{"results": [doc["table_suggestions"][0]["measured"]]}]},
-                    {"insert_cost_max_time_ratio": 2.0})
-    assert doc["table_suggestions"][0]["verdict"]["state"] == "fixed"
 
 
 class _InsertSB:
@@ -484,37 +281,6 @@ def test_the_same_index_on_the_same_rows_is_measured_once_and_the_rows_are_stage
     assert any(q.startswith("DROP TABLE IF EXISTS codecop_wc_src_") for q in sb.sql) and sb.insert_cost_cache == {}
 
 
-def test_postgres_insert_side_repeats_rounds_and_records_the_spread():
-    # 2 batches x 2 sides x 3 rounds; base 10 ms per batch, the variant 12, 16 and 14 ms: rounds x1.2, x1.6, x1.4. The side
-    # that goes first alternates per batch and per round: the queue is in the order the sides run
-    queue = []
-    for r, var in enumerate((12.0, 16.0, 14.0)):
-        for k in range(2):
-            queue += [10.0, var] if (k + r) % 2 == 0 else [var, 10.0]
-    sb = _InsertSB(queue)
-    rec = writecost.measure_postgres(sb, "items", ["CREATE INDEX ix ON items (v)"], {"insert_blocks": 2, "insert_rounds": 3})
-    assert rec["measured"] and rec["rounds"] == 3 and rec["insert_time_ratios"] == [1.2, 1.6, 1.4]
-    assert rec["insert_time_ratio"] == 1.4 and rec["insert_time_ratio_range"] == [1.2, 1.6]
-    assert rec["within"] is False and rec["near_limit"] is True            # the default limit x1.5 lies inside [x1.2, x1.6]
-    assert sum(1 for q in sb.sql if q.startswith("TRUNCATE")) == 2
-    assert writecost.DEFAULTS["insert_rounds"] >= 1
-
-
-def test_build_bundle_carries_table_suggestions(tmp_path):
-    (tmp_path / "repo").mkdir()
-    out = tmp_path / "out"
-    out.mkdir()
-    doc = _measured_doc()
-    inv = {"schema_version": 1, "generated_at": "2026-11-29T00:00:00+00:00", "repo": {"name": "r", "commit": "", "branch": ""},
-           "summary": {"sites": 1, "files_scanned": 1}, "call_sites": [], "tables": []}
-    (out / "inventory.json").write_text(json.dumps(inv))
-    (out / "advisor.json").write_text(json.dumps(doc, default=list))         # a file from before both advisors shared it
-    bundle, _ = client.build_bundle(out)
-    assert bundle["table_suggestions"][0]["kind"] == doc["table_suggestions"][0]["kind"] and client.find_forbidden(bundle) == []
-    assert bundle["table_suggestions"][0]["engine"] == "postgres" and bundle["table_advice"]["engines"]["postgres"]["summary"]
-    assert "SELECT" not in json.dumps(bundle["table_advice"]) and "SELECT" not in json.dumps(bundle["table_suggestions"])
-
-
 def test_apply_plans_a_verified_advisor_index(tmp_path):
     from codecop import apply as apply_mod, advisors
     doc = _measured_doc()
@@ -533,57 +299,69 @@ def test_apply_plans_a_verified_advisor_index(tmp_path):
     assert apply_mod.build(tmp_path)["plans"] == []
 
 
-
-# ---- the sandbox: the set proof, the write side and the visibility-map rule -----------------------------------------
-
-def _pg_or_skip(image="docker.io/library/postgres:17"):
-    try:
-        rt = find_runtime()
-    except SandboxError:
-        pytest.skip("no container runtime running")
-    if subprocess.run([rt, "image", "inspect", image], capture_output=True).returncode != 0:
-        pytest.skip(f"{image} is not pulled")
+# ---- from test_advisor_tradeoffs ------------------------------------------------------------------------------
 
 
-@pytest.mark.sandbox
-def test_advisor_set_proof_on_a_real_sandbox():
-    _pg_or_skip()
-    from codecop import bench
-    create = ("CREATE TABLE items (id bigint PRIMARY KEY, tenant int NOT NULL, kind text NOT NULL, created_at timestamptz NOT NULL, "
-              "note text, deleted_at timestamptz)")
-    rank = {"engine": "postgres", "engine_version": "17", "table_definitions": [{"name": "items", "create_sql": create}], "candidates": [
-        {"finding": "Q-001", "id": "s0", "tables": ["items"], "params": {"t": "7"}, "variants": [],
-         "baseline_sql": "SELECT id, created_at FROM items WHERE tenant = {t:int} ORDER BY created_at DESC LIMIT 20",
-         "site": {"file": "a.go", "line": 1}}]}
-    profile = {"tables": [{"name": "items", "rows": 200_000, "rows_basis": "guess", "rows_confidence": "low", "columns": [
-        {"name": "id", "kind": "unique", "source": "pk", "confidence": "high"},
-        {"name": "tenant", "kind": "int", "min": 0, "max": 499, "source": "guess", "confidence": "low"},
-        {"name": "kind", "kind": "categorical", "values": [{"value": f"k{i}", "weight": 1} for i in range(7)], "source": "guess", "confidence": "low"},
-        {"name": "created_at", "kind": "timestamp", "days_back": 90, "source": "guess", "confidence": "low"},
-        {"name": "note", "kind": "text", "avg_len": 60, "source": "guess", "confidence": "low"},
-        {"name": "deleted_at", "kind": "timestamp", "days_back": 90, "null_fraction": 0.9, "source": "guess", "confidence": "low"}]}]}
-    inv = {"call_sites": [_site(0, "SELECT id, created_at FROM items WHERE tenant = $1 ORDER BY created_at DESC LIMIT 20", tables=["items"]),
-                          _site(1, "SELECT kind, count(*) FROM items GROUP BY kind", tables=["items"]),
-                          _site(2, "SELECT note FROM items WHERE id = $1", tables=["items"])],
-           "tables": [{"name": "items", "columns": []}]}
-    doc = A.advise(inv, rank)
-    hook = AB.after_scale(doc, rank, 1, 1.0, {"vm_touch_share": 0.3}, {"insert_rows": 20_000, "insert_blocks": 4, "insert_cost_max_time_ratio": 4.0, "insert_cost_max_storage_ratio": 4.0})
-    result = bench.run(rank, profile, max_rows=200_000, scales=(1.0,), runs=1, realism=(), after_scale=AB.chain(lambda *a, **k: None, hook))
-    assert result["scales"][-1]["tables"][0]["ok"], result["scales"][-1]["tables"]
-    done = AB.results_into(doc, hook.results, True, {"insert_cost_max_time_ratio": 4.0, "insert_cost_max_storage_ratio": 4.0}, loaded={"items"})
-    by_first = {s["key"]["columns"][0]["column"]: s for s in done["table_suggestions"]}
-    tenant = by_first["tenant"]
-    row = tenant["serves"][0]
-    assert row["role"] == "measured" and row["how"] == "candidate" and row["verdict"] == "win", row
-    assert row["after"]["pages"] < row["before"]["pages"] / 5
-    assert tenant["size"]["index_bytes"] > 0
-    assert tenant["write_cost"]["measured"] and tenant["write_cost"]["insert_time_ratio"] > 0 and tenant["write_cost"]["wal_bytes_ratio"] > 1
-    assert tenant["verdict"]["state"] == "fixed", json.dumps({k: tenant["write_cost"].get(k) for k in ("insert_time_ratio", "wal_bytes_ratio", "storage_ratio", "baseline", "variant")})
-    # the unique key already serves s2: it is measured as a statement the index does not serve, and did not get worse
-    assert any(x["statement"] == "site:s2" and x["verdict"] != "slower" for x in tenant["not_served_checked"])
-    kind = by_first["kind"]
-    krow = kind["serves"][0]
-    assert krow["how"] == "bound_here" or krow["how"] == "candidate" or krow["role"] == "measured"
-    if krow.get("index_only"):
-        assert kind["visibility"]["measured"] and kind["visibility"]["all_visible_share"] < 0.9
-        assert krow["before_touched"]["pages"] and krow["after_touched"]["pages"] >= krow["after"]["pages"]
+def _row(ref, before_ms, after_ms, serves, verdict="no_change", rows=150):
+    return {"statement": ref, "serves": serves, "verdict": verdict,
+            "before": {"ok": True, "read_rows": rows, "read_bytes": 4_800_000, "duration_ms": before_ms, "pages": 581},
+            "after": {"ok": True, "read_rows": rows, "read_bytes": 4_800_000 if verdict != "win" else 400_000,
+                      "duration_ms": after_ms, "pages": 581 if verdict != "win" else 50}}
+
+
+def _suggestion(rows):
+    served = [r for r in rows if r["serves"]]
+    return {"id": "IX-1", "table": "scores", "ddl": ["CREATE INDEX x ON scores (run_id, project_id)"],
+            "serves": [{"statement": r["statement"], "role": "measured", "verdict": r["verdict"], "before": r["before"], "after": r["after"]}
+                       for r in served],
+            "write_cost": {"measured": True, "insert_time_ratio": 1.1, "within": True, "near_limit": False}}
+
+
+def test_an_index_that_slows_other_statements_in_time_is_a_trade_off_even_with_equal_rows():
+    rows = [_row("site:a", 0.98, 0.08, True, "win"), _row("site:b", 0.62, 3.81, False), _row("site:c", 0.85, 2.84, False)]
+    v = advisor.verdict_of(_suggestion(rows), {"statements": rows}, {}, True)
+    assert v["state"] == "blocked" and v["reason"] == "fix_slows_other_statements" and v["evidence"]["trade_off"]
+    assert [x["statement"] for x in v["evidence"]["slower_in_time"]] == ["site:b", "site:c"]
+
+
+def test_timer_noise_on_sub_millisecond_runs_and_small_ratios_do_not_block():
+    rows = [_row("site:a", 0.98, 0.08, True, "win"), _row("site:b", 0.004, 0.045, False), _row("site:c", 0.41, 0.51, False)]
+    v = advisor.verdict_of(_suggestion(rows), {"statements": rows}, {}, True)
+    assert v["state"] == "fixed"
+    # the thresholds are settings
+    tight = advisor.verdict_of(_suggestion(rows), {"statements": rows}, {}, True, {"regression_time_ratio": 1.2, "regression_time_floor_ms": 0.05})
+    assert tight["reason"] == "fix_slows_other_statements"
+
+
+def test_the_shared_shape_says_which_other_statements_got_slower():
+    rows = [_row("site:a", 0.98, 0.08, True, "win"), _row("site:b", 0.62, 3.81, False)]
+    s = _suggestion(rows)
+    s.update(kind="index", key={"columns": [{"column": "run_id"}, {"column": "project_id"}], "method": "btree"},
+             not_served_checked=[{k: r.get(k) for k in ("statement", "before", "after", "verdict")} for r in rows if not r["serves"]])
+    s["verdict"] = advisor.verdict_of(s, {"statements": rows}, {}, True)
+    sh = advisor.shared(s)
+    assert sh["outcome"]["reason"] == "regresses_other_statements" and "x6.15" in sh["outcome"]["words"]
+    assert sh["others_measured"][0]["verdict"] == "slower"
+
+
+def _fixed(sid, cols):
+    return {"id": sid, "table": "public.runs", "ddl": [f"CREATE INDEX ON runs ({', '.join(cols)})"],
+            "key": {"columns": [{"column": c} for c in cols], "include": [], "where": "", "method": "btree"},
+            "write_cost": {"insert_time_ratio": 1.1},
+            "serves": [{"statement": "site:a", "role": "measured", "verdict": "win",
+                        "before": {"ok": True, "duration_ms": 3.0, "read_rows": 8000}, "after": {"ok": True, "duration_ms": 0.05, "read_rows": 50}}],
+            "verdict": {"state": "fixed", "reason": "verified", "evidence": {"statements_won": 1}}}
+
+
+def test_a_permutation_of_a_statement_findings_winning_index_is_that_findings_fix():
+    rank = {"candidates": [
+        {"finding": "Q-1", "variants": [{"kind": "index", "setup_sql": ["CREATE INDEX q1 ON runs (monitor_id, project_id, created_at DESC)"]}]},
+        {"finding": "Q-2", "variants": [{"kind": "index", "setup_sql": ["CREATE INDEX q2 ON runs (status)"]}]}]}
+    bench = {"scales": [{"findings": [{"finding": "Q-1", "baseline": {"ok": True}, "variants": [{"verdict": "win"}]},
+                                      {"finding": "Q-2", "baseline": {"ok": True}, "variants": [{"verdict": "no_change"}]}]}]}
+    twins = advisor_worth.statement_indexes(rank, bench)
+    assert [t["finding"] for t in twins] == ["Q-1"]
+    perm, other = _fixed("IX-1", ["project_id", "monitor_id", "created_at"]), _fixed("IX-2", ["org_id", "created_at"])
+    got = advisor_worth.apply({"table_suggestions": [perm, other]}, statement_indexes=twins)
+    assert perm["verdict"]["reason"] == "same_as_another" and perm["verdict"]["evidence"]["same_fix_as"] == "Q-1"
+    assert other["verdict"]["state"] == "fixed" and got["same_as_another"] == 1

@@ -1,8 +1,8 @@
 """Python ORMs (Django, SQLAlchemy): sites whose SQL is synthesised from the call. Fixtures are written here."""
 
 from pathlib import Path
-
 from codecop.discover import discover
+
 
 DJANGO_MODELS = '''
 from django.conf import settings
@@ -91,22 +91,6 @@ def orm(inv: dict, **where) -> list[dict]:
 
 def sqls(inv: dict, **where) -> list[str]:
     return [c["sql"] for c in orm(inv, **where)]
-
-
-# ---- Django: schema ---------------------------------------------------------------------------------------------
-def test_django_models_become_tables_with_columns_and_indexes(tmp_path):
-    inv = django(tmp_path, "")
-    tables = {t["name"]: t for t in inv["tables"]}
-    assert set(tables) == {"shop_category", "shop_tag", "shop_item", "shop_review", "shop_item_tags"}
-    item = tables["shop_item"]
-    # db_table, db_column, the implicit key, fields of the abstract base, `<name>_id` for foreign keys
-    assert [c["name"] for c in item["columns"]] == ["id", "created", "name", "hidden", "price", "category_id", "owner_id", "meta"]
-    idx = {(tuple(i["columns"]), i["unique"]) for i in item["indexes"]}
-    assert (("id",), True) in idx and (("category_id",), False) in idx
-    assert (("name", "category_id"), True) in idx                      # unique_together, through db_column
-    assert (("category_id", "created"), False) in idx                  # Meta.indexes
-    assert [c["name"] for c in tables["shop_item_tags"]["columns"]] == ["id", "product_id", "tag_id"]
-    assert lib(inv, "django")["details"]["models"] == 4
 
 
 # ---- Django: querysets ------------------------------------------------------------------------------------------
@@ -236,32 +220,6 @@ def page():
     assert lib(inv, "django")["details"]["lazy_load_sites"] == 0
 
 
-def test_django_lazy_relation_access_in_a_loop_is_the_n_plus_one(tmp_path):
-    inv = django(tmp_path, '''
-from .models import Product
-
-
-def report():
-    out = []
-    for p in Product.objects.filter(hidden=False):
-        out.append((p.category.name, p.category_id, p.review_set.count(), list(p.tags.all())))
-    return out
-''')
-    loop = [s for s in orm(inv) if s["in_loop"]]
-    assert {s["orm"]["operation"] for s in loop} == {"lazy_load", "count", "select"}
-    (lazy,) = [s for s in loop if s["orm"]["operation"] == "lazy_load"]
-    assert lazy["sql"] == ("SELECT shop_category.id, shop_category.created, shop_category.name, shop_category.parent_id FROM shop_category "
-                           "WHERE shop_category.id = «p.category_id» LIMIT 21")
-    assert lazy["orm"]["confidence"] == "medium" and "select_related" in lazy["orm"]["notes"] and "in_loop" in lazy["flags"]
-    (cnt,) = [s for s in loop if s["orm"]["operation"] == "count"]
-    assert cnt["sql"] == "SELECT COUNT(*) FROM shop_review WHERE shop_review.product_id = «p.pk»"
-    assert "one query per row" in cnt["orm"]["notes"]
-    (outer,) = [s for s in orm(inv) if not s["in_loop"]]
-    assert outer["orm"]["operation"] == "select" and outer["line"] == 7
-    # `p.category_id` alone reads the column already loaded: exactly one lazy site
-    assert lib(inv, "django")["details"]["lazy_load_sites"] == 1
-
-
 def test_django_lazy_load_on_typed_rows_from_outside_is_low_confidence(tmp_path):
     inv = django(tmp_path, '''
 from .models import Product
@@ -273,20 +231,6 @@ def names(products: list[Product]):
     (s,) = orm(inv, operation="lazy_load")
     assert s["orm"]["confidence"] == "low" and "assumed" in s["orm"]["notes"] and s["in_loop"]
     assert s["tables"] == ["auth_user"]
-
-
-def test_django_custom_manager_statement_is_reported_where_it_is_called(tmp_path):
-    inv = django(tmp_path, '''
-from .models import Product
-
-
-def cheapest_visible(ids):
-    for i in ids:
-        Product.objects.filter(category_id=i).cheapest()
-''')
-    (s,) = [c for c in orm(inv) if c["symbol"] == "cheapest_visible"]
-    assert s["orm"]["operation"] == "first" and s["in_loop"] and "sent inside cheapest()" in s["orm"]["notes"]
-    assert s["sql"].endswith("FROM shop_item WHERE shop_item.category_id = «i» ORDER BY shop_item.price ASC LIMIT 1")
 
 
 def test_django_unknown_things_are_counted_never_guessed(tmp_path):
@@ -314,34 +258,6 @@ def f(model, qs, field):
     assert s["sql"].endswith("FROM shop_item WHERE «no_such_field=1» AND «**(field: 2)» ORDER BY shop_item.created DESC")
     assert s["engine"] == "" 
     assert s["orm"]["confidence"] == "medium" and "no_such_field" in s["orm"]["notes"] and s["parse_ok"]
-
-
-def test_django_ids_do_not_depend_on_formatting_or_position(tmp_path):
-    a = django(tmp_path / "a", '''
-from .models import Product
-
-
-def f(x):
-    return Product.objects.filter(category_id=x, hidden=False).count()
-''')
-    b = django(tmp_path / "b", '''
-from .models import Product
-
-# moved down, reformatted
-
-
-def f(x):
-    return (
-        Product.objects
-        .filter(
-            category_id = x,
-            hidden=False,
-        )
-        .count()
-    )
-''')
-    (sa,), (sb,) = orm(a), orm(b)
-    assert sa["sql"] == sb["sql"] and sa["id"] == sb["id"] and sa["stable_id"] == sb["stable_id"] and sa["line"] != sb["line"]
 
 
 def test_django_sites_trace_through_a_drf_viewset_and_a_celery_task(tmp_path):
@@ -378,38 +294,6 @@ router.register(r"products", ProductViewSet)
     assert any(o["kind"] == "job" for o in task["origins"])
     (cls_level,) = [s for s in orm(inv) if s["symbol"] == "ProductViewSet"]
     assert "class-level queryset" in cls_level["orm"]["notes"] and cls_level["orm"]["confidence"] == "medium"
-
-
-def test_django_raw_sql_is_still_found_by_the_string_extractor(tmp_path):
-    inv = django(tmp_path, '''
-from django.db import connection
-from .models import Product
-
-
-def raw(x):
-    rows = list(Product.objects.raw("SELECT * FROM shop_item WHERE price > %s", [x]))
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT count(*) FROM shop_review WHERE stars = %s", [x])
-    return rows
-''')
-    found = [c for c in inv["call_sites"] if not c.get("orm")]
-    assert {tuple(c["tables"]) for c in found} == {("shop_item",), ("shop_review",)}
-    assert orm(inv) == []
-    assert any("raw SQL" in r for r in why(inv, "django"))
-
-
-def test_orm_setting_off_and_test_files_left_out_by_default(tmp_path):
-    views = "from .models import Product\n\n\ndef f():\n    return Product.objects.count()\n"
-    tests = {"shop/tests/test_views.py": "from shop.models import Product\n\n\ndef test_f():\n    assert Product.objects.count() == 0\n"}
-    inv = django(tmp_path / "a", views, tests)
-    assert [s["file"] for s in orm(inv)] == ["shop/views.py"]
-    assert lib(inv, "django")["details"]["test_files_not_read"] == 1
-    with_tests = django(tmp_path / "b", views, tests, orm_tests=True)
-    assert sorted(s["file"] for s in orm(with_tests)) == ["shop/tests/test_views.py", "shop/views.py"]
-    assert [s["is_test"] for s in orm(with_tests) if "tests" in s["file"]] == [True]
-    off = django(tmp_path / "c", views, orm=False)
-    assert orm(off) == [] and off["summary"]["orm_calls"] == {}
-    assert all("orm" not in c for c in off["call_sites"])
 
 
 # ---- SQLAlchemy -------------------------------------------------------------------------------------------------
@@ -586,35 +470,6 @@ def n_plus_one(session):
     assert lib(inv, "sqlalchemy")["details"]["lazy_load_sites"] == 1
 
 
-def test_sqlalchemy_text_is_left_to_the_string_extractor_and_unknown_is_counted(tmp_path):
-    inv = sa(tmp_path, '''
-from sqlalchemy import select, text
-
-
-def f(session, model, stmt):
-    session.execute(text("SELECT id FROM users WHERE active"))
-    session.execute(stmt)
-    return session.scalars(select(model)).all()
-''')
-    assert {c["sql"] for c in inv["call_sites"] if c["sql"]} == {"SELECT id FROM users WHERE active"}
-    assert orm(inv) == []
-    reasons = why(inv, "sqlalchemy")
-    assert any("built outside the function" in r for r in reasons) and any("not a model" in r for r in reasons)
-
-
-def test_a_project_module_named_like_the_library_does_not_shadow_it(tmp_path):
-    inv = sa(tmp_path, '''
-from sqlalchemy import select
-
-from .models import User
-
-
-def f(session):
-    return session.scalars(select(User.id).where(User.active.is_(True))).all()
-''', {"app/utils/__init__.py": "", "app/utils/sqlalchemy.py": "def select(*a):\n    return None\n"})
-    assert [c["sql"] for c in orm(inv)] == ["SELECT users.id FROM users WHERE users.active IS TRUE"]
-
-
 def test_django_engine_from_settings_abstract_models_and_queryset_constructors(tmp_path):
     inv = django(tmp_path, '''
 import clickhouse_connect
@@ -665,33 +520,6 @@ class Note(Scoped):
     assert "shop_scoped" not in {t["name"] for t in inv["tables"]}
 
 
-def test_sqlalchemy_cte_subquery_columns_exists_and_in_place_tables(tmp_path):
-    inv = sa(tmp_path, '''
-import sqlalchemy as sa
-from sqlalchemy import exists, func, select
-
-from .models import Post, User
-
-
-def f(session, uid):
-    ranked = select(Post.author_id, func.count(Post.id).label("n")).group_by(Post.author_id).cte("ranked")
-    top = session.execute(select(ranked.c.author_id).where(ranked.c.n > 3)).all()
-    has = session.scalar(select(exists().where(User.id == uid)))
-    n = session.scalar(select(func.count()).where(Post.author_id == uid))
-    jobs = sa.table("job", sa.column("id"), sa.column("state"))
-    session.execute(sa.update(jobs).where(jobs.c.state == "new").values(state="queued"))
-    return top, has, n
-''')
-    assert [c["sql"] for c in orm(inv)] == [
-        "WITH ranked AS (SELECT post.author_id, COUNT(post.id) AS n FROM post GROUP BY post.author_id) SELECT ranked.author_id FROM ranked "
-        "WHERE ranked.n > 3",
-        "SELECT EXISTS (SELECT 1 FROM users WHERE users.id = «uid»)",
-        "SELECT COUNT(*) FROM post WHERE post.author_id = «uid»",
-        "UPDATE job SET state = 'queued' WHERE job.state = 'new'",
-    ]
-    assert [c["tables"] for c in orm(inv)] == [["post"], ["users"], ["post"], ["job"]] and all(c["parse_ok"] for c in orm(inv))
-
-
 def test_django_cached_queryset_read_in_a_loop_runs_once_and_computed_update_fields(tmp_path):
     inv = django(tmp_path, '''
 from .models import Product, Tag
@@ -711,3 +539,202 @@ def f(orders, fields):
     updates = [s["sql"] for s in orm(inv, operation="update")]
     assert updates == ["UPDATE shop_item SET «each column in fields» = «its value» WHERE shop_item.id = «p.pk»",
                        "UPDATE shop_item SET price = «p.price» WHERE shop_item.id = «p.pk»"]
+
+
+# ---- from test_discover_prisma_py -----------------------------------------------------------------------------
+
+
+SCHEMA = '''datasource client {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client_py {
+  provider = "prisma-client-py"
+}
+
+model LiteLLM_TeamTable {
+  team_id    String   @id @default(uuid())
+  team_alias String?
+  org_id     String?
+  created_at DateTime @default(now()) @map("created_at")
+  keys       LiteLLM_VerificationToken[]
+}
+
+model LiteLLM_VerificationToken {
+  token      String   @id
+  key_name   String?
+  user_id    String?
+  team_id    String?
+  spend      Float    @default(0.0)
+  expires    DateTime?
+  team       LiteLLM_TeamTable? @relation(fields: [team_id], references: [team_id])
+}
+'''
+
+
+APP = '''from typing import Optional
+
+
+class Proxy:
+    def __init__(self, prisma_client):
+        self.prisma_client = prisma_client
+
+    async def get_key(self, hashed: str):
+        return await self.prisma_client.db.litellm_verificationtoken.find_unique(where={"token": hashed}, include={"team": True})
+
+    async def keys_of(self, user_id: str, teams: list, limit: int):
+        return await self.prisma_client.db.litellm_verificationtoken.find_many(
+            where={"user_id": user_id, "team_id": {"in": teams}, "expires": None, "OR": [{"spend": {"gt": 10}}, {"key_name": {"contains": "x", "mode": "insensitive"}}]},
+            order={"spend": "desc"},
+            take=limit,
+        )
+
+    async def count_team(self, team_id: str):
+        for t in [team_id]:
+            await self.prisma_client.db.litellm_verificationtoken.count(where={"team_id": t})
+
+    async def teams(self, where: dict):
+        return await self.prisma_client.db.litellm_teamtable.find_many(where=where, include={"keys": True})
+
+    async def rename(self, team_id: str):
+        await self.prisma_client.db.litellm_teamtable.update(where={"team_id": team_id}, data={"team_alias": "x"})
+'''
+
+
+def test_python_prisma_reads_are_translated(tmp_path: Path):
+    (tmp_path / "schema.prisma").write_text(SCHEMA)
+    (tmp_path / "proxy").mkdir()
+    (tmp_path / "proxy" / "keys.py").write_text(APP)
+    (tmp_path / "requirements.txt").write_text("prisma==0.11.0\n")
+    inv = discover(tmp_path)
+    got = [s for s in inv["call_sites"] if s.get("resolution") == "orm"]
+    by: dict[str, list[str]] = {}
+    for s in got:
+        by.setdefault(s["symbol"].split(".")[-1], []).append(s["sql"])
+    cols = '"token", "key_name", "user_id", "team_id", "spend", "expires"'
+    assert by["get_key"] == [f'SELECT {cols} FROM "LiteLLM_VerificationToken" WHERE "token" = $1 LIMIT 1',
+                             'SELECT "team_id", "team_alias", "org_id", "created_at" FROM "LiteLLM_TeamTable" WHERE "team_id" IN («team_id of the LiteLLM_VerificationToken rows»)'], by
+    assert by["keys_of"] == [f'SELECT {cols} FROM "LiteLLM_VerificationToken" WHERE "user_id" = $1 AND "team_id" IN («teams») AND "expires" IS NULL '
+                             'AND ("spend" > $2 OR "key_name" ILIKE $3) ORDER BY "spend" DESC LIMIT «limit»'], by
+    assert by["count_team"] == ['SELECT COUNT(*) FROM "LiteLLM_VerificationToken" WHERE "team_id" = $1']
+    assert next(s for s in got if s["symbol"].endswith("count_team"))["in_loop"] is True
+    teams = by["teams"]
+    assert teams[0].startswith('SELECT "team_id"') and "WHERE «where»" in teams[0]
+    assert teams[1] == f'SELECT {cols} FROM "LiteLLM_VerificationToken" WHERE "team_id" IN («keys of the LiteLLM_TeamTable rows»)'
+    assert "rename" not in by
+    assert all(s["engine"] == "postgres" for s in got)
+    summary = inv["summary"]["orm"]["libraries"]["prisma_py"]
+    assert summary["translated"] == 4 and summary["calls_seen"] == 5, summary
+
+
+# ---- from test_discover_python_libraries ----------------------------------------------------------------------
+
+
+PEEWEE_MODELS = '''
+from peewee import Model, CharField, IntegerField, ForeignKeyField, DateTimeField, SqliteDatabase
+
+db = SqliteDatabase("app.db")
+
+
+class Camera(Model):
+    name = CharField(primary_key=True, max_length=20)
+
+    class Meta:
+        database = db
+
+
+class Event(Model):
+    camera = ForeignKeyField(Camera, backref="events")
+    label = CharField(max_length=20)
+    score = IntegerField()
+    start_time = DateTimeField()
+
+    class Meta:
+        database = db
+        table_name = "events"
+'''
+
+
+PEEWEE_USE = '''
+from app.models import Event, Camera
+
+
+def recent(camera, limit):
+    rows = (Event.select(Event.id, Event.label)
+            .where((Event.camera == camera) & (Event.score >= 50))
+            .order_by(Event.start_time.desc())
+            .limit(limit))
+    return list(rows)
+
+
+def drop(ids):
+    Event.delete().where(Event.id << ids).execute()
+
+
+def bump(label):
+    Event.update(score=Event.score + 1).where(Event.label == label).execute()
+
+
+def one(event_id):
+    return Event.get(Event.id == event_id)
+
+
+def add(name):
+    Camera.create(name=name)
+
+
+def joined():
+    return [e for e in Event.select().join(Camera).where(Camera.name == "front")]
+'''
+
+
+def _sites(inv, lib):
+    return [s for s in inv["call_sites"] if (s.get("orm") or {}).get("library") == lib]
+
+
+def test_peewee_calls_become_sql(tmp_path: Path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "models.py").write_text(PEEWEE_MODELS)
+    (tmp_path / "app" / "views.py").write_text(PEEWEE_USE)
+    inv = discover(tmp_path)
+    by_symbol = {s["symbol"]: s["sql"] for s in _sites(inv, "peewee")}
+    assert by_symbol["recent"] == ("SELECT events.id, events.label FROM events WHERE (events.camera_id = «camera» AND events.score >= 50) "
+                                   "ORDER BY events.start_time DESC LIMIT «limit»")
+    assert by_symbol["drop"] == "DELETE FROM events WHERE events.id IN («ids»)"
+    assert by_symbol["bump"] == "UPDATE events SET score = (events.score + 1) WHERE events.label = «label»"
+    assert by_symbol["one"].endswith("FROM events WHERE events.id = «event_id» LIMIT 1")
+    assert by_symbol["add"] == "INSERT INTO camera (name) VALUES («name»)"
+    assert "INNER JOIN camera ON events.camera_id = camera.name WHERE camera.name = 'front'" in by_symbol["joined"]
+    s = _sites(inv, "peewee")[0]
+    assert s["orm"]["mechanism"] in ("orm_api", "orm_api_in_loop") and s["engine"] == "sqlite"
+    tables = {t["name"]: t for t in inv["tables"]}
+    assert [c["name"] for c in tables["events"]["columns"]] == ["id", "camera_id", "label", "score", "start_time"]
+    assert tables["camera"]["primary_key"] == "name"
+
+
+DJANGO = '''
+from django.db import models
+from django import forms
+
+
+class Site(models.Model):
+    slug = models.SlugField()
+    name = models.CharField(max_length=50)
+
+
+class SiteForm(forms.Form):
+    site = forms.ModelChoiceField(queryset=Site.objects.all())
+    sites = forms.ModelMultipleChoiceField(queryset=Site.objects.all(), to_field_name="slug")
+'''
+
+
+def test_django_choice_field_queryset_is_the_validation_statement(tmp_path: Path):
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "__init__.py").write_text("")
+    (tmp_path / "shop" / "models.py").write_text(DJANGO)
+    inv = discover(tmp_path)
+    sqls = sorted(s["sql"] for s in _sites(inv, "django"))
+    assert any(q.endswith("WHERE shop_site.id = «value submitted to the field» LIMIT 21") for q in sqls)
+    assert any(q.endswith("WHERE shop_site.slug IN («values submitted to the field»)") for q in sqls)

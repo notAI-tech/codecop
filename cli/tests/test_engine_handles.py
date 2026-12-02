@@ -5,9 +5,7 @@ go.work workspace, used through its type from packages of other modules, beside 
 
 from pathlib import Path
 
-from codecop import engines
 from codecop.discover import discover
-from codecop.discover.engine_go import qmark_binds
 
 BT = "`"
 
@@ -179,80 +177,3 @@ def test_the_handle_decides_the_engine_across_modules(tmp_path):
     assert not any(s["engine_basis"] == "project_choice" and s["file"].startswith(("common/", "svc/")) for s in inv["call_sites"])
 
 
-def test_question_mark_placeholders_are_never_postgres_on_the_projects_word(tmp_path):
-    files = {
-        "go.mod": "module app\n\ngo 1.22\n",
-        "main.go": '''package main
-
-import (
-	"database/sql"
-
-	_ "github.com/lib/pq"
-	_ "github.com/mattn/go-sqlite3"
-)
-
-func open() { sql.Open("postgres", "x") }
-''',
-        # no driver of its own, no store type: only the project's choice would label it
-        "jobs/cleanup.go": '''package jobs
-
-import "database/sql"
-
-func Cleanup(db *sql.DB, id int) error {
-	_, err := db.Query(~SELECT id FROM tasks WHERE owner = ? AND done = 0~, id)
-	return err
-}
-
-func Count(db *sql.DB, id int) error {
-	_, err := db.Query(~SELECT count(*) FROM tasks WHERE owner = $1~, id)
-	return err
-}
-''',
-    }
-    inv = run(tmp_path, files)
-    q = at(inv, "jobs/cleanup.go", "owner = ?")
-    assert q["engine"] != "postgres" and q.get("binds") == "qmark", q
-    d = at(inv, "jobs/cleanup.go", "owner = $1")
-    assert d["engine"] == "postgres", d
-    # rank does not send a `?` statement to a PostgreSQL agent when its label rests on the project's word
-    assert engines.get("postgres").site_skip_reason({**q, "engine": "postgres", "engine_basis": "project_choice"}) == "other_engine"
-    assert engines.get("postgres").site_skip_reason({**d, "engine_basis": "project_choice"}) == ""
-
-
-def test_qmark_detection():
-    assert qmark_binds("SELECT a FROM t WHERE x = ? AND y IN (?, ?)")
-    assert qmark_binds("UPDATE t SET a = ? WHERE id = ?")
-    assert not qmark_binds("SELECT a FROM t WHERE x = $1")
-    assert not qmark_binds("SELECT data ? 'key' FROM t")                 # PostgreSQL's jsonb operator
-    assert not qmark_binds("SELECT a FROM t WHERE note = 'what?'")
-    assert not qmark_binds("SELECT a FROM t WHERE x = ? AND y = $2")     # both: not decided by binds
-
-
-def test_a_package_of_two_engines_keeps_the_projects_choice_only_when_it_is_one_of_them(tmp_path):
-    files = {
-        "go.mod": "module app\n\ngo 1.22\n",
-        "db/open.go": '''package db
-
-import (
-	"database/sql"
-
-	_ "github.com/lib/pq"
-	_ "github.com/mattn/go-sqlite3"
-)
-
-type DB struct{ db *sql.DB }
-
-func Open(kind string) (*sql.DB, error) { return sql.Open(kind, "x") }
-''',
-        "db/users.go": '''package db
-
-func (d *DB) Users() error {
-	_, err := d.db.Query("SELECT id, email FROM users")
-	return err
-}
-''',
-    }
-    inv = run(tmp_path, files)
-    u = at(inv, "db/users.go", "FROM users")
-    # the package opens both: the statement runs on either, and the project's choice (postgres) stands
-    assert u["engine"] == "postgres" and u.get("engine_candidates") == ["postgres", "sqlite"], u

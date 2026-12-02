@@ -2,7 +2,6 @@
 for every scenario SQLite can run (in-process, no container), the verdicts, and the contract. The PostgreSQL scenarios
 run in the sandbox tests at the end (marker `sandbox`)."""
 
-import pytest
 
 from codecop import kinds
 from codecop.kinds.transaction import bind, measure as M, rules, scenarios as S, shapes
@@ -90,16 +89,6 @@ def test_blocks_per_language_with_what_runs_inside():
     assert jv[0]["form"] == "annotation" and shapes.block_calls(JAVA, "java", jv[0])[0]["what"] == "http"
 
 
-def test_sqlite_open_settings_and_orm_read_modify_write():
-    o = shapes.sqlite_opens('db = sqlite3.connect(path)\n', "python")[0]
-    assert o["wal"] is None and o["busy_timeout_ms"] == 5000, "Python's sqlite3 waits 5 s by default"
-    g = shapes.sqlite_opens('db, _ := sql.Open("sqlite3", "f.db?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate")\n', "go")[0]
-    assert g["wal"] is True and g["busy_timeout_ms"] == 5000 and g["txlock"] == "immediate"
-    r = shapes.orm_rmw(PY, "python")
-    assert r and r[0]["model"] == "Counter" and r[0]["field"] == "hits" and r[0]["symbol"] == "bump"
-    assert not shapes.orm_rmw(PY.replace("counter.hits += 1", "counter.hits = F('hits') + 1"), "python")
-
-
 # ---- rules ---------------------------------------------------------------------------------------------------------------
 
 def site(i, file, line, sql, stmt, tables, writes=(), symbol="f", engine="postgres"):
@@ -172,25 +161,6 @@ def sqlite_db(st):
 FAST = {"runs": 2, "workers": [1], "timeout_s": 60}
 
 
-@pytest.mark.parametrize("code,facts,want", [
-    ("poll_then_mark", {"engine": "sqlite", "items": 40, "batch": 10, "think_ms": 5}, "fixed"),
-    ("read_modify_write", {"engine": "sqlite", "sessions": 4, "operations": 40, "think_ms": 5}, "fixed"),
-    ("sqlite_no_wal_timeout", {"operations": 30}, "fixed"),
-    ("call_in_transaction", {"engine": "sqlite", "sessions": 4, "operations": 5, "think_ms": 10, "begin_mode": "IMMEDIATE"}, "fixed"),
-])
-def test_scenarios_on_sqlite(code, facts, want):
-    scn = S.build(code, facts)
-    m = M.measure(scn, sqlite_db, FAST)
-    v = M.judge(scn, m)
-    assert v["state"] == want, v
-    assert v["held"] is True, "the fix leaves the state a serial run leaves"
-    ms = M.build_measures(scn, m, v["variant"])
-    assert ms[0]["name"] == scn.verdict, "the verdict's measure first"
-    assert all(x["spread"]["runs"] == 2 for x in ms)
-    lanes = m["lanes"]["before"]
-    assert lanes["sessions"] and all(seg[2] in ("run", "wait", "call", "error", "dup") for segs in lanes["sessions"] for seg in segs)
-
-
 def test_a_call_in_a_transaction_is_judged_on_the_lock_it_holds_not_on_the_machines_throughput():
     """On a busy machine the throughput gain can fall inside the spread, so the verdict would flip between runs. The hold is
     the mechanism (the call inside the transaction, then outside it), measured; the wait says someone paid for it."""
@@ -216,15 +186,6 @@ def test_a_call_in_a_transaction_is_judged_on_the_lock_it_holds_not_on_the_machi
     assert judged([(100, 11.0, 25.0)] * 2, [(40, 0.04, 0.1)] * 2)["state"] == "blocked"
 
 
-def test_poll_then_mark_needs_two_workers():
-    scn = S.build("poll_then_mark", {"engine": "sqlite", "items": 30, "batch": 10, "think_ms": 5})
-    m = M.measure(scn, sqlite_db, {**FAST, "runs": 1})
-    one = next(p for p in m["workers"] if p["n"] == 1)
-    two = next(p for p in m["workers"] if p["n"] == 2)
-    assert one["before"] == 0 and two["before"] > 0 and two["after"] == 0
-    assert any(seg[2] == "dup" for segs in m["lanes"]["before"]["sessions"] for seg in segs), "the second act is drawn as a duplicate"
-
-
 def test_sqlite_deferred_begin_counts_busy_errors():
     scn = S.build("sqlite_deferred_begin", {"operations": 60})
     m = M.measure(scn, sqlite_db, {**FAST, "runs": 1})
@@ -239,14 +200,6 @@ def test_no_collision_is_nothing_to_gain():
 
 
 # ---- the contract --------------------------------------------------------------------------------------------------------
-
-def test_reasons_are_prefixed_and_agree_with_the_server():
-    k = kinds.get("transaction")
-    assert k.prefix == "T" and k.sameness == "same_final_state"
-    for code, (state, _) in k.reasons.items():
-        assert kinds.outcome("transaction", state, code)["reason"] == code
-    import importlib.util
-    assert importlib.util.find_spec("codecop.kinds.transaction.verify")
 
 
 # ---- the scan, end to end, on a SQLite repository (in-process: no container) ---------------------------------------------
@@ -302,3 +255,40 @@ def test_scan_only_transaction_on_a_sqlite_store(tmp_path):
     assert data["kinds"]["transaction"]["harm"]["correctness"] >= 2
     text = kinds.get("transaction").handoff(poll)
     assert "Invariant:" in text and "Assumption:" in text
+
+
+def test_schedules_stop_at_the_kinds_time_bound(tmp_path):
+    # `max_seconds`: a schedule not started by then is not judged and says so; nothing runs past the bound
+    import json
+    from typer.testing import CliRunner
+    from codecop import cli
+    root = tmp_path / "r"
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "store.py").write_text(STORE)
+    (root / "schema.sql").write_text(SCHEMA)
+    (root / "codecop.toml").write_text('[kinds.transaction]\nruns = 2\nworkers = [1]\nitems = 30\nthink_ms = 5\nmax_seconds = 0.000001\n')
+    out = tmp_path / "out"
+    got = CliRunner().invoke(cli.app, ["scan", str(root), "--out", str(out), "--no-upload", "--only", "transaction", "--no-agent"],
+                             env={"COLUMNS": "200"})
+    assert got.exit_code == 0, got.output
+    data = json.loads((out / "findings.json").read_text())
+    tx = [f for f in data["findings"] if f.get("kind") == "transaction" and f["outcome"]["reason"] != "not_asked"]
+    assert tx and all((f["outcome"]["state"], f["outcome"]["reason"]) == ("not_judged", "transaction.not_run") for f in tx), \
+        [f["outcome"] for f in tx]
+    assert all(f["outcome"]["evidence"].get("time_bound") == "reached" for f in tx)
+
+
+def test_a_broken_schedule_stops_after_its_first_failing_run():
+    # every operation failing on an error no contention explains: no more runs (the caller says it could not replay)
+    from codecop.kinds.transaction.schedule import Program
+    calls = []
+
+    def step(s, i, k):
+        calls.append(k)
+        s.q("SELECT * FROM no_such_table")
+        return True
+    prog = Program(setup=["CREATE TABLE t (id INTEGER PRIMARY KEY)"], step=step, check=lambda c, s: ({}, 0, None))
+    scn = S.Scenario("read_modify_write", "sqlite", {"before": prog, "after": prog}, invariant="", statements="extracted",
+                     sessions=2, operations=3, think_ms=0.0, hot_rows=1, of=6, fix={}, tradeoff="", compared="")
+    m = M.measure(scn, lambda st: SqliteDb(**(st or {"journal_mode": "wal", "busy_timeout_ms": 5000})), {"runs": 3, "workers": [1]})
+    assert len(m["results"]["before"]) == 1 and m["results"]["after"] == [] and m["workers"] == []

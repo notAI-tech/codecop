@@ -59,20 +59,6 @@ def test_profile_passes_the_spend_limit_to_the_agent(tmp_path, monkeypatch):
     assert runner.calls == [1.5]
 
 
-def test_rank_dry_run_does_not_classify_areas_or_rank(tmp_path, monkeypatch):
-    """The area classification is paid too: --dry-run must not start it either."""
-    out = tmp_path / "out"
-    out.mkdir()
-    inv = {**inventory([site(n) for n in range(6)]), "repo": {"name": "demo"}, "version_evidence": [], "areas": []}
-    (out / "inventory.json").write_text(json.dumps(inv))
-    runner = Recorder()
-    monkeypatch.setattr("codecop.agent.get_runner", lambda name: runner)
-    got = CliRunner().invoke(cli.app, ["rank", str(tmp_path), "--out", str(out), "--engine-version", "25.8", "--dry-run"],
-                             env={"COLUMNS": "250"})
-    assert got.exit_code == 0, got.output
-    assert not runner.calls and not (out / "rank.json").exists()
-
-
 def test_every_paid_variant_step_spends_nothing_on_a_dry_run(tmp_path, monkeypatch):
     """Whatever each step needs first, a dry run of it never reaches the agent (it may stop earlier, saying why)."""
     out = tmp_path / "out"

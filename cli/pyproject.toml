@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codecop"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Find every database call in a repo, rank optimization candidates, and test fixes on a sandbox database."
 requires-python = ">=3.11"
@@ -24,11 +24,14 @@ dependencies = [
     "tree-sitter-ruby>=0.23",
     "tree-sitter-elixir>=0.3",
     "tree-sitter-kotlin>=1.0",
+    # the PostgreSQL driver of the transaction and connection sandboxes (and of `codecop db`). Pure Python.
+    "pg8000>=1.30",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pg8000>=1.30"]
-# `codecop db` against a real PostgreSQL. Pure Python. ClickHouse needs nothing: it is read over HTTPS with the standard library.
+# kept for older install lines: pg8000 is a core dependency now (the transaction and connection sandboxes need it).
+# ClickHouse needs nothing: it is read over HTTPS with the standard library.
 postgres = ["pg8000>=1.30"]
 
 [project.scripts]

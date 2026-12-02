@@ -725,6 +725,10 @@ def plan(inventory: dict, engine: str, definition_of, settings: dict | None = No
         if covered and str(s.get("id")) in covered:
             continue
         sql, notes, why = write_text(s, engine, cfg)
+        if sql is None and s.get("agent_write_sql"):
+            # no text by rule: the paid step wrote the per-item statement (loops.json agent_statements); run as written
+            sql, notes = s["agent_write_sql"], ["the agent's per-item statement (sql_from agent): measured as written"]
+            row["sql_from"] = "agent"
         if sql is None:
             row["reason"] = why
             continue

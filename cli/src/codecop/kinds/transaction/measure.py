@@ -12,6 +12,7 @@ slower beyond the spread is still not a win."""
 from __future__ import annotations
 
 import statistics
+import time
 from typing import Callable
 
 from .. import measure as k_measure, outcome as k_outcome, proof as k_proof, sameness as k_sameness
@@ -19,6 +20,10 @@ from .scenarios import VERDICT, WORKER_SENSITIVE, Scenario
 from .schedule import WAIT_FLOOR_MS, RunResult, mark_duplicates, run_once
 
 CORRECTNESS = ("duplicates", "lost_updates", "deadlocks", "busy_errors", "failed_writes")
+class OverTime(Exception):
+    """The kind's time bound (`max_seconds`) was reached before this scenario's next run: it is not judged, not cut short."""
+
+
 DEFAULTS = {"runs": 3, "workers": [1, 2], "min_gain": 1.2, "sample_ms": 20.0, "timeout_s": 120.0, "seed": 1}
 
 
@@ -45,7 +50,7 @@ def metrics(scn: Scenario, r: RunResult, sessions: int) -> dict:
         applied = int(c.get("sum") or 0)
         out["lost_updates"] = max(0, r.ops - applied)
         out["throughput"] = r.throughput
-    elif scn.code == "lock_order":
+    elif scn.code in ("lock_order", "row_lock_order"):
         out["deadlocks"] = r.errors.get("deadlock", 0)
         out["throughput"] = r.throughput
     elif scn.code == "sqlite_deferred_begin":
@@ -62,11 +67,19 @@ def metrics(scn: Scenario, r: RunResult, sessions: int) -> dict:
     return out
 
 
-def run_variant(scn: Scenario, variant: str, make_db: Callable, *, sessions: int, cfg: dict, seed: int) -> RunResult:
+def run_variant(scn: Scenario, variant: str, make_db: Callable, *, sessions: int, cfg: dict, seed: int, left: int = 1) -> RunResult:
+    if cfg.get("until") is not None and time.monotonic() >= float(cfg["until"]):
+        raise OverTime(f"the transaction kind's time bound ({cfg.get('max_seconds')} s, setting max_seconds) was reached")
     db = make_db(scn.db_settings.get(variant) or scn.db_settings.get("before") or {})
     try:
+        timeout_s = float(cfg["timeout_s"])
+        if cfg.get("cut_at_until") and cfg.get("until") is not None:
+            # a modelled schedule (shown, never judged): its runs end at the modelled share's bound instead of running past
+            # it into a result the bound then throws away; the runs still to make in this round (`left`) share what is
+            # left, so a run with the fix is made too and the schedule is shown, not cut to nothing
+            timeout_s = max(min(timeout_s, (float(cfg["until"]) - time.monotonic()) / max(int(left), 1)), 1.0)
         return run_once(db, scn.variants[variant], sessions=sessions, operations=scn.operations, seed=seed,
-                        sample_ms=float(cfg["sample_ms"]), timeout_s=float(cfg["timeout_s"]))
+                        sample_ms=float(cfg["sample_ms"]), timeout_s=timeout_s)
     finally:
         db.close()
 
@@ -78,15 +91,31 @@ def measure(scn: Scenario, make_db: Callable, settings: dict | None = None, log=
     runs = max(1, int(cfg["runs"]))
     by: dict[str, list[dict]] = {v: [] for v in scn.variants}
     raw: dict[str, list[RunResult]] = {v: [] for v in scn.variants}
+    broken = False
+    cut = False
     for rep in range(runs):
-        for v in scn.variants:                    # interleaved: before, after, before, after ...
-            r = run_variant(scn, v, make_db, sessions=scn.sessions, cfg=cfg, seed=int(cfg["seed"]) + rep)
+        names = list(scn.variants)
+        for i, v in enumerate(names):             # interleaved: before, after, before, after ...
+            try:
+                r = run_variant(scn, v, make_db, sessions=scn.sessions, cfg=cfg, seed=int(cfg["seed"]) + rep, left=len(names) - i)
+            except OverTime:
+                if not (cfg.get("cut_at_until") and all(by[x] for x in scn.variants)):
+                    raise
+                cut = True          # a modelled schedule (shown, never judged) at its share's bound: shown with the runs it made
+                break
             raw[v].append(r)
             by[v].append(metrics(scn, r, scn.sessions))
             if log:
-                log(f"    {scn.code} {v} run {rep + 1}: " + ", ".join(f"{k} {round(x, 2)}" for k, x in by[v][-1].items()))
+                log(f"    {scn.code} {v} run {rep + 1}: " + ", ".join(f"{k} {round(x, 2)}" for k, x in by[v][-1].items())
+                    + (f"; {r.sessions_cut} session(s) still running when its time ran out: stopped, their unfinished work not counted"
+                       if getattr(r, "sessions_cut", 0) else ""))
+            if r.ops == 0 and r.errors.get("first_error"):
+                broken = True       # every operation failed on an error no contention explains: the caller says why; no more runs
+                break
+        if broken or cut:
+            break
     workers = []
-    if scn.code in WORKER_SENSITIVE:
+    if scn.code in WORKER_SENSITIVE and not broken and not cut:
         for n in sorted({int(x) for x in cfg["workers"] if int(x) >= 1 and int(x) < scn.sessions}):
             point = {"n": n}
             for v in ("before", "after"):
@@ -98,7 +127,9 @@ def measure(scn: Scenario, make_db: Callable, settings: dict | None = None, log=
     for v in ("before", "after"):
         if raw[v]:
             lanes[v] = mark_duplicates(raw[v][0].lanes) if scn.code in ("poll_then_mark", "queue_claim") else _strip(raw[v][0].lanes)
-    return {"runs": by, "results": raw, "workers": workers, "lanes": lanes, "cfg": cfg}
+    late = sum(int(getattr(r, "sessions_cut", 0) or 0) for rs in raw.values() for r in rs)
+    return {"runs": by, "results": raw, "workers": workers, "lanes": lanes, "cfg": cfg, **({"cut_by_bound": True} if cut else {}),
+            **({"sessions_cut": late} if late else {})}
 
 
 def _strip(lanes: dict) -> dict:
@@ -172,7 +203,7 @@ def _held(scn: Scenario, m: dict, variant: str) -> tuple[bool | None, str]:
         b = [r.state for r in m["results"]["before"]]
         ok = all(r.state == b[i] for i, r in enumerate(rs) if i < len(b))
         return ok, f"{len(rs)} runs: final rows equal to the run without the fix, per seed"
-    if scn.code == "lock_order" and any(r.held is None for r in rs):
+    if scn.code in ("lock_order", "row_lock_order") and any(r.held is None for r in rs):
         want = scn.sessions * scn.operations
         ok = all(r.ops == want for r in rs)
         return ok, f"{len(rs)} runs: every transaction committed once (after retries)"

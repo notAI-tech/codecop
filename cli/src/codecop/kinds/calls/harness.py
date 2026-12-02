@@ -28,6 +28,9 @@ from .standin import cache_dir
 HERE = Path(__file__).parent / "runners"
 HARNESS_VERSION = "1"
 PY_LIBS = ("requests", "httpx", "aiohttp", "redis", "boto3")
+# libraries the loop and setup kinds replay (import name); their pins are read too, and provisioned like the HTTP ones
+PY_CODEC_LIBS = ("pydantic", "bcrypt", "yaml", "jinja2", "jsonschema")
+PIP_NAME = {"yaml": "pyyaml"}         # import name -> the package pip installs and lockfiles pin
 NODE_PKGS = ("axios", "ioredis")
 
 
@@ -35,11 +38,31 @@ class Unavailable(RuntimeError):
     """The runtime or library is not on this machine."""
 
 
+# The only variables of the caller's environment a harness child sees: never the shell's keys, tokens or cloud
+# credentials (ANTHROPIC_API_KEY, AWS_*, CODECOP_TOKEN, ...). HOME is CodeCop's cache, not the user's.
+ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SYSTEMROOT", "TZ")
+
+
+def child_env(extra: dict | None = None) -> dict:
+    """The environment of a harness child: an allowlist of the caller's, HOME set to CodeCop's cache, plus the harness's
+    own variables (`extra`)."""
+    env = {k: os.environ[k] for k in ENV_ALLOW if os.environ.get(k)}
+    home = cache_dir() / "home"
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env["HOME"] = str(home)
+    env.setdefault("LANG", "C.UTF-8")
+    env.update({k: str(v) for k, v in (extra or {}).items()})
+    return env
+
+
 def pinned_versions(root: Path) -> dict[str, str]:
     """The versions the repository pins for the replayed libraries ({name: version}), from requirements files, uv.lock,
     poetry.lock or pyproject.toml. Exact pins only."""
     out: dict[str, str] = {}
-    names = "|".join(PY_LIBS)
+    names = "|".join(list(PY_LIBS) + [PIP_NAME.get(n, n) for n in PY_CODEC_LIBS])
     root = Path(root)
     cands = [p for pat in ("requirements*.txt", "*/requirements*.txt", "pyproject.toml", "*/pyproject.toml") for p in root.glob(pat)]
     for p in cands[:40]:
@@ -48,7 +71,7 @@ def pinned_versions(root: Path) -> dict[str, str]:
         except OSError:
             continue
         for m in re.finditer(rf"(?im)^\s*[\"']?({names})(?:\[[^\]]*\])?\s*==\s*([0-9][0-9A-Za-z.\-]*)", text):
-            out.setdefault(m.group(1).lower(), m.group(2))
+            out.setdefault(_import_name(m.group(1)), m.group(2))
     for lock in ("uv.lock", "poetry.lock"):
         p = root / lock
         try:
@@ -56,8 +79,13 @@ def pinned_versions(root: Path) -> dict[str, str]:
         except OSError:
             continue
         for m in re.finditer(rf'(?m)^name = "({names})"\s*\nversion = "([^"]+)"', text):
-            out.setdefault(m.group(1).lower(), m.group(2))
+            out.setdefault(_import_name(m.group(1)), m.group(2))
     return out
+
+
+def _import_name(pkg: str) -> str:
+    low = pkg.lower()
+    return next((k for k, v in PIP_NAME.items() if v == low), low)
 
 
 RUST_TOML = ('[package]\nname = "codecop-calls-harness"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n'
@@ -139,10 +167,19 @@ class Runtimes:
         if not self.settings.get("provision", True):
             if have:
                 return base, have
+            # nothing is installed with provision off; a library CodeCop's cache already holds is used (the pinned one first)
+            pkg = PIP_NAME.get(lib, lib)
+            d = cache_dir() / "python"
+            for p in ([d.glob(f"*-{pkg}-{want}")] if want else []) + [d.glob(f"*-{pkg}"), d.glob(f"*-{pkg}-*")]:
+                for venv in sorted(p, reverse=True):
+                    got = self._has(str(venv / "bin" / "python"), lib)
+                    if got:
+                        return str(venv / "bin" / "python"), got
             raise Unavailable(f"the Python library `{lib}` is not installed for {base} (setting provision is off)")
         ver = subprocess.run([base, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], capture_output=True, text=True,
                              timeout=60).stdout.strip() or "py"
-        for spec in ([f"{lib}=={want}"] if want else []) + [lib]:
+        pkg = PIP_NAME.get(lib, lib)
+        for spec in ([f"{pkg}=={want}"] if want else []) + [pkg]:
             d = cache_dir() / "python" / f"{ver}-{spec.replace('==', '-')}"
             exe = d / "bin" / "python"
             if not exe.exists():
@@ -371,7 +408,7 @@ class Runtimes:
         env = {**self.env_for(runtime, lib), **(env or {})}
         t = time.perf_counter()
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             env={**os.environ, **(env or {})}, start_new_session=True)
+                             env=child_env(env), start_new_session=True)
         try:
             so, se = p.communicate(json.dumps(req), timeout=timeout_s)
             killed = False

@@ -18,7 +18,7 @@ from .config import Config
 from .events import LocalSink
 from .job import Job, JobOptions, Limits
 from .redact import GLOBAL, Redactor, secret_values
-from .worker import Admission, resolve_io
+from .worker import Admission, slot_cpuset, resolve_io
 
 GIB = 2**30
 
@@ -74,6 +74,9 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
         "budget_usd": None if free else budget, "engine": engine, "limits": (limits or Limits()).to_dict(),
         "pr": {"fail_on": "never", "suggest": True, "suggest_max": 20, "fork": False} if pr else None,
         "db": {"connections": []}, "console": {"url": "", "job_url": ""}, "input": None,
+        # the execution level (docs/kinds.md section 11): the console's default unless CODECOP_EXEC_LEVEL says otherwise
+        "exec": {"level": os.environ.get("CODECOP_EXEC_LEVEL") if os.environ.get("CODECOP_EXEC_LEVEL") in ("replay", "snippets", "functions")
+                 else "snippets", "fork": False},
     }
     sec: dict = {"git": None, "agent": None, "console": {"token": ""}, "db": []}
     if upstream:
@@ -98,6 +101,7 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
         free = True
     adm = Admission(cfg)
     limits = adm.fit(Limits(timeout_seconds=cfg.timeout_seconds))
+    limits.sandbox_cpuset = slot_cpuset(cfg, int(os.environ.get("CODECOP_RUNNER_SLOT", "0") or 0))
     bundle = Path(prove_bundle).read_bytes() if prove_bundle else b""
     if prove_bundle:
         doc, local_source = build_prove_doc(bundle, prove_command or ["codecop", "bench", "/work", "--out", "/out"], engine, limits), ""
@@ -116,6 +120,9 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
                       sandbox_allow=cfg.sandbox_allow, sandbox_max_containers=cfg.sandbox_max_containers,
                       pids_limit=cfg.pids_limit, stop_grace_seconds=cfg.stop_grace_seconds, audit_exec=audit_exec,
                       local_source=local_source, artifacts_dir=out_dir, gateway_networks=cfg.gateway_networks,
+                      # saved test data as the worker keeps it (runner.toml testdata), so a second local job reuses it
+                      testdata_dir=str(cfg.work_path) if cfg.testdata else "",
+                      testdata_budget_bytes=int(cfg.testdata_budget_gb * 2**30),
                       **resolve_io(cfg, dk.Docker(cfg.docker_bin)))
     job = Job(doc, limits, opts, dk.Docker(cfg.docker_bin), sink, redactor)
     if bundle:

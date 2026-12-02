@@ -344,6 +344,9 @@ class RunResult:
     lanes: dict = field(default_factory=dict)
     lock_wait_ms: list = field(default_factory=list)    # per committed transaction (Session.lock_wait_ms)
     lock_hold_ms: list = field(default_factory=list)    # per committed transaction (Session.lock_hold_ms)
+    # sessions still running when the run's time ran out: stopped (their backends cancelled) before their connection was
+    # closed; their unfinished work is not counted, and the run says so (measure.py, the finding's evidence)
+    sessions_cut: int = 0
 
     @property
     def throughput(self) -> float:
@@ -371,16 +374,20 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
     opened = [Session(db, i, t0, i < LANE_SESSIONS, random.Random(seed * 1000 + i)) for i in range(sessions)]
     sampler = Sampler(db, sample_ms) if isinstance(db, PgDb) else None
     go = threading.Barrier(sessions + 1)
+    stop = threading.Event()        # set when the run's time is up: a session still running stops at its next statement
 
     def body(s: Session) -> None:
         go.wait()
         mine, errs = 0, {}
         k = 0
         failing = 0                  # operations in a row that failed with an error no contention explains: a broken statement
-        while (program.until_empty or k < operations) and time.perf_counter() < deadline:
+        while (program.until_empty or k < operations) and time.perf_counter() < deadline and not stop.is_set():
             tries = 0
             more = None
             while True:
+                if stop.is_set():
+                    more = False
+                    break
                 try:
                     more = program.step(s, s.idx, k)
                     failing = 0
@@ -389,6 +396,9 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
                     mine += 1
                     break
                 except DbError as e:
+                    if stop.is_set():
+                        more = False        # cancelled at the run's end: not an error of the program
+                        break
                     s.rollback()
                     errs[e.cls] = errs.get(e.cls, 0) + 1
                     failing = failing + 1 if e.cls in ("other", "unique", "fk") else 0
@@ -397,6 +407,11 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
                     tries += 1
                     if program.on_error != "retry" or tries > program.max_retries or failing >= STUCK_AFTER:
                         break
+                except Exception:       # noqa: BLE001 -- the connection went away under a session the run had stopped
+                    if not stop.is_set():
+                        raise
+                    more = False
+                    break
             if more is False or failing >= STUCK_AFTER:
                 break
             k += 1
@@ -420,10 +435,21 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
     for t in threads:
         t.join(timeout=max(1.0, deadline - time.perf_counter() + 5))
     elapsed = time.perf_counter() - t0
+    late = [s for s, t in zip(opened, threads) if t.is_alive()]
+    if late:
+        # time is up and these sessions are still inside a statement (a lock wait, a retry): stop them, cancel what their
+        # backends run, and wait for them before their connections are closed (closing a connection under a running
+        # session crashed its thread before)
+        stop.set()
+        _cancel(db, [s.pid for s in late if s.pid])
+        for s, t in zip(opened, threads):
+            if t.is_alive():
+                t.join(timeout=10)
     if sampler:
         sampler.stop()
-    for s in opened:
-        s.close()
+    for s, t in zip(opened, threads):
+        if not t.is_alive():
+            s.close()
     c = db.connect()
     try:
         counters, state, held = program.check(c, opened)
@@ -436,7 +462,29 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
                      idle_in_tx_samples=sampler.idle_in_tx_samples if sampler else 0,
                      p95_wait_ms=round(pct(waits, 95), 2) if waits else None,
                      p50_wait_ms=round(pct(waits, 50), 3) if waits else None, lanes=lanes,
-                     lock_wait_ms=[x for s in opened for x in s.lock_wait_ms], lock_hold_ms=[x for s in opened for x in s.lock_hold_ms])
+                     lock_wait_ms=[x for s in opened for x in s.lock_wait_ms], lock_hold_ms=[x for s in opened for x in s.lock_hold_ms],
+                     sessions_cut=len(late))
+
+
+def _cancel(db, pids: list) -> None:
+    """Cancel the statements the given backends run (PostgreSQL); nothing on SQLite, whose statements end by themselves."""
+    if not pids or not isinstance(db, PgDb):
+        return
+    try:
+        c = db.admin()
+    except Exception:       # noqa: BLE001 -- a server that is gone has nothing left to cancel
+        return
+    try:
+        for pid in pids:
+            try:
+                c.run("SELECT pg_cancel_backend(:p)", p=int(pid))
+            except Exception:       # noqa: BLE001
+                pass
+    finally:
+        try:
+            c.close()
+        except Exception:       # noqa: BLE001
+            pass
 
 
 def _lanes(sessions: list[Session], sampler: Sampler | None, t0: float) -> dict:

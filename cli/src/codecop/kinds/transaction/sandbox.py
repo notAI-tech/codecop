@@ -1,6 +1,7 @@
 """The PostgreSQL sandbox of the transaction kind: one throwaway container per scan, labelled like every CodeCop sandbox
 (engines/base: removed with its volume when the run ends, reaped if the run is killed), its port published on
-127.0.0.1 only so CodeCop's own sessions can reach it, one database per scenario. Small by default (memory and buffers
+127.0.0.1 only so CodeCop's own sessions can reach it (in a hosted job: no port, the container joins the job's sandbox
+network and is reached by its name, as the engine sandboxes are: engines/base.publish_args), one database per scenario. Small by default (memory and buffers
 are settings). The settings that flatter the numbers (fsync off, synchronous_commit off) are printed on every finding."""
 
 from __future__ import annotations
@@ -9,11 +10,28 @@ import subprocess
 import time
 import uuid
 
-from ...engines.base import SandboxError, find_runtime, reap_orphans, remove_sandbox, sandbox_run_args
+from ...engines.base import SandboxError, find_runtime, publish_args, reap_orphans, remove_sandbox, sandbox_network, sandbox_run_args
 from .schedule import PgDb
 
 IMAGE = "docker.io/library/postgres"
 DEFAULTS = {"pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "max_connections": 80, "deadlock_timeout": "1s"}
+
+
+DRIVER_MISSING = ("not run: the PostgreSQL driver pg8000 is not installed (pip install 'codecop[postgres]'); "
+                  "the transaction and connection sandboxes need it")
+
+
+class DriverMissing(SandboxError):
+    """pg8000 is not importable: the sandbox is not started at all (no container, no wait)."""
+
+
+def driver_missing() -> str:
+    """DRIVER_MISSING when pg8000 cannot be imported, else ""."""
+    try:
+        import pg8000.native  # noqa: F401
+    except ImportError:
+        return DRIVER_MISSING
+    return ""
 
 
 class PgSandbox:
@@ -21,6 +39,7 @@ class PgSandbox:
         self.cfg = {**DEFAULTS, **{k: v for k, v in (settings or {}).items() if k in DEFAULTS}}
         self.runtime = None
         self.name = f"codecop-tx-{uuid.uuid4().hex[:8]}"
+        self.host = "127.0.0.1"
         self.port = 0
         self.version = ""
         self.dbs = 0
@@ -32,11 +51,16 @@ class PgSandbox:
                 "shared_buffers": self.cfg["shared_buffers"]}
 
     def start(self, timeout_s: int = 120) -> None:
+        # without the driver no session can reach the server: said at once, before a container is started (the readiness
+        # loop below would otherwise swallow the ImportError and wait the whole timeout)
+        missing = driver_missing()
+        if missing:
+            raise DriverMissing(missing)
         self.runtime = find_runtime()
         reap_orphans(self.runtime)
         image = f"{IMAGE}:{self.cfg['pg_version']}"
         cmd = [self.runtime, "run", "-d", "--name", self.name, *sandbox_run_args(self.runtime, self.name, "/var/lib/postgresql/data", image),
-               "--memory", str(self.cfg["memory"]), "-p", "127.0.0.1::5432", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image,
+               "--memory", str(self.cfg["memory"]), *publish_args(5432), "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image,
                "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", f"shared_buffers={self.cfg['shared_buffers']}",
                "-c", f"max_connections={int(self.cfg['max_connections'])}", "-c", f"deadlock_timeout={self.cfg['deadlock_timeout']}",
                "-c", "listen_addresses=*", "-c", "autovacuum=off", "-c", "log_min_messages=fatal"]
@@ -48,11 +72,16 @@ class PgSandbox:
         while time.monotonic() < deadline:
             ready = subprocess.run([self.runtime, "exec", self.name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], capture_output=True)
             if ready.returncode == 0:
-                out = subprocess.run([self.runtime, "port", self.name, "5432/tcp"], capture_output=True, text=True).stdout.strip()
+                if sandbox_network():
+                    # a hosted job: nothing is published (the job's Docker filter drops port bindings); the scan container
+                    # shares the sandbox network and reaches the server by its container name
+                    out, self.host = f"{self.name}:5432", self.name
+                else:
+                    out = subprocess.run([self.runtime, "port", self.name, "5432/tcp"], capture_output=True, text=True).stdout.strip()
                 if out:
                     self.port = int(out.splitlines()[0].rsplit(":", 1)[1])
                     try:
-                        c = PgDb(self.port, "postgres").admin()
+                        c = self.db("postgres").admin()
                         self.version = c.run("SHOW server_version")[0][0].split()[0]
                         c.close()
                         return
@@ -62,21 +91,25 @@ class PgSandbox:
         self.stop()
         raise SandboxError(f"PostgreSQL {self.cfg['pg_version']} did not become reachable in {timeout_s}s")
 
+    def db(self, name: str, version: str = "", server_settings: dict | None = None) -> PgDb:
+        """A database of this server as CodeCop's sessions reach it."""
+        return PgDb(self.port, name, version, server_settings, host=self.host)
+
     def database(self) -> PgDb:
         """A fresh database for one scenario."""
         self.dbs += 1
         name = f"tx{self.dbs}"
-        c = PgDb(self.port, "postgres").admin()
+        c = self.db("postgres").admin()
         try:
             c.run(f"DROP DATABASE IF EXISTS {name}")
             c.run(f"CREATE DATABASE {name}")
         finally:
             c.close()
-        return PgDb(self.port, name, self.version, self.server_settings)
+        return self.db(name, self.version, self.server_settings)
 
     def drop(self, db: PgDb) -> None:
         try:
-            c = PgDb(self.port, "postgres").admin()
+            c = self.db("postgres").admin()
             c.run(f"DROP DATABASE IF EXISTS {db.database} WITH (FORCE)")
             c.close()
         except Exception:       # noqa: BLE001

@@ -241,8 +241,9 @@ def measured_chips(real: dict | None) -> list[str]:
 
 def build_findings(rank: dict, profile: dict | None, bench: dict | None, inventory: dict | None = None, facts=None,
                    settings: dict | None = None, gates: dict | None = None, observed: dict | None = None, joins: dict | None = None,
-                   bench_settings: dict | None = None, report_settings: dict | None = None) -> dict:
-    """`facts`: the pulled real-database files (realdb.facts.Facts), when the run had them. `settings`: the `[blockers]`
+                   bench_settings: dict | None = None, report_settings: dict | None = None, previous: dict | None = None) -> dict:
+    """`previous`: the last scan's findings.json of this out dir (flips.py: a win that flipped on the same data stays cautious).
+    `facts`: the pulled real-database files (realdb.facts.Facts), when the run had them. `settings`: the `[blockers]`
     table of codecop.toml (blockers.DEFAULTS). `gates`: call-site id -> why its observed statement could not be made
     runnable (observed.py), for the sites that have no observed candidate."""
     scales = bench["scales"] if bench else []
@@ -266,8 +267,11 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
     from . import joins as joins_mod
     from . import observed as observed_mod
     records: dict[str, tuple] = {}         # finding -> (its bench record at the largest scale, the candidate)
+    from . import worth as worth_mod
+    write_classes: dict[str, dict] = {}
     for cand in rank["candidates"]:
-        cand = {**cand, "sql_from": observed_mod.sql_from_of(cand, by_site.get(cand["id"])), "located": observed_mod.located_of(cand)}
+        cand = {**cand, "sql_from": observed_mod.sql_from_of(cand, by_site.get(cand["id"])), "located": observed_mod.located_of(cand),
+                "result_use": (by_site.get(cand["id"]) or {}).get("result_use")}
         per_scale = []
         for s in scales:
             f = next((x for x in s["findings"] if x["finding"] == cand["finding"]), None)
@@ -310,6 +314,10 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
                 if isinstance(prof.get("heavy"), dict):
                     variants[-1]["heavy"] = {**(variants[-1].get("heavy") or {}), "resources": prof["heavy"]}
                 variants[-1]["resource_cost"] = resources_mod.cost_of(prof)
+        if cand.get("yes_no_proof"):
+            # a yes/no proof at this call site (yesno_merge): the candidate's own EXISTS form of its statement is verified
+            from .yesno_merge import promote
+            promote(rank["engine"], cand, variants)
         blocked = (largest or {}).get("not_benchmarked")
         if largest is not None and not largest["baseline"]["ok"]:
             # Nothing was measured at the largest scale. What a smaller scale measured stays in `scales`; it is not
@@ -319,6 +327,24 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
                     v.update(verdict="untested", results_match=None, compared="",
                              reason="not measured at the largest scale" + (f" (it was at a smaller one: {v['verdict']})" if v["scales"] else ""))
         variants.sort(key=lambda v: VERDICT_ORDER.get(v["verdict"], 9))
+        for v in variants:
+            # the insert side weighed by how the index's table is written (worth.write_class): a tighter limit for a table
+            # written on every request, a looser one for a table only jobs write
+            ic = v.get("insert_cost")
+            if isinstance(ic, dict) and ic.get("measured") and v.get("kind") in blockers_mod.TABLE_LEVEL:
+                tbl = (v.get("new_index") or {}).get("table") or (cand["tables"][0] if len(cand["tables"]) == 1 else "")
+                if tbl:
+                    key = worth_mod.short(tbl)
+                    if key not in write_classes:
+                        d = short_definitions.get(key) or {}
+                        n = d.get("rows") if d.get("source") == "real catalog" else next(
+                            (r for t, r in estimates.items() if worth_mod.short(t) == key and r), None)
+                        write_classes[key] = worth_mod.write_class(
+                            tbl, inventory, facts, rank["engine"],
+                            (int(n), "real catalog" if d.get("source") == "real catalog" else "profile estimate") if n else None, blocker_settings)
+                    wc = write_classes[key]
+                    base_limit = float((ic.get("thresholds") or {}).get("insert_cost_max_time_ratio") or 1.5)
+                    v["insert_cost"] = worth_mod.reweigh_insert(ic, wc, blocker_settings, base_limit, bench_settings)
         if largest is None:
             status, summary = "unverified", "No benchmark was run."
         elif blocked:
@@ -385,6 +411,18 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         })
         # where the SQL text comes from and where the place in code comes from (observed.py): two claims, two labels
         findings[-1]["sql_from"], findings[-1]["located"] = cand["sql_from"], cand["located"]
+        inferred = [{"table": t, "statements": int(definitions[t]["inferred_from"]), "whole": bool(definitions[t].get("from_usage"))}
+                    for t in cand["tables"] if t in definitions and definitions[t].get("inferred_from")]
+        if inferred:
+            # a table the repository never defines (or defines in part), its definition inferred from the statements that use
+            # it (usageschema.py): a verdict on it is about that guess, never about the repository's or production's table
+            findings[-1]["inferred_tables"] = inferred
+            if status == "verified":
+                findings[-1]["summary"] = f"{findings[-1].get('summary') or summary} (measured on a table definition inferred from code)"
+        sibling = [{"table": t, "repo": definitions[t]["from_repo"]} for t in cand["tables"]
+                   if t in definitions and definitions[t].get("from_repo") and not definitions[t].get("inferred_from")]
+        if sibling:
+            findings[-1]["sibling_tables"] = sibling      # defined by another repository of the project (siblings.py)
         if cand.get("assembled"):
             # written out from its builder by `codecop rank --focus assembled` (assemble.py): the choices the agent made
             findings[-1]["assembled"] = cand["assembled"]
@@ -405,6 +443,20 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
             got = joins_mod.finding_block(joins, cand, variants)
             if got:
                 findings[-1]["join"] = got
+    # whether each verified win is worth doing and a fix of its own: already indexed, the same index as another finding's,
+    # or a negligible saving at the size the table plausibly reaches (worth.py)
+    plausible = {}
+    for t, n in estimates.items():
+        if n:
+            d = definitions.get(t) or {}
+            plausible[worth_mod.short(t)] = (int(n), "real catalog" if d.get("source") == "real catalog" and d.get("rows") else "profile estimate")
+    worth_counts = worth_mod.apply(findings, table_rows=[blockers_mod.table_rows_of(s) for s in scales], plausible=plausible,
+                                   settings=blocker_settings, inventory=inventory, facts=facts, engine=rank["engine"], scales=scales)
+    from . import mattersfrom       # from what size a negligible or not-yet saving would matter: an estimate, never a win
+    worth_counts["matters_from"] = mattersfrom.attach(findings, blocker_settings, mattersfrom.known_sizes(
+        (profile or {}).get("tables"), rank.get("table_definitions")), plausible)
+    from . import flips
+    worth_counts["flipped_kept_cautious"] = flips.cautious(findings, previous, bench)
     machine = resource_grades(findings, records, facts.production(rank["engine"], rank["candidates"]) if facts else {},
                               resources_mod.settings_of(bench_settings), bool((report_settings or {}).get("production_estimate", True)))
     rank_weight = {"verified": 0, "unverified": 1, "rejected": 2, "failed": 3}
@@ -497,6 +549,8 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         "observed": observed_summary(observed) if observed else None,
         # every ranked query in one of four states, counted per reason, and the tables that block the most (blockers.py)
         "outcomes": outcomes,
+        # verified wins taken out of Fixed: already indexed, the same index as another finding's, negligible (worth.py)
+        "worth": worth_counts,
         # join statements CodeCop flagged (joins.py), each drawn, with the finding that carries it or its next step; None without
         **({"joins": joins_mod.report_block(joins, findings)} if joins else {}),
         # None when there is no inventory to count from (an out dir with only rank.json)
@@ -707,7 +761,7 @@ def status_label(f: dict) -> str:
     """The status as shown: a finding whose tables were not built is "Not benchmarked", not a failed test."""
     if f.get("not_benchmarked"):
         return "Not benchmarked"
-    if f["status"] == "verified" and fixgroups.proof_state(f) in ("trade_off", "write_cost_unknown"):
+    if f["status"] == "verified" and fixgroups.proof_state(f) in ("trade_off", "write_cost_unknown", "negligible", "already_indexed", "same_fix"):
         # read less in the sandbox, but not a proven fix: said as the finding's outcome says it
         return fixgroups.PROOF_WORDS[fixgroups.proof_state(f)]
     return STATUS_LABEL[f["status"]]
@@ -1271,6 +1325,7 @@ REASON_LABEL = {
     "sql_from_outside_code": "SQL comes from outside the code", "sql_too_long_for_agent": "SQL longer than the agent was shown",
     "agent_no_answer": "examined, the agent returned nothing", "agent_failed": "its agent batch failed",
     "budget_reached": "budget reached before its batch", "bench_not_run": "no benchmark was run",
+    "time_budget": "not measured yet: time budget (continue: codecop scan --continue)",
     "sandbox_table_not_loaded": "sandbox could not load a table", "sandbox_could_not_run": "sandbox could not run it",
     "sandbox_lost": "the sandbox was lost before it was measured",
     "parameters_match_no_rows": "parameters matched no rows", "sameness_not_shown": "reads less, sameness not shown",
@@ -1278,6 +1333,8 @@ REASON_LABEL = {
     "small_table": "small table (agent)", "already_cheap": "already cheap (agent)", "same_as_another": "same as another candidate",
     "one_off": "one-off script", "cached": "behind a cache", "already_cheap_measured": "already cheap (measured)",
     "rejected_other": "agent gave no code",
+    "negligible_gain": "Low value fix", "already_indexed": "Low value fix: already indexed",
+    "index_ignores_other_filters": "doubtful: the index ignores the narrowing filter on a joined table",
     "engine_not_benchmarkable": "engine not benchmarkable",
     "definition_incomplete": "reads a table or column no table definition has",
     "baseline_timed_out": "baseline hit the time limit at the largest scale",
@@ -1333,6 +1390,8 @@ def _blocker_html(b: dict, engine: str) -> str:
         parts.append("a variant without FINAL returned other rows" if b.get("confirmed") else "not confirmed by a variant")
     if b.get("definition") == "assembled":
         parts.append("definition assembled by the agent")
+    elif b.get("definition") == "inferred_from_statements":
+        parts.append("definition inferred from the code's statements")
     label = (PG_BLOCKER_LABEL if engine in ("postgres", "sqlite") else BLOCKER_LABEL).get(b["code"], b["code"])
     cls = "cause no-evidence" if b["code"] == "no_fix_found" else "cause"
     table = f" <code>{e(b['table'])}</code>" if b.get("table") else ""
@@ -1382,6 +1441,9 @@ def _outcome_html(f: dict, engine: str) -> str:
         chips += insert_cost_chips({"kind": ev.get("kind"), "insert_cost": ev["insert_cost"] if ev["insert_cost"].get("reason") != "not_measured" else None})
     if ev.get("trade_off"):
         chips.append(tag("trade-off: not counted as fixed", "unverified"))
+    if (ev.get("matters_from") or {}).get("words"):
+        # from what size the saving would matter (mattersfrom.py): an estimate with its basis, never a win
+        chips.append(tag(ev["matters_from"]["words"][:240], "blocked" if ev["matters_from"]["state"] == "matters_in_production" else "unverified"))
     if ev.get("selected_marks"):
         chips.append(tag(f"{ev['selected_marks']} of {ev.get('total_marks') or 0:,} granules read"))
     if ev.get("floor_bytes"):
@@ -1425,7 +1487,8 @@ def _outcomes_html(data: dict) -> str:
 
     def codes(t: dict) -> str:
         return "".join(tag(f"{labels.get(c, c)} · {n}", "blocked") for c, n in t["codes"].items()) + (
-            tag("definition assembled by the agent", "unverified") if t.get("definition") == "assembled" else "")
+            tag("definition assembled by the agent", "unverified") if t.get("definition") == "assembled" else
+            tag("definition inferred from statements", "unverified") if t.get("definition") == "inferred_from_statements" else "")
 
     tables = "".join(
         f"<tr><td class=mono>{e(t['table'])}</td><td>{codes(t)}</td>"
@@ -1492,7 +1555,9 @@ def _labels_html(f: dict) -> str:
         return ""
     sure = f.get("located") in ("exact", "template", "tag", "site")
     return (tag(SQL_FROM_LABEL.get(f["sql_from"], f["sql_from"]), "verified" if f["sql_from"] in ("code", "orm", "query_log") else "unverified")
-            + tag(LOCATED_LABEL.get(f.get("located"), f.get("located") or ""), "verified" if sure else "unverified"))
+            + tag(LOCATED_LABEL.get(f.get("located"), f.get("located") or ""), "verified" if sure else "unverified")
+            + "".join(tag(f"{t['table']}: definition inferred from {t['statements']} statement{'s' if t['statements'] != 1 else ''}"
+                          + ("" if t.get("whole") else " (columns added)"), "unverified") for t in f.get("inferred_tables") or []))
 
 
 def _observed_html(f: dict) -> str:
@@ -1707,12 +1772,33 @@ def budget_strip(s: dict | None) -> str:
 BUDGET_START, BUDGET_END = "<!--codecop-budget-->", "<!--/codecop-budget-->"
 
 
-def with_budget_strip(page: str, s: dict | None) -> str:
-    """report.html with its budget strip replaced (a page written before the scan's summary existed)."""
+COST_START, COST_END = "<!--codecop-cost-->", "<!--/codecop-cost-->"
+
+
+def with_budget_strip(page: str, s: dict | None, data: dict | None = None) -> str:
+    """report.html with its budget strip, and the header's cost, replaced (a page written before the scan's summary
+    existed). `data`: findings.json, for the one headline count of verified fixes (headline_budget)."""
     import re as _re
     if BUDGET_START not in page:
         return page
+    if data is not None and s:
+        s = headline_budget(data, s)[1]
+    if s and s.get("spent_usd") is not None and COST_START in page:
+        page = _re.sub(_re.escape(COST_START) + ".*?" + _re.escape(COST_END),
+                       lambda _m: COST_START + f"${float(s['spent_usd']):.2f}, every step" + COST_END, page, count=1, flags=_re.S)
     return _re.sub(_re.escape(BUDGET_START) + ".*?" + _re.escape(BUDGET_END), lambda _m: budget_strip(s), page, count=1, flags=_re.S)
+
+
+def headline_budget(data: dict, ab: dict | None) -> tuple[dict, dict | None]:
+    """(fixgroups.headline of the page's findings, the budget record with that count): one number of verified fixes for
+    the header card, the budget strip and the console."""
+    findings = [f for f in data.get("findings") or [] if (f.get("kind") or "query") == "query"]
+    hl = fixgroups.headline(findings, data.get("table_suggestions"), data.get("engine") or "")
+    if isinstance(ab, dict) and ab.get("spent_usd") is not None:
+        ab = {**ab, "verified_fixes": hl["fixes"], "verified_by_kind": {"statements": hl["statement_fixes"], "index advisor": hl["advisor_fixes"]}}
+        if ab.get("cost_per_verified_fix_basis") != "all runs":
+            ab["cost_per_verified_fix_usd"] = round(float(ab["spent_usd"]) / hl["fixes"], 2) if hl["fixes"] else None
+    return hl, ab
 
 
 def _budget_strip(s: dict | None) -> str:
@@ -1746,7 +1832,9 @@ def _budget_strip(s: dict | None) -> str:
         why = (f"<p class=muted>{ul['items']:,} of these were not asked because the agent's usage limit was reached (not the budget)"
                + (f"; it resets {e(stop['resets_at'])}" if stop.get("resets_at") else "") + ". <code>codecop scan</code> continues from what is stored; nothing is paid twice.</p>")
     elif na.get("items") and (s.get("stopped_by_budget") or (s.get("planned") or {}).get("over_budget")):
-        why = "<p class=muted>The budget was reached: <code>codecop scan --budget N</code> continues from what is stored; nothing is paid twice.</p>"
+        from .budget import budget_reason
+        why = (f"<p class=muted>{e(budget_reason(s))}: <code>codecop scan --budget N</code> continues from what is stored; "
+               "nothing is paid twice.</p>")
     lim = s.get("usage_limits") or {}
     pauses = (f"<p class=muted>The agent's limits paused the run {lim['events']} time(s) ({e(', '.join(k.replace('_', ' ') for k in lim.get('kinds') or []))}); "
               f"waited {float(lim.get('waited_s') or 0) / 60:.0f} min; then {lim.get('concurrency_after')} call(s) at a time.</p>") if lim else ""
@@ -1757,7 +1845,16 @@ def _budget_strip(s: dict | None) -> str:
             + (f"<h4>Not asked yet · {na.get('items', 0):,} · est. ${na.get('est_low_usd', 0):,.2f}–{na.get('est_high_usd', 0):,.2f}</h4>"
                f"<div class=wrap><table><tr><th>What</th><th class=num>Items</th><th class=num>Estimate</th><th>Asks it</th></tr>{left_rows}</table></div>"
                if na.get("items") else "<p class=muted>Not asked: nothing. The next scan pays only for what changes.</p>")
+            + _set_aside_html(s.get("sandbox_set_aside"))
             + why + pauses)
+
+
+def _set_aside_html(sa: dict | None) -> str:
+    """The statements the free sandbox pass took out of the agent's queue before any spend, with why."""
+    if not isinstance(sa, dict) or not sa.get("items"):
+        return ""
+    why = " · ".join(f"{n:,} {e(k)}" for k, n in sorted((sa.get("why") or {}).items(), key=lambda kv: -kv[1]))
+    return f"<p class=muted>Set aside before the agent (free sandbox pass): {int(sa['items']):,} statement(s){': ' + why if why else ''}.</p>"
 
 
 KIND_WORDS = {"statement": "statements", "observed_variant": "observed variants", "scenario_variant": "scenario variants", "loop": "loop members",
@@ -1765,6 +1862,7 @@ KIND_WORDS = {"statement": "statements", "observed_variant": "observed variants"
 
 
 def render_html(data: dict, patterns_html: str = "") -> str:
+    from . import flagged as flagged_mod
     findings = [f for f in data["findings"] if (f.get("kind") or "query") == "query"]       # the other kinds: kinds/pipeline.report_html
     counts = {s: sum(1 for f in findings if f["status"] == s) for s in STATUS_LABEL}
     fx = fixgroups.summary(findings, data.get("engine") or "")
@@ -1787,7 +1885,7 @@ def render_html(data: dict, patterns_html: str = "") -> str:
         for t in data["profile"])
     sandbox_rows = "".join(
         f"<tr><td class=mono>{e(t['name'])}</td><td class=num>{t.get('rows', 0):,}</td><td class=num>{human_bytes(t.get('bytes_on_disk'))}</td>"
-        f"<td class=num>{t.get('parts', t.get('indexes', '-'))}</td><td>{tag('real database catalog', 'verified') if t.get('source') == 'real catalog' else tag('assembled from evidence', 'unverified') if t.get('inferred') else tag('copied from code', 'verified')}"
+        f"<td class=num>{t.get('parts', t.get('indexes', '-'))}</td><td>{tag('real database catalog', 'verified') if t.get('source') == 'real catalog' else tag(f'definition inferred from {t["inferred_from"]} statements', 'unverified') if t.get('inferred_from') else tag('assembled from evidence', 'unverified') if t.get('inferred') else tag('copied from code', 'verified')}"
         f"{_table_fidelity(t)}{tag(str(round(t['duplicate_share'] * 100)) + '% duplicate versions') if t.get('duplicate_share') else ''}"
         f"{tag(t['error'][:120], 'failed') if t.get('error') else ''}{''.join(tag(x[:120]) for x in t.get('stripped') or [])}</td></tr>" for t in data["sandbox_tables"])
     rejected = "".join(
@@ -1813,14 +1911,20 @@ def render_html(data: dict, patterns_html: str = "") -> str:
         + (tag(f"kept: {i.get('checked', 0):,} rows checked, {i.get('orphans', 0) + i.get('mismatched', 0):,} break it",
                "verified" if not (i.get("orphans") or i.get("mismatched")) else "failed") if i.get("enforced")
            else tag("not applied: " + str(i.get("reason") or "")[:140], "unverified")) + "</td></tr>" for i in data.get("invariants") or [])
-    cost = data["agent"]["cost_usd"]
-    runs = data["agent"].get("rank_invocations") or 1
-    across = f", over {runs} rank runs" if runs > 1 else ""
+    # one source of truth for money and for wins: the run's budget record (every step's spend, not the rank's alone) and
+    # one headline count of verified fixes (statement fixes and the index advisor's), the same in the strip and the cards
+    hl, ab = headline_budget(data, data.get("agent_budget"))
+    if isinstance(ab, dict) and ab.get("spent_usd") is not None:
+        cost, across = float(ab["spent_usd"]), ", every step"
+    else:
+        cost = data["agent"]["cost_usd"]
+        runs = data["agent"].get("rank_invocations") or 1
+        across = f", over {runs} rank runs" if runs > 1 else ""
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>codecop report · {e(repo.get('name', ''))}</title><style>{CSS}</style></head><body><main>
 <h1>codecop report · {e(repo.get('name', ''))}</h1>
 <p class=sub>{e(data['engine'])} {e(data['server_version'] or data['engine_version'])} · evidence tier: {e(data['evidence_tier'])} ·
-{e(data['generated_at'])} · commit {e((repo.get('commit') or '')[:10])} · agent {e(data['agent']['model'])}, {f"cost ${cost:.2f}{across} (billed to an API key)" if data.get('billing') == 'api_key' else f"est. cost ${cost:.2f}{across} (API rates{e(BILLING_NOTE.get(data.get('billing') or '', ''))})"}</p>
+{e(data['generated_at'])} · commit {e((repo.get('commit') or '')[:10])} · agent {e(data['agent']['model'])}, {f"cost {COST_START}${cost:.2f}{across}{COST_END} (billed to an API key)" if data.get('billing') == 'api_key' else f"est. cost {COST_START}${cost:.2f}{across}{COST_END} (API rates{e(BILLING_NOTE.get(data.get('billing') or '', ''))})"}</p>
 {f"<div class=chips>{tag(version_note, 'unverified')}</div>" if version_note else ''}
 <div class=cards>
 <div class=card><b>{inv.get('sites', '-')}</b>SQL call sites found</div>
@@ -1830,11 +1934,13 @@ def render_html(data: dict, patterns_html: str = "") -> str:
 <div class=card><b>{measured}</b>benchmarked</div>
 <div class=card><b>{skipped}</b>not benchmarked</div>
 <div class=card><b>{counts['verified']}</b>tested: read less</div>
-<div class=card title="Findings that share one fix (the same index, key, layout or rewrite) count once; trade-offs never"><b>{fx['fixes']}</b>verified fix{'es' if fx['fixes'] != 1 else ''} at {fx['call_sites']} call site{'s' if fx['call_sites'] != 1 else ''}</div>
+<div class=card title="Findings that share one fix (the same index, key, layout or rewrite) count once; trade-offs and Low value fixes never. {hl['statement_fixes']} from statements, {hl['advisor_fixes']} from the index advisor{f"; {hl['sites_of_same_fix']} call site(s) counted through a finding with the same index" if hl['sites_of_same_fix'] else ''}"><b>{hl['fixes']}</b>verified fix{'es' if hl['fixes'] != 1 else ''} at {hl['call_sites']} call site{'s' if hl['call_sites'] != 1 else ''}</div>
 <div class=card><b>{counts['rejected'] + counts['unverified']}</b>not verified or rejected</div>
+<div class=card title="Worth a look, not verified wins: risks, savings that matter at a larger size (est.), trade-offs, noticed and not proven"><b>{((data.get('flagged') or {}).get('counts') or {}).get('total', 0)}</b>flagged</div>
 </div>
 <div class=chips>{tag(data_label)}{_database_chips(data)}{tag(engines.get(data['engine']).evidence)}{tag('laptop timings matter least')}</div>
-{budget_strip(data.get('agent_budget'))}
+{budget_strip(ab)}
+{flagged_mod.html(data)}
 {_repository_coverage_html(data)}
 {_outcomes_html(data)}
 {patterns_html}

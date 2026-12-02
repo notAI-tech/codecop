@@ -37,7 +37,28 @@ PY_CLIENTS = {
     "sqlalchemy.create_engine": ("sqlalchemy", False), "sqlalchemy.ext.asyncio.create_async_engine": ("sqlalchemy", False),
     "asyncpg.create_pool": ("asyncpg", False), "elasticsearch.Elasticsearch": ("elasticsearch", False),
     "elasticsearch.AsyncElasticsearch": ("elasticsearch", False), "clickhouse_connect.get_client": ("clickhouse_connect", False),
+    # LLM SDK clients: each builds its own httpx connection pool (replayed as that httpx client: a lower bound)
+    "openai.OpenAI": ("openai", True), "openai.AsyncOpenAI": ("openai", True), "openai.AzureOpenAI": ("openai", True),
+    "openai.AsyncAzureOpenAI": ("openai", True), "anthropic.Anthropic": ("anthropic", True), "anthropic.AsyncAnthropic": ("anthropic", True),
+    # a boto3 session per call: its client loads the service model again (build time, no network)
+    "boto3.Session": ("boto3", True), "boto3.session.Session": ("boto3", True),
+    # pools: a new pool per call opens a new database connection per call (the dbconn kind's PostgreSQL sandbox measures it)
+    "psycopg_pool.ConnectionPool": ("psycopg_pool", False), "psycopg_pool.AsyncConnectionPool": ("psycopg_pool", False),
 }
+# database pools and engines a call builds: measured as a connection per call in the PostgreSQL sandbox (dbconn)
+DB_POOLS = {"sqlalchemy.create_engine", "sqlalchemy.ext.asyncio.create_async_engine", "asyncpg.create_pool",
+            "psycopg_pool.ConnectionPool", "psycopg_pool.AsyncConnectionPool"}
+DB_ONE_CONNECTION = {"psycopg2.connect", "psycopg.connect", "psycopg.AsyncConnection.connect"}
+# keyword arguments that make a client per caller when they come from the function's parameters (a tenant's key or URL)
+TENANT_KW = {"api_key", "base_url", "azure_endpoint", "api_version", "organization", "project", "default_headers", "aws_access_key_id",
+             "aws_secret_access_key", "aws_session_token", "endpoint_url", "region_name", "url", "dsn", "host", "password",
+             "profile_name", "auth_token", "token", "headers"}
+# a comment that states the client is built per call on purpose (with a reason), or says so outright
+PURPOSE = re.compile(r"(?i)\b(on purpose|deliberately|intentional(ly)?|by design)\b")
+PER_CALL_WORDS = re.compile(r"(?i)\b(per[- ](request|call|tenant|user|task|job)|each (request|call|tenant|task)|every (request|call)|"
+                            r"fresh (client|session|engine|pool)|new (client|session|engine|pool))\b")
+WHY_WORDS = re.compile(r"(?i)\b(because|so that|avoid(s|ing)?|instead of|otherwise|would (break|leak|share)|not (thread|fork)[- ]safe|"
+                       r"different (event )?loop|bound to)\b")
 PY_BLOCKING = {"time.sleep", "urllib.request.urlopen", "subprocess.run", "subprocess.call", "subprocess.check_call",
                "subprocess.check_output", "os.system"} | {f"requests.{v}" for v in HTTP_VERBS} | \
               {f"httpx.{v}" for v in HTTP_VERBS - {"options"}} | {"httpx.stream"}
@@ -45,6 +66,7 @@ STARTUP_NAMES = re.compile(r"^(__init__|__aenter__|__enter__|__post_init__|setup
                            r"init|init_app|initialize|initialise|create_app|make_app|build_app|main|run_main|cli|configure|bootstrap|"
                            r"app_lifespan|on_event|connect|open|start)$|(^|_)(lifespan|startup)$")
 CACHE_DECORATORS = re.compile(r"(^|\.)(lru_cache|cache|cached|cached_property|cachedmethod|memoize|alru_cache|singleton)$")
+SECRET_KW = {"password", "passwd", "dsn", "secret", "token", "api_key", "secret_key", "access_key", "private_key"}
 PER_CALL_KW = {"cookies", "auth", "cert", "proxies", "proxy", "proxy_auth", "trust_env", "transport", "connector"}
 RETRY_NAMES = re.compile(r"(?i)retr|attempt|tries|backoff|poll|page|cursor|offset|next_|token")
 
@@ -96,6 +118,8 @@ def _canon(name: str) -> str:
     name = re.sub(r"^httpx\._client\.", "httpx.", name)
     name = re.sub(r"^requests\.(sessions|api)\.", "requests.", name)
     name = re.sub(r"^sqlalchemy\.engine\.", "sqlalchemy.", name)
+    name = re.sub(r"^openai\._client\.", "openai.", name)
+    name = re.sub(r"^anthropic\._client\.", "anthropic.", name)
     return name
 
 
@@ -130,7 +154,7 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
         src = read_text(root / rel)
         if not src or not any(k in src for k in ("requests", "httpx", "aiohttp", "redis", "urllib", "subprocess", "sleep", "boto3",
                                                    "psycopg", "create_engine", "Mongo", "asyncpg", "Elasticsearch", "os.system",
-                                                   "clickhouse")):
+                                                   "clickhouse", "openai", "anthropic", "OpenAI", "Anthropic")):
             if src and "setdefaulttimeout" in src:
                 pass
             else:
@@ -150,8 +174,10 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
                 if isinstance(n, ast.ClassDef) and any("HTTPAdapter" in ast.unparse(b) for b in n.bases) and "timeout" in ast.unparse(n):
                     adapters_with_timeout = f"{rel}:{n.lineno}"
         parsed.append((rel, src, tree))
+    from .inloop import py_loop_sites
     for rel, src, tree in parsed:
         out.extend(_py_file(rel, src, tree, process_timeout, adapters_with_timeout))
+        out.extend(py_loop_sites(rel, src, tree))
     return out
 
 
@@ -256,19 +282,34 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
                 if not k.arg:
                     dynamic.append("**")
                     continue
+                if k.arg.lower() in SECRET_KW:
+                    continue        # a credential literal (a test password) is never kept: upload refuses the key
                 try:
                     literal[k.arg] = _literal(k.value)
                 except (ValueError, SyntaxError, TypeError, RecursionError):
                     dynamic.append(k.arg)
             aside = _py_client_aside(n, fn, parents, chain, al)
-            if not aside and set(dynamic) & PER_CALL_KW:
-                aside = f"built with per-call {', '.join(sorted(set(dynamic) & PER_CALL_KW))}"
+            # a connector or transport built inline from literals (`connector=aiohttp.TCPConnector(ssl=False)`) is the same
+            # every call: a pool built per call too, not a per-call setting
+            inline = {k.arg for k in n.keywords if k.arg in ("connector", "transport") and isinstance(k.value, ast.Call)
+                      and all(isinstance(x, ast.Constant) for x in list(k.value.args) + [kw.value for kw in k.value.keywords])}
+            if not aside and (set(dynamic) - inline) & PER_CALL_KW:
+                aside = f"built with per-call {', '.join(sorted((set(dynamic) - inline) & PER_CALL_KW))}"
+            shared = next((k.arg for k in n.keywords if k.arg in ("connection_pool", "http_client", "pool", "session")
+                           and isinstance(k.value, (ast.Name, ast.Attribute))), None)
+            if not aside and shared:
+                aside = f"wraps a shared pool or client passed in ({shared}=): its connections are reused"
+            if not aside:
+                aside = _py_tenant_aside(n, fn, name)
+            if not aside:
+                aside = _py_task_aside(src, name)
+            purpose = "" if aside else _py_purpose(lines, n)
             service = n.args[0].value if n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str) else \
                 next((k.value.value for k in n.keywords if k.arg == "service_name" and isinstance(k.value, ast.Constant)), None)
             if name == "boto3.client":
                 replay = service == "s3"        # the stand-in answers S3 object reads; other services are not stood in for
             site(n, "client_per_call", name, fn, sym, lib=lib, replay=replay, kwargs=literal, dynamic=dynamic, aside=aside,
-                 loop=loop_of(n, fn), service=service)
+                 loop=loop_of(n, fn), service=service, on_purpose=purpose)
             continue
         # --- requests.<verb> in a per-item loop: a new session and connection per item ----------------------------------
         if name.startswith("requests.") and name.split(".")[-1] in HTTP_VERBS and fn is not None:
@@ -302,6 +343,57 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
     return out
 
 
+def _py_tenant_aside(n, fn, name: str) -> str:
+    """Why a client built per call is so on purpose by its arguments: an SQLite file (no server connection to reuse), one
+    connection (the dbconn kind's connection per task), or a key, URL or credential taken from the function's parameters
+    (a client per tenant or per caller)."""
+    if name in DB_POOLS or name in DB_ONE_CONNECTION:
+        first = ast.unparse(n.args[0]) if n.args else next((ast.unparse(k.value) for k in n.keywords if k.arg in ("url", "dsn")), "")
+        if re.search(r"(?i)sqlite", first):
+            return "an SQLite database file: no server connection to reuse"
+    if name in DB_ONE_CONNECTION:
+        return "one connection, not a pool (the dbconn kind's connection per task)"
+    params = {a.arg for a in fn.args.args + fn.args.kwonlyargs + fn.args.posonlyargs if a.arg not in ("self", "cls")}
+    if fn.args.vararg:
+        params.add(fn.args.vararg.arg)
+    if not params:
+        return ""
+    used = [k.arg for k in n.keywords if k.arg in TENANT_KW and any(isinstance(x, ast.Name) and x.id in params for x in ast.walk(k.value))]
+    if not used and n.args and (name in DB_POOLS or name.startswith("redis.")) and \
+            any(isinstance(x, ast.Name) and x.id in params for x in ast.walk(n.args[0])):
+        used = ["url"]
+    return f"built per caller: its {', '.join(sorted(set(used)))} come from the function's parameters (a tenant's or caller's)" if used else ""
+
+
+ASYNC_BOUND = {"httpx.AsyncClient", "aiohttp.ClientSession", "openai.AsyncOpenAI", "openai.AsyncAzureOpenAI", "anthropic.AsyncAnthropic",
+               "sqlalchemy.ext.asyncio.create_async_engine", "asyncpg.create_pool", "psycopg_pool.AsyncConnectionPool", "redis.asyncio.Redis",
+               "redis.asyncio.from_url"}
+
+
+def _py_task_aside(src: str, name: str) -> str:
+    """A client one process or one event loop cannot keep: an async client (bound to the loop that made it) in a file that
+    starts an event loop per task, or a database pool in a file that runs a process per task (the dbconn kind's pool guard)."""
+    from ..dbconn import LOOP_PER_TASK, PROCESS_PER_TASK
+    if name in ASYNC_BOUND and LOOP_PER_TASK.search(src):
+        return "each task runs its own event loop (asyncio.run): an async client stays bound to the loop that made it"
+    if name in DB_POOLS and PROCESS_PER_TASK.search(src):
+        return "each task runs in its own process: a pool would not outlive the task"
+    return ""
+
+
+def _py_purpose(lines: list[str], n) -> str:
+    """The comment, on the line or up to three lines above, that states the client is built per call on purpose."""
+    lo, hi = max(0, n.lineno - 4), min(len(lines), n.lineno)
+    for ln in lines[lo:hi]:
+        i = ln.find("#")
+        if i < 0:
+            continue
+        c = ln[i + 1:].strip()
+        if PURPOSE.search(c) or (PER_CALL_WORDS.search(c) and WHY_WORDS.search(c)):
+            return c[:200]
+    return ""
+
+
 def _py_client_aside(n, fn, parents, chain, al) -> str:
     """Why a client built inside a function is still built once (or is not this function's to reuse): kept on the object
     or the module, returned or yielded by a factory, behind a guard, in a start-up or cached function."""
@@ -332,9 +424,11 @@ def _py_client_aside(n, fn, parents, chain, al) -> str:
         if w is not None and any(isinstance(b, (ast.Yield, ast.YieldFrom)) for b in ast.walk(w)):
             return "a factory: its callers decide how often it is built"
     if target:
-        # `return client` later in the function: a factory
+        # `return client` later in the function, or a value wrapping it (`return sessionmaker(engine)`): a factory
         for a in ast.walk(fn):
-            if isinstance(a, (ast.Return, ast.Yield)) and isinstance(a.value, ast.Name) and a.value.id == target:
+            if isinstance(a, (ast.Return, ast.Yield)) and a.value is not None and \
+                    any(isinstance(x, ast.Name) and x.id == target for x in ast.walk(a.value)) and \
+                    not any(isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name) and x.value.id == target for x in ast.walk(a.value)):
                 return "a factory: its callers decide how often it is built"
     for st in fn.body:          # `if cached: return cached` before the client: it is built only on a cache miss
         if getattr(st, "lineno", 10 ** 9) >= n.lineno:
@@ -503,6 +597,8 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
         browser = (browser_path(rel) or bool(re.match(r"\s*['\"]use client['\"]", src)) or bool(BROWSER_TREE.search(rel))) \
             and not SERVER_FILE.search(rel)
         lines = src.splitlines()
+        from .inloop import ts_loop_sites
+        out.extend(ts_loop_sites(rel, src, tree, imports, browser))
 
         def site(n, scenario, call, fn, sym, **kw):
             ln = _line(n)

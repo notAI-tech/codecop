@@ -16,7 +16,7 @@ from pathlib import Path
 from .. import formerly
 from ..discover.schema import _balanced
 
-SKIP_DIRS = {".git", "node_modules", "target", "vendor", "dist", "build", ".venv", "venv", "__pycache__", ".codecop", formerly.OLD_OUT_DIR, ".next", "bin", "obj"}
+SKIP_DIRS = {".git", "node_modules", "target", "vendor", "dist", "build", ".venv", "venv", "__pycache__", ".codecop", formerly.OLD_OUT_DIR, ".next", "bin", "obj", ".codecop-learnings"}
 SOURCE = (".sql", ".go", ".rs", ".py", ".java", ".kt", ".ts", ".js", ".rb", ".ex", ".cs", ".php", ".yaml", ".yml", ".tmpl", ".tpl")
 TESTISH = re.compile(r"(^|/)(tests?|testdata|fixtures)/|(^|/)test_|_test\.|\.test\.|\.spec\.")
 INDEX = re.compile(

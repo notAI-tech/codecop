@@ -335,18 +335,57 @@ class Call:
     # -- where -------------------------------------------------------------------------
     def where(self, node: Node | None, model: Model, ref: str | None) -> str:
         """The predicate of a `where` object ("" when there is none)."""
+        preds = self._preds(node, model, ref)
+        if preds is None:
+            return mark_node(unwrap(node))
+        return " AND ".join(preds)
+
+    @staticmethod
+    def _optional(pred: str) -> str:
+        """A predicate the code adds under a condition, as SQL inside one «optional: ...» (its values written bare)."""
+        return mark("optional: " + pred.replace("«", "").replace("»", ""))
+
+    def _preds(self, node: Node | None, model: Model, ref: str | None) -> list[str] | None:
+        """The predicates of a `where` value; None when it is not an object (or a ternary of objects) read here."""
         node = unwrap(node)
         if node is None or o.is_undefined(node):
-            return ""
+            return []
+        if node.type == "ternary_expression":
+            # `where: c ? {a, b, role} : {a, b}`: what both branches filter on stays, what one adds is an optional filter
+            a = self._preds(node.child_by_field_name("consequence"), model, ref)
+            b = self._preds(node.child_by_field_name("alternative"), model, ref)
+            if a is None or b is None:
+                return None
+            common = [p for p in a if p in b]
+            only_a, only_b = [p for p in a if p not in b], [p for p in b if p not in a]
+            if only_a and only_b:
+                self.notes.append("the where object is chosen at run time; the other branch adds " + " AND ".join(only_b)[:200])
+            extra = only_a or only_b
+            if extra:
+                self.notes.append("filters chosen by a condition: " + txt(node.child_by_field_name("condition"))[:80])
+            return common + ([self._optional(" AND ".join(extra))] if extra else [])
         obj = self.obj(node)
         if obj is None:
-            return mark_node(node)
+            return None
         preds = [p for p in (self.cond(k, v, model, ref) for k, v in obj.entries) if p]
-        preds += [mark(e) for e in obj.extra]
-        preds += [mark("optional: " + text) for _k, _v, text in obj.maybe]
+        extra = list(obj.extra)
+        for c in node.named_children if node.type == "object" else []:
+            # `...(c ? { k: v } : {})`, `...(c && { k: v })`: filters added under a condition
+            inner = unwrap(c.named_children[0]) if c.type == "spread_element" and c.named_children else None
+            got = o.conditional_spread(self.f, inner, self.call) if inner is not None else None
+            if got is None or "..." + txt(inner) not in extra:
+                continue
+            extra.remove("..." + txt(inner))
+            for k, v in got:
+                p = self.cond(k, v, model, ref)
+                preds.append(self._optional(p) if p else mark("optional: " + txt(c)))
+        preds += [mark(e) for e in extra]
+        for k, v, text in obj.maybe:
+            p = self.cond(k, v, model, ref) if k in model.fields or k in ("AND", "OR", "NOT") else ""
+            preds.append(self._optional(p) if p else mark("optional: " + text))
         if obj.maybe:
             self.notes.append("filters added under a condition: " + ", ".join(dict.fromkeys(k for k, _v, _t in obj.maybe)))
-        return " AND ".join(preds)
+        return preds
 
     def _each(self, node: Node, model: Model, ref: str | None) -> list[str] | None:
         """The predicates of `AND: [...]` / `OR: [...]`: one per element; None when the list is built at run time."""

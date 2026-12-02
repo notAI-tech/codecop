@@ -10,12 +10,14 @@ from __future__ import annotations
 import re
 from collections import Counter
 
+from .. import clientcode
+
 SET_ASIDE_ROLES = {"test", "script", "tooling", "migration"}
 REPEAT_ENTRY = {"http", "consumer", "job", "workflow", "activity"}      # an entry point that runs many times
 SHARED_LOOP_ENTRY = {"http", "consumer", "activity", "workflow", "job"}  # async code that shares its loop with other work
 ONE_OFF_PATH = re.compile(r"(^|/)[\w-]*(examples?|samples?|demos?)(/|$)|(^|/)(scripts?|migrations?|alembic|benchmarks?|bench|docs?|notebooks?|tools?|"
                           r"hack|dev|devtools|fixtures?|e2e|__tests__|__mocks__|tests?|testdata|testing|seeds?|seeders?|playground|"
-                          r"sandbox|demo|demos|cli|bin|cmd/tools?|evals?|load_?tests?|locust)(/|$)|(^|/)(test_[^/]*|[^/]*_test|conftest|"
+                          r"sandbox|demo|demos|cli|bin|cmd/tools?|evals?|load_?tests?|locust|dev[-_][\w-]+|local[-_]dev)(/|$)|(^|/)(test_[^/]*|[^/]*_test|conftest|"
                           r"setup|manage|noxfile|fabfile|tasks)\.py$|_test\.go$|\.(test|spec|stories)\.[jt]sx?$", re.I)
 TEST_DOUBLE = re.compile(r"(^|/)(testFixtures|test-fixtures|test_fixtures|[\w-]*-testing|testing-[\w-]+|testutils?|test-utils?|"
                          r"test_utils?|testkit|test-support|mocks?|fakes?)(/|$)", re.I)
@@ -32,7 +34,17 @@ REPLAY_CLIENT = {
     ("python", "boto3.client"): "boto3.client", ("node", "axios.create"): "axios", ("node", "ioredis"): "ioredis",
     ("rust", "reqwest::Client"): "reqwest", ("rust", "reqwest::get"): "reqwest", ("rust", "redis::Client"): "redis",
     ("java", "java.net.http.HttpClient"): "http_client",
+    # LLM SDK clients are replayed as the httpx client each one builds inside (the SDK's own set-up not counted: a lower bound)
+    ("python", "openai.OpenAI"): "httpx.Client", ("python", "openai.AzureOpenAI"): "httpx.Client",
+    ("python", "anthropic.Anthropic"): "httpx.Client", ("python", "openai.AsyncOpenAI"): "httpx.AsyncClient",
+    ("python", "openai.AsyncAzureOpenAI"): "httpx.AsyncClient", ("python", "anthropic.AsyncAnthropic"): "httpx.AsyncClient",
+    ("python", "boto3.Session"): "boto3.build", ("python", "boto3.session.Session"): "boto3.build",
 }
+SDK_AS_HTTPX = {c for (rt, c), v in REPLAY_CLIENT.items() if rt == "python" and c.split(".")[0] in ("openai", "anthropic")}
+# a pool or engine per call: one new database connection per call, measured in the PostgreSQL sandbox (dbconn's)
+DB_POOL_CALLS = {"sqlalchemy.create_engine", "sqlalchemy.ext.asyncio.create_async_engine", "asyncpg.create_pool",
+                 "psycopg_pool.ConnectionPool", "psycopg_pool.AsyncConnectionPool"}
+LOOP_REPLAY = {"python": {"httpx", "aiohttp", "requests", "openai", "anthropic"}, "node": {"fetch", "axios"}}
 REPLAY_BLOCK = {("python", c) for c in ("time.sleep", "urllib.request.urlopen", "subprocess.run", "subprocess.call", "subprocess.check_call",
                                         "subprocess.check_output", "os.system")} | {("node", c) for c in ("execSync", "execFileSync", "spawnSync",
                                                                                                           "pbkdf2Sync", "scryptSync")} | \
@@ -45,9 +57,13 @@ REPLAY_HANG = {"python": {"urllib.request.urlopen"}, "node": {"fetch", "http.get
 
 def replayable(s: dict) -> bool:
     rt, call, sc = s.get("runtime"), s.get("call") or "", s.get("scenario")
+    if sc == "calls_in_loop":
+        return s.get("lib") in LOOP_REPLAY.get(rt, set())
     if sc == "client_per_call":
         if call == "boto3.client":
-            return s.get("service") == "s3"     # the stand-in answers S3 object reads only
+            return True             # S3: object reads on the stand-in; another service: the client's build time (no network)
+        if rt == "python" and call in DB_POOL_CALLS:
+            return True
         return (rt, call) in REPLAY_CLIENT or bool(rt == "python" and s.get("implicit") and call.startswith("requests."))
     if sc == "blocking_in_async":
         return (rt, call) in REPLAY_BLOCK or (rt == "python" and call.split(".")[0] in ("requests", "httpx")) or \
@@ -57,8 +73,9 @@ def replayable(s: dict) -> bool:
     return False
 
 
-def set_aside(s: dict) -> str:
-    """Why a site is not a candidate ('' when it is one)."""
+def set_aside(s: dict, root=None) -> str:
+    """Why a site is not a candidate ('' when it is one). `root`: the repository, for the client-code rules that read a
+    file's head, the ignore files and the nearest package.json (clientcode.py)."""
     if s.get("is_test") or s.get("role") == "test":
         return "test code"
     if s.get("role") in SET_ASIDE_ROLES:
@@ -67,6 +84,9 @@ def set_aside(s: dict) -> str:
         return "script, migration, example or tool path"
     if TEST_DOUBLE.search(s.get("file") or "") or re.search(r"(?i)(^|_)(mock|fake|stub)s?(_|$)|Mock|Fake|Stub", s.get("function") or ""):
         return "test support code (fixtures, mocks, test harnesses)"
+    client = clientcode.reason(root, s.get("file") or "")
+    if client:                    # built output, a static file, a client app: never a server's worker
+        return client
     if s.get("browser"):          # a front-end tree: an entry point traced into it is a guess across the network
         return "browser code"
     kinds = {(o or {}).get("kind") for o in s.get("origins") or []}
@@ -93,6 +113,11 @@ def gate(s: dict, max_hops: int = 3) -> dict:
     sc = s.get("scenario")
     origins = [o for o in s.get("origins") or [] if isinstance(o, dict)]
     loop = s.get("loop_summary") or {}
+    if sc == "calls_in_loop":
+        # one run already waits for every call in turn: the gain is per run, whatever how often the function runs
+        hit = next((o for o in origins if o.get("kind") in REPEAT_ENTRY and o.get("verified", True)), None)
+        return {"known": True, "repeat": True, "basis": "every run waits for the calls one after another"
+                + (f"; runs on every call of the {_entry_words(hit)}" if hit else "")}
     if sc == "client_per_call":
         if s.get("loop") == "each":
             return {"known": True, "repeat": True, "basis": "built inside a loop over items in the same function"}
@@ -117,11 +142,11 @@ def gate(s: dict, max_hops: int = 3) -> dict:
     return {"known": True, "basis": "a call that can wait forever holds its worker; frequency does not change that"}
 
 
-def classify(sites: list[dict], max_hops: int = 3) -> tuple[list[dict], dict]:
+def classify(sites: list[dict], max_hops: int = 3, root=None) -> tuple[list[dict], dict]:
     """(candidates, counts{sites, set_aside{reason: n}, by_scenario{...}})."""
     cands, aside = [], Counter()
     for s in sites:
-        why = set_aside(s)
+        why = set_aside(s, root)
         if why:
             aside[f"{s.get('scenario')}: {why}"] += 1
             continue
@@ -132,6 +157,8 @@ def classify(sites: list[dict], max_hops: int = 3) -> tuple[list[dict], dict]:
                       "in_async": s.get("in_async"), "loop": s.get("loop") or "", "implicit": bool(s.get("implicit")),
                       "sleep_s": s.get("sleep_s"), "iterations": s.get("iterations"), "keylen": s.get("keylen"), "digest": s.get("digest"),
                       "via": s.get("via") or "", "service": s.get("service"), "replay": replayable(s), "gate": g, "ask": not g.get("known"),
+                      **{k: s.get(k) for k in ("sdk", "mode", "batch", "independent", "dependent_why", "items_code", "loop_line", "on_purpose",
+                                               "purpose_note") if s.get(k) is not None},
                       "file": s.get("file"), "line": s.get("line"), "symbol": s.get("symbol") or ""})
     counts = {"sites": len(sites), "set_aside": dict(aside.most_common()), "candidates": len(cands),
               "by_scenario": dict(Counter(s.get("scenario") for s in sites)),

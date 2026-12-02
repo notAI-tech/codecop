@@ -137,7 +137,7 @@
             "string",
             "null"
           ],
-          "description": "The console project: the CLI's `project` (the repository directory name). null for a `db_check` job."
+          "description": "The project the run uploads to; may hold several repositories. null for a `db_check` job."
         },
         "ref": {
           "type": "string",
@@ -373,6 +373,134 @@
               "description": "The CodeCop command to run in the scan container, as argv (`[\"codecop\", \"bench\", \"--out\", \"/out\", ...]`), chosen by the server from what the CLI asked."
             },
             "max_output_bytes": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "learnings": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "`scan` and `pr_scan`: the project's active and stale learnings in the console (docs/learnings.md). The runner writes them to `/out/learnings/seed.json` and sets CODECOP_LEARNINGS_DIR=/out/learnings: a hosted scan never reads learnings from the checkout.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "test_data": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "scan and pr_scan of a repository: saved test data (the console's testdata.py). `seal`: a full scan of the default branch may save a clean copy; `refresh`: build from empty (queued by Refresh on the Test data page); `targets` per engine: what \"Populate with more data\" asked for. Budgets in bytes; `org_used_bytes`: what the organisation's saved data on runners uses now. Null for other kinds; a console from before saved test data sends no key.",
+          "required": [
+            "enabled",
+            "seal",
+            "refresh",
+            "repo_budget_bytes",
+            "org_budget_bytes",
+            "org_used_bytes",
+            "max_idle_days",
+            "targets"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "seal": {
+              "type": "boolean"
+            },
+            "refresh": {
+              "type": "boolean"
+            },
+            "repo_budget_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "org_budget_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "org_used_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_idle_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "targets": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "tables",
+                  "scale"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "tables": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "scale": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "exec": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional: the execution level and the exec container's limits (docs/kinds.md \"Proof levels and the exec container\"). A fork pull request and a prove job are `replay`.",
+          "required": [
+            "level"
+          ],
+          "properties": {
+            "level": {
+              "enum": [
+                "replay",
+                "snippets",
+                "functions"
+              ]
+            },
+            "fork": {
+              "type": "boolean"
+            },
+            "runtime": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "install": {
+              "type": "boolean"
+            },
+            "cpus": {
+              "type": "number",
+              "minimum": 0
+            },
+            "memory_mb": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_runs": {
               "type": "integer",
               "minimum": 1
             }

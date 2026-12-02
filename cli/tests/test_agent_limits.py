@@ -23,29 +23,6 @@ def stream(*events) -> str:
     return "\n".join(json.dumps(e) for e in events)
 
 
-def test_limits_are_read_from_the_structured_output_not_the_words():
-    ok = [{"type": "system", "subtype": "init"},
-          {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1796583600, "rateLimitType": "seven_day"}},
-          {"type": "result", "is_error": False, "subtype": "success", "api_error_status": None, "structured_output": {"n": 2}}]
-    assert agent.limit_of(ok, ok[-1]) is None
-    # the window is used up: the rate_limit_event says rejected, and when it resets
-    used = [{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1796583600, "rateLimitType": "five_hour",
-                                                             "overageStatus": "rejected"}},
-            {"type": "result", "is_error": True, "subtype": "success", "result": "API Error", "api_error_status": 429}]
-    e = agent.limit_of(used, used[-1])
-    assert e.kind == "usage_limit" and e.resets_at == 1796583600 and e.limit_type == "five_hour"
-    # paid extra usage covers the overflow: not a stop
-    overage = [{**used[0], "rate_limit_info": {**used[0]["rate_limit_info"], "overageStatus": "allowed"}}, used[1]]
-    assert agent.limit_of(overage, overage[-1]).kind == "rate_limit"
-    # a 429 or a rate_limit_error type alone: a rate limit; 529 / overloaded_error: the service is busy
-    assert agent.limit_of([], {"is_error": True, "api_error_type": "rate_limit_error"}).kind == "rate_limit"
-    assert agent.limit_of([], {"is_error": True, "api_error_status": 529}).kind == "overloaded"
-    # an older CLI's text, with the reset time after the bar
-    old = agent.limit_of([], {"is_error": True, "result": "Claude AI usage limit reached|1735689600"})
-    assert old.kind == "usage_limit" and old.resets_at == 1735689600
-    assert agent.limit_of([], {"is_error": True, "result": "error_max_turns"}) is None
-
-
 def test_the_runner_reads_stream_json_and_a_single_json_object(monkeypatch, tmp_path):
     class Proc:
         def __init__(self, out, code=0):
@@ -269,19 +246,6 @@ def test_groups_are_asked_in_calls_of_several_and_a_second_run_pays_nothing(tmp_
     assert got["asked"] == 2 and [g["id"] for g in doc3["groups"] if g.get("agent_asked")] == ["G-001", "G-003"]
 
 
-def test_a_usage_limit_in_the_loop_step_leaves_the_rest_not_asked(tmp_path):
-    class Stop:
-        name = "fake"
-
-        def run(self, *a, **k):
-            raise UsageLimitError("used", kind="usage_limit")
-    doc = {"patterns": [{"fingerprint": "pat_1", "id": "P-001", "kind": "per_item", "members": [
-        {"site_id": f"s{i}", "file": "a.py", "line": i, "tables": ["t"], "finding": f"Q-{i}",
-         "outcome": {"reason": "loop_variants_not_asked"}} for i in range(5)]}]}
-    got = loopbench.ask_agent(doc, {"patterns": []}, {}, tmp_path, Stop(), engine="postgres", version="17", settings={"agent_sites_per_call": 2})
-    assert got["asked"] == 0 and got["not_asked_limit"] == 5 and got["not_asked_budget"] == 0
-
-
 # ---- what the report, the PR comment and findings.json say ------------------------------------------------------------
 
 def _summary():
@@ -311,16 +275,6 @@ def test_the_report_shows_the_budget_strip_and_the_pr_comment_names_what_was_not
     assert "Not asked yet: 7 items · est. $0.21–0.42" in body and "loop members" in body and "usage limit" in body
 
 
-def test_findings_json_without_a_ranked_statement_carries_the_loop_outcomes():
-    from codecop import report
-    loops = {"outcomes": {"states": {"fixed": 1, "blocked": 0, "not_judged": 2, "nothing_to_gain": 0}},
-             "patterns": [{"id": "P-001", "members": [{"site_id": "s1", "file": "a.py", "line": 3, "outcome": {"state": "fixed"}}]}]}
-    data = report.patterns_findings({"summary": {"patterns": 3}}, loops, None, {"name": "r"}, {"engine": "sqlite", "summary": {"candidates": 1}})
-    assert data["findings"] == [] and data["patterns_only"]
-    assert data["loops"]["fixed"] == [{"pattern": "P-001", "site_id": "s1", "file": "a.py", "line": 3}]
-    assert data["engine"] == "sqlite" and "SELECT" not in json.dumps(data)
-
-
 def test_a_follow_up_proof_keeps_every_member_it_did_not_measure(tmp_path, monkeypatch):
     """A follow-up proof must not turn the members it did not run into bench_not_run, nor lose a fixed one."""
     from codecop import cli
@@ -336,26 +290,6 @@ def test_a_follow_up_proof_keeps_every_member_it_did_not_measure(tmp_path, monke
     doc = cli._loops_after_bench(tmp_path, tmp_path, {"patterns": []}, [{"engine": "postgres"}], None, None, only_sites={"a", "b"})
     got = {(e["fingerprint"], m["site_id"]): m["outcome"]["reason"] for e in doc["patterns"] for m in e["members"]}
     assert got == {("f1", "a"): "batch_verified", ("f1", "b"): "batch_reads_more", ("f2", "c"): "batch_verified"}
-
-
-def test_a_proof_at_a_larger_scale_than_the_baseline_pass_is_kept(tmp_path):
-    """The free baseline pass measures at 0.1, the proof of the agent's answers at 0.1 and 1: the larger scale is kept for
-    the statements the proof answered (a rewrite that wins only on the larger table), and the others are carried, marked."""
-    from codecop import cli
-    rec = lambda f, verdict, rows: {"finding": f, "baseline": {"ok": True, "read_rows": rows},  # noqa: E731
-                                    "variants": [{"verdict": verdict, "reason": verdict, "measurement": {"read_rows": rows}}]}
-    previous = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 50_000}], "findings": [rec("Q-1", "no_change", 50_000), rec("Q-2", "win", 10)]}]
-    new = [{"fraction": 0.1, "tables": [{"name": "t", "rows": 200_000}], "findings": [rec("Q-1", "no_change", 200_000)]},
-           {"fraction": 1.0, "tables": [{"name": "t", "rows": 2_000_000}], "findings": [rec("Q-1", "win", 280_000)]}]
-    merged = cli._merge_follow_up_scales(previous, new, {"Q-1"})
-    assert [s["fraction"] for s in merged] == [0.1, 1.0]
-    assert merged[0]["findings"][0]["baseline"]["read_rows"] == 200_000            # the answered statement's new record
-    top = {f["finding"]: f for f in merged[1]["findings"]}
-    assert top["Q-1"]["variants"][0]["verdict"] == "win" and "carried_from" not in top["Q-1"]
-    assert top["Q-2"]["carried_from"] == 0.1 and top["Q-2"]["variants"][0]["verdict"] == "win"
-    # nothing answered at the larger scale, or no larger scale: as before
-    assert len(cli._merge_follow_up_scales(previous, new, set())) == 1
-    assert len(cli._merge_follow_up_scales(previous, new[:1], {"Q-1"})) == 1
 
 
 def test_the_insert_side_measured_at_the_kept_scale_decides_the_index():

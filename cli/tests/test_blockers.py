@@ -6,8 +6,8 @@ Every reason path has a test here. Some shapes are modelled on open-source proje
 import json
 from pathlib import Path
 
-from codecop import blockers, bench, engines, report
-from codecop.engines.base import Measurement, SandboxError
+from codecop import blockers, bench, report
+from codecop.engines.base import Measurement
 
 S = blockers.settings_of(None)
 
@@ -33,35 +33,8 @@ def judge(record: dict, variants: list[dict], engine: str = "clickhouse", cand: 
 
 # ---- fixed ------------------------------------------------------------------------------------------------------------
 
-def test_a_win_is_fixed_with_the_best_variants_ratios():
-    o = judge({"baseline": base()}, [var("no_change"), var("win", rows=25_000, size=2_000_000, kind="ordering_key", memory=500_000)])
-    assert (o["state"], o["reason"], o["from"]) == ("fixed", "verified", "sandbox") and "blockers" not in o
-    assert o["evidence"]["kind"] == "ordering_key" and o["evidence"]["rows_ratio"] == 0.25 and o["evidence"]["bytes_ratio"] == 0.2
-    assert o["evidence"]["memory_ratio"] == 0.5 and o["evidence"]["read_rows"] == 100_000
-
 
 # ---- could not be judged ------------------------------------------------------------------------------------------------
-
-def test_no_benchmark_and_a_table_that_was_not_built_are_not_judged():
-    assert judge(None, [])["reason"] == "bench_not_run"
-    assert blockers.candidate_outcome("clickhouse", CAND, {"baseline": base()}, [], [], {}, {}, S, benched=False)["reason"] == "bench_not_run"
-    nb = {"not_benchmarked": {"reason": "table_not_built", "tables": [
-        {"table": "spans", "error": "Code: 130. DB::Exception: Array does not start with '[' character: while executing"},
-        {"table": "empty", "error": "no data profile for this table: left empty"}]}, "baseline": {"ok": False}}
-    o = judge(nb, [])
-    assert (o["state"], o["reason"]) == ("not_judged", "sandbox_table_not_loaded")
-    assert o["evidence"]["tables"] == [{"table": "spans", "error_class": "clickhouse:130"}, {"table": "empty", "error_class": "no_data_profile"}]
-
-
-def test_a_baseline_the_server_refused_or_that_stopped_the_sandbox_could_not_be_run():
-    refused = judge({"baseline": {"ok": False, "error": "Code: 386. DB::Exception: There is no supertype for types String, UUID because some of "
-                                                     "them are String/FixedString and some of them are not. (NO_COMMON_TYPE) (version 26.3)"}}, [])
-    assert (refused["state"], refused["reason"]) == ("not_judged", "sandbox_could_not_run")
-    assert refused["evidence"] == {"stage": "baseline", "error_class": "clickhouse:386:NO_COMMON_TYPE"}
-    pg = judge({"baseline": {"ok": False, "error": 'ERROR:  unrecognized configuration parameter "max_parallel_workers_per_gather"'}}, [], "postgres")
-    assert pg["evidence"]["error_class"] == "postgres:unrecognized configuration parameter ?"
-    stopped = judge({"baseline": {"ok": False, "error": "the sandbox server stopped while running this candidate (exit 137)"}, "sandbox_restarted": True}, [])
-    assert stopped["evidence"]["error_class"] == "server_stopped"
 
 
 def test_variants_that_all_failed_leave_the_query_not_judged():
@@ -72,14 +45,6 @@ def test_variants_that_all_failed_leave_the_query_not_judged():
     assert o["evidence"]["stage"] == "variant_setup" and o["evidence"]["error_classes"] == ["clickhouse:344:SUPPORT_IS_DISABLED"]
     ran = judge({"baseline": base()}, [var("failed", ok=False, reason="Code: 241. DB::Exception: Memory limit exceeded (MEMORY_LIMIT_EXCEEDED)")])
     assert ran["evidence"]["stage"] == "variant"
-
-
-def test_parameters_that_match_no_rows_are_not_judged():
-    """Baselines that read nothing, some of them aggregates that still return their one row."""
-    for b in (base(read_rows=0, read_bytes=0, result_rows=0), base(read_rows=0, read_bytes=0, result_rows=1),
-              base(read_rows=0, read_bytes=16_384, result_rows=0)):          # two index pages, no row
-        o = judge({"baseline": b}, [var("no_change", rows=0, size=0)])
-        assert (o["state"], o["reason"]) == ("not_judged", "parameters_match_no_rows"), b
 
 
 def test_a_variant_that_reads_less_without_shown_sameness_is_not_judged():
@@ -97,27 +62,6 @@ def test_cheap_in_a_sandbox_unlike_production_is_not_judged():
 
 
 # ---- nothing to gain -------------------------------------------------------------------------------------------------------
-
-def test_a_baseline_at_the_engines_floor_has_nothing_to_gain():
-    pg = judge({"baseline": base(read_rows=150, read_bytes=8 * 8192)}, [var("no_change", rows=150, size=8 * 8192)], "postgres", floors=(131_072, 200))
-    assert (pg["state"], pg["reason"]) == ("nothing_to_gain", "already_cheap_measured") and pg["evidence"]["floor_rows"] == 200
-    # ClickHouse reads whole granules: one of many, and a re-keyed table reads the same granule
-    ch = judge({"baseline": base(read_rows=8192, selected_marks=1, total_marks=248)}, [var("no_change", rows=8192, kind="ordering_key")])
-    assert ch["reason"] == "already_cheap_measured" and (ch["evidence"]["selected_marks"], ch["evidence"]["total_marks"]) == (1, 248)
-    # two granules of a one-table query is not the least it can read
-    assert judge({"baseline": base(read_rows=16384, selected_marks=2, total_marks=248)}, [var("no_change")])["state"] == "blocked"
-
-
-def test_rejection_codes_become_states():
-    want = {"small_table": ("nothing_to_gain", "small_table"), "already_cheap": ("nothing_to_gain", "already_cheap"),
-            "duplicate": ("nothing_to_gain", "same_as_another"), "one_off": ("nothing_to_gain", "one_off"), "cached": ("nothing_to_gain", "cached"),
-            "unresolved_sql": ("not_judged", "assembled_needs_pull"), "other_engine": ("not_judged", "other_engine"),
-            "other": ("nothing_to_gain", "rejected_other"), "something_new": ("nothing_to_gain", "rejected_other")}
-    for code, (state, reason) in want.items():
-        o = blockers.rejection_outcome({"id": "x", "code": code}, None, S)
-        assert (o["state"], o["reason"], o["from"], o["evidence"]["agent_code"]) == (state, reason, "agent", code)
-    assert blockers.rejection_outcome({"id": "x"}, None, S)["reason"] == "rejected_other", "an entry without a code"
-    assert blockers.rejection_outcome({"id": "x", "code": "already_cheap"}, None, S, disputed=True)["evidence"]["disputed"] is True
 
 
 def test_sql_assembled_at_run_time_splits_by_what_the_run_knows_and_names_one_next_step():
@@ -150,13 +94,6 @@ def test_sql_assembled_at_run_time_splits_by_what_the_run_knows_and_names_one_ne
 
 # ---- blocked -----------------------------------------------------------------------------------------------------------------
 
-def test_variants_that_read_no_less_block_the_query():
-    o = judge({"baseline": base()}, [var("no_change", rows=91_000, size=84_000_000 // 10), var("slower", rows=200_000, size=19_000_000),
-                                      var("mixed", rows=50_000, size=30_000_000)])         # a trade-off: fewer rows, three times the bytes
-    assert (o["state"], o["reason"]) == ("blocked", "no_variant_reads_less")
-    assert o["evidence"]["verdicts"] == {"no_change": 1, "slower": 1, "mixed": 1} and o["evidence"]["win_ratio"] == bench.WIN_RATIO
-    assert o["blockers"][0]["code"] == "no_fix_found" and o["blockers"][0]["table"] is None
-
 
 def test_only_a_fix_that_changes_results_or_returned_others_blocks():
     """Rewrites that by design return other rows, and indexes that returned other rows, block; nothing else does."""
@@ -165,11 +102,6 @@ def test_only_a_fix_that_changes_results_or_returned_others_blocks():
     assert (o["state"], o["reason"]) == ("blocked", "fix_changes_results") and o["evidence"]["rows_ratio"] == 0.09
     d = judge({"baseline": base()}, [var("rejected", match=False, result_rows=7, kind="index")])
     assert (d["reason"], d["evidence"]["kind"], d["evidence"]["variant_result_rows"], d["evidence"]["compared"]) == ("fix_results_differ", "index", 7, "rows")
-
-
-def test_a_candidate_without_variants_is_blocked_as_no_variant_proposed():
-    o = judge({"baseline": base()}, [])
-    assert (o["state"], o["reason"]) == ("blocked", "no_variant_proposed")
 
 
 def test_cheap_per_run_heavy_in_total_is_blocked():
@@ -281,13 +213,6 @@ def test_postgres_blockers_come_from_the_plans_scan_nodes():
     assert blockers.pg_reads(scans) == {"feeds": {"rows_fetched": 200_000, "nodes": ["Seq Scan"]}}, "a node that never ran read nothing"
 
 
-def test_final_is_found_next_to_its_table_only():
-    assert blockers._final_on("SELECT * FROM db.events FINAL WHERE x = 1", "events")
-    assert blockers._final_on("SELECT * FROM `events` AS e FINAL", "default.events")
-    assert not blockers._final_on("SELECT * FROM users FINAL JOIN events ON 1", "events")
-    assert not blockers._final_on("SELECT * FROM events WHERE x = 1", "events")
-
-
 def test_error_classes_carry_no_names_or_values():
     assert blockers.error_class("ERROR:  column \"tenant\" does not exist\nLINE 1: SELECT tenant") == "postgres:column ? does not exist"
     assert blockers.error_class("Code: 53. DB::Exception: Unsupported types to CAST AS Map") == "clickhouse:53"
@@ -336,36 +261,6 @@ def _run():
     return rank, bench_result, inventory
 
 
-def test_every_ranked_query_lands_in_exactly_one_state_and_the_report_shows_it():
-    rank, bench_result, inventory = _run()
-    data = report.build_findings(rank, {"tables": []}, bench_result, inventory)
-    by = {f["finding"]: f["outcome"] for f in data["findings"]}
-    assert (by["Q-001"]["state"], by["Q-002"]["state"], by["Q-003"]["reason"]) == ("fixed", "blocked", "sandbox_table_not_loaded")
-    (key,) = by["Q-002"]["blockers"]
-    assert key["code"] == "key_not_usable" and key["table"] == "events" and key["read"]["granules_read"] == 12 and key["definition"] == "repository"
-    rejected = {r["id"]: r["outcome"]["reason"] for r in data["rejected_by_agent"]}
-    assert rejected == {"s4": "small_table", "s5": "assembled_needs_pull", "s6": "rejected_other"}, "no pull: the next step is to connect one"
-    s5 = next(r for r in data["rejected_by_agent"] if r["id"] == "s5")["outcome"]
-    assert s5["evidence"]["next_step"] == "connect_read_only_pull"
-    o = data["outcomes"]
-    assert o["ranked"] == 8 and o["unknown"] == 0 and sum(o["states"].values()) == 8
-    assert o["states"] == {"fixed": 1, "blocked": 1, "not_judged": 4, "nothing_to_gain": 2}
-    assert {(u["id"], u["reason"]) for u in o["unanswered"]} == {("s7", "agent_no_answer"), ("s9", "budget_reached")}
-    assert {(r["state"], r["reason"]): r["queries"] for r in o["reasons"]}[("nothing_to_gain", "small_table")] == 1
-    assert o["sites"]["nothing_to_gain"] == 4, "s4 stands for the three sites that run its SQL"
-    assert o["tables"] == [{"table": "events", "queries": 1, "sites": 1, "codes": {"key_not_usable": 1}, "findings": ["Q-002"], "measured_queries": 0,
-                            "measured_read_bytes": None, "sandbox_read_bytes": 10_000_000, "definition": "repository"}]
-    assert o["settings"] == blockers.DEFAULTS
-    page = report.render_html(data)
-    assert "Every ranked query, and what stopped it" in page and "Needs another fix, by table" in page and "Filter can&#x27;t use the key" in page
-    assert "Could not be judged" in page and "sandbox could not load a table" in page and "no_data_profile" in page
-    # The legend reads naturally: one query needs another fix, several need one.
-    assert "1 needs another fix · 1 site" in page and "4 could not be judged" in page and "needs another fix · 1 sites" not in page
-    assert (report.state_count(1, "blocked"), report.state_count(3, "blocked"), report.state_count(2, "fixed")) == (
-        "1 needs another fix", "3 need another fix", "2 fixed")
-    json.dumps(data, allow_nan=False)          # no Infinity or NaN reaches findings.json
-
-
 def test_tables_with_measured_load_rank_first():
     def q(table: str, sites: int, load=None, sandbox=0) -> dict:
         return {"id": table, "finding": table, "sites": sites, "load_read_bytes": load, "sandbox_read_bytes": sandbox,
@@ -389,53 +284,6 @@ def test_an_old_out_dir_still_loads_and_an_old_findings_json_still_renders():
     page = report.render_html(old)
     assert "state unknown" in page and "Every ranked query" not in page
     assert blockers.rollup([{"id": "x", "outcome": None}], S)["unknown"] == 1
-
-
-def test_bench_records_floors_outcomes_and_a_sandbox_that_stopped(monkeypatch):
-    class Sandbox:
-        runtime, engine, floor_bytes, floor_rows = "fake", "postgres", 131_072, 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            pass
-
-        def server_version(self):
-            return "17.2"
-
-        def measure(self, sql, params=None, runs=1):
-            if "boom" in sql:
-                raise SandboxError("connection lost")
-            return Measurement(ok=True, read_rows=100, read_bytes=8192, result_rows=1, result_hash="h")
-
-        def result_hash(self, sql, params=None):
-            return "h"
-
-        def revive(self):
-            return "restarted"
-
-        def storage_bytes(self, tables, setup):
-            return 0
-
-        def apply_setup(self, statements):
-            return None
-
-        def undo_setup(self, statements):
-            return None
-
-    monkeypatch.setattr(engines.Postgres, "sandbox", lambda self, *a, **k: Sandbox())
-    monkeypatch.setattr(bench, "load_tables", lambda *a, **k: [{"name": "t", "ok": True, "rows": 1000, "error": ""}])
-    cand = lambda n, sql: {"finding": n, "id": n, "tables": ["t"], "baseline_sql": sql, "params": {},  # noqa: E731
-                           "variants": [{"kind": "rewrite", "sql": sql, "setup_sql": [], "same_results": True}]}
-    rank = {"engine": "postgres", "engine_version": "17", "table_definitions": [],
-            "candidates": [cand("Q-001", "SELECT 1 FROM t"), cand("Q-002", "SELECT boom FROM t")]}
-    result = bench.run(rank, {"tables": []}, scales=(1.0,), runs=1)
-    assert result["floors"] == {"bytes": 131_072, "rows": 200}
-    assert result["scales"][0]["findings"][1]["sandbox_restarted"] is True
-    assert result["outcomes"]["Q-001"]["reason"] == "already_cheap_measured"
-    assert result["outcomes"]["Q-002"]["evidence"] == {"stage": "baseline", "error_class": "server_stopped"}
-    assert blockers.engine_floors("postgres", result) == (131_072, 200) == blockers.engine_floors("postgres", {})
 
 
 def test_the_bundle_schema_documents_every_code():

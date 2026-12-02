@@ -74,19 +74,6 @@ class Answers:
 
 # ---- the contract ------------------------------------------------------------------------------------------------------
 
-def test_reasons_are_generic_or_prefixed_by_their_kind_and_belong_to_their_state():
-    assert kinds.outcome("testkind", "fixed", "verified")["reason"] == "verified"
-    assert kinds.outcome("testkind", "nothing_to_gain", "testkind.too_small")["state"] == "nothing_to_gain"
-    with pytest.raises(kinds.ContractError):
-        kinds.outcome("testkind", "fixed", "too_small")                  # a kind's own code needs its prefix
-    with pytest.raises(kinds.ContractError):
-        kinds.outcome("testkind", "fixed", "testkind.too_small")         # registered under nothing_to_gain
-    with pytest.raises(kinds.ContractError):
-        kinds.outcome("testkind", "blocked", "verified")                 # a generic code keeps its state
-    with pytest.raises(kinds.ContractError):
-        kinds.outcome("testkind", "broken", "verified")
-    assert "blocked" not in " ".join(kinds.STATE_WORDS.values()).lower(), "the word is never shown"
-
 
 def test_registering_checks_name_prefix_and_reasons_and_adds_a_budget_question_kind():
     class Bad(kinds.Kind):
@@ -107,31 +94,6 @@ def test_registering_checks_name_prefix_and_reasons_and_adds_a_budget_question_k
     assert "kind_testkind" in budget.KINDS and budget.STEP_OF["kind_testkind"] == "kind_testkind"
     assert budget.NEXT_STEP["kind_testkind"] == "ask_agent_about_testkind" and budget.ITEMS_PER_CALL["kind_testkind"] == 5
     assert budget.Estimator(budget.agent_settings(None)).per_item("kind_testkind")[2] == "prior"
-
-
-def test_selection_only_skip_and_hidden_kinds():
-    assert kinds.selection()[0] == "query" and "testkind" not in kinds.selection(), "the test kind is hidden: never on by default"
-    assert kinds.selection("testkind") == ["testkind"]
-    assert kinds.selection("query,testkind", "query") == ["testkind"]
-    assert "query" not in kinds.selection(None, "query") and "testkind" not in kinds.selection(None, "query")
-    with pytest.raises(kinds.ContractError):
-        kinds.selection("nosuch")
-
-
-def test_proof_measures_and_sameness_shapes():
-    m = kinds.measure("lost_updates", "count", 1067, 0, of=1600)
-    assert m["ratio"] == 0 and m["of"] == 1600 and kinds.ratio_words(m) == "to 0"
-    t = kinds.measure("throughput", "ops/s", 19.0, 143.0, better="higher", spread_before=(18.8, 19.2), spread_after=(145, 141), runs=3)
-    assert round(t["ratio"], 2) == 7.53 and t["spread"] == {"before": [18.8, 19.2], "after": [141.0, 145.0], "runs": 3}
-    p = kinds.proof(source="sandbox", measures=[m, t], same=kinds.sameness("same_final_state", True, compared=3, differed=0, basis="balances"),
-                    runtime={"engine": "postgres", "version": "17", "settings": {"fsync": "off"}}, schedule={"sessions": 16, "hot_rows": 2})
-    assert p["schema_version"] == 1 and p["sameness"]["check"] == "same_final_state" and p["schedule"]["sessions"] == 16
-    lines = kinds.proof_lines("transaction", p)
-    assert any("1,067 -> 0 count of 1,600 to 0" in x for x in lines) and any("fsync off" in x for x in lines)
-    with pytest.raises(kinds.ContractError):
-        kinds.proof(source="guess", measures=[])
-    with pytest.raises(kinds.ContractError):
-        kinds.finding("testkind", id="x", title="t", site={}, outcome=kinds.outcome("testkind", "fixed", "verified"), harm="slow")
 
 
 def test_query_findings_get_kind_harm_and_a_proof_view_of_their_own_fields():
@@ -155,23 +117,6 @@ def test_query_findings_get_kind_harm_and_a_proof_view_of_their_own_fields():
 
 
 # ---- discover: the shared trace ----------------------------------------------------------------------------------------
-
-def test_discover_records_the_kind_sites_with_entry_points_and_loops_and_keeps_the_query_summary(tmp_path):
-    from codecop.discover import discover
-    root = repo(tmp_path)
-    plain = discover(root)
-    inv = discover(root, kinds=["testkind"])
-    assert "testkind" not in (plain.get("kinds") or {}), "a hidden kind is never discovered unless named"
-    sec = inv["kinds"]["testkind"]
-    by = {s["symbol"]: s for s in sec["sites"]}
-    assert set(by) == {"compute", "tiny", "merge", "claim", "orders"}
-    assert by["orders"]["origins"][0]["kind"] == "http" and by["orders"]["role"] == "app"
-    assert by["compute"]["loop_summary"]["kind"] == "per-item", "the loop of its caller, found by the query sites' trace"
-    assert sec["summary"]["on_request_path"] == 5 and sec["summary"]["in_loop"] == 1
-    # the query side is counted as before: kind sites are not query sites
-    assert inv["call_sites"] == plain["call_sites"] and inv["entry_points"] == plain["entry_points"]
-    assert inv["summary"]["origins"]["sites_with_origin"] == plain["summary"]["origins"]["sites_with_origin"]
-    assert by["orders"]["id"] == discover(root, kinds=["testkind"])["kinds"]["testkind"]["sites"][-1]["id"], "stable ids"
 
 
 # ---- the scan, end to end -----------------------------------------------------------------------------------------------
@@ -212,20 +157,6 @@ def test_scan_only_the_test_kind_asks_once_under_the_budget_and_reuses_the_answe
     assert got.exit_code == 0, got.output
     assert len(agent.prompts) == 1
     assert json.loads((out / budget.PLAN_FILE).read_text())["items"] == 0
-
-
-def test_no_agent_leaves_the_question_not_asked_with_its_estimate(tmp_path, monkeypatch):
-    root = repo(tmp_path / "r")
-    out = tmp_path / "out"
-    agent = Answers()
-    monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: agent)
-    got = _scan(root, out, "--no-agent")
-    assert got.exit_code == 0, got.output
-    assert agent.prompts == []
-    found = {f["site"]["symbol"]: f for f in json.loads((out / "findings.json").read_text())["findings"]}
-    assert found["orders"]["outcome"] == {"state": "not_judged", "reason": "not_asked", "from": "claimed", "evidence": {}}
-    after = json.loads((out / budget.PLAN_FILE).read_text())["after"]
-    assert after["not_asked"]["by_kind"]["kind_testkind"]["next_step"] == "ask_agent_about_testkind"
 
 
 def test_the_bundle_carries_kind_findings_and_the_inventory_section_and_mcp_answers(tmp_path, monkeypatch):

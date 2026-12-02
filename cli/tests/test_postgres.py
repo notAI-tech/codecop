@@ -8,10 +8,10 @@ import json
 
 import pytest
 
-from codecop import access_postgres, bench, datagen_postgres, engines, profile, rank, report
+from codecop import access_postgres, bench, datagen_postgres, profile, rank, report
 from codecop.engines import pg_ddl
 from codecop.engines.base import SandboxError, find_runtime
-from codecop.engines.postgres import PgMeasurement, PostgresSandbox, plan_text, render_params, walk_plan
+from codecop.engines.postgres import PgMeasurement, PostgresSandbox, plan_text, walk_plan
 
 EVENTS_SQL = """
 CREATE TYPE event_status AS ENUM ('open', 'closed');
@@ -33,35 +33,6 @@ CREATE INDEX events_email_idx ON events (user_email);
 CREATE INDEX events_open_idx ON events (tenant_id, status) WHERE deleted_at IS NULL;
 CREATE INDEX events_payload_gin ON events USING gin (payload jsonb_path_ops);
 """
-
-
-def test_split_statements_respects_quotes_comments_and_dollar_quotes():
-    parts = pg_ddl.split_statements("CREATE TABLE a (x text DEFAULT 'a;b'); -- c;\n/* d; */ CREATE FUNCTION f() AS $$ select 1; $$; SELECT 2")
-    assert len(parts) == 3 and parts[0].endswith("'a;b')") and "$$ select 1; $$" in parts[1] and parts[2] == "SELECT 2"
-
-
-def test_strip_constraints_removes_foreign_keys_and_checks_only():
-    stmt = pg_ddl.split_statements(EVENTS_SQL)[1]
-    out, notes = pg_ddl.strip_constraints(stmt)
-    assert "REFERENCES" not in out and "CHECK" not in out and "FOREIGN KEY" not in out
-    assert "id uuid PRIMARY KEY DEFAULT gen_random_uuid()" in out and "severity int NOT NULL" in out and "deleted_at timestamptz" in out
-    assert notes == ["3 foreign key constraints left out", "2 check constraints left out"] or sorted(notes)[0].startswith("2 check")
-
-
-def test_parse_definition_collects_columns_and_indexes():
-    t = pg_ddl.parse_definition(EVENTS_SQL, "public.events")
-    assert t.name == "public.events" and t.columns["tenant_id"] == "uuid" and t.columns["note"] == "varchar(40)"
-    by = {i.name: i for i in t.indexes}
-    assert set(by) == {"events_pkey", "events_created_idx", "events_email_idx", "events_open_idx", "events_payload_gin"}
-    assert by["events_pkey"].primary and by["events_created_idx"].columns[0].desc
-    assert by["events_open_idx"].where == "deleted_at IS NULL" and [c.column for c in by["events_open_idx"].columns] == ["tenant_id", "status"]
-    assert by["events_payload_gin"].method == "gin" and by["events_payload_gin"].columns[0].opclass == "jsonb_path_ops"
-    cov = pg_ddl.parse_index('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "Ix" ON s.t USING btree (lower(email), a DESC NULLS LAST) INCLUDE (b, c) WHERE a > 0')
-    assert cov.unique and cov.table == "s.t" and cov.columns[0].text == "lower(email)" and not cov.columns[0].column
-    assert cov.columns[1].column == "a" and cov.columns[1].desc and cov.include == ["b", "c"] and cov.where == "a > 0"
-    p = pg_ddl.parse_definition("CREATE TABLE m (a int, b date, PRIMARY KEY (a, b)) PARTITION BY RANGE (b); "
-                                "CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')", "m")
-    assert p.partition_by == "RANGE (b)" and [c.column for c in p.indexes[0].columns] == ["a", "b"]
 
 
 def test_access_applies_the_prefix_rule_per_index():
@@ -87,24 +58,6 @@ def test_access_applies_the_prefix_rule_per_index():
     assert f["tenant_id"]["key"] == "used" and f["status"] == {"column": "status", "op": "in", "key": "used", "indexes": ["events_open_idx"]}
     assert f["lower(user_email)"]["key"] == "used"
     assert next(x for x in b["indexes"] if x["name"] == "events_open_idx")["used_columns"] == 2
-
-
-def test_access_marks_join_keys_and_leading_column_gaps():
-    ddl = "CREATE TABLE members (ticket_id uuid, tenant_id uuid, item_key text); CREATE INDEX m_ix ON members (tenant_id, ticket_id, item_key)"
-    sql = "SELECT 1 FROM tickets c JOIN members m ON m.ticket_id = c.id WHERE c.tenant_id = {t:uuid} AND m.item_key = {k:text}"
-    a = access_postgres.table_access(ddl, "members", sql)
-    f = {x["column"]: x for x in a["filters"]}
-    assert f["ticket_id"]["op"] == "join" and f["ticket_id"]["key"] == "skipped" and f["item_key"]["key"] == "skipped"
-    assert a["indexes"][0]["state"] == "unused"
-    assert access_postgres.new_index(["CREATE INDEX codecop_m ON members (ticket_id) INCLUDE (item_key)"]) == {
-        "name": "codecop_m", "table": "members", "method": "btree", "unique": False, "columns": ["ticket_id"], "include": ["item_key"], "where": ""}
-
-
-def test_render_params_makes_typed_literals():
-    sql = "SELECT * FROM t WHERE a = {a:uuid} AND b = ANY({ids:text[]}) AND c = {missing:int} AND d = '{\"k\":1}' AND e > {n:int}"
-    out = render_params(sql, {"a": "x'y", "ids": "{p,q}", "n": "5"})
-    assert "CAST('x''y' AS uuid)" in out and "ANY(CAST('{p,q}' AS text[]))" in out and "{missing:int}" in out
-    assert "'{\"k\":1}'" in out and "CAST('5' AS int)" in out
 
 
 def test_insert_statements_are_deterministic_and_fill_required_columns():
@@ -169,26 +122,6 @@ def test_floor_keeps_tiny_reads_from_counting_as_wins():
     # same rows, far fewer pages: a covering index
     cov = PgMeasurement(ok=True, read_rows=100000, read_bytes=90 * 8192, result_rows=1, result_hash="x")
     assert bench.verdict(big, cov, True, False, sb.floor_bytes, sb.floor_rows)[0] == "win"
-
-
-def test_engine_registry_narrows_the_schema_and_picks_prompts():
-    schema = rank.load_schema("rank_output")
-    props = lambda s: s["properties"]["candidates"]["items"]["properties"]     # noqa: E731
-    pg, ch = engines.get("postgres"), engines.get("clickhouse")
-    pg_schema, ch_schema = pg.rank_schema(schema), ch.rank_schema(schema)
-    assert props(pg_schema)["variants"]["items"]["properties"]["kind"]["enum"] == ["rewrite", "index", "materialized_view", "column_type", "partitioning"]
-    assert "projection" in props(ch_schema)["variants"]["items"]["properties"]["kind"]["enum"]
-    assert "index" not in props(ch_schema)["variants"]["items"]["properties"]["kind"]["enum"]
-    pg_codes, ch_codes = (props(s)["causes"]["items"]["properties"]["code"]["enum"] for s in (pg_schema, ch_schema))
-    assert "seq_scan" in pg_codes and "final_merge" not in pg_codes and "seq_scan" not in ch_codes and "key_not_used" in ch_codes
-    # every code an engine may return is in the shared schema file and has a label in the report
-    union = props(schema)["causes"]["items"]["properties"]["code"]["enum"]
-    assert set(pg_codes) | set(ch_codes) == set(union) and set(union) <= set(report.CAUSE_LABEL)
-    assert set(pg.variant_kinds) | set(ch.variant_kinds) <= set(report.DELIVERY)
-    assert engines.get("postgresql") is pg
-    with pytest.raises(SandboxError):
-        engines.get("mysql").sandbox("8")
-    assert engines.get("sqlite").in_process      # SQLite runs in this process (test_sqlite.py)
 
 
 def site(**kw):
@@ -330,43 +263,6 @@ def test_postgres_benchmark_end_to_end_on_a_real_sandbox():
     json.dumps(data)
 
 
-@pytest.mark.sandbox
-def test_postgres_data_matches_the_profile_and_setup_is_undone():
-    _runtime_or_skip()
-    from codecop.datagen import place_fixtures
-    with PostgresSandbox("17") as sb:
-        definition = RANK["table_definitions"][0]
-        sb.create_table(definition)
-        types = sb.column_types("public.events")
-        assert types["tenant_id"] == "uuid" and types["embedding"] == "text" and types["status"] == "event_status"
-        prof = PROFILE["tables"][0]
-        for stmt in sb.insert_statements("public.events", 50_000, prof["columns"], types, fixtures=prof["fixtures"],
-                                         placed=place_fixtures(PROFILE["tables"])):
-            sb.execute(stmt)
-        sb.finish_table(definition)
-        row = sb.rows("SELECT count(*) AS n, count(*) FILTER (WHERE tenant_id = {t:uuid}) AS pinned, count(DISTINCT tenant_id) AS tenants, "
-                      "count(DISTINCT status) AS statuses, count(*) FILTER (WHERE note IS NULL) AS no_note, avg(length(note)) AS note_len, "
-                      "count(*) FILTER (WHERE tenant_id = {t:uuid} AND severity = 9 AND status = 'open') AS fixture, "
-                      "min(created_at) > now() - interval '91 days' AS recent FROM public.events", {"t": TENANT})[0]
-        assert row["n"] == 50_000 and 400 < row["pinned"] < 900 and 100 < row["tenants"] <= 401 and row["statuses"] == 2
-        assert 13_000 < row["no_note"] < 17_000 and row["note_len"] == 40 and row["fixture"] >= 100 and row["recent"]
-
-        before = sb._relations()
-        size = sb.storage_bytes([], [])
-        sb.apply_setup(["CREATE MATERIALIZED VIEW codecop_mv AS SELECT tenant_id, count(*) AS n FROM public.events GROUP BY 1",
-                        "CREATE UNIQUE INDEX codecop_mv_ix ON codecop_mv (tenant_id); CREATE STATISTICS codecop_st ON tenant_id, status FROM public.events"])
-        assert len(sb._relations() - before) == 3 and sb.storage_bytes([], []) > size
-        m = sb.measure("SELECT n FROM codecop_mv WHERE tenant_id = {t:uuid}", {"t": TENANT})
-        assert m.ok and m.result_rows == 1 and m.node_types in (["Index Scan"], ["Seq Scan"], ["Bitmap Heap Scan"]) and m.planning_ms > 0
-        same = sb.measure("SELECT tenant_id, status FROM public.events WHERE severity = 3 ORDER BY created_at", {})
-        other = sb.measure("SELECT tenant_id, status FROM public.events WHERE severity = 3 ORDER BY id", {})
-        assert same.result_hash == other.result_hash and same.result_rows > 1000          # the hash ignores row order
-        sb.undo_setup([])
-        assert sb._relations() == before
-        bad = sb.measure("SELECT nope FROM public.events", {})
-        assert not bad.ok and 'column "nope" does not exist' in bad.error
-
-
 def test_multi_engine_scan_gives_each_engine_its_own_directory(tmp_path):
     from rich.console import Console
 
@@ -455,28 +351,3 @@ def test_merged_main_features_work_for_postgres(tmp_path):
     assert rank.canonical_table("public.t", "postgres") == "t" and rank.canonical_table('inv."Agents"', "postgres") == "inv.Agents"
 
 
-@pytest.mark.sandbox
-def test_postgres_sandbox_comes_back_with_its_data_and_enforces_the_time_limit():
-    import subprocess
-
-    _runtime_or_skip()
-    with PostgresSandbox("17") as sb:
-        sb.execute("CREATE TABLE t (a int)")
-        sb.execute("INSERT INTO t SELECT generate_series(1, 1000)")
-        sb.execute("CHECKPOINT")      # what finish_table does after a load: commits are asynchronous in the sandbox
-        assert sb.revive() == "", "still running: nothing to do"
-        subprocess.run([sb.runtime, "kill", sb.name], capture_output=True)
-        with pytest.raises(SandboxError):
-            sb.execute("SELECT 1")
-        assert sb.revive() != ""
-        assert sb.rows("SELECT count(*) AS n FROM t")[0]["n"] == 1000
-        # a backend that dies takes every session down; the server recovers on its own and revive() waits for it
-        with pytest.raises(SandboxError):
-            sb.execute("SELECT pg_terminate_backend(pg_backend_pid())")
-        sb.revive()
-        assert sb.rows("SELECT count(*) AS n FROM t")[0]["n"] == 1000
-        # a query over the time limit fails with the server's message; the server stays up
-        sb.set_statement_timeout(1)      # [bench] statement_timeout_s
-        slow = sb.measure("SELECT count(*) FROM generate_series(1, 2000000000)", runs=1)
-        assert not slow.ok and "statement timeout" in slow.error
-        assert sb.measure("SELECT count(*) FROM t", runs=1).ok

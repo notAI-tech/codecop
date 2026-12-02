@@ -67,9 +67,11 @@ class RunnerClient:
                 "capabilities": capabilities}
         return self._call("POST", "/register", json=body)
 
-    def heartbeat(self, running_jobs: list[str], load: dict, images: dict) -> dict:
-        return self._call("POST", "/heartbeat", json={"running_jobs": running_jobs, "load": load,
-                                                      "version": __version__, "images": images}) or {}
+    def heartbeat(self, running_jobs: list[str], load: dict, images: dict, test_data: list[dict] | None = None) -> dict:
+        body = {"running_jobs": running_jobs, "load": load, "version": __version__, "images": images}
+        if test_data is not None:
+            body["test_data"] = test_data       # the saved test data this runner holds (metadata only)
+        return self._call("POST", "/heartbeat", json=body) or {}
 
     def claim(self, slots: int, wait_seconds: int, capabilities: list[str] | None = None) -> dict | None:
         """The job document (schemas/runner_job.schema.json), or None (204: nothing to do)."""

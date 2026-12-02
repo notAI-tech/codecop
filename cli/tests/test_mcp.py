@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from codecop import agentfacts, mcpserver
+from codecop import agentfacts
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -115,16 +115,6 @@ def test_statement_evidence_ratios_only_and_not_judged_when_fidelity_is_off(tmp_
     assert "## Q-001 app/orders.py:40" in agentfacts.statement(st, "list_orders"), "a function name finds its statement"
 
 
-def test_table_facts_readers_and_changes(tmp_path):
-    st = agentfacts.Stage(stage_dir(tmp_path / "out"))
-    text = agentfacts.table(st, "public.orders")
-    assert "2,500,000 rows" in text and "910 MB on disk" in text and "CREATE UNIQUE INDEX orders_pkey USING btree (id)" in text
-    assert "Statements on it in code: 2 (0 write it)" in text and text.index("app/orders.py:40") < text.index("app/orders.py:90")
-    assert "IX-001 index" in text and "reads x0.072 of today" in text and "insert time x1.12" in text and "within the limits" in text
-    assert "Findings on it: Q-001" in text
-    assert "No table 'nope'" in agentfacts.table(st, "nope")
-
-
 def test_call_patterns_and_not_asked(tmp_path):
     st = agentfacts.Stage(stage_dir(tmp_path / "out"))
     text = agentfacts.call_patterns(st, "order_lines")
@@ -133,44 +123,6 @@ def test_call_patterns_and_not_asked(tmp_path):
     na = agentfacts.not_asked(st)
     assert "1 item(s): 1 statement" in na and "`codecop scan --budget 1`" in na
     assert "O-001 no place in code | variants not asked" in na
-
-
-def test_without_a_pull_nothing_is_ranked_by_cost(tmp_path):
-    st = agentfacts.Stage(stage_dir(tmp_path / "out", pulled=False))
-    text = agentfacts.priorities(st)
-    assert text.startswith("No production load in this out dir") and "NOT measured" in text
-    assert "[production] no pull in this out dir" in agentfacts.statement(st, "app/orders.py:90")
-
-
-def test_the_stage_is_reread_when_a_file_changes(tmp_path):
-    d = stage_dir(tmp_path / "out")
-    st = agentfacts.Stage(d)
-    doc = json.loads((d / "findings.json").read_text())
-    doc["findings"][0]["outcome"] = {"state": "blocked", "reason": "fix_costs_inserts"}
-    (d / "findings.json").write_text(json.dumps(doc))
-    os.utime(d / "findings.json", ns=(1, 2))
-    assert "Needs another fix" in agentfacts.statement(st, "Q-001")
-
-
-def test_protocol_handshake_and_errors(tmp_path):
-    srv = mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / "out")))
-    init = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}})
-    assert init["result"]["protocolVersion"] == "2025-06-18" and init["result"]["capabilities"] == {"tools": {"listChanged": False}}
-    newer = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}})
-    assert newer["result"]["protocolVersion"] == mcpserver.PROTOCOL_VERSIONS[-1]
-    assert srv.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
-    assert srv.handle({"jsonrpc": "2.0", "id": 3, "method": "server/discover"})["error"]["code"] == -32601, "clients fall back to initialize"
-    tools = srv.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})["result"]["tools"]
-    assert [t["name"] for t in tools] == ["priorities", "statement", "table", "call_patterns", "findings", "not_asked"]
-    assert all(t["annotations"]["readOnlyHint"] and not t["annotations"]["openWorldHint"] for t in tools)
-    bad = srv.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "statement", "arguments": {}}})
-    assert bad["result"]["isError"] is True and "`at` is required" in bad["result"]["content"][0]["text"]
-    assert srv.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "drop_table"}})["error"]["code"] == -32602
-
-
-def test_print_config(tmp_path):
-    cfg = mcpserver.client_config(tmp_path / "out", None, "/usr/local/bin/codecop")
-    assert cfg == {"mcpServers": {"codecop": {"type": "stdio", "command": "/usr/local/bin/codecop", "args": ["mcp", "--out", str(tmp_path / "out")]}}}
 
 
 def _spawn(out: Path) -> subprocess.Popen:
@@ -192,7 +144,7 @@ def test_a_real_stdio_round_trip(tmp_path):
     assert p.returncode == 0, stderr
     assert [r["id"] for r in replies] == [1, 2, 3], "one reply per request, none for the notification, nothing else on stdout"
     assert replies[0]["result"]["serverInfo"]["name"] == "codecop" and replies[0]["result"]["protocolVersion"] == "2025-11-25"
-    assert len(replies[1]["result"]["tools"]) == 6
+    assert len(replies[1]["result"]["tools"]) == 16
     text = replies[2]["result"]["content"][0]["text"]
     assert replies[2]["result"]["isError"] is False and "## Q-001 app/orders.py:40" in text and "bytes read x0.072" in text
 

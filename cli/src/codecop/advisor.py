@@ -62,6 +62,11 @@ DEFAULTS = {
     "static_loop_factor": 10.0,         # without a pull: a statement in a loop weighs this many times one that is not
     "vm_touch_share": 0.2,              # index-only claims: share of heap pages rewritten without VACUUM for the honest run
     "regression_ratio": 1.15,           # a statement the index does not serve that touches more than this x its pages got worse
+    # a measured statement whose time with the index is more than this x its time without, and slower by more than
+    # `regression_time_floor_ms` (timer noise on sub-millisecond runs), got slower: the index is a trade-off, never Fixed,
+    # even when it reads the same rows and pages
+    "regression_time_ratio": 1.5,
+    "regression_time_floor_ms": 0.2,
     "max_measured_per_suggestion": 40,  # statements measured per suggestion (served first, then the table's others)
     "max_tables": 400,                  # tables looked at per run, heaviest first
     "min_table_rows": 10_000,           # a table with fewer rows (real catalog) gets no suggestion: a scan of it is cheap
@@ -74,7 +79,10 @@ BOOL_DEFAULTS = {"covering": True, "expressions": True, "join_keys": True, "part
                  # a candidate that only adds equality columns to statements an existing index already pins by equality
                  "propose_eq_refinements": False,
                  # a key made of boolean columns only (by type) is not proposed
-                 "skip_boolean_keys": True}
+                 "skip_boolean_keys": True,
+                 # a statement whose plan (EXPLAIN without running it) a suggested index leaves unchanged is not run again
+                 # with the index: its baseline stands for that run (it reads the same pages); false runs every one again
+                 "same_plan_reuse": True}
 LIST_DEFAULTS = {
     # functions an expression index can be built on (IMMUTABLE in PostgreSQL); a filter on any other function of a
     # column is not given an expression index
@@ -92,7 +100,10 @@ REASONS = {
     "blocked": ("no_variant_reads_less", "fix_results_differ", "fix_costs_inserts", "insert_cost_near_limit", "fix_slows_other_statements"),
     "not_judged": ("bench_not_run", "statements_not_runnable", "sandbox_table_not_loaded", "sandbox_could_not_run", "sameness_not_shown",
                    "insert_cost_not_measured", "parameters_match_no_rows"),
-    "nothing_to_gain": ("already_cheap_measured",),
+    "nothing_to_gain": ("already_cheap_measured",
+                        # verified, and not a fix of its own (advisor_worth.py): an alternative of a kept suggestion, or a
+                        # negligible saving at the size measured
+                        "same_as_another", "negligible_gain"),
 }
 KINDS = ("index", "partial_index", "covering_index", "expression_index")
 WIDE_TYPE = re.compile(r"\b(?:json|jsonb|bytea|tsvector|xml)\b|\[\]", re.I)
@@ -1306,8 +1317,33 @@ def hygiene(defs: dict[str, TableDef], facts=None) -> list[dict]:
 
 # ---- outcomes, after the sandbox ----------------------------------------------------------------------------------
 
-def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = None, bench_ran: bool = False) -> dict:
-    """One of the four states for one suggestion, from what advisor_bench measured (`measured`: its record)."""
+def slower_in_time(rows: list[dict], settings: dict | None = None) -> list[dict]:
+    """The measured statements (served or not) the index made clearly slower in time: after > regression_time_ratio x
+    before and slower by more than regression_time_floor_ms. Rows and pages equal do not excuse it: the time is what the
+    caller waits for. [{statement, before_ms, after_ms, ratio, serves}]."""
+    cfg = {**DEFAULTS, **{k: v for k, v in (settings or {}).items() if k in DEFAULTS and isinstance(v, (int, float))}}
+    ratio, floor = float(cfg["regression_time_ratio"]), float(cfg["regression_time_floor_ms"])
+    out = []
+    for x in rows or []:
+        b, a = x.get("before") or {}, x.get("after") or {}
+        if b.get("ok") is False or a.get("ok") is False:
+            continue
+        try:
+            bm, am = float(b.get("duration_ms")), float(a.get("duration_ms"))
+        except (TypeError, ValueError):
+            continue
+        if bm > 0 and am > ratio * bm and am - bm > floor:
+            out.append({"statement": x.get("statement"), "before_ms": round(bm, 3), "after_ms": round(am, 3), "ratio": round(am / bm, 2),
+                        "serves": bool(x.get("serves"))})
+    return out
+
+
+def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = None, bench_ran: bool = False,
+               settings: dict | None = None, write_class: dict | None = None, blocker_settings: dict | None = None) -> dict:
+    """One of the four states for one suggestion, from what advisor_bench measured (`measured`: its record). `settings`:
+    the advisor's (DEFAULTS), for the time-regression thresholds. `write_class`: how busy the suggestion's table is with
+    inserts (worth.write_class): the insert limit is then weighed exactly as a statement finding's (worth.reweigh_insert),
+    so one index on one table gets one verdict whichever path proposed it."""
     from . import blockers
 
     def done(state, reason, src="sandbox", **ev):
@@ -1329,8 +1365,14 @@ def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = No
     if "rejected" in honest:
         return done("blocked", "fix_results_differ", statements=len(ran))
     regress = [x["statement"] for x in others if x.get("verdict") == "slower"]
+    # a statement the index is meant to serve that got slower with it: never Fixed while one does
+    regress += [x["statement"] for x, h in zip(ran, honest) if h == "slower" or x.get("verdict") == "slower"]
+    slow = slower_in_time([x for x in measured.get("statements") or [] if x.get("verdict") not in ("failed", "untested")], settings)
+    regress += [x["statement"] for x in slow if x["statement"] not in regress]
     wins = [x for x, h in zip(ran, honest) if h == "win"]
     ev = {"statements_measured": len(ran), "statements_won": len(wins), "claimed_not_measured": len(s.get("serves") or []) - len(ran)}
+    if slow:
+        ev["slower_in_time"] = slow
     if wins:
         ic = s.get("write_cost")
         if ic and ic.get("measured"):
@@ -1338,6 +1380,10 @@ def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = No
             from .writecost import near_limit, settings_of as wc_settings, within
             wc = wc_settings(insert_settings)
             ic = s["write_cost"] = {**ic, "within": within(ic, wc), "near_limit": near_limit(ic, wc)}
+            if write_class:
+                from . import worth
+                ic = s["write_cost"] = worth.reweigh_insert(ic, write_class, blockers.settings_of(blocker_settings),
+                                                            float(wc["insert_cost_max_time_ratio"]), insert_settings)
         ok, costly, unmeasured = blockers.insert_cost_rule([{"kind": "index", "insert_cost": ic}], insert_settings or {})
         if regress:
             return done("blocked", "fix_slows_other_statements", **ev, slower=regress, trade_off=True)
@@ -1382,7 +1428,8 @@ VERDICT_OF = {"verified": "verified", "no_variant_reads_less": "no_change", "fix
               "fix_costs_inserts": "trade_off", "insert_cost_near_limit": "trade_off", "regresses_other_statements": "regresses",
               "bench_not_run": "claimed", "claimed_not_measured": "claimed", "sandbox_table_not_loaded": "failed",
               "sandbox_could_not_run": "failed", "sameness_not_shown": "evidence_only", "insert_cost_not_measured": "not_measured",
-              "parameters_match_no_rows": "not_measured", "already_cheap_measured": "no_change"}
+              "parameters_match_no_rows": "not_measured", "already_cheap_measured": "no_change", "same_as_another": "superseded",
+              "negligible_gain": "no_change"}
 WRITE_COST_KEYS = ("measured", "reason", "rows", "blocks", "rounds", "insert_time_ratio", "insert_time_ratios", "insert_time_ratio_range",
                    "written_bytes_ratio", "wal_bytes_ratio", "storage_ratio", "parts_ratio", "within", "near_limit", "thresholds",
                    "index_bytes", "wal_from")
@@ -1465,6 +1512,16 @@ def shared(s: dict, clean=lambda t: t) -> dict:
     if isinstance(s.get("visibility"), dict):
         ed["visibility"] = _plain(s["visibility"])
     ev = {k: x for k, x in (v.get("evidence") or {}).items() if _scalar(x) or (isinstance(x, list) and all(_scalar(y) for y in x))}
+    slow = {x.get("statement"): x for x in (v.get("evidence") or {}).get("slower_in_time") or [] if isinstance(x, dict)}
+    words = ""
+    if v.get("reason") == "fix_slows_other_statements" and slow:
+        top = max(float(x.get("ratio") or 0) for x in slow.values())
+        words = (f"{len(slow)} measured statement(s) ran clearly slower with it (up to x{top:g} the time): a trade-off, "
+                 "not a fix")
+        ev["slower_in_time"] = len(slow)
+        ev["slower_in_time_max_ratio"] = top
+    elif v.get("reason") == "same_as_another" and (v.get("evidence") or {}).get("same_fix_of") == "statement_finding":
+        words = f"verified, the same index as statement finding {(v.get('evidence') or {}).get('same_fix_as')} (a permutation, a covering twin or a prefix): counted there once"
     wc = s.get("write_cost")
     size = s.get("size") or {}
     shares = [x["weight_share"] for x in measured if x.get("weight_share") is not None]
@@ -1480,9 +1537,10 @@ def shared(s: dict, clean=lambda t: t) -> dict:
         "size": {"bytes_sandbox": size.get("index_bytes"), "table_bytes_sandbox": None, "basis": size.get("at") or "sandbox scale"}
         if size.get("index_bytes") is not None else None,
         "verdict": VERDICT_OF.get(reason, "claimed"),
-        "outcome": {"state": v.get("state") or "not_judged", "reason": reason, "evidence": ev},
+        "outcome": {"state": v.get("state") or "not_judged", "reason": reason, "evidence": ev, **({"words": words} if words else {})},
         "basis": "rule",
-        "others_measured": [{"statement": x.get("statement"), "finding": None, "verdict": x.get("verdict"),
+        "others_measured": [{"statement": x.get("statement"), "finding": None,
+                             "verdict": "slower" if x.get("statement") in slow else x.get("verdict"),
                              "read_ratio": round(((x.get("after") or {}).get("read_bytes") or 0) /(x.get("before") or {})["read_bytes"], 4)
                              if (x.get("before") or {}).get("read_bytes") else None}
                             for x in s.get("not_served_checked") or []],
