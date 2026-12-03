@@ -8,7 +8,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import QUERY, STATES, Context, ContractError, all_kinds, get, handoff_text, site_id
+from . import QUERY, STATES, Context, ContractError, all_kinds, finding, get, handoff_text, outcome, site_id
+from .. import crashlog
 
 DIR = "kinds"
 # the fields discovery adds to a kind's site from the shared trace (origins.annotate): entry points, request path, loops
@@ -163,11 +164,24 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
                 ctx.say(f"kind {k.name}: the agent step stopped ({type(e).__name__}: {e})")
     found = []
     sites = {s.get("id"): s for s in ctx.sites()}
-    for f in k.verify(ctx, cands) or []:
-        check(f, k.name)
-        site = sites.get(f["id"])
-        if site is not None and (f.get("origin") or {}).get("kind") in (None, "unknown"):
-            f["origin"] = origin_of(site)
+    try:
+        verified = list(k.verify(ctx, cands) or [])
+    except Exception as e:      # noqa: BLE001 -- one candidate must not lose the kind: each is verified alone
+        if crashlog._exit(e):
+            raise
+        crashlog.record(ctx.out_dir, f"kind {k.name}: verify (each candidate is tried alone)", e)
+        verified = []
+        good, bad = crashlog.isolate(f"kind {k.name}", lambda one: verified.extend(k.verify(ctx, one) or []), cands,
+                                     lambda c: c.get("id"), ctx.out_dir)
+        verified += [internal_error_finding(k.name, c, fid) for c, fid in bad]
+    for f in verified:
+        try:
+            check(f, k.name)
+            site = sites.get(f["id"])
+            if site is not None and (f.get("origin") or {}).get("kind") in (None, "unknown"):
+                f["origin"] = origin_of(site)
+        except Exception as e:      # noqa: BLE001
+            f = internal_error_finding(k.name, f, crashlog.fault(f"kind {k.name} {f.get('id') if isinstance(f, dict) else f}", e, ctx.out_dir))
         found.append(f)
     found = with_heat(found, ctx)
     doc = {"schema_version": 1, "kind": k.name, "generated_at": now(), "sites": len(ctx.sites()),
@@ -178,6 +192,16 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
         from .. import testdata
         testdata.save_regex_inputs(ctx.out_dir, doc)       # saved test data, kind regex_inputs: what the inputs were
     return doc
+
+
+def internal_error_finding(kind: str, item, fid: str) -> dict:
+    """A candidate or finding CodeCop itself failed on: could not be judged, internal error <id> (errors.log)."""
+    item = item if isinstance(item, dict) else {}
+    site = item.get("site") if isinstance(item.get("site"), dict) else item
+    return finding(kind, id=str(item.get("id") or f"internal-{fid}"), title=str(item.get("title") or item.get("symbol") or "")[:200],
+                   site={k: site.get(k) for k in ("file", "line", "symbol") if isinstance(site.get(k), (str, int))},
+                   outcome=outcome(kind, "not_judged", "internal_error", source="run", evidence={"error_id": fid}),
+                   summary=f"could not be judged: internal error {fid}")
 
 
 def with_heat(found: list[dict], ctx: Context) -> list[dict]:
@@ -245,8 +269,12 @@ def merge(data: dict, out_dir: Path, names: list[str] | None = None, heat_facts=
             continue
         found = []
         for i, f in enumerate(doc.get("findings") or [], 1):
-            if isinstance(f, dict):
-                found.append({**f, "finding": f.get("finding") or f"{k.prefix}-{i:03d}", "kind": k.name})
+            try:
+                check(f, k.name)
+                summary([f], 0)
+            except Exception as e:      # noqa: BLE001 -- a malformed finding is that finding's internal error, not the report's
+                f = internal_error_finding(k.name, f, crashlog.fault(f"report: {k.name} finding {i}", e, out_dir))
+            found.append({**f, "finding": f.get("finding") or f"{k.prefix}-{i:03d}", "kind": k.name})
         out["findings"] = [f for f in out["findings"] if (f.get("kind") or QUERY) != k.name] + found
         section[k.name] = {"label": k.label, **summary(found, int(doc.get("sites") or 0))}
     if section:
@@ -261,34 +289,41 @@ def merge(data: dict, out_dir: Path, names: list[str] | None = None, heat_facts=
 
 
 def report_html(out_dir: Path, data: dict, root: Path | None = None) -> str:
-    """report.html's sections of the other kinds: each kind's own `report_html`, else a generic table."""
-    from ..report import e
+    """report.html's sections of the other kinds: each kind's own `report_html`, else a generic table. A section that
+    fails is left out (an internal error in errors.log), never the report."""
     parts = []
     for name, meta in (data.get("kinds") or {}).items():
-        k = get(name)
-        found = [f for f in data.get("findings") or [] if f.get("kind") == name]
-        custom = ""
-        if k is not None:
-            try:
-                custom = k.report_html(context(root or out_dir, out_dir, name, inventory=None), found) or ""
-            except Exception:       # noqa: BLE001
-                custom = ""
-        if custom:
-            parts.append(custom)
-            heated = [f for f in found if (f.get("heat") or {}).get("words")]
-            if heated:      # the kind's own section is kept; how often each finding runs is listed under it, in rank order
-                parts.append(f"<h3>{e(meta.get('label') or name)}: how often each runs</h3><table><tr><th>finding</th><th>where</th>"
-                             "<th>state</th><th>heat</th><th>basis</th></tr>" + "".join(
-                                 f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:{e((f.get('site') or {}).get('line'))}</td>"
-                                 f"<td>{e((f.get('outcome') or {}).get('state'))}</td><td>{e(f['heat'].get('level'))} "
-                                 f"({e(f['heat'].get('source'))}, {e(f['heat'].get('confidence'))})</td><td>{e(f['heat']['words'])}</td></tr>"
-                                 for f in heated) + "</table>")
-            continue
-        rows = "".join(f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:{e((f.get('site') or {}).get('line'))}</td>"
-                       f"<td>{e(f.get('title'))}</td><td>{e((f.get('outcome') or {}).get('state'))}</td>"
-                       f"<td>{e(((f.get('heat') or {}).get('words')) or '')}</td><td><pre>{e(handoff_text(f))}</pre></td></tr>"
-                       for f in found)
-        parts.append(f"<h2>{e(meta.get('label') or name)}</h2><p class=muted>{meta.get('sites', 0)} call sites, {meta.get('findings', 0)} findings</p>"
-                     f"<table><tr><th>finding</th><th>where</th><th>what</th><th>state</th><th>how often it runs</th><th>proof and hand-off</th></tr>"
-                     f"{rows}</table>")
+        parts.append(crashlog.guard(f"report: {name} section", lambda n=name, m=meta: _kind_html(out_dir, data, root, n, m), "", out_dir))
+    return "".join(parts)
+
+
+def _kind_html(out_dir: Path, data: dict, root: Path | None, name: str, meta: dict) -> str:
+    from ..report import e
+    parts = []
+    k = get(name)
+    found = [f for f in data.get("findings") or [] if f.get("kind") == name]
+    custom = ""
+    if k is not None:
+        try:
+            custom = k.report_html(context(root or out_dir, out_dir, name, inventory=None), found) or ""
+        except Exception:       # noqa: BLE001
+            custom = ""
+    if custom:
+        parts.append(custom)
+        heated = [f for f in found if (f.get("heat") or {}).get("words")]
+        if heated:      # the kind's own section is kept; how often each finding runs is listed under it, in rank order
+            parts.append(f"<h3>{e(meta.get('label') or name)}: how often each runs</h3><table><tr><th>finding</th><th>where</th>"
+                         "<th>state</th><th>heat</th><th>basis</th></tr>" + "".join(
+                             f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:{e((f.get('site') or {}).get('line'))}</td>"
+                             f"<td>{e((f.get('outcome') or {}).get('state'))}</td><td>{e(f['heat'].get('level'))} "
+                             f"({e(f['heat'].get('source'))}, {e(f['heat'].get('confidence'))})</td><td>{e(f['heat']['words'])}</td></tr>"
+                             for f in heated) + "</table>")
+        return "".join(parts)
+    rows = "".join(f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:{e((f.get('site') or {}).get('line'))}</td>"
+                   f"<td>{e(f.get('title'))}</td><td>{e((f.get('outcome') or {}).get('state'))}</td>"
+                   f"<td>{e(((f.get('heat') or {}).get('words')) or '')}</td><td><pre>{e(handoff_text(f))}</pre></td></tr>"
+                   for f in found)
+    parts.append(f"<h2>{e(meta.get('label') or name)}</h2><p class=muted>{meta.get('sites', 0)} call sites, {meta.get('findings', 0)} findings</p>"
+                 f"<table><tr><th>finding</th><th>where</th><th>what</th><th>state</th><th>how often it runs</th><th>proof and hand-off</th></tr>"
+                 f"{rows}</table>")
     return "".join(parts)

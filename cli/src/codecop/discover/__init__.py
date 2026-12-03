@@ -23,7 +23,7 @@ from ..sqlinfo import (NON_SQL, NOT_CLICKHOUSE, analyze, fingerprint, guess_engi
                        resolve_template_tokens, write_targets)
 from . import dialect, orm_stats, origins
 from . import schema as schema_mod
-from . import schema_ent
+from . import chrow, schema_ent
 from .base import BARE_DDL, READ, RawSite, is_test_path, load_rules, path_engine, read_text, receiver_engine
 
 SCHEMA_VERSION = 1
@@ -316,6 +316,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     sql_functions: list[dict] = []     # CREATE FUNCTION ... LANGUAGE sql in .sql files (schema.find_sql_functions)
     added_columns: list[dict] = []     # ALTER TABLE ... ADD COLUMN, applied in migration order
     texts: list[tuple[str, str]] = []
+    row_tables: list = []              # ClickHouse row structs linked to a table (chrow.py): columns from code
     name_consts: dict[str, set[str]] = {}
     _lock_dirs.clear()
     evidence = dialect.Evidence(dialect.skill_roots(files))
@@ -357,6 +358,8 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
             renames.extend(schema_mod.find_renames(f, text))
         if "ALTER" in text or "alter table" in text:
             added_columns.extend(schema_mod.find_added_columns(f, text))
+        if (ext == ".go" and 'ch:"' in text) or (ext == ".rs" and "Row" in text and "clickhouse" in text):
+            row_tables.extend(t for t in chrow.find_tables(f, text) if not is_test_path(f))
         if ext == ".go" and schema_ent.is_ent_schema(f, text):
             tables.extend(schema_ent.find_tables(f, text))     # ent's generated schema: the tables ent creates at start-up
         if ext in (".yml", ".yaml", ".md", ".toml", ".sh", ".tf", ".env", "") or base.startswith(("Dockerfile", "Jenkinsfile")):
@@ -455,6 +458,11 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     app_reads = {t.split(".")[-1] for r, info in live if info is not None and not r.is_test and info.kind in ("select", "insert", "update", "delete")
                  for t in info.tables}
     tables = schema_mod.merge_tables(tables, referenced, renames, index_defs, added_columns, app_reads=app_reads, dropped=index_drops)
+    have = {t.name.split(".")[-1].lower() for t in tables}
+    for t in sorted(row_tables, key=lambda t: -len(t.columns)):    # only a table no DDL defines; the widest struct wins
+        if t.name.lower() not in have and len(t.columns) > 1:
+            have.add(t.name.lower())
+            tables.append(t)
     # `ENGINE=InnoDB` is a MySQL storage engine, not a ClickHouse table engine
     not_ch = ("innodb", "myisam", "aria", "ndb", "ndbcluster", "tokudb")
     ch_tables = {t.name.split(".")[-1] for t in tables if t.engine and t.engine.lower() not in not_ch}
@@ -583,6 +591,13 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     probed = probes_mod.missed(root, sites) if (settings or {}).get("probes", True) is not False else None
     # best effort: which coding agent wrote each site's line (git blame and commit signals; [discover.attribution])
     from .. import attribution
+    from .. import gaps as gaps_mod     # libraries the repository uses that no discover module reads yet (gaps.py)
+    try:
+        summary["unread_libraries"] = gaps_mod.find(root, files, sites)
+    except Exception as exc:  # noqa: BLE001 - a hint, never a failed discover
+        summary["unread_libraries"] = []
+        if progress:
+            progress(f"unread libraries not listed: {exc}")
     summary["attribution"] = attribution.annotate(root, [sites, *kind_raw.values()], (settings or {}).get("attribution"), log=progress)
     return {
         **({"probes": probed} if probed is not None else {}),

@@ -38,6 +38,7 @@ def _in_hunks(file: str, line: int, hunks: dict | None) -> bool:
 
 def _unindexed(f: dict, large: int) -> dict | None:
     mf = ((f.get("outcome") or {}).get("evidence") or {}).get("matters_from") or {}
+    mf = mf if isinstance(mf, dict) else {}
     for a in f.get("access") or []:
         filters = [x for x in a.get("filters") or [] if isinstance(x, dict) and x.get("column")]
         if not filters or any(x.get("key") not in ("none", "skipped", None) for x in filters):

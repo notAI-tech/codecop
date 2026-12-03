@@ -80,9 +80,35 @@ def is_trade_off(f: dict) -> bool:
 
 
 WRITE_COST_UNKNOWN_REASONS = {"insert_cost_not_measured"}
+
+# Faster only by sending many more calls at once (calls in a loop, a bounded gather): suggested with its bound, never proven.
+SUGGESTED_REASONS = {"calls.fix_raises_concurrency"}
+
+
+def suggested_words(o: dict) -> str:
+    """"time 611 \u2192 215 ms \u00b7 in flight 1 \u2192 8 \u00b7 connections 2 \u2192 15 \u00b7 bound 8" from a suggested outcome's evidence."""
+    ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else {}
+
+    def n(v):
+        return f"{v:,.0f}" if isinstance(v, (int, float)) else "?"
+    ms = ev.get("loop_ms") if isinstance(ev.get("loop_ms"), list) and len(ev["loop_ms"]) == 2 else [None, None]
+    parts = [f"time {n(ms[0])} \u2192 {n(ms[1])} ms"]
+    for key, word in (("peak_in_flight", "in flight"), ("connections", "connections")):
+        pair = (ev.get("costs") or {}).get(key)
+        if isinstance(pair, list) and len(pair) == 2:
+            parts.append(f"{word} {n(pair[0])} \u2192 {n(pair[1])}")
+    if ev.get("bound"):
+        parts.append(f"bound {n(ev['bound'])}")
+    return " \u00b7 ".join(parts)
+
+
+def display_state(o) -> str:
+    """The outcome's state as drawn: "suggested" for a fix that is faster only by sending many calls at once."""
+    o = o if isinstance(o, dict) else {}
+    return "suggested" if o.get("reason") in SUGGESTED_REASONS else (o.get("state") or "")
 # verified in the sandbox and still not a fix worth doing (worth.py): outcome nothing_to_gain with one of these reasons
 VERIFIED_NOT_WORTH = {"negligible_gain": "negligible", "already_indexed": "already_indexed", "same_as_another": "same_fix"}
-PROOF_WORDS = {"proven": "Verified win", "trade_off": "Trade-off", "write_cost_unknown": "Reads less, write cost not measured",
+PROOF_WORDS = {"proven": "Verified win", "suggested": "Faster, can choke the service it calls", "trade_off": "Trade-off", "write_cost_unknown": "Reads less, write cost not measured",
                "negligible": "Low value fix", "already_indexed": "Low value fix: already indexed",
                "same_fix": "Same fix as another finding",
                "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain",
@@ -98,6 +124,8 @@ def proof_state(f: dict) -> str:
     already has, the same index as another finding's)."""
     o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
     state = o.get("state") if isinstance(o.get("state"), str) else ""
+    if o.get("reason") in SUGGESTED_REASONS:
+        return "suggested"
     if f.get("status") == "verified":
         if is_trade_off(f):
             return "trade_off"

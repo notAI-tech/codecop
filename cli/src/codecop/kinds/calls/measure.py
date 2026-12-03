@@ -48,6 +48,7 @@ SETTINGS = {
     "java_pool": 4,             # the JVM common pool's parallelism in the replay (CompletableFuture without an executor)         # a caller's per-item loop this many calls up shows the call repeats; further is not counted
     "loop_items": 20,           # calls in a loop: the items replayed (the verdict's size; the item count judged at is a note, the code or a default)
     "loop_bound": 8,            # calls in a loop: at most this many in flight in the fix (a bounded gather, a thread pool)
+    "loop_max_rise": 2.0,       # calls in a loop: a fix whose calls in flight or connections opened rise more than this many times is a trade-off
     "loop_runs": 3,             # calls in a loop: runs per side, interleaved
     "embed_item_ms": 1.0,       # the stand-in embeddings API's server time per input (batching saves round trips, not this)
     "batch_max": 2048,          # inputs per batched embeddings call in the fix (the API's own limit)

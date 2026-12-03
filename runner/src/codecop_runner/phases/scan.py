@@ -239,7 +239,11 @@ class ScanPhase(Phase):
                         # volume, and the scan resumes from it: the server may try the job again
                         return PhaseResult(False, code, f"{step} ran out of memory; a retry resumes from the out volume",
                                            state_reason=reason, retry=True)
-                    return PhaseResult(False, code, f"{step} exited {code}", state_reason=reason)
+                    from ..job import exit_meaning
+                    meaning = exit_meaning(code, f"scan-{step}" in (getattr(ctx, "oom_roles", None) or []))
+                    said = f"{step} exited {code}" + (f" ({meaning})" if meaning else "")
+                    ctx.sink.line(ctx.phase, "runner", said + "\n")
+                    return PhaseResult(False, code, said, state_reason=reason)
                 if step == "scan" and ctx.job.get("kind") == "pr_scan":
                     dirs = engine_dirs(ctx.docker.read_file(ctx.reader(), "/out/engines.json"))
                     steps += pr_steps(ctx, dirs)

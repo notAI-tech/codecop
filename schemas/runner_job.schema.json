@@ -52,7 +52,8 @@
             "scan",
             "pr_scan",
             "db_check",
-            "prove"
+            "prove",
+            "build"
           ]
         },
         "trigger": {
@@ -64,7 +65,9 @@
             "schedule",
             "base_for_pr",
             "retry",
-            "cli"
+            "cli",
+            "gap",
+            "ticket"
           ]
         },
         "attempt": {
@@ -338,6 +341,13 @@
               "description": "The job's page, for links in logs."
             }
           }
+        },
+        "build": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`build` only: the gap the builder closes (`gap_key` such as go:some/orm, `evidence` counts, `base_sha` of the input tarball). The input tarball is the code base the builder changes; the job's repository is read-only evidence."
         },
         "input": {
           "type": [

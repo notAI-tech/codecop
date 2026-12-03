@@ -83,7 +83,7 @@ class FetchPhase(Phase):
     name = "fetch"
 
     def applies(self, ctx) -> bool:
-        return bool(ctx.job.get("repo")) and ctx.job.get("kind") in ("scan", "pr_scan")
+        return bool(ctx.job.get("repo")) and ctx.job.get("kind") in ("scan", "pr_scan", "build")
 
     def run(self, ctx) -> PhaseResult:
         job = ctx.job

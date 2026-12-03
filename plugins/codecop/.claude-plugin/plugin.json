@@ -1,0 +1,11 @@
+{
+  "name": "codecop",
+  "description": "CodeCop's hosted MCP server (OAuth sign-in) and the codecop skill: when and how a coding agent uses CodeCop's measured evidence.",
+  "version": "0.1.0",
+  "author": { "name": "CodeCop" },
+  "homepage": "https://app.codecop.dev",
+  "privacyPolicyUrl": "https://app.codecop.dev/privacy",
+  "mcpServers": {
+    "codecop": { "type": "http", "url": "https://app.codecop.dev/api/v1/mcp" }
+  }
+}

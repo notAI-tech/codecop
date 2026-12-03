@@ -7,6 +7,7 @@ instead of going through a language parser.
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import asdict, dataclass, field
 
@@ -37,7 +38,7 @@ DEFAULT_MAX_TABLE_TAIL_CHARS = 2500
 MAX_TABLE_TAIL_CHARS = DEFAULT_MAX_TABLE_TAIL_CHARS
 STRING_END = re.compile(r'"""|\'\'\'|"#|`\s*[;,)]|"\s*[;,)]\s*$|;\s*$', re.M)
 # the engine name, or the template token that stands for it (`ENGINE @merge_tree`, `ENGINE = {{ .Engine }}`)
-ENGINE = re.compile(r"\bENGINE\s*=?\s*(\w+|@\w+|\{\{[^{}]*\}\}|\$\{[^{}]*\}|«[^»]*»)\s*(\([^)]*\))?", re.I)
+ENGINE = re.compile(r"\bENGINE\s*=?\s*(\w+|@\w+|\{\{[^{}]*\}\}|\$\{[^{}]*\}|«[^»]*»|%\(\w+\)s|\{\w+\})\s*(\([^)]*\))?", re.I)
 CLAUSE = r"\b{kw}\s+(.+?)(?=\s+(?:PARTITION\s+BY|PRIMARY\s+KEY|ORDER\s+BY|SAMPLE\s+BY|TTL|SETTINGS|COMMENT)\b|$)"
 # a quoted name may be a Nested subcolumn (`Events.Name`), and the quotes may be escaped inside a shell or YAML string
 COLUMN = re.compile(r"^\s*\\?[`\"]?(\w+(?:\.\w+)*)\\?[`\"]?\s+((?:\w+)(?:\s*\((?:[^()]|\([^()]*\))*\))?)", re.S)
@@ -150,6 +151,10 @@ def unquote_name(raw: str) -> str:
     return raw.strip("`\"")
 
 
+# a CREATE TABLE in a string of application code, run at start-up: labelled "defined in code" (schema_source "code")
+CODE_EXTS = {"py", "go", "ts", "tsx", "js", "mjs", "cjs", "rs", "java", "kt", "scala", "rb", "php", "cs", "ex", "exs"}
+
+
 def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) -> list[Table]:
     out: list[Table] = []
     local = find_name_constants(text) if "CREATE" in text.upper() else {}
@@ -171,7 +176,13 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
             values = {local[key]} if key in local else (consts or {}).get(key, set())
             if len(values) == 1:
                 name, basis = next(iter(values)), "constant"
-        if not re.fullmatch(r"[A-Za-z_][\w.]*", name):
+        names = [name]
+        if const and basis != "constant":
+            key = next(g for g in const.groups() if g)
+            names = _param_names(text, m.start(), key, local, consts) or [name]
+            if names != [name]:
+                basis = "constant"
+        if not re.fullmatch(r"[A-Za-z_][\w.]*", names[0]):
             basis = "unresolved"
         tail = text[close: close + MAX_TABLE_TAIL_CHARS]
         end = STRING_END.search(tail)
@@ -181,7 +192,8 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
         if end:
             tail = tail[: end.start()]
         tail = re.sub(r"--[^\n]*", " ", tail)
-        table = Table(name=name, name_basis=basis, defined_at=[f"{rel}:{text.count(chr(10), 0, m.start()) + 1}"])
+        table = Table(name=name, name_basis=basis, defined_at=[f"{rel}:{text.count(chr(10), 0, m.start()) + 1}"],
+                      schema_source="code" if rel.rsplit(".", 1)[-1].lower() in CODE_EXTS else "")
         eng = ENGINE.search(tail)
         if eng:
             table.engine = eng.group(1)
@@ -206,6 +218,11 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
                 table.columns.append({"name": cm.group(1), "type": " ".join(ctype.split())})
         if table.columns:
             out.append(table)
+            for other in names[1:]:
+                out.append(copy.deepcopy(table))
+                out[-1].name = other
+            if names[0] != name:
+                table.name = names[0]
     return out
 
 
@@ -228,7 +245,71 @@ def find_name_constants(text: str) -> dict[str, str]:
     """NAME = "identifier_like_value" in any language: enough to resolve table-name constants."""
     if not CONST_DEF_VALUE.search(text) or not CONST_DEF_TAIL.search(text):
         return {}
-    return {m.group(1): m.group(3) for m in CONST_DEF.finditer(text)}
+    out = {m.group(1): m.group(3) for m in CONST_DEF.finditer(text)}
+    for m in CONST_PAREN.finditer(text):      # NAME = (\n    "value"\n)
+        out.setdefault(m.group(1), m.group(3))
+    return out
+
+
+CONST_PAREN = re.compile(r"^[ \t]*([A-Z_][A-Z0-9_]{2,})\s*(?::\s*\w+\s*)?=\s*\(\s*([\"'])([A-Za-z_][\w.]{1,80})\2\s*,?\s*\)", re.M)
+_DEF = re.compile(r"^[ \t]*(?:async\s+)?(?:def|func|fn|function)\s+(\w+)\s*\(([^)]*)\)", re.M)
+
+
+def _loop_values(text: str, var: str, at: int) -> list[str]:
+    """`for k, var in NAME.items():` / `for var in NAME:` (the nearest before `at`) over a literal dict or list of names."""
+    m = None
+    for m in re.finditer(rf"\bfor\s+(?:\w+\s*,\s*)?{re.escape(var)}\s+in\s+(\w+)(\.items\(\)|\.values\(\))?", text[:at]):
+        pass
+    if not m:
+        return []
+    d = re.search(rf"^[ \t]*{re.escape(m.group(1))}\s*(?::[^=\n]*)?=\s*([\[{{(])", text, re.M)
+    if not d:
+        return []
+    opener = d.group(1)
+    closer, depth, i = {"[": "]", "{": "}", "(": ")"}[opener], 1, d.end()
+    while i < len(text) and depth and i - d.end() < 20000:
+        depth += (text[i] == opener) - (text[i] == closer)
+        i += 1
+    body = text[d.end(): i - 1] if not depth else ""
+    pat = r":\s*[\"']([A-Za-z_][\w.]*)[\"']" if m.group(2) else r"[\"']([A-Za-z_][\w.]*)[\"']"
+    return re.findall(pat, body)
+
+
+def _param_names(text: str, at: int, param: str, local: dict[str, str], consts: dict[str, set[str]] | None) -> list[str]:
+    """A CREATE TABLE written in a function whose table name is a parameter (`def ddl(table): ... {table}`): the names
+    the file's calls of that function pass (a literal, a constant, or f"{CONST}_suffix")."""
+    fn = None
+    for m in _DEF.finditer(text[:at]):
+        fn = m
+    params = [p.strip().split(":")[0].split("=")[0].split()[0].lstrip("*") if p.strip() else "" for p in (fn.group(2) if fn else "").split(",")]
+    params = [p for p in params if p not in ("self", "cls")]
+    if fn is None or param not in params:
+        return []
+    idx = params.index(param)
+    out = []
+    for c in re.finditer(rf"(?<![\w.]){re.escape(fn.group(1))}\s*\(", text):
+        if c.start() == fn.start(1) or text[max(0, c.start() - 4): c.start()].strip().endswith(("def", "func", "fn")):
+            continue
+        close = _balanced(text, c.end() - 1)
+        if close < 0 or close - c.end() > 2000:
+            continue
+        args = _split_top(text[c.end(): close - 1])
+        if idx >= len(args):
+            continue
+        a = args[idx].strip()
+        lit = re.fullmatch(r"[\"']([A-Za-z_][\w.]*)[\"']", a)
+        f = re.fullmatch(r"f[\"']\{(\w+)\}([\w.]*)[\"']", a)
+        loop = re.fullmatch(r"(?:f[\"']\{)?(\w+)(?:\}([\w.]*)[\"'])?", a)
+        if lit:
+            out.append(lit.group(1))
+        elif loop and not re.fullmatch(r"[A-Z_][A-Z0-9_]+", loop.group(1)) and _loop_values(text, loop.group(1), c.start()):
+            out += [v + (loop.group(2) or "") for v in _loop_values(text, loop.group(1), c.start())]
+        elif f or re.fullmatch(r"[A-Z_][A-Z0-9_]+", a):
+            key, rest = (f.group(1), f.group(2)) if f else (a, "")
+            vals = {local[key]} if key in local else (consts or {}).get(key, set())
+            if len(vals) == 1:
+                out.append(next(iter(vals)) + rest)
+    return list(dict.fromkeys(out))
 
 
 def _source_rank(location: str) -> int:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter
 import time
@@ -18,7 +19,15 @@ from . import __version__, crashlog, live
 from .agent import DEFAULT_AGENT
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Find, rank and test database query optimizations.")
-console = Console()
+
+
+class _Console(Console):
+    def rule(self, title="", *a, **kw):
+        crashlog.PHASE = re.sub(r"\[/?[a-z ]+\]", "", str(title)).strip()[:80] or crashlog.PHASE   # last-chance records name it
+        return super().rule(title, *a, **kw)
+
+
+console = _Console()
 err = Console(stderr=True)
 # The run a scan reports to while it works. Stage commands call _event(); outside a reported scan it does nothing.
 LIVE: live.NullRun = live.NullRun()
@@ -258,6 +267,8 @@ def discover(
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "inventory.json"
     target.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
+    from . import gaps as gaps_mod
+    gaps_mod.write(out_dir, inv["summary"].get("unread_libraries") or [])
 
     if fmt == "json":
         print(json.dumps(inv, ensure_ascii=False))
@@ -303,6 +314,9 @@ def _print_summary(inv: dict, engine: str | None, limit: int) -> None:
         console.print(f"  [bold]{title}:[/bold] " + ", ".join(f"{k} {v}" for k, v in s[key].items()))
     if s["languages_without_extractor"]:
         console.print(f"  [yellow]No extractor yet for:[/yellow] {', '.join(s['languages_without_extractor'])}")
+    from .gaps import one_line as gaps_line
+    if gaps_line(s.get("unread_libraries") or []):
+        console.print(f"  [yellow]{gaps_line(s['unread_libraries'])}[/yellow] (gaps.json; statements through them are not judged)")
 
     best: dict[str, dict] = {}
     for ev in inv["version_evidence"]:
@@ -1996,6 +2010,7 @@ def mcp(
     if print_config:
         command = shutil.which("codecop") or "codecop"
         print(json.dumps(mcpserver.client_config(out_dir, repo, command, client.server_url(server) if http else ""), indent=2))
+        err.print("Teach the agent when to use these tools: `codecop skill install` (Claude Code; --agents-md for AGENTS.md).")
         return
     settings = mcpremote.settings_of(load_config(root))
     if remote is not None:
@@ -2404,7 +2419,8 @@ def _estimator(root: Path, out_dir: Path):
 
 def _stage_dir(path: Path, out: Optional[Path]) -> tuple[Path, Path]:
     root = path.resolve()
-    return root, (out or (root / ".codecop"))
+    crashlog.OUT = out or (root / ".codecop")     # where a guarded failure is written (crashlog.guard)
+    return root, crashlog.OUT
 
 
 def _load_stage(out_dir: Path, name: str, hint: str) -> dict:
@@ -3439,8 +3455,10 @@ def _incomplete_html(data: dict, page: str) -> str:
     if not missed:
         return page
     from html import escape
-    box = ("<div style='border:2px solid #b3261e;padding:10px 14px;margin:12px 0;border-radius:6px'><b>This scan is incomplete.</b> "
-           "The report covers what finished; tracebacks are in errors.log beside findings.json.<ul>"
+    n = sum(1 for m in missed if ": internal error " in m)
+    box = ("<div style='border:2px solid #b3261e;padding:10px 14px;margin:12px 0;border-radius:6px'><b>"
+           + (f"{n} item(s) hit an internal error." if n == len(missed) else "This scan is incomplete.") + "</b> "
+           "The report covers the rest; tracebacks are in errors.log beside findings.json, under each id.<ul>"
            + "".join(f"<li>{escape(m)}</li>" for m in missed) + "</ul></div>")
     return _banner(page, box)
 
@@ -3531,11 +3549,12 @@ def report(
     loopworth.reweigh_file(out_dir, root if root.is_dir() else None, load_config(root).get("blockers"))
     pats = _patterns_of(root, out_dir)
     detail = int(((load_config(root).get("patterns") or {}).get("report_detail")) or 30)
-    groups_html = groups_view.html_section(_groups_stage(root, out_dir), detail)
+    groups_html = crashlog.guard("report: groups section", lambda: groups_view.html_section(_groups_stage(root, out_dir), detail), "", out_dir)
     has_rank = (out_dir / "rank.json").exists()
     rank_first = json.loads((out_dir / "rank.json").read_text()) if has_rank else None
-    obs = _observed_stage(root, out_dir, rank_first, (rank_first or {}).get("engine"))
-    scen = _scenarios_stage(root, out_dir, rank_first, obs, (rank_first or {}).get("engine") or (obs or {}).get("engine"))
+    obs = crashlog.guard("report: observed", lambda: _observed_stage(root, out_dir, rank_first, (rank_first or {}).get("engine")), None, out_dir)
+    scen = crashlog.guard("report: scenarios", lambda: _scenarios_stage(
+        root, out_dir, rank_first, obs, (rank_first or {}).get("engine") or (obs or {}).get("engine")), None, out_dir)
     budget_after = _budget_after(out_dir)
     # the baseline pass's statements (baseline.py), with what the bench measured of them
     from . import baseline as baseline_mod
@@ -3555,9 +3574,12 @@ def report(
         if budget_after:
             data["agent_budget"] = budget_after     # the last scan's spend, what it bought, what it did not ask
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
-        body = (report_mod.render_patterns_page(pats, inv_doc.get("repo") or {}, detail, budget_after) if pats
-                else f"<html><body>{report_mod.budget_strip(budget_after)}</body></html>")
-        (out_dir / "report.html").write_text(body.replace("</body>", kinds_pipeline.report_html(out_dir, data, root) + "</body>", 1))
+        body = crashlog.guard("report: page", lambda: report_mod.render_patterns_page(pats, inv_doc.get("repo") or {}, detail, budget_after)
+                              if pats else f"<html><body>{report_mod.budget_strip(budget_after)}</body></html>", "<html><body></body></html>", out_dir)
+        body = body.replace("</body>", kinds_pipeline.report_html(out_dir, data, root) + "</body>", 1)
+        data = _with_incomplete(out_dir, data)
+        (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
+        (out_dir / "report.html").write_text(_incomplete_html(data, body))
         _print_kinds(data)
         console.print(f"Report: [bold]{out_dir / 'report.html'}[/bold]")
         return
@@ -3605,11 +3627,23 @@ def report(
     from . import yesno_merge       # the yes/no proofs (yesno.json): a proven EXISTS / LIMIT form is the finding's verified variant
     yesno_merge.attach(rank_data, bench_data, yesno_merge.load(out_dir))
     from . import flips as flips_mod
-    data = report_mod.build_findings(rank_data, prof, bench_data, optional("inventory"),
-                                     _facts(out_dir, rank_data["engine"]), settings=load_config(root).get("blockers"),
-                                     gates=(obs or {}).get("gates"), observed=obs, joins=joins_doc or None,
-                                     bench_settings=load_config(root).get("bench"), report_settings=load_config(root).get("report"),
-                                     previous=flips_mod.load_previous(out_dir))
+    def build(cands):
+        return report_mod.build_findings({**rank_data, "candidates": cands}, prof, bench_data, optional("inventory"),
+                                         _facts(out_dir, rank_data["engine"]), settings=load_config(root).get("blockers"),
+                                         gates=(obs or {}).get("gates"), observed=obs, joins=joins_doc or None,
+                                         bench_settings=load_config(root).get("bench"), report_settings=load_config(root).get("report"),
+                                         previous=flips_mod.load_previous(out_dir))
+    try:
+        data = build(rank_data["candidates"])
+    except Exception as e:      # noqa: BLE001 -- one candidate that cannot be judged is its own internal error, not the report's
+        if crashlog._exit(e):
+            raise
+        crashlog.record(out_dir, "report: findings (each candidate is tried alone)", e)
+        good, bad = crashlog.isolate("report: finding", build, rank_data["candidates"], lambda c: c.get("finding"), out_dir)
+        data = build(good)
+        data.setdefault("outcomes", {}).setdefault("unanswered", []).extend(
+            {"id": c.get("id"), "finding": c.get("finding"), "state": "not_judged", "reason": "internal_error",
+             "next_step": "see_errors_log", "error_id": fid} for c, fid in bad)
     if base_doc is not None:
         # the statements of the pass that were not measured: one reason and one next step per call site
         base_doc = baseline_mod.load(out_dir) or base_doc
@@ -3624,19 +3658,21 @@ def report(
     from . import advisor_view, advisors
     # both advisors (advisor.json): the ClickHouse one advised again, a PostgreSQL document the bench wrote kept (it was
     # built from the repository's migrations), each with its newest bench record
-    adv = _advisor_stage(root, out_dir, rank_first, obs, scen, keep=("postgres",), pg_rank=rank_data, bench=bench_data)
+    adv = crashlog.guard("report: advisor", lambda: _advisor_stage(root, out_dir, rank_first, obs, scen, keep=("postgres",), pg_rank=rank_data,
+                                                                   bench=bench_data), None, out_dir)
     if adv:
         sh = advisors.shared(adv)
         data["table_suggestions"] = sh["table_suggestions"]       # the shared shape: no statement text, no values
         data["advisor"] = advisors.table_advice(sh["advice"])
     # every finding carries kind, harm and proof (kinds/): a query's proof is a view of its own fields; the other kinds'
     # findings are appended from their stage files
-    data = kinds_pipeline.merge(kinds_mod.with_query_contract(data), out_dir, kind_names, heat_facts=_heat_facts(root, out_dir))
+    data = crashlog.guard("report: kinds", lambda: kinds_pipeline.merge(kinds_mod.with_query_contract(data), out_dir, kind_names,
+                                                                         heat_facts=_heat_facts(root, out_dir)), data, out_dir)
     if budget_after:
         data["agent_budget"] = budget_after         # the last scan's spend, what it bought, what it did not ask
     data = _with_incomplete(out_dir, data)
     from . import writes as writes_mod
-    wdoc = writes_mod.load(out_dir)
+    wdoc = crashlog.guard("report: writes", lambda: writes_mod.load(out_dir), None, out_dir)
     if wdoc:
         # every write call site: its candidate's outcome or why it has none (writes.json), and the roll-up in findings.json
         writes_mod.with_outcomes(wdoc, data.get("findings") or [])
@@ -3649,15 +3685,25 @@ def report(
                    "kind": "write"} for r in wdoc.get("sites") or []
                   if r.get("reason") and r["reason"] != "write_same_as_another" and not r.get("finding") and r.get("site_id") not in have)
     from . import flagged, mattersfrom       # worth a look, not verified wins: first class beside the fixes (flagged.py)
-    data["flagged"] = flagged.build(data, out_dir, (load_config(root).get("report") or {}).get("flagged_skip_dirs"))
-    mattersfrom.questions(data.get("findings") or [], mattersfrom.known_sizes(data.get("profile"), data.get("table_definitions")), out_dir)
-    flagged.loop_questions(data["flagged"], out_dir)
+    data["flagged"] = crashlog.guard("report: flagged", lambda: flagged.build(
+        data, out_dir, (load_config(root).get("report") or {}).get("flagged_skip_dirs")), None, out_dir)
+    crashlog.guard("report: questions", lambda: (mattersfrom.questions(data.get("findings") or [], mattersfrom.known_sizes(
+        data.get("profile"), data.get("table_definitions")), out_dir), flagged.loop_questions(data["flagged"], out_dir)), None, out_dir)
     (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
-    if _repository_coverage(root, out_dir, data):     # the judged share of the query and write sites, counted from the files just written
+    # the judged share of the query and write sites, counted from the files just written
+    if crashlog.guard("report: coverage", lambda: _repository_coverage(root, out_dir, data), False, out_dir):
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
-    (out_dir / "report.html").write_text(_incomplete_html(data, report_mod.render_html(
-        data, patterns_view.html_section(pats, detail) + scenarios_view.html_section(scen) + advisor_view.html_section(adv, detail)
-        + groups_html + kinds_pipeline.report_html(out_dir, data, root))))
+    sections = "".join(crashlog.guard(f"report: {n} section", fn, "", out_dir) for n, fn in (
+        ("patterns", lambda: patterns_view.html_section(pats, detail)), ("scenarios", lambda: scenarios_view.html_section(scen)),
+        ("advisor", lambda: advisor_view.html_section(adv, detail)), ("groups", lambda: groups_html),
+        ("kinds", lambda: kinds_pipeline.report_html(out_dir, data, root))))
+    page = crashlog.guard("report: page", lambda: report_mod.render_html(data, sections), None, out_dir)
+    page = page or f"<!doctype html><html><body><main>{sections}</main></body></html>"
+    missed = data.get("could_not_finish")
+    data = _with_incomplete(out_dir, data)      # what failed while the page was made is named on it too
+    if data.get("could_not_finish") != missed:
+        (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    (out_dir / "report.html").write_text(_incomplete_html(data, page))
     from .apply.cli import decorate
     decorate(out_dir)      # plans written by `codecop apply` stay in the report
     table = Table(title="Findings", title_justify="left")
@@ -3973,14 +4019,19 @@ def _upload_live(run, out_dir: Path) -> None:
             err.print(f"[yellow]Not uploaded:[/yellow] the run files contain {', '.join(forbidden[:5])}")
             return
         done = run.client.upload_bundle(run.run_id, bundle)
-    except (api.ApiError, OSError, ValueError, KeyError) as e:
+    except Exception as e:      # noqa: BLE001 -- the results are on disk whatever the upload did
+        if not isinstance(e, (api.ApiError, OSError, ValueError)):
+            e = f"{crashlog.reason_of(e)} (traceback: {crashlog.record(out_dir, 'upload', e)})"
         err.print(f"[yellow]Upload failed:[/yellow] {e}. The results are in {out_dir}; `codecop push` retries.")
         return
     console.print(f"Uploaded {done.get('findings', 0)} findings and {done.get('call_sites', 0):,} call sites.")
+    for g in done.get("unread_libraries") or []:
+        console.print(f"  [yellow]{g.get('said')}[/yellow]")
     console.print(f"Dashboard: [bold]{done.get('url') or run.url}[/bold]")
 
 
 @app.command()
+@crashlog.watched
 def scan(
     path: Path = typer.Argument(Path("."), help="Repository to scan."),
     out: Optional[Path] = typer.Option(None, "--out", help="Directory for the stage files. Default: <path>/.codecop"),
@@ -4193,7 +4244,7 @@ def scan(
         except (typer.Exit, KeyboardInterrupt):
             raise
         except Exception as e:      # noqa: BLE001 -- outside any stage: the traceback is kept and the report made from what exists
-            _scan_crashed(path, out, out_dir, e, kinds=opts.get("kinds"))
+            finished = _scan_crashed(path, out, out_dir, e, kinds=opts.get("kinds"))
     finally:
         LIVE.close()
         LIVE = live.NullRun()
@@ -4217,9 +4268,9 @@ def _head_commit(root: Path) -> str:
         return ""
 
 
-def _scan_crashed(path: Path, out: Optional[Path], out_dir: Path, e: Exception, kinds=None) -> None:
+def _scan_crashed(path: Path, out: Optional[Path], out_dir: Path, e: Exception, kinds=None) -> bool:
     """A scan that died outside any stage: the traceback goes to errors.log, the step is named as could not finish, and
-    the report is made from the stage files that exist. Always ends the command non-zero (INCOMPLETE)."""
+    the report is made from the stage files that exist. True when it was (a warning); else ends non-zero (INCOMPLETE)."""
     where = crashlog.record(out_dir, "scan", e)
     crashlog.mark(out_dir, "scan", crashlog.reason_of(e))
     err.print(f"[red]The scan could not finish:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
@@ -4227,6 +4278,9 @@ def _scan_crashed(path: Path, out: Optional[Path], out_dir: Path, e: Exception, 
         try:
             console.rule("[bold]7/7 report (of what finished)[/bold]", align="left")
             report(path=path, out=out, kinds=",".join(kinds) if isinstance(kinds, (list, tuple)) else None)
+            if (out_dir / "findings.json").exists():
+                err.print("[yellow]The report covers what finished: the scan ends with a warning.[/yellow]")
+                return True
         except typer.Exit:
             pass
         except Exception as e2:      # noqa: BLE001
@@ -4632,14 +4686,14 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             raise
         except Exception as e:
             failed("Stage crashed", error=type(e).__name__)
-            where = crashlog.record(out_dir, title, e)
             if name == "discover":
+                crashlog.record(out_dir, title, e)
                 raise
             # what the earlier stages finished is kept: the run goes on to the report with what exists, this step is named
-            # there as "could not finish", and the scan ends non-zero
-            crashlog.mark(out_dir, title.split(" ", 1)[1] if " " in title else title, crashlog.reason_of(e))
-            err.print(f"[red]  {title} could not finish:[/red] {crashlog.reason_of(e)}"
-                      + (f" (traceback: {where})" if where else "") + ". The scan continues with what the earlier stages finished.")
+            # there as "could not finish" (internal error <id>)
+            fid = crashlog.fault(title.split(" ", 1)[1] if " " in title else title, e, out_dir)
+            err.print(f"[red]  {title} could not finish:[/red] internal error {fid}: {crashlog.reason_of(e)} "
+                      f"({out_dir / crashlog.ERRORS_FILE}). The scan continues with what the earlier stages finished.")
             return
         finally:
             _stage_time(stage_times, name, title, out_dir, time.monotonic() - started)
@@ -5140,13 +5194,17 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     missed = crashlog.lines(out_dir)
     if missed:
         for line in missed:
-            err.print(f"[red]  {line}[/red]", highlight=False)
-        err.print(f"[red]The scan is incomplete.[/red] The report covers what finished; tracebacks: {out_dir / crashlog.ERRORS_FILE}. "
-                  "Run the same command again: finished stages and stored answers are reused.")
-        _event("run", "failed", "failed", "Scan incomplete", {"duration_s": round(time.monotonic() - began, 1),
-                                                              "could_not_finish": missed})
-        raise typer.Exit(INCOMPLETE)
-    _event("run", "finished", "finished", "Scan finished", {"duration_s": round(time.monotonic() - began, 1)})
+            err.print(f"[yellow]  {line}[/yellow]", highlight=False)
+        produced = (out_dir / "findings.json").exists()
+        err.print(f"[{'yellow' if produced else 'red'}]{len(missed)} item(s) hit an internal error or could not finish.[/] "
+                  f"The report covers the rest; tracebacks: {out_dir / crashlog.ERRORS_FILE}.")
+        if not produced:
+            _event("run", "failed", "failed", "Scan incomplete", {"duration_s": round(time.monotonic() - began, 1),
+                                                                  "could_not_finish": missed})
+            raise typer.Exit(INCOMPLETE)
+    # results exist: the scan succeeded, with a warning per item that could not be judged or step that could not finish
+    _event("run", "finished", "finished", "Scan finished" + (f" with {len(missed)} warning(s)" if missed else ""),
+           {"duration_s": round(time.monotonic() - began, 1), **({"warnings": len(missed), "could_not_finish": missed} if missed else {})})
     return True
 
 
@@ -5305,7 +5363,8 @@ def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over
         try:
             doc = kinds_pipeline.run_kind(_MeasuredKind(k), ctx, chosen=chosen.get(k.queue_kind) if over else None, runner=runner)
         except Exception as e:      # noqa: BLE001 -- one kind must not lose the run
-            err.print(f"[yellow]  {k.name} stopped ({type(e).__name__}: {e}); the scan continues.[/yellow]")
+            fid = crashlog.fault(f"kind {k.name}", e, out_dir)
+            err.print(f"[yellow]  {k.name} stopped (internal error {fid}: {type(e).__name__}: {e}); the scan continues.[/yellow]")
             _event("run", "progress", f"kind.{k.name}", f"{k.label}: stopped", {"kind": k.name, "error": type(e).__name__})
             continue
         sm = doc["summary"]
@@ -5988,6 +6047,8 @@ def push(
     took = time.monotonic() - started
     console.print(f"Uploaded {done.get('findings', 0)} findings and {done.get('call_sites', 0):,} call sites "
                   f"({len(packed.body) / 1e6:.1f} MB compressed, {took:.1f} s).")
+    for g in done.get("unread_libraries") or []:
+        console.print(f"  [yellow]{g.get('said')}[/yellow]")
     console.print(f"Dashboard: [bold]{done.get('url') or run.get('url')}[/bold]")
 
 
@@ -6007,6 +6068,14 @@ app.add_typer(heat_app, name="heat")
 from .learncli import learn_app  # noqa: E402
 
 app.add_typer(learn_app, name="learn")
+from .ticketcli import ticket_app  # noqa: E402
+from .buildscli import builds_app  # noqa: E402
+app.add_typer(builds_app, name="builds")
+
+app.add_typer(ticket_app, name="ticket")
+from .skillcli import skill_app  # noqa: E402
+
+app.add_typer(skill_app, name="skill")
 from .datacli import data_app  # noqa: E402
 
 app.add_typer(data_app, name="data")
