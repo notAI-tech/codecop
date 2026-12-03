@@ -27,7 +27,9 @@ CHANGE_LABEL = {"filter_first_prewhere": "key predicates in PREWHERE", "probe_be
 PROOF_LABEL = {"sandbox": "provable in the sandbox", "needs_agent": "needs the agent (paid step)", "evidence_only": "evidence only",
                "trade_off": "trade-off"}
 PROOF_CLASS = {"sandbox": "verified", "needs_agent": "unverified", "evidence_only": "unverified dashed", "trade_off": "unverified dashed"}
-STATE_LABEL = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
+from .fixgroups import display_state  # noqa: E402
+
+STATE_LABEL = {"suggested": "Faster, can choke the service it calls", "fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 SHORT = {"empty_reads": "Empty runs", "key_unusable": "Key or time bound", "heavy_columns": "Heavy columns", "count_page": "Count + page"}
 COLORS = {"empty_reads": "#2f5fd0", "key_unusable": "#b3261e", "heavy_columns": "#9a6700", "count_page": "#6a4fc7", "none": "#c9ccd1"}
 VERIFY_LABEL = {"reads_the_same_table": "reads the same table", "keeps_every_row": "keeps every row (no filter, grouping or join)",
@@ -87,7 +89,7 @@ def summary_lines(doc: dict | None, limit: int = 8) -> list[str]:
         m = c.get("measured") or {}
         o = c.get("outcome") or {}
         out.append(f"  {c['id']}  {LABEL[c['scenario']]:<38} {pct(m.get('share_of_read_bytes')) if m else 'not measured':>12}  "
-                   f"{place(c)}  [{', '.join(c['rules'])}]" + (f"  {STATE_LABEL.get(o.get('state'), '')}: {o.get('reason')}" if o else ""))
+                   f"{place(c)}  [{', '.join(c['rules'])}]" + (f"  {STATE_LABEL.get(display_state(o), '')}: {o.get('reason')}" if o else ""))
     return out
 
 
@@ -211,7 +213,7 @@ def html_section(doc: dict | None, limit: int = 60) -> str:
             f"<div class=muted><code>{_e(place(c))}</code>{bound}</div><div class=chips>{tier}{''.join(_tag(RULE_LABEL.get(r, r)) for r in c['rules'])}</div></td>"
             f"<td class=num>{pct(m.get('share_of_read_bytes')) if m else '-'}<div class=muted>{_e(human_bytes(m.get('read_bytes'))) if m else ''}</div></td>"
             f"<td><div class=chips>{''.join(_evidence_chips(c))}</div><div class='chips scn-v'>{_variant_chips(c)}</div></td>"
-            f"<td>{_tag(STATE_LABEL.get(o.get('state'), o.get('state') or ''), o.get('state') or '') if o else ''}"
+            f"<td>{_tag(STATE_LABEL.get(display_state(o), display_state(o)), display_state(o)) if o else ''}"
             f"<div class=muted>{_e(str(o.get('reason') or '').replace('_', ' '))}</div></td></tr>")
     more = f"<p class=muted>{len(doc['candidates']) - limit} more in scenarios.json.</p>" if len(doc["candidates"]) > limit else ""
     acc = "".join(_stack(a) for a in doc.get("accounting") or [])

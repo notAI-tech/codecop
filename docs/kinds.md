@@ -66,7 +66,8 @@ The four states are shared: `fixed`, `blocked` (always shown "Needs another fix"
 
 - a **generic** code (no prefix), usable by every kind, in `kinds.GENERIC_REASONS`: `verified` (fixed),
   `no_gain_measured`, `fix_results_differ`, `no_variant_proposed` (blocked), `not_asked`, `agent_no_answer`,
-  `agent_failed`, `budget_reached`, `sandbox_could_not_run`, `needs_production_fact`, `exec_level` (needs a higher proof
+  `agent_failed`, `budget_reached`, `sandbox_could_not_run`, `internal_error` (CodeCop failed on the item;
+  `evidence.error_id` in errors.log), `needs_production_fact`, `exec_level` (needs a higher proof
   level than the one in effect), `exec_refused` (a fork, or the run tried the network or a write outside its scratch),
   `exec_could_not_run` (the detail in `evidence.code`: `cannot_lift`, `dependency_missing`, `import_failed`,
   `inputs_not_generatable`, `not_deterministic`, `timeout`, `out_of_memory`, `needs_network`, `input_too_large`,

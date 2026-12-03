@@ -166,7 +166,30 @@ def statements(inventory: dict, engine: str, cfg: dict, families: dict | None = 
     return list(groups.values()), skipped
 
 
-CTE_NAME = re.compile(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,\s*)[`\"]?([A-Za-z_]\w*)[`\"]?\s*(?:\([^()]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(", re.I)
+IDENT_PARAM = re.compile(r"\{\s*([A-Za-z_]\w*)\s*:\s*Identifier\s*\}")
+CTE_NAME = re.compile(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,\s*|^\s*)[`\"]?([A-Za-z_]\w*)[`\"]?\s*(?:\([^()]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(", re.I)
+FRAGMENT_START = re.compile(r"^\s*(?:,\s*)?[`\"]?[A-Za-z_]\w*[`\"]?\s*(?:\([^()]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(", re.I)
+
+
+def _no_comments(sql: str) -> str:
+    return re.sub(r"/\*.*?\*/|--[^\n]*", " ", sql or "", flags=re.S)
+
+
+def cte_names(sql: str) -> set[str]:
+    return {m.lower() for t in (sql or "", _no_comments(sql)) for m in CTE_NAME.findall(t)}
+
+
+def fragment_ctes(inventory: dict) -> dict[str, set[str]]:
+    """directory -> the CTE names its statement fragments define (pieces of one statement the code joins: a part that
+    starts at `, name AS (` or `name AS (`); a piece reads names another piece defines. The pieces' directory and its
+    parent (code that joins the pieces of a queries/ folder) both read them."""
+    out: dict[str, set[str]] = {}
+    for s in (inventory or {}).get("call_sites") or []:
+        if FRAGMENT_START.match(_no_comments(s.get("sql") or "")):
+            d = Path(s.get("file") or "").parent
+            for k in {str(d), str(d.parent)}:
+                out.setdefault(k, set()).update(cte_names(s.get("sql") or ""))
+    return out
 SYSTEM_READ = re.compile(r"\b(?:system\.\w+|information_schema\.\w+|pg_catalog\.\w+|pg_\w+|sqlite_master|sqlite_schema)\b", re.I)
 
 
@@ -600,7 +623,14 @@ def definition_of(name: str, engine: str, inventory: dict, facts, loaded: dict, 
         sib = next((t.get("from_repo") for t in (inventory or {}).get("tables") or []
                     if t.get("from_repo") and _bare(str(t.get("name") or "")) == key), None)
         if d is not None and sib:
-            d = {**d, "source": "sibling", "from_repo": sib}
+            # used only when it fits the statements as well as this repository's own definition or the inferred one
+            from . import deffit, usageschema
+            own_inv = {**inventory, "tables": [t for t in inventory.get("tables") or [] if not t.get("from_repo")]}
+            own = loopschema.definition(own_inv, re.sub(r'[`"]', "", name), engine, readers)
+            inferred = deffit.with_conflict_keys(usageschema.definition(inventory, re.sub(r'[`"]', "", name), engine, usage),
+                                                 inventory, engine, name) if usage is not None else None
+            d = deffit.choose({**d, "source": "sibling", "from_repo": sib}, sib, [("own", own), ("inferred", inferred)],
+                              inventory, engine, name)
     if usage is not None:
         from . import usageschema       # a table the repository only reads: assembled from its statements, labelled so;
         # one it defines in part (a fixture, a doc): completed with the columns its statements read
@@ -640,6 +670,7 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
     out: list[dict] = []
     gate = gate or {}
     all_columns = None              # every table's columns of the engine, read once a statement needs a table inferred
+    frag_ctes = fragment_ctes(inventory)
     groups.sort(key=lambda g: (-len(g["site_ids"]), g["sql_hash"]))
     for g in groups:
         site, h = g["site"], g["sql_hash"]
@@ -660,11 +691,13 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
                 all_columns = sandboxschema.columns_of(engine, getattr(facts, "catalog", None), inventory)
             site, inferred_notes = infer_tables(site, all_columns)
         raw_tables = [t for t in site.get("tables") or [] if t and not t.startswith("?")]
-        if any("«" in t or "»" in t for t in raw_tables):
+        # a ClickHouse query parameter that names a table (`FROM {source:Identifier}`) is a run-time name too
+        param_tables = {m.lower() for m in IDENT_PARAM.findall(site.get("sql") or "")}
+        if any("«" in t or "»" in t or _bare(t) in param_tables for t in raw_tables):
             entry.update(state="not_measured", reason="run_time_parts_in_text", detail="a table name is only known at run time")
             doc["statements"].append(entry)
             continue
-        ctes = {m.lower() for m in CTE_NAME.findall(site.get("sql") or "")}
+        ctes = cte_names(site.get("sql") or "") | (frag_ctes.get(str(Path(site.get("file") or "").parent), set()) - table_names)
         raw_tables = [t for t in raw_tables if _bare(t) not in ctes and not system_table(t, engine)]
         tables = list(dict.fromkeys(_bare(t) for t in raw_tables))
         if not tables and SYSTEM_READ.search(site.get("sql") or ""):

@@ -13,7 +13,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from . import __version__, blockers as blockers_mod, coverage as coverage_mod, engines, joins_view
-from . import fidelity as fidelity_mod, fixgroups, resources as resources_mod
+from . import crashlog, fidelity as fidelity_mod, fixgroups, resources as resources_mod
 from .realdb.facts import resources_measured, spread_upload
 from .realdb.match import RESOURCE_KEYS
 from .realdb.ratios import RATIO_KEYS, classify, ratios
@@ -1327,7 +1327,7 @@ REASON_LABEL = {
     "budget_reached": "budget reached before its batch", "bench_not_run": "no benchmark was run",
     "time_budget": "not measured yet: time budget (continue: codecop scan --continue)",
     "sandbox_table_not_loaded": "sandbox could not load a table", "sandbox_could_not_run": "sandbox could not run it",
-    "sandbox_lost": "the sandbox was lost before it was measured",
+    "sandbox_lost": "the sandbox was lost before it was measured", "internal_error": "could not be judged: internal error",
     "parameters_match_no_rows": "parameters matched no rows", "sameness_not_shown": "reads less, sameness not shown",
     "sandbox_unlike_production": "sandbox reads unlike production",
     "small_table": "small table (agent)", "already_cheap": "already cheap (agent)", "same_as_another": "same as another candidate",
@@ -1441,7 +1441,7 @@ def _outcome_html(f: dict, engine: str) -> str:
         chips += insert_cost_chips({"kind": ev.get("kind"), "insert_cost": ev["insert_cost"] if ev["insert_cost"].get("reason") != "not_measured" else None})
     if ev.get("trade_off"):
         chips.append(tag("trade-off: not counted as fixed", "unverified"))
-    if (ev.get("matters_from") or {}).get("words"):
+    if isinstance(ev.get("matters_from"), dict) and ev["matters_from"].get("words"):
         # from what size the saving would matter (mattersfrom.py): an estimate with its basis, never a win
         chips.append(tag(ev["matters_from"]["words"][:240], "blocked" if ev["matters_from"]["state"] == "matters_in_production" else "unverified"))
     if ev.get("selected_marks"):
@@ -1861,6 +1861,11 @@ KIND_WORDS = {"statement": "statements", "observed_variant": "observed variants"
               "group": "scan groups", "table_profile": "table sizes", "areas": "code areas"}
 
 
+def _part(name: str, fn, *args) -> str:
+    """One section of the page: left out when it fails (an internal error in errors.log), never the page."""
+    return crashlog.guard(f"report: {name} section", lambda: fn(*args), "")
+
+
 def render_html(data: dict, patterns_html: str = "") -> str:
     from . import flagged as flagged_mod
     findings = [f for f in data["findings"] if (f.get("kind") or "query") == "query"]       # the other kinds: kinds/pipeline.report_html
@@ -1871,11 +1876,11 @@ def render_html(data: dict, patterns_html: str = "") -> str:
         f"<td>{', '.join(f'<code>{e(str(fl).split(chr(47))[-1])}:{ln}</code>' for fl, ln in g['sites'][:12] if fl != '#')}</td></tr>"
         for g in fx["shared"])
     inv = data.get("inventory_summary") or {}
-    rows = "".join(
+    rows = "".join(crashlog.guard(f"report: finding {f.get('finding')} row", lambda f=f:
         f"<tr><td><a href='#{e(f['finding'])}'>{e(f['finding'])}</a></td><td>{_severity(f['severity'])}</td><td class=mono>{e(origin_label(f['origin']))}</td>"
         f"<td>{e(f['title'])}<div class=muted><code>{e(f['site']['file'].split('/')[-1])}:{f['site']['line']}</code>"
         f"{' · one of the places that build it' if f.get('located') == 'part' else ''}</div><div class=chips>{_labels_html(f)}</div></td>"
-        f"<td>{tag(status_label(f), f['status'])}</td><td class=num>{_best_cell(f)}</td></tr>"
+        f"<td>{tag(status_label(f), f['status'])}</td><td class=num>{_best_cell(f)}</td></tr>", "")
         for f in findings)
     prof_rows = "".join(
         f"<tr><td class=mono>{e(t['name'])}</td><td class=num>{t['rows']:,}</td>"
@@ -1939,22 +1944,22 @@ def render_html(data: dict, patterns_html: str = "") -> str:
 <div class=card title="Worth a look, not verified wins: risks, savings that matter at a larger size (est.), trade-offs, noticed and not proven"><b>{((data.get('flagged') or {}).get('counts') or {}).get('total', 0)}</b>flagged</div>
 </div>
 <div class=chips>{tag(data_label)}{_database_chips(data)}{tag(engines.get(data['engine']).evidence)}{tag('laptop timings matter least')}</div>
-{budget_strip(ab)}
-{flagged_mod.html(data)}
-{_repository_coverage_html(data)}
-{_outcomes_html(data)}
+{_part("budget", budget_strip, ab)}
+{_part("flagged", flagged_mod.html, data)}
+{_part("coverage", _repository_coverage_html, data)}
+{_part("outcomes", _outcomes_html, data)}
 {patterns_html}
-{joins_view.section(data, _state_tag, _next_step_chips)}
+{_part("joins", joins_view.section, data, _state_tag, _next_step_chips)}
 <h2>Findings</h2>
 {'<h4>One fix, several call sites</h4><div class=wrap><table><tr><th>Fix</th><th class=num>Verified call sites</th><th>Where</th></tr>' + shared_rows + '</table></div><p></p>' if shared_rows else ''}
 <div class=wrap><table><tr><th>Id</th><th>Severity</th><th>Runs from</th><th>Finding</th><th>Status</th><th class=num>Rows read vs before</th></tr>{rows}</table></div>
-{''.join(_finding_html(f, data.get('engine', '')) for f in findings)}
+{''.join(_part(f"finding {f.get('finding')}", _finding_html, f, data.get('engine', '')) for f in findings)}
 <h2>Data the benchmark ran on</h2>
 <div class=wrap><table><tr><th>Table</th><th class=num>Rows assumed</th><th>Where the number comes from</th><th class=num>Guessed columns</th><th>Row width</th></tr>{prof_rows}</table></div>
 <p></p><div class=wrap><table><tr><th>Sandbox table</th><th class=num>Rows loaded</th><th class=num>On disk</th><th class=num>{'Indexes' if data['engine'] == 'postgres' else 'Parts'}</th><th>Definition</th></tr>{sandbox_rows}</table></div>
 {'<h4>Invariants the generated data keeps</h4><p class=muted>Rows an application never writes (a child whose tenant is not its parent&#39;s) make a correct rewrite return different results. These relations were assumed and applied when the data was generated; each says where it comes from and what was counted after the load.</p><div class=wrap><table><tr><th>Column</th><th>Is</th><th>Source</th><th>In the loaded data</th></tr>' + invariant_rows + '</table></div>' if invariant_rows else ''}
 <details><summary>Limits of this run</summary><ul>{limits}</ul></details>
 {'<h2>Looked at and not benchmarked</h2><div class=wrap><table><tr><th>Why</th><th>Location</th><th></th></tr>' + rejected + '</table></div>' if rejected else ''}
-{_unlocated_html(data)}
+{_part("unlocated", _unlocated_html, data)}
 <p class=muted>CodeCop {e(data['tool_version'])}</p>
 </main></body></html>"""

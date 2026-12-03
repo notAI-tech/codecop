@@ -344,6 +344,8 @@ def questions(findings: list[dict], known: dict, out_dir) -> int:
     asked: dict[str, dict] = {}
     for f in findings:
         mf = ((f.get("outcome") or {}).get("evidence") or {}).get("matters_from") or {}
+        if not isinstance(mf, dict):
+            continue        # the loop kind keeps an item count there, not a size estimate
         t = mf.get("table")
         if not t or t in known or mf.get("state") not in ("estimate", "beyond"):
             continue

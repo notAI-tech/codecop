@@ -286,11 +286,9 @@ def test_multi_engine_scan_gives_each_engine_its_own_directory(tmp_path):
         (kw["out"] / "findings.json").write_text(json.dumps({"engine_version": "17", "agent": {"cost_usd": 1.5}, "findings": [
             {"status": "verified"}, {"status": "unverified"}, {"status": "verified"}]}))
 
-    import typer
-    with pytest.raises(typer.Exit) as ended:        # an engine that failed: the scan ends non-zero, the other engine's results kept
-        multi.scan_engines(run_one, lambda **kw: None, path=tmp_path, out=tmp_path, out_dir=tmp_path, engine="auto", engine_version="postgres=17",
-                           include=[], resume=True, offline=False, console=Console(quiet=True), options={"top": 3})
-    assert ended.value.exit_code == multi.INCOMPLETE
+    # an engine that failed while the others produced results: the scan succeeds with a warning, their results kept
+    multi.scan_engines(run_one, lambda **kw: None, path=tmp_path, out=tmp_path, out_dir=tmp_path, engine="auto", engine_version="postgres=17",
+                       include=[], resume=True, offline=False, console=Console(quiet=True), options={"top": 3})
     assert calls == [("clickhouse", "clickhouse", None, True, 3), ("postgres", "postgres", "17", True, 3), ("sqlite", "sqlite", None, True, 3)]
     index = json.loads((tmp_path / "engines.json").read_text())["engines"]
     assert [(e["engine"], e["status"], e["stage"], e["findings"]) for e in index] == [("clickhouse", "failed", "discover", 0), ("postgres", "ok", "report", 3), ("sqlite", "ok", "report", 3)]

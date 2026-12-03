@@ -49,6 +49,7 @@ def load_phases() -> list[Phase]:
     phases += _optional("pull", "PullPhase")        # stored database connections
     phases.append(ScanPhase())
     phases += _optional("prove", "ProvePhase")      # proof jobs
+    phases += _optional("build", "BuildPhase")      # builder jobs (support for an unread library)
     return phases
 
 

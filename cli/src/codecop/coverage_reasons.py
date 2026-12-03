@@ -87,6 +87,7 @@ register("parameters_match_no_rows", "runs", "Parameters match no rows", "pull v
 register("sandbox_table_not_loaded", "runs", "Table not built in the sandbox", "check the table definition and data profile", "fix_table_build")
 register("definition_incomplete", "runs", "Table definition incomplete", "pull the real catalog", "pull_catalog")
 register("sandbox_could_not_run", "runs", "Reached the sandbox and failed there", "see the sandbox error on the query", "see_sandbox_error")
+register("internal_error", "runs", "Could not be judged: internal error", "see errors.log under its id", "see_errors_log")
 register("sandbox_lost", "runs", "Sandbox stopped during the run", "run bench again", "rerun_bench")
 register("baseline_timed_out", "runs", "Baseline timed out", "raise the bench timeout", "raise_timeout")
 register("bench_not_run", "runs", "Bench not run", "run codecop bench", "run_bench")

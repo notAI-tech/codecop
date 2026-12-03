@@ -47,6 +47,7 @@ class Calls(Kind):
     doctor_word = "runtime"
     doctor_missing = "its call sites are reported as could not be judged: runtime not available"
     reasons = {
+        "calls.fix_raises_concurrency": ("blocked", "faster, can choke the service it calls: suggested with its bound, not proven"),
         "calls.already_shared": ("nothing_to_gain", "already shares its connections (measured)"),
         "calls.runs_once": ("nothing_to_gain", "runs once per process (cited)"),
         "calls.loop_not_shared": ("nothing_to_gain", "nothing else runs on its event loop (cited)"),

@@ -64,18 +64,42 @@ def _head(path: Path) -> str:
         return ""
 
 
-def _from_path(path: Path) -> tuple[list[dict], str]:
-    """A sibling checkout's tables: its saved inventory when it is of the current commit, else discovery in memory."""
+_SEEN: dict[tuple, list[dict]] = {}
+
+
+def _from_path(path: Path, out_dir: Path | None = None) -> tuple[list[dict], str]:
+    """A sibling checkout's tables: its saved inventory when it is of the current commit, else discovery in memory, done
+    once per process (a scan reads siblings at every stage and engine) and kept in this run's out dir by commit."""
     head = _head(path)
+    if (str(path), head) in _SEEN:
+        return _SEEN[(str(path), head)], head
     saved = path / ".codecop" / "inventory.json"
     try:
         inv = json.loads(saved.read_text()) if saved.exists() else None
     except (OSError, ValueError):
         inv = None
+    kept = Path(out_dir) / "siblings" / f"{path.name}.json" if out_dir is not None and head else None
+    if (inv is None or not head or (inv.get("repo") or {}).get("commit") != head) and kept is not None and kept.exists():
+        try:
+            doc = json.loads(kept.read_text())
+            inv = {"tables": doc["tables"]} if doc.get("commit") == head and doc.get("path") == str(path) else None
+        except (OSError, ValueError, KeyError):
+            inv = None
+        if inv is not None:
+            _SEEN[(str(path), head)] = inv["tables"]
+            return inv["tables"], head
     if inv is None or not head or (inv.get("repo") or {}).get("commit") != head:
         from .discover import discover
         inv = discover(path)
-    return [t for t in inv.get("tables") or [] if not t.get("is_test")], head
+        if kept is not None:
+            try:
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_text(json.dumps({"path": str(path), "commit": head,
+                                            "tables": [t for t in inv.get("tables") or [] if not t.get("is_test")]}))
+            except OSError:
+                pass
+    _SEEN[(str(path), head)] = [t for t in inv.get("tables") or [] if not t.get("is_test")]
+    return _SEEN[(str(path), head)], head
 
 
 def paths_of(root: Path, config: dict | None) -> list[Path]:
@@ -103,7 +127,7 @@ def load(root: Path, out_dir: Path | None, config: dict | None, extra_paths=()) 
 
     for p in list(paths_of(root, config)) + [Path(x).resolve() for x in extra_paths]:
         try:
-            tables, commit = _from_path(p)
+            tables, commit = _from_path(p, out_dir)
         except Exception as e:  # noqa: BLE001 - a sibling is a help, never a failed scan
             sib.notes.append(f"sibling {p.name}: {e}"[:200])
             continue

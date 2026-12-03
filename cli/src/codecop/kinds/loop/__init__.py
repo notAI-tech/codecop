@@ -436,7 +436,7 @@ class Loop(Kind):
             mf = v.get("matters_from") or {}
             return outcome(self.name, "nothing_to_gain", "loop.stall_below_threshold",
                            evidence={"stall_ms": row.get("call_ms"), "threshold_ms": float(M.settings_of(ctx.settings, M.LOOP_SETTINGS)["stall_matters_ms"]),
-                                     "matters_from": mf.get("size"), "matters_from_measured": bool(mf.get("measured"))})
+                                     "matters_from_size": mf.get("size"), "matters_from_measured": bool(mf.get("measured"))})
         if verdict == "differs":
             return outcome(self.name, "blocked", "fix_results_differ")
         if verdict == "costs_more":

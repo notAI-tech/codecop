@@ -1,0 +1,370 @@
+# Libraries CodeCop knows of, by the package name a manifest declares, and whether discover/ reads them yet.
+# gaps.py lists the ones a repository uses that are not read (`handled = false`) as "unread libraries" (inventory
+# summary.unread_libraries, gaps.json). When support for one is added, set `handled = true` and name the module in `by`.
+#
+#   key       short name, unique per ecosystem; the gap key is "<ecosystem>:<key>"
+#   names     names a manifest declares (go.mod module path, npm/pypi/gem/crate/hex name, maven groupId:artifactId)
+#   import    regex: a source file uses the library
+#   calls     regex: one call site in such a file (an estimate; default: `<last name part>.<Method>(`)
+#   glob      instead of names/import: files of this format (a migration format)
+# Categories: orm, query_builder, driver, regex, http, queue, migrations.
+
+# ---- Go -------------------------------------------------------------------------------------------------------------
+[[lib]]
+key = "gobuffalo/pop"
+ecosystem = "go"
+category = "orm"
+names = ["github.com/gobuffalo/pop", "github.com/gobuffalo/pop/v5", "github.com/gobuffalo/pop/v6"]
+import = '"github\.com/gobuffalo/pop(?:/v\d+)?"'
+calls = '\.(?:Q|Where|Find|Eager|RawQuery|Select|Order|Paginate|Join|LeftJoin|First|Last|All|Count|Exists|Create|ValidateAndCreate|Update|ValidateAndUpdate|UpdateColumns|Save|ValidateAndSave|Destroy|Load)\('
+handled = false
+
+[[lib]]
+key = "fizz"
+ecosystem = "go"
+category = "migrations"
+glob = "*.fizz"
+calls = '\b(?:create_table|add_column|change_column|add_index|rename_table|rename_column|drop_table|drop_column|sql)\('
+handled = false
+
+[[lib]]
+key = "go-jet/jet"
+ecosystem = "go"
+category = "query_builder"
+names = ["github.com/go-jet/jet/v2", "github.com/go-jet/jet"]
+import = '"github\.com/go-jet/jet(?:/v\d+)?/'
+calls = '\.(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|Query|QueryContext|Exec|ExecContext)\('
+handled = false
+
+[[lib]]
+key = "gocraft/dbr"
+ecosystem = "go"
+category = "query_builder"
+names = ["github.com/gocraft/dbr", "github.com/gocraft/dbr/v2"]
+import = '"github\.com/gocraft/dbr(?:/v\d+)?"'
+calls = '\.(?:Select|InsertInto|Update|DeleteFrom|SelectBySql|UpdateBySql|Load|LoadOne|Exec)\('
+handled = false
+
+[[lib]]
+key = "didi/gendry"
+ecosystem = "go"
+category = "query_builder"
+names = ["github.com/didi/gendry"]
+import = '"github\.com/didi/gendry/'
+calls = '\bbuilder\.Build(?:Select|Insert|Update|Delete)\('
+handled = false
+
+[[lib]]
+key = "beego/orm"
+ecosystem = "go"
+category = "orm"
+names = ["github.com/beego/beego/v2", "github.com/astaxie/beego"]
+import = '"github\.com/(?:beego/beego/v2|astaxie/beego)/(?:client/)?orm"'
+calls = '\.(?:QueryTable|Raw|Read|ReadOrCreate|Insert|InsertMulti|Update|Delete|Filter|All|One|Count)\('
+handled = false
+
+[[lib]]
+key = "go-rel/rel"
+ecosystem = "go"
+category = "orm"
+names = ["github.com/go-rel/rel"]
+import = '"github\.com/go-rel/rel"'
+calls = '\.(?:Find|FindAll|FindAndCountAll|Insert|InsertAll|Update|Delete|DeleteAll|Aggregate|Count|Exec)\('
+handled = false
+
+[[lib]]
+key = "dlclark/regexp2"
+ecosystem = "go"
+category = "regex"
+names = ["github.com/dlclark/regexp2"]
+import = '"github\.com/dlclark/regexp2"'
+calls = '\bregexp2\.(?:MustCompile|Compile)\('
+handled = false
+
+[[lib]]
+key = "go-resty/resty"
+ecosystem = "go"
+category = "http"
+names = ["github.com/go-resty/resty/v2", "resty.dev/v3"]
+import = '"(?:github\.com/go-resty/resty/v2|resty\.dev/v3)"'
+calls = '\.(?:Get|Post|Put|Patch|Delete|Head|Options|Execute)\('
+handled = false
+
+[[lib]]
+key = "pressly/goose"
+ecosystem = "go"
+category = "migrations"
+names = ["github.com/pressly/goose/v3", "github.com/pressly/goose"]
+import = '"github\.com/pressly/goose(?:/v\d+)?"'
+calls = '\bgoose\.(?:Up|Down|UpTo|Run|AddMigration\w*)\('
+handled = false
+
+[[lib]]
+key = "golang-migrate/migrate"
+ecosystem = "go"
+category = "migrations"
+names = ["github.com/golang-migrate/migrate/v4"]
+import = '"github\.com/golang-migrate/migrate/v4"'
+calls = '\bmigrate\.(?:New|NewWithDatabaseInstance|NewWithSourceInstance)\('
+handled = false
+
+[[lib]]
+key = "gorm"
+ecosystem = "go"
+category = "orm"
+names = ["gorm.io/gorm", "github.com/jinzhu/gorm"]
+handled = true
+by = "orm_go.py"
+
+[[lib]]
+key = "sqlx"
+ecosystem = "go"
+category = "driver"
+names = ["github.com/jmoiron/sqlx"]
+handled = true
+by = "go.py"
+
+[[lib]]
+key = "squirrel"
+ecosystem = "go"
+category = "query_builder"
+names = ["github.com/Masterminds/squirrel"]
+handled = true
+by = "orm_go.py"
+
+[[lib]]
+key = "bun"
+ecosystem = "go"
+category = "orm"
+names = ["github.com/uptrace/bun"]
+handled = true
+by = "orm_go_bun.py"
+
+[[lib]]
+key = "ent"
+ecosystem = "go"
+category = "orm"
+names = ["entgo.io/ent"]
+handled = true
+by = "orm_ent.py"
+
+[[lib]]
+key = "xorm"
+ecosystem = "go"
+category = "orm"
+names = ["xorm.io/xorm"]
+handled = true
+by = "orm_go.py"
+
+[[lib]]
+key = "goqu"
+ecosystem = "go"
+category = "query_builder"
+names = ["github.com/doug-martin/goqu/v9"]
+handled = true
+by = "orm_go.py"
+
+# ---- JavaScript / TypeScript ---------------------------------------------------------------------------------------
+[[lib]]
+key = "objection"
+ecosystem = "npm"
+category = "orm"
+names = ["objection"]
+import = '''from\s+['"]objection['"]|require\(\s*['"]objection['"]\s*\)'''
+calls = '\.(?:query|relatedQuery|where|findById|insert|patch|update|delete|withGraphFetched)\('
+handled = false
+
+[[lib]]
+key = "mikro-orm"
+ecosystem = "npm"
+category = "orm"
+names = ["@mikro-orm/core"]
+import = '''from\s+['"]@mikro-orm/'''
+calls = '\.(?:find|findOne|findAndCount|nativeInsert|nativeUpdate|nativeDelete|persistAndFlush|createQueryBuilder)\('
+handled = false
+
+[[lib]]
+key = "re2"
+ecosystem = "npm"
+category = "regex"
+names = ["re2"]
+import = '''from\s+['"]re2['"]|require\(\s*['"]re2['"]\s*\)'''
+calls = '\bnew\s+RE2\('
+handled = false
+
+[[lib]]
+key = "prisma"
+ecosystem = "npm"
+category = "orm"
+names = ["@prisma/client"]
+handled = true
+by = "orm_ts_prisma.py"
+
+[[lib]]
+key = "drizzle-orm"
+ecosystem = "npm"
+category = "orm"
+names = ["drizzle-orm"]
+handled = true
+by = "orm_ts_drizzle.py"
+
+[[lib]]
+key = "knex"
+ecosystem = "npm"
+category = "query_builder"
+names = ["knex"]
+handled = true
+by = "orm_ts_knex.py"
+
+[[lib]]
+key = "kysely"
+ecosystem = "npm"
+category = "query_builder"
+names = ["kysely"]
+handled = true
+by = "orm_ts_kysely.py"
+
+[[lib]]
+key = "sequelize"
+ecosystem = "npm"
+category = "orm"
+names = ["sequelize"]
+handled = true
+by = "orm_ts_sequelize.py"
+
+[[lib]]
+key = "typeorm"
+ecosystem = "npm"
+category = "orm"
+names = ["typeorm"]
+handled = true
+by = "orm_ts_typeorm.py"
+
+# ---- Python ---------------------------------------------------------------------------------------------------------
+[[lib]]
+key = "pypika"
+ecosystem = "pypi"
+category = "query_builder"
+names = ["pypika"]
+import = '^\s*(?:from|import)\s+pypika\b'
+calls = '\b(?:Query|PostgreSQLQuery|MySQLQuery)\.(?:from_|into|update|select)\('
+handled = false
+
+[[lib]]
+key = "pony"
+ecosystem = "pypi"
+category = "orm"
+names = ["pony"]
+import = '^\s*(?:from|import)\s+pony\.orm\b'
+calls = '\b(?:select|get|exists|delete|left_join)\(|\.(?:select|get|get_for_update|exists)\('
+handled = false
+
+[[lib]]
+key = "pugsql"
+ecosystem = "pypi"
+category = "query_builder"
+names = ["pugsql"]
+import = '^\s*import\s+pugsql\b'
+calls = '\bpugsql\.module\('
+handled = false
+
+[[lib]]
+key = "sqlalchemy"
+ecosystem = "pypi"
+category = "orm"
+names = ["sqlalchemy", "sqlmodel"]
+handled = true
+by = "orm_sqlalchemy.py"
+
+[[lib]]
+key = "django"
+ecosystem = "pypi"
+category = "orm"
+names = ["django"]
+handled = true
+by = "orm_django.py"
+
+[[lib]]
+key = "peewee"
+ecosystem = "pypi"
+category = "orm"
+names = ["peewee"]
+handled = true
+by = "orm_py_peewee.py"
+
+# ---- JVM ------------------------------------------------------------------------------------------------------------
+[[lib]]
+key = "exposed"
+ecosystem = "maven"
+category = "orm"
+names = ["org.jetbrains.exposed:exposed-core", "org.jetbrains.exposed:exposed-jdbc"]
+import = '^\s*import\s+org\.jetbrains\.exposed\.'
+calls = '\.(?:selectAll|select|insert|update|deleteWhere|batchInsert|upsert)\s*[({]'
+handled = false
+
+[[lib]]
+key = "ktorm"
+ecosystem = "maven"
+category = "orm"
+names = ["org.ktorm:ktorm-core"]
+import = '^\s*import\s+org\.ktorm\.'
+calls = '\.(?:from|select|where|insert|update|delete|batchInsert)\s*[({]'
+handled = false
+
+[[lib]]
+key = "jooq"
+ecosystem = "maven"
+category = "query_builder"
+names = ["org.jooq:jooq"]
+handled = true
+by = "orm_jooq.py"
+
+[[lib]]
+key = "mybatis"
+ecosystem = "maven"
+category = "orm"
+names = ["org.mybatis:mybatis"]
+handled = true
+by = "orm_mybatis.py"
+
+# ---- Ruby, Rust, Elixir ---------------------------------------------------------------------------------------------
+[[lib]]
+key = "rom"
+ecosystem = "gem"
+category = "orm"
+names = ["rom", "rom-sql"]
+import = '''^\s*require\s+['"]rom(?:-sql)?['"]'''
+calls = '\.(?:relations|where|select|order|by_pk|command|one|to_a)\b'
+handled = false
+
+[[lib]]
+key = "activerecord"
+ecosystem = "gem"
+category = "orm"
+names = ["rails", "activerecord"]
+handled = true
+by = "orm_rb_activerecord.py"
+
+[[lib]]
+key = "diesel"
+ecosystem = "cargo"
+category = "orm"
+names = ["diesel"]
+handled = true
+by = "orm_rust.py"
+
+[[lib]]
+key = "sea-orm"
+ecosystem = "cargo"
+category = "orm"
+names = ["sea-orm"]
+handled = true
+by = "orm_rust_seaorm.py"
+
+[[lib]]
+key = "ecto"
+ecosystem = "hex"
+category = "orm"
+names = ["ecto", "ecto_sql"]
+handled = true
+by = "orm_ex_ecto.py"

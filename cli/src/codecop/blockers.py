@@ -32,7 +32,7 @@ REASONS = {
                 "fix_costs_inserts", "insert_cost_near_limit", "fix_costs_memory", "fix_costs_cpu", "resource_cost_near_limit"),
     "not_judged": ("assembled_needs_pull", "assembled_not_seen", "assembled_shape_rejected", "sql_from_outside_code",
                    "sql_too_long_for_agent", "variants_not_asked", "other_engine", "agent_no_answer", "agent_failed", "budget_reached", "bench_not_run",
-                   "sandbox_table_not_loaded", "sandbox_could_not_run", "sandbox_lost", "parameters_match_no_rows", "sameness_not_shown",
+                   "sandbox_table_not_loaded", "sandbox_could_not_run", "sandbox_lost", "internal_error", "parameters_match_no_rows", "sameness_not_shown",
                    "sandbox_unlike_production", "insert_cost_not_measured", "evidence_only", "not_a_candidate", "join_not_asked",
                    "engine_not_benchmarkable", "definition_incomplete", "baseline_timed_out", "time_budget",
                    # reads less with an index of range columns only, while the statement's own narrowing filter is on another
@@ -404,6 +404,8 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     if nb:
         return outcome("not_judged", "sandbox_table_not_loaded", "sandbox",
                        {"tables": [{"table": t.get("table"), "error_class": error_class(t.get("error"), engine)} for t in nb.get("tables") or []]})
+    if record.get("internal_error"):
+        return outcome("not_judged", "internal_error", "run", {"error_id": record["internal_error"]})
     base = record.get("baseline") or {}
     if not base.get("ok"):
         return outcome("not_judged", "sandbox_could_not_run", "sandbox",

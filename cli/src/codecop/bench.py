@@ -2427,14 +2427,16 @@ def measure_group(sb, rank: dict, tables: list[dict], profile: dict, production:
             tell("baseline", f"{c['finding']} stopped the sandbox", {"finding": c["finding"], "ok": False, "sandbox_restarted": True,
                                                                    "variants": len(c["variants"])})
         except Exception as e:      # noqa: BLE001 -- one candidate CodeCop could not handle is its own result, not the end of the run
-            error = f"could not be judged: {type(e).__name__}: {e}"[:400]
+            from . import crashlog
+            fid = crashlog.fault(f"bench {c['finding']}", e)
+            error = f"could not be judged: internal error {fid}: {type(e).__name__}: {e}"[:400]
             for v in c.get("variants") or []:
                 try:
                     sb.undo_setup(v.get("setup_sql") or [])
                 except Exception:       # noqa: BLE001
                     pass
             findings.append({"finding": c["finding"], "baseline": Measurement(ok=False, error=error).to_dict(), "variants": [],
-                             "could_not_judge": error})
+                             "could_not_judge": error, "internal_error": fid})
             log(f"{c['finding']}: [red]{error}[/red]")
             tell("baseline", f"{c['finding']} could not be judged", {"finding": c["finding"], "ok": False, "variants": len(c["variants"])})
     return findings

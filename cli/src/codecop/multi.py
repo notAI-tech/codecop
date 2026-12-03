@@ -467,8 +467,6 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
         if left is not None:
             options = {**options, "budget": left}
         missed = crashlog.lines(sub)
-        if missed and status == "ok":
-            status = "incomplete"
         index["engines"].append({"engine": name, "dir": name, "status": status, "select_sites": counts.get(name, 0), **summarize(sub),
                                  **({"agent_spent_usd": round(spent, 4)} if spent else {}),
                                  **({"could_not_finish": missed} if missed else {})})
@@ -497,9 +495,11 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
         for line in e.get("could_not_finish") or []:
             console.print(f"    {line}", markup=False, highlight=False)
     console.print(f"Index: [bold]{out_dir / 'engines.json'}[/bold]. Upload one engine with `codecop push --out {out_dir}/<engine>`.")
-    bad = [e for e in index["engines"] if e["status"] != "ok"]
+    bad = [e for e in index["engines"] if e["status"] != "ok" or e.get("could_not_finish")]
     if bad:
         logs = [str(out_dir / e["dir"] / crashlog.ERRORS_FILE) for e in bad if (out_dir / e["dir"] / crashlog.ERRORS_FILE).exists()]
-        console.print(f"[red]Not complete:[/red] {', '.join(e['engine'] + ' ' + e['status'] for e in bad)}."
+        produced = any((out_dir / e["dir"] / "findings.json").exists() for e in index["engines"])
+        console.print(f"[{'yellow' if produced else 'red'}]Not complete:[/] {', '.join(e['engine'] + ' ' + e['status'] for e in bad)}."
                       + (f" Tracebacks: {', '.join(logs)}" if logs else ""))
-        raise typer.Exit(INCOMPLETE)
+        if not produced:        # results exist: the scan succeeded with warnings
+            raise typer.Exit(INCOMPLETE)

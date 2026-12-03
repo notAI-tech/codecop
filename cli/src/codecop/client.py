@@ -654,24 +654,28 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
         "findings": {**_without_real_definitions(findings if observed_text else _without_observed_text(findings)),
                      "repo": {k: (findings.get("repo") or {}).get(k, "") for k in ("name", "commit", "branch")}} if findings else None,
     }
-    database = upload_summary(db_dir, include_unmatched_queries, observed_text, observed_text_max_chars)
+    from . import crashlog      # a section that cannot be made is left out (an internal error in errors.log), never the bundle
+    database = crashlog.guard("bundle: database", lambda: upload_summary(db_dir, include_unmatched_queries, observed_text,
+                                                                          observed_text_max_chars), None, out_dir)
     if database:
         bundle["database"] = database
     patterns = _read(out_dir, "patterns") or (_read(out_dir.parent, "patterns") if not (out_dir / "inventory.json").exists() else None)
     if patterns and isinstance(patterns.get("patterns"), list):
         from .observed import _databases
-        bundle["patterns"] = patterns_for_upload(patterns, with_text=observed_text, databases=_databases(facts.catalog) if facts else None)
+        bundle["patterns"] = crashlog.guard("bundle: patterns", lambda: patterns_for_upload(
+            patterns, with_text=observed_text, databases=_databases(facts.catalog) if facts else None), None, out_dir)
     scenarios = _read(out_dir, "scenarios") or (_read(out_dir.parent, "scenarios") if not (out_dir / "inventory.json").exists() else None)
     if scenarios:
         from .scenarios_view import for_upload as scenarios_for_upload
-        rebuilt = scenarios_for_upload(scenarios)
+        rebuilt = crashlog.guard("bundle: scenarios", lambda: scenarios_for_upload(scenarios), None, out_dir)
         if rebuilt:
             bundle["scenarios"] = rebuilt
     groups = _read(out_dir, "groups") or (_read(out_dir.parent, "groups") if not (out_dir / "inventory.json").exists() else None)
     if groups and isinstance(groups.get("groups"), list):
         from .groupbench import for_upload as groups_for_upload
         from .observed import _databases
-        bundle["groups"] = groups_for_upload(groups, with_text=observed_text, databases=_databases(facts.catalog) if facts else None)
+        bundle["groups"] = crashlog.guard("bundle: groups", lambda: groups_for_upload(
+            groups, with_text=observed_text, databases=_databases(facts.catalog) if facts else None), None, out_dir)
     # statement families of run-time-built call sites (families/build.py), as written: the console's family panel
     families = _read(out_dir, "families") or (_read(out_dir.parent, "families") if not (out_dir / "inventory.json").exists() else None)
     if families and isinstance(families.get("families"), list):
@@ -684,9 +688,11 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
     # the access-path advisors, both engines, in the one shape (advisors.py; run_bundle.schema.json $defs.table_suggestion)
     from . import advisors
     stage = advisors.wrap(_read(out_dir, "advisor") or (_read(out_dir.parent, "advisor") if not (out_dir / "inventory.json").exists() else None))
+    sh = None
     if stage and stage.get("engines"):
         from .observed import _databases
-        sh = advisors.shared(stage, databases=_databases(facts.catalog) if facts else None)
+        sh = crashlog.guard("bundle: advisor", lambda: advisors.shared(stage, databases=_databases(facts.catalog) if facts else None), None, out_dir)
+    if sh:
         bundle["table_suggestions"] = sh["table_suggestions"]
         if sh["index_hygiene"]:
             bundle["index_hygiene"] = sh["index_hygiene"]
@@ -695,17 +701,18 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
         # findings.json carries the same suggestions; the bundle sends them once, at the top
         bundle["findings"] = {k: v for k, v in bundle["findings"].items() if k not in ("table_suggestions", "advisor", "agent_budget")}
         from .attribution import attach      # best effort: the coding agent that wrote the finding's line (attribution.py)
-        bundle["findings"]["findings"] = attach(bundle["findings"].get("findings") or [], inventory)
+        bundle["findings"]["findings"] = crashlog.guard("bundle: attribution", lambda: attach(bundle["findings"].get("findings") or [], inventory),
+                                                        bundle["findings"].get("findings") or [], out_dir)
     from .live import load_scan_id
     scan_id = load_scan_id(out_dir)
     if scan_id:
         bundle["scan_id"] = scan_id
     from .learnings import bundle_section
-    notes = bundle_section(learnings_root, out_dir)       # None when [push] learnings = false or there are none
+    notes = crashlog.guard("bundle: learnings", lambda: bundle_section(learnings_root, out_dir), None, out_dir)  # None: off or none
     if notes:
         bundle["learnings"] = notes
     from .expected import load_questions
-    asked = load_questions(out_dir)         # open questions: sizes the loop and setup kinds assumed (names and numbers only)
+    asked = crashlog.guard("bundle: questions", lambda: load_questions(out_dir), None, out_dir)  # sizes the loop and setup kinds assumed
     if asked:
         bundle["questions"] = {"schema_version": 1, "items": [{**{k: q.get(k) for k in ("id", "key", "about", "default", "findings", "why_code")},
                                                                # schema_source: the table names and their statement counts
@@ -717,6 +724,11 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
         saved = [{**testdata.public(r), "location": "laptop"} for r in testdata.records(out_dir)]
         if saved:
             bundle["test_data"] = saved
+    for k in ("patterns", "groups"):
+        if k in bundle and bundle[k] is None:
+            del bundle[k]
+    if bundle.get("findings") and crashlog.lines(out_dir):
+        bundle["findings"]["could_not_finish"] = crashlog.lines(out_dir)     # what was left out above is named too
     return bundle, events
 
 

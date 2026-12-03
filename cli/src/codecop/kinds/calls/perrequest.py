@@ -183,6 +183,16 @@ def loop_outcome(kind, ctx, c, m, verdict, info, pr) -> dict:
         return outcome(kind.name, "blocked", "fix_results_differ")
     if verdict != "gain":
         return outcome(kind.name, "blocked", "no_gain_measured", next_step="measure another fix")
+    # A trade-off is never a win: time bought with many more calls in flight or connections opened than as written.
+    rise = float(M.settings_of(ctx.settings)["loop_max_rise"])
+    b, a = m.get("before") or {}, m.get("after") or {}
+    costs = {k: [b.get(k), a.get(k)] for k in ("peak_in_flight", "connections")
+             if isinstance(b.get(k), (int, float)) and isinstance(a.get(k), (int, float)) and a[k] > rise * max(b[k], 1)}
+    if costs:
+        return outcome(kind.name, "blocked", "calls.fix_raises_concurrency",
+                       evidence={"trade_off": True, "verified": True, "costs": costs, "max_rise": rise, "bound": m.get("bound"),
+                                 "loop_ms": [b.get("ms"), a.get("ms")]},
+                       next_step="measure a lower bound (calls.loop_bound) or batch the calls")
     from ... import expected
     from ...mattersfrom import for_loop
     try:

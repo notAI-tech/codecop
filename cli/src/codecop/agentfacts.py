@@ -33,7 +33,7 @@ RULES = ("Rules: nothing is a win unless the sandbox verified it (same rows, rea
          "Sandbox figures are ratios on generated data, never production time or size. \"Not judged\" means the sandbox "
          "is not like production for that measure: use the ratio for direction only. An estimate is not a saving.")
 
-STATE = {"fixed": "Fixed (verified in the sandbox)", "blocked": "Needs another fix", "not_judged": "Not judged",
+STATE = {"suggested": "Faster, can choke the service it calls (suggested, not proven)", "fixed": "Fixed (verified in the sandbox)", "blocked": "Needs another fix", "not_judged": "Not judged",
          "nothing_to_gain": "Nothing to gain", "": "Not examined"}
 GRADE = {"close": "close (within x1.5 of production)", "near": "near (within x3 of production)", "off": "off (not like production)",
          "unchecked": "not graded"}
@@ -255,6 +255,9 @@ class Stage:
         from .report import REASON_LABEL
         if f is not None:
             o = f.get("outcome") or {}
+            from .fixgroups import SUGGESTED_REASONS, suggested_words
+            if o.get("reason") in SUGGESTED_REASONS:
+                return "suggested", suggested_words(o)
             return o.get("state") or "", REASON_LABEL.get(o.get("reason"), (o.get("reason") or "").replace("_", " "))
         for c in self.scen_by_site.get(sid or "", []):
             o = c.get("outcome") or {}

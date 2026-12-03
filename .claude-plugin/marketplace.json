@@ -1,0 +1,12 @@
+{
+  "name": "codecop",
+  "description": "CodeCop for coding agents: the MCP server and the skill that says when and how to use it.",
+  "owner": { "name": "CodeCop" },
+  "plugins": [
+    {
+      "name": "codecop",
+      "source": "./plugins/codecop",
+      "description": "CodeCop's hosted MCP server (OAuth sign-in) and the codecop skill: measured verdicts on queries, ORM calls, loops, regexes and outbound calls."
+    }
+  ]
+}

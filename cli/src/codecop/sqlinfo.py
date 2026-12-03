@@ -333,8 +333,11 @@ def analyze(sql: str, engine_hint: str = "", in_loop: bool = False) -> SqlInfo:
         ctes = {c.alias_or_name for c in tree.find_all(exp.CTE)}
         info.ctes = sorted(ctes)
         seen: list[str] = []
+        # `FOR UPDATE OF r` names a table by its alias: the alias is no table of its own
         for t in tree.find_all(exp.Table):
             if not t.name or (t.name in ctes and not t.db):
+                continue
+            if not t.db and t.find_ancestor(exp.Lock) is not None:
                 continue
             name = _restore(".".join(p for p in (t.db, t.name) if p), holes)
             if name not in seen:

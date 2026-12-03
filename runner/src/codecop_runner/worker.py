@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import threading
+import traceback
 import time
 
 from . import docker as dk
@@ -294,7 +295,7 @@ class Worker:
         sink = RemoteSink(redactor, self.client, jid).start()
         job = self.job_factory(doc, limits, self.options(), self.docker, sink, redactor)
         sink.on_lost = lambda: job.ctx.cancel("lease_lost")
-        if doc["job"].get("kind") == "prove":
+        if doc["job"].get("kind") in ("prove", "build"):
             job.ctx.input_bundle = lambda: self.client.get_artifact(jid, "input.tar.gz")
         self.jobs[jid] = job
         hb = threading.Thread(target=self.job_heartbeat_loop, args=(job,), daemon=True)
@@ -304,6 +305,8 @@ class Worker:
             summary = job.run()
         except Exception as e:      # noqa: BLE001
             log.exception("job %s crashed", jid)
+            sink.line(getattr(job.ctx, "phase", "") or "cleanup", "runner",
+                      redactor("the runner's job code crashed:\n" + traceback.format_exc()[-8000:]))
             summary = {"state": "failed", "state_reason": "image_failed", "phases": [], "spent_usd": 0, "exit_code": None,
                        "message": redactor(str(e))[:300]}
         finally:
@@ -319,7 +322,7 @@ class Worker:
             return
         for name, data in job.artifacts.items():
             try:
-                kind = ("text/markdown" if name.endswith(".md") else "application/gzip" if name.endswith(".gz")
+                kind = ("text/markdown" if name.endswith(".md") else "text/plain" if name.endswith(".log") else "application/gzip" if name.endswith(".gz")
                         else "application/json")
                 self.client.artifact(jid, name, data, kind)
             except ProtocolError as e:

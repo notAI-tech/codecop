@@ -498,6 +498,22 @@ class JobContext:
         return self.reader() if "out" in self.volumes else ""
 
 
+SIGNALS = {1: "SIGHUP", 2: "SIGINT", 6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM"}
+
+
+def exit_meaning(code, oom: bool = False) -> str:
+    """What a phase container's exit code says: a signal (128+n), out of memory, or the CLI's own codes."""
+    if oom:
+        return "killed: out of memory"
+    if not isinstance(code, int) or code == 0:
+        return ""
+    if code == -1:
+        return "could not start"
+    if code > 128 and code - 128 in SIGNALS:
+        return f"killed by {SIGNALS[code - 128]}" + (" (often out of memory)" if code == 137 else "")
+    return {1: "error", 2: "usage error", 4: "incomplete: nothing produced"}.get(code, "")
+
+
 def ledger_spend(files: dict[str, bytes], before: dict[str, int]) -> float:
     """The agent spend of this job: the cost of the ledger runs added since `before` ({path: runs count}), read from
     the CLI's agent_ledger.json files (one per engine). An estimate, like the CLI's own figure."""
@@ -512,6 +528,18 @@ def ledger_spend(files: dict[str, bytes], before: dict[str, int]) -> float:
         for r in runs[before.get(path, 0):]:
             total += sum(float(c.get("cost_usd") or 0) for c in r.get("calls") or [])
     return round(total, 4)
+
+
+def warning_count(files: dict) -> int:
+    """The items and steps a scan that produced results could not judge or finish (the CLI's incomplete.json, per engine)."""
+    n = 0
+    for k, v in files.items():
+        if k.rsplit("/", 1)[-1] == "incomplete.json" and k.count("/") <= 1:
+            try:
+                n += len(json.loads(v).get("steps") or [])
+            except (ValueError, AttributeError):
+                pass
+    return n
 
 
 def ledger_counts(files: dict[str, bytes]) -> dict[str, int]:
@@ -591,6 +619,9 @@ class Job:
                     reason = ctx.cancel_reason
             res = self._phase("publish", self.publish)
             spent = ledger_spend(self.out_files, before)
+            warnings = warning_count(getattr(self, "out_files", None) or {})
+            if state == "succeeded" and warnings:
+                reason = f"{warnings} warning(s): internal errors"[:40]     # the items in incomplete.json, tracebacks in errors.log
             exit_code = exit_code if exit_code is not None else 0
         finally:
             # _phase turns a cleanup failure into a failed phase; whatever it leaves, the next worker start removes
@@ -612,6 +643,11 @@ class Job:
         for name in ("compare.json", "comment.md", "suggestions.json", "db_audit.jsonl", "db_check.json"):
             if name in self.out_files:
                 self.artifacts[name] = self.out_files[name]
+        # the CLI's own tracebacks (crashlog.py: out/errors.log, <engine>/errors.log), redacted, the newest end kept
+        logs = [(k, v) for k, v in sorted(self.out_files.items()) if k.rsplit("/", 1)[-1] == "errors.log" and k.count("/") <= 1]
+        if logs:
+            text = "".join(f"## {k}\n{v.decode('utf-8', 'replace')}\n" for k, v in logs)
+            self.artifacts["errors.log"] = self.redactor(text)[-1_000_000:].encode()
         if ctx.audit_exec:
             audit = self._audit_files()
             self.artifacts["exec_audit.json"] = json.dumps(audit_report(audit, self.out_files)).encode()
@@ -633,6 +669,7 @@ class Job:
                    **({"retry": True} if getattr(self, "retry", False) and state == "failed" else {}),
                    "exit_code": exit_code, "fetched": self.ctx.fetched, "agent_mode": self.ctx.agent_mode,
                    "limits": self.ctx.limits.to_dict(), "steps": self.ctx.step_exits,
+                   "warnings": warning_count(getattr(self, "out_files", None) or {}),
                    **({"test_data": self.ctx.testdata.report} if self.ctx.testdata and self.ctx.testdata.report else {}),
                    "gateway": (self.ctx.gateway.stats if self.ctx.gateway else {})}
         self.artifacts["summary.json"] = json.dumps(summary, indent=1).encode()

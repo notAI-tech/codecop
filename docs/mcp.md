@@ -19,11 +19,41 @@ codecop scan                         # with a pull (codecop db pull) for product
 codecop mcp --print-config           # the JSON to paste
 ```
 
-`--print-config` prints the snippet for Claude Code (`.mcp.json` in the repository) or Cursor (`.cursor/mcp.json`):
+In Claude Code, one line adds it (run inside the repository; `codecop mcp` with no arguments serves `./.codecop` over
+stdio):
+
+```sh
+claude mcp add codecop -- codecop mcp
+```
+
+For other clients, `--print-config` prints the snippet for Claude Code (`.mcp.json` in the repository) or Cursor (`.cursor/mcp.json`):
 
 ```json
 {"mcpServers": {"codecop": {"type": "stdio", "command": "/path/to/codecop", "args": ["mcp", "/repo", "--out", "/repo/.codecop"]}}}
 ```
+
+### Skill
+
+The tools say what was measured; the `codecop` skill tells the agent when to ask (before changing a query, ORM call,
+database loop, regex or outbound call; when something is slow; before merging), the overview → finding → fix → check
+loop, how to read verdicts, the learnings, tickets and the budget rule. One file, `skills/codecop/SKILL.md` (shipped in
+the CLI package), served by the server:
+
+| Route | What |
+|---|---|
+| `/skill/SKILL.md` | The skill (Claude Code format). `?download=1` sends it as an attachment. |
+| `/skill/AGENTS.md` | The same guidance as a section between `<!-- codecop:begin … -->` and `<!-- codecop:end -->`, for agents that read AGENTS.md or rules files (Codex, Cursor, Gemini and others). |
+| `/skill/install.txt` | One paragraph to paste into any agent: fetch the skill, add the MCP server. |
+
+```sh
+codecop skill install                  # ~/.claude/skills/codecop/SKILL.md (--project: ./.claude/skills/codecop/)
+codecop skill install --agents-md      # also add or update the CodeCop section of ./AGENTS.md
+curl -fsSL https://<your server>/skill/SKILL.md --create-dirs -o ~/.claude/skills/codecop/SKILL.md
+```
+
+Both are idempotent: the CLI replaces its own file and its own section, nothing else in AGENTS.md. In Claude Code the
+plugin brings the hosted MCP server and the skill in one install: `/plugin marketplace add notAI-tech/codecop`, then
+`/plugin install codecop@codecop`.
 
 `codecop mcp [path] --out <dir>` runs the server on stdin and stdout. `path` (default `.`) is the repository: when it is a git
 checkout, every answer says how many commits HEAD moved since the scan.
@@ -151,6 +181,39 @@ Two ways in, one tool set:
 {"mcpServers": {"codecop": {"type": "http", "url": "https://<your server>/api/v1/mcp", "headers": {"Authorization": "Bearer <token>"}}}}
 ```
 
+In Claude Code the same, as one line:
+
+```sh
+claude mcp add --transport http codecop https://<your server>/api/v1/mcp --header "Authorization: Bearer <token>"
+```
+
+- Directly over HTTP with OAuth, no token to copy: `claude mcp add --transport http codecop https://<your server>/api/v1/mcp`.
+  The endpoint answers 401 with `WWW-Authenticate: Bearer resource_metadata=…`; the client finds the authorization server
+  (`/.well-known/oauth-protected-resource/api/v1/mcp`, `/.well-known/oauth-authorization-server`), registers itself
+  (`/oauth/register`, public client, PKCE S256), and opens `/oauth/authorize` in the browser. You sign in, pick the
+  organisation (or one project in it) and approve. The client gets an access token with the scopes of a `codecop login`
+  token, limited to that organisation, and a refresh token that rotates on every use (a reused one ends the grant).
+  Settings > General lists these clients and revokes them; so does `DELETE /api/v1/me/oauth-grants/{id}`. Server
+  settings: `CODECOP_OAUTH_ACCESS_MINUTES` (60), `CODECOP_OAUTH_REFRESH_DAYS` (90), `CODECOP_OAUTH_CODE_SECONDS` (300).
+
+### Clients
+
+The same two servers in each client's own form: local is `codecop mcp` over stdio (run from the repository), hosted is
+the HTTP endpoint with OAuth sign-in or a bearer token. `<url>` is `https://<your server>/api/v1/mcp`.
+
+| Client | Local | Hosted |
+|---|---|---|
+| Claude Code | `claude mcp add codecop -- codecop mcp` | `claude mcp add --transport http codecop <url>` (OAuth in the browser), or add `--header "Authorization: Bearer <token>"` |
+| Codex CLI | `codex mcp add codecop -- codecop mcp` | in `~/.codex/config.toml`: `[mcp_servers.codecop]`, `url = "<url>"`, `bearer_token_env_var = "CODECOP_TOKEN"` (the token is read from that environment variable) |
+| Cursor | `.cursor/mcp.json`: what `codecop mcp --print-config` prints | `.cursor/mcp.json`: what `codecop mcp --print-config --http` prints |
+| VS Code | `code --add-mcp '{"name":"codecop","type":"stdio","command":"codecop","args":["mcp"]}'` | `code --add-mcp '{"name":"codecop","type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}'` |
+| Gemini CLI | `gemini mcp add codecop codecop mcp` | `gemini mcp add --transport http codecop <url> --header "Authorization: Bearer <token>"` |
+| Zed | settings file, `"context_servers": {"codecop": {"command": "codecop", "args": ["mcp"], "env": {}}}` | settings file, `"context_servers": {"codecop": {"url": "<url>", "headers": {"Authorization": "Bearer <token>"}}}` |
+
+Each form follows the client's own documentation (Claude Code `claude mcp add --help`; Codex "Configure with the CLI" and
+"Configure with config.toml"; VS Code's MCP configuration reference; Gemini CLI `gemini mcp add`; Zed's MCP page). The
+Cursor row rests on `--print-config`, as above. A client not listed takes the JSON that `--print-config` prints.
+
 Roles are the API's. A `codecop login` token can do what your role allows: read, set statuses, add learnings (stored
 `claimed`; a person accepts them in the console), start and follow hosted scans, and for an admin placing repositories (`repos:setup`; the agent key, database connections and other settings need an organisation token).
 An organisation token with the "Coding agent (MCP)" access on Settings > Tokens carries the same set. Agent-mode scans
@@ -191,6 +254,26 @@ For example, in project `shop-api`: `console_overview project="shop-api"`, then 
 | `console_undefined_tables` |  | read scopes | Tables the project's repositories use but none defines, with how many statements use each and the question id console_answer_tables closes. `schema: true` lists the tables each repository defines instead. |
 | `console_answer_tables` | yes | repos:setup (admin) | Say which repository defines the project's undefined tables (it joins the project and the project is scanned again), or dismiss the question with `why` (kept as a decision learning). |
 | `console_watch` | yes | repos:setup (admin) | Set what a repository connection watches: `all` (every repository it can see is added and indexed by a free scan) or `selected`, with include/exclude patterns. |
+| `console_ticket_create` | yes | tickets:write (developer) | If a CodeCop finding looks wrong, a scan failed, or you have an idea to make CodeCop better for this repository, file it here; check back with console_ticket_get for our answer. `kind`: problem (a wrong finding, a crash, a missing table definition), idea or question. Attach `run_id` or `finding_id` for context. Never include secrets, connection strings or production rows. |
+| `console_ticket_list` |  | tickets:read | The tickets sent to CodeCop and whether CodeCop answered. If a CodeCop finding looks wrong, a scan failed, or you have an idea to make CodeCop better for this repository, file it here; check back with console_ticket_get for our answer. |
+| `console_ticket_get` |  | tickets:read | One ticket and its whole thread. If a CodeCop finding looks wrong, a scan failed, or you have an idea to make CodeCop better for this repository, file it here; check back with console_ticket_get for our answer. |
+| `console_ticket_reply` | yes | tickets:write (developer) | Add to a ticket's thread (opens an answered one again), or `close` it when done. |
+
+### Tickets: talking back to CodeCop
+
+When a finding looks wrong, a scan failed, a table definition is missing, or the agent has an idea or a question, it
+files a ticket and reads our answer later:
+
+```
+console_ticket_create kind="problem" title="Finding looks wrong: the index exists" body="…" finding_id=12
+console_ticket_get id=7        # the thread, with CodeCop's answer
+console_ticket_reply id=7 body="Confirmed on the next scan." close=true
+```
+
+States: `open` → `answered` → `planned` → `fixed`, or `declined`; `closed` when the asker is done (a reply opens it
+again). The same from a terminal: `codecop ticket new|list|show|reply`; from the API: `/api/v1/orgs/{org}/tickets`;
+in the console: Help > Tickets. Limits: `CODECOP_TICKETS_MAX_BODY_CHARS` (20000) and
+`CODECOP_TICKETS_PER_ORG_PER_DAY` (200). Never put secrets, connection strings or production rows in a ticket.
 
 ## What an agent is told
 

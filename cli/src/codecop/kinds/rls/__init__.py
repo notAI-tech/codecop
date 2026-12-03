@@ -152,7 +152,8 @@ class Rls(Kind):
     def _table(self, sb, project, table, cands, app_stmts, st, limit, ctx) -> list[dict]:
         from . import sandbox as S
         extra = {m.group(1) + "." + m.group(2) for s in app_stmts[: int(st["max_statements"]) * 3]
-                 for m in re.finditer(r'\b(?:FROM|JOIN)\s+"(\w+)"\."(\w+)"', s["sql"])}
+                 # every schema-qualified name that is not a column's prefix: also a FROM list's later tables (a, b)
+                 for m in re.finditer(r'"(\w+)"\."(\w+)"(?!\s*\.)', s["sql"])}
         plan = S.Plan(project, table, st, extra=extra)
         results = {id(c): [] for c in cands}       # per candidate: one entry per size
         notes: list[str] = []

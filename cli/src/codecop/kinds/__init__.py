@@ -60,6 +60,7 @@ GENERIC_REASONS = {
     "agent_failed": "not_judged",
     "budget_reached": "not_judged",
     "sandbox_could_not_run": "not_judged",
+    "internal_error": "not_judged",         # CodeCop itself failed on this item; the traceback is in errors.log under evidence.error_id
     "needs_production_fact": "not_judged",  # the gain depends on a size or rate nobody measured
     "exec_level": "not_judged",             # needs a higher proof level (a lifted snippet) than replay; the detail in evidence.code
     "exec_refused": "not_judged",           # the exec container refused the run (a fork, or the audit saw a network call or a write
@@ -78,6 +79,7 @@ GENERIC_WORDS = {
     "agent_failed": "its agent call failed",
     "budget_reached": "budget reached before its call",
     "sandbox_could_not_run": "the sandbox could not run it",
+    "internal_error": "could not be judged: internal error",
     "needs_production_fact": "needs a production fact",
     "exec_level": "needs a higher execution level (a lifted snippet)",
     "exec_refused": "the run was refused",

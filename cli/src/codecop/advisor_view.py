@@ -12,7 +12,9 @@ import html
 
 from . import advisors
 
-STATE_LABEL = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
+from .fixgroups import display_state  # noqa: E402
+
+STATE_LABEL = {"suggested": "Faster, can choke the service it calls", "fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 STATE_ORDER = {"fixed": 0, "blocked": 1, "not_judged": 2, "nothing_to_gain": 3}
 ENGINE_LABEL = {"clickhouse": "ClickHouse", "postgres": "PostgreSQL"}
 KIND_LABEL = {"skip_index": "skip index", "projection": "projection", "aggregating_projection": "aggregating projection",
@@ -286,7 +288,8 @@ def _chips(s: dict) -> str:
 def _row(x: dict) -> str:
     o = x.get("outcome") or {}
     ddl = "; ".join(x.get("ddl") or []) or (x.get("engine_detail") or {}).get("note", "")
-    state = o.get("state") or ""
+    from .fixgroups import display_state
+    state = display_state(o)
     return (f"<tr><td class=mono>{_e(x['id'])}</td><td><span class=adv-k>{_e(KIND_LABEL.get(x['kind'], x['kind']))}</span> {_e(what(x))}"
             f"<div class=muted><code>{_e(ddl[:220])}</code></div><div class=chips>{_chips(x)}</div></td>"
             f"<td>{_bars(x)}<div class=muted>{_e(gain_text(x))}</div></td><td>{_e(cost_text(x))}</td>"
@@ -379,7 +382,7 @@ def summary_lines(stage: dict | None, limit: int = 15) -> list[str]:
             for x in here[:8]:
                 o = x.get("outcome") or {}
                 out.append(f"    {x['id']}  {KIND_LABEL.get(x['kind'], x['kind']):<22} {what(x)[:90]}")
-                out.append(f"           {gain_text(x)}; {cost_text(x)}" + (f"  [{STATE_LABEL.get(o.get('state'), '')}: {o.get('reason')}]" if o else ""))
+                out.append(f"           {gain_text(x)}; {cost_text(x)}" + (f"  [{STATE_LABEL.get(display_state(o), '')}: {o.get('reason')}]" if o else ""))
             if len(here) > 8:
                 out.append(f"    … {len(here) - 8} more in advisor.json")
     return out
