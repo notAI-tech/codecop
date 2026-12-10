@@ -44,7 +44,7 @@ def _line(b: dict) -> str:
 
 
 @builds_app.command("list")
-def list_cmd(state: Optional[str] = typer.Option(None, "--state", help="queued, running, pr_open, merged, review, failed"),
+def list_cmd(state: Optional[str] = typer.Option(None, "--state", help="queued, running, pr_open, merged, deployed, review, failed"),
              as_json: bool = typer.Option(False, "--json")) -> None:
     data = _call("?" + urlencode({"state": state}) if state else "")["data"]
     if as_json:

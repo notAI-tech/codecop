@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Architecture map</title>
+<link rel="stylesheet" href="view.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#areas"><i></i>Architecture</a>
+  <nav class="tabs" id="tabs">
+    <a href="#areas" data-v="areas">Areas</a>
+    <a href="#system" data-v="system">System</a>
+    <a href="#trace" data-v="trace">Trace</a>
+    <a href="#logic" data-v="logic">Business logic</a>
+  </nav>
+  <span class="title" id="title"></span>
+  <div class="find">
+    <input id="q" type="search" placeholder="Find a page, route, table, queue, workflow, number" autocomplete="off" spellcheck="false" aria-label="Find">
+    <div id="hits" hidden></div>
+  </div>
+  <button class="theme" id="theme" type="button" title="Light or dark" aria-label="Light or dark"></button>
+</header>
+<main id="main"><p class="wait">Loading the map</p></main>
+<script src="view.js"></script>
+</body>
+</html>

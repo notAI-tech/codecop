@@ -113,6 +113,14 @@ def columns_of(defn: dict) -> dict[str, str]:
     return {c.lower(): t for c, t in (got[1] if got else {}).items()}
 
 
+def spelled(defn: dict, col: str) -> str:
+    """The column as its definition spells it (`workspaceId`), for SQL the rules write quoted: the lower-case name is only
+    for matching. `col` itself when the definition does not have it."""
+    from ..rank import _columns
+    got = _columns(defn.get("create_sql") or "", defn.get("name") or "")
+    return next((c for c in (got[1] if got else {}) if c.lower() == col.lower()), col)
+
+
 def primary_key(defn: dict) -> list[str]:
     """The table's primary key columns (a column marked PRIMARY KEY, or a PRIMARY KEY (...) clause); [] when none."""
     sql = defn.get("create_sql") or ""
@@ -132,8 +140,17 @@ def not_null(defn: dict, col: str) -> bool:
 
 # --------------------------------------------------------------------------- running
 
-def params_for(sb, cand: dict, profile: dict | None) -> dict | None:
+def params_for(sb, cand: dict, profile: dict | None, defs: dict | None = None) -> dict | None:
     from ..yesno import _params
+    syn = cand.get("synthesized") or {}
+    if defs and syn and getattr(sb, "engine", "") == "postgres" and hasattr(sb, "_q"):
+        # a value read from the sandbox for a parameter: the table and the column as the definition spells them, quoted
+        # (a mixed-case name unquoted folds to lower case and does not exist)
+        fixed = {}
+        for name, where in syn.items():
+            d = defs.get(bare(str(where.get("table") or "")))
+            fixed[name] = {**where, "table": sb._q(d["name"]), "column": f'"{spelled(d, str(where.get("column") or ""))}"'} if d else where
+        cand = {**cand, "synthesized": fixed}
     return _params(sb, {"cand": cand}, profile)
 
 
@@ -167,14 +184,14 @@ def share_setup(sb, sql: str, params: dict, defs: dict, share: float) -> tuple[s
     for ref, name in EQ_PARAM.findall(sql):
         col = bare(ref)
         if col in cols and name in params and col not in primary_key(d):
-            sets[col] = params[name]
+            sets[spelled(d, col)] = params[name]
     if not sets:
         return "", {}
     n = number(sb.rows(f"SELECT count(*) AS n FROM {sb._q(d['name'])}")) or 0
     k = int(n * share)
     if k < 2:
         return "", {}
-    order = ", ".join(f'"{c}"' for c in primary_key(d)) or "ctid"
+    order = ", ".join(f'"{spelled(d, c)}"' for c in primary_key(d)) or "ctid"
     lit = lambda v: "NULL" if v is None else "'" + str(v).replace("'", "''") + "'"
     t = sb._q(d["name"])
     upd = (f"UPDATE {t} SET " + ", ".join(f'"{c}" = {lit(v)}' for c, v in sets.items())
@@ -238,6 +255,8 @@ def reads(m) -> dict:
         out["memory_bytes"] = int(m.memory_bytes)
     if getattr(m, "temp_blocks", None):
         out["temp_blocks"] = int(m.temp_blocks)
+    if getattr(m, "keys_examined", None) is not None:      # MongoDB: index keys examined beside documents (read_rows)
+        out["keys_examined"] = int(m.keys_examined)
     if not m.ok:
         out["error"] = str(m.error)[:300]
     return out

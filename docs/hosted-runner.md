@@ -34,6 +34,18 @@ worker (trusted: Docker socket, the job's secrets in memory only)
   cleanup   every container, network and volume labelled codecop.job=<id>; the state volume stays
 ```
 
+Job kinds: `scan`, `pr_scan`, `prove` (below) and `map`. A `map` job runs `codecop arch` in the scan container shape
+and returns the map's page and data as `archmap.tar.gz`: free (no model calls), or with the paid steps the job names
+(`areas`, `lines`, `values`) under the job's budget. Answers a previous map stored (`agent_verdicts.json`) come in as the
+job's input and are reused first.
+
+Scope: a `scan`, `pr_scan` or `map` job may name folders (`scope.paths`). The fetch phase then checks out only those
+folders (a sparse checkout; files directly in the repository root come too), the scan reads only what is there, and
+`summary.json` says what was left out: files and folders in scope out of the whole tree, and submodules (never fetched).
+A scoped job never uses the repository's state volume.
+A scoped `pr_scan` compares only what it read: a changed file outside the folders is not in the checkout, so nothing in
+it counts as gone. A scoped map is kept per set of folders and never stands for the whole repository's map.
+
 Every job container: non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, default
 seccomp, pids, CPU and memory limits, no Docker socket, internal networks only. The working directory is `/work`
 (never the repository), Python runs with `PYTHONSAFEPATH=1`, git with `GIT_CONFIG_NOSYSTEM=1` and
@@ -48,7 +60,9 @@ listeners are bound on its address in the job's control network only.
 | Route | Open during | Forwards to | Adds |
 |---|---|---|---|
 | `:8080/git/` | fetch | the clone URL: `info/refs?service=git-upload-pack` and `git-upload-pack` only | the clone credential header (none for a public repository) |
-| `:8080/anthropic/` | scan (agent mode) | `/v1/messages`, `/v1/messages/count_tokens` | the real key in place of the placeholder `job` |
+| `:8080/anthropic/` | scan (agent mode, provider `anthropic`) | `/v1/messages`, `/v1/messages/count_tokens` | the real key in place of the placeholder `job` |
+| `:8080/openai/` | scan (agent mode, provider `openai`) | `POST /v1/responses` | the real key in place of the placeholder `job` |
+| `:8080/bedrock/` | scan (agent mode, provider `bedrock`) | `POST /model/<id>/invoke`, `invoke-with-response-stream`, `count-tokens` on `bedrock-runtime.<region>.amazonaws.com` | an AWS Signature Version 4 signature made with the job's access key; the container sends the call unsigned |
 | `:8080/codecop/` | scan (with a console) | `/api/v1/me`, `/api/v1/runs…`, `GET /api/v1/orgs/{org}/runs…` | the job token in place of the placeholder |
 | `:2375` | scan | the Docker API filter | |
 | TCP forwards | pull | a stored database's pinned address | |
@@ -78,10 +92,11 @@ upload-pack-only fetch as any other.
 
 ### Secrets
 
-The job document's `secrets` (clone credential, Anthropic key, job token, stored database connection) live in the
-worker's memory and the gateway's memory. Job containers see placeholders (`ANTHROPIC_API_KEY=job`, `CODECOP_TOKEN=job`).
+The job document's `secrets` (clone credential, the agent provider's key, job token, stored database connection) live in the
+worker's memory and the gateway's memory. Job containers see placeholders (`ANTHROPIC_API_KEY=job` or `OPENAI_API_KEY=job`,
+`CODECOP_TOKEN=job`); with the `bedrock` provider they hold no AWS credential at all, only the region.
 Every log line and job event is redacted (every secret of the job document in all the forms it travels in, plus
-patterns for `sk-ant-`, `ghs_`/`ghp_`/`github_pat_`, `codecop_…`, URL user info) before it leaves the runner; the
+patterns for `sk-ant-`, OpenAI `sk-…` keys, AWS access key ids, `ghs_`/`ghp_`/`github_pat_`, `codecop_…`, URL user info) before it leaves the runner; the
 worker's own log has the same filter.
 
 The job document's shape is `schemas/runner_job.schema.json`.
@@ -139,6 +154,7 @@ The runner appears under Settings -> Runners, and the organisation's jobs go to 
 | `docker_socket` | `/var/run/docker.sock` | the host path the gateway's filter forwards to |
 | `gateway_console_url` | | overrides the console URL the gateway forwards to (a console on the same host) |
 | `gateway_networks` | | extra networks the gateway (never a job container) joins, e.g. where a same-host console container is |
+| `gateway_security_opts` | | `--security-opt` values for the gateway container only, e.g. `["label=disable"]` where SELinux keeps it from the Docker or Podman socket |
 | `io_weight` | 100 | blkio weight of every job container and sandbox (a share of the disk, never a stall); dropped where the kernel's scheduler does not support it |
 | `max_sandbox_loads` | 1 | jobs whose scan (the phase that loads sandbox databases) may run at once; the others wait after fetch |
 | `io_write_mbps`, `io_read_mbps`, `io_device` | 0, 0, auto | hard byte-rate caps per container. **Off by default; leave them off** (below) |
@@ -225,6 +241,8 @@ host and warns about ones that still use a bare id.
 ```sh
 codecop-runner local --repo https://github.com/OWNER/REPO [--pr N] [--free] [--budget 5] [--out DIR]
 codecop-runner local --repo ./a/local/checkout --free --audit-exec
+codecop-runner local --repo ./a/local/checkout --free --path app --path lib   # a scoped scan
+codecop-runner local --repo ./a/local/checkout --map ''                       # the free architecture map
 ```
 
 The same phases, containers and gateway; events, the job log, `summary.json` and a copy of the out dir go to `--out`.

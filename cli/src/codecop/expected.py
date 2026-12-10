@@ -23,14 +23,17 @@ from pathlib import Path
 from typing import Any
 
 DEFAULTS = {"body_bytes": 1_000_000, "text_chars": 100_000, "file_bytes": 5_000_000, "items": 1_000, "rows": 100_000,
-            "concurrency": 20, "workers": 4}
+            "concurrency": 20, "workers": 4, "image_pixels": 12_000_000}
 QUESTIONS_FILE = "questions.json"
 EXPECTED_FILE = "expected.json"
 KEY_WORDS = {"body_bytes": "How large are request bodies", "text_chars": "How long are the texts", "file_bytes": "How large are the files",
              "items": "How many items per call", "concurrency": "How many requests are in flight at once",
              "workers": "How many worker processes per host", "rows": "How many rows", "calls_per_day": "How often does it run",
-             "load_ms": "How long does the model take to load"}
-OPTION = {k: "--" + k.replace("_", "-") for k in DEFAULTS} | {"calls_per_day": "--calls-per-day", "load_ms": "--load-ms"}
+             "load_ms": "How long does the model take to load", "image_pixels": "How many pixels do the images have",
+             "model": "Which model does it send to", "batch_hours": "How many hours may it take to finish",
+             "batch_gateway": "Does the gateway forward batch endpoints"}
+OPTION = {k: "--" + k.replace("_", "-") for k in DEFAULTS} | {"calls_per_day": "--calls-per-day", "load_ms": "--load-ms", "model": "--model",
+                                                              "batch_hours": "--batch-hours", "batch_gateway": "--batch-gateway"}
 # module constants and settings named as a limit of a body, upload or text: name -> the key they size
 LIMIT_NAME = re.compile(r"(?i)^(?:_?)(?=.*(?:max|limit|cap))(?=.*(?:body|upload|file|content|request|payload|text|input|document|"
                         r"attachment|message|chars|characters))[A-Z0-9_]+$")
@@ -53,6 +56,12 @@ def key_of_limit(name: str) -> str:
     if re.search(r"UPLOAD|FILE|ATTACHMENT|DOCUMENT", n):
         return "file_bytes"
     return "body_bytes"
+
+
+def unit_of(name: str) -> int:
+    """The unit a limit's name states (MAX_UPLOAD_SIZE_MB = 100 is 100 MB, not 100 bytes); 1 when it names none."""
+    m = re.search(r"(?i)_(KB|KIB|MB|MIB|GB|GIB)$", name)
+    return {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[m.group(1)[0].upper()] if m and key_of_limit(name) != "text_chars" else 1
 
 
 def evaluate(node) -> int | None:
@@ -96,14 +105,15 @@ def file_limits(rel: str, tree, consts: dict) -> list[dict]:
     out = []
     for name, (v, line) in consts.items():
         if LIMIT_NAME.match(name) and name in used and v > 0:
-            out.append({"key": key_of_limit(name), "value": v, "ref": f"{rel}:{line}", "name": name})
+            out.append({"key": key_of_limit(name), "value": v * unit_of(name), "ref": f"{rel}:{line}", "name": name})
     # a settings class field with a default: MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024
     for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
         for st in cls.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None and LIMIT_NAME.match(st.target.id):
                 v = evaluate(st.value)
                 if v and v > 0:
-                    out.append({"key": key_of_limit(st.target.id), "value": v, "ref": f"{rel}:{st.lineno}", "name": st.target.id})
+                    out.append({"key": key_of_limit(st.target.id), "value": v * unit_of(st.target.id), "ref": f"{rel}:{st.lineno}",
+                                "name": st.target.id})
     return out
 
 
@@ -131,7 +141,7 @@ def proxy_limits(root: Path, files: list[str]) -> list[dict]:
 # --- resolving one size ------------------------------------------------------------------------------------------------
 
 def question_id(key: str, about: str) -> str:
-    return "Q-" + hashlib.sha256(f"{key}\n{about}".encode()).hexdigest()[:4]
+    return "ASK-" + hashlib.sha256(f"{key}\n{about}".encode()).hexdigest()[:4]
 
 
 class Resolver:
@@ -241,6 +251,12 @@ def answer_command(q: dict) -> str:
     about = q.get("about") or ""
     opt = OPTION.get(q.get("key") or "", "--" + str(q.get("key") or "").replace("_", "-"))
     target = f" --about '{about}'" if about else ""
+    if q.get("key") == "model":
+        return f"codecop learn expect{target} --model <model id> --ask {q['id']}"
+    if q.get("key") == "batch_hours":
+        return f"codecop learn expect{target} --batch-hours <hours, 0 if a person waits> --ask {q['id']}"
+    if q.get("key") == "batch_gateway":
+        return f"codecop learn expect{target} --batch-gateway <1 or 0> --ask {q['id']}"
     return f"codecop learn expect{target} {opt} <typical> --max <largest> --ask {q['id']}"
 
 
@@ -252,6 +268,15 @@ def question_text(q: dict) -> str:
     about = q.get("about") or "this repository"
     head = KEY_WORDS.get(q.get("key") or "", q.get("key") or "")
     where = about.split(":", 1)[-1] if ":" in about else about
+    if q.get("key") == "model":
+        at = f" ({q['at']})" if q.get("at") else ""
+        return (f"Which model does {where}{at} send to? {(q.get('why_code') or 'the code does not name it').capitalize()}, so findings "
+                f"that depend on it are marked so until answered.")
+    if q.get("key") in ("batch_hours", "batch_gateway"):
+        at = f" ({q['at']})" if q.get("at") else ""
+        ask = (f"How many hours may {where}{at} take to finish (0 if a person waits for it)?" if q["key"] == "batch_hours" else
+               f"Does the gateway that {where}{at} sends to forward provider batch endpoints (/v1/batches)? 1 or 0.")
+        return f"{ask} {(q.get('why_code') or 'the code does not say').capitalize()}; until answered the batch API is suggested with this question."
     return f"{head} for {where}? {(q.get('why_code') or 'no limit found in the code').capitalize()}, so this scan used {_num(q.get('default'))}."
 
 
@@ -270,7 +295,8 @@ def print_questions(out_dir: Path, say) -> int:
     qs = load_questions(out_dir)
     if not qs:
         return 0
-    say(f"Open questions ({len(qs)}): findings sized by assumption until answered. A scan never waits for them.")
+    say(f"Open questions ({len(qs)}): findings sized by assumption (or, for a model, marked as depending on it) until answered. "
+        "A scan never waits for them.")
     for q in qs:
         say(f"  {q['id']} {question_text(q)} ({len(q.get('findings') or [])} finding{'s' if len(q.get('findings') or []) != 1 else ''})")
         say(f"      {answer_command(q)}")

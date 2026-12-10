@@ -9,6 +9,7 @@ stops at the plans stage with its reason and next step)."""
 from __future__ import annotations
 
 import json
+from . import statedir
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -21,7 +22,7 @@ console = Console()
 
 def schema_check(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and db_catalog.json). Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and db_catalog.json). Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: str = typer.Option("auto", "--engine", help="postgres, clickhouse or auto (every engine the inventory has sites of)."),
     with_inventory: list[Path] = typer.Option([], "--with-inventory", help="inventory.json of another repository of the organisation "
                                               "whose tables this one's statements read. Repeatable."),
@@ -31,7 +32,7 @@ def schema_check(
     """Plan every statement against a throwaway schema built from the pulled databases and the repository's definitions."""
     from . import engines, sandboxschema as SS
     from .realdb.facts import load as load_facts
-    out_dir = out or (path / ".codecop")
+    out_dir = out or (statedir.default_out(path))
     inv_path = out_dir / "inventory.json"
     inventory = json.loads(inv_path.read_text())
     catalog_path = out_dir / "db_catalog.json"

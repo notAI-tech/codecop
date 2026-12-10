@@ -12,11 +12,10 @@ import html
 
 from . import advisors
 
-from .fixgroups import display_state  # noqa: E402
+from .fixgroups import STATE_LABEL, display_state, plural, state_words  # noqa: E402
 
-STATE_LABEL = {"suggested": "Faster, can choke the service it calls", "fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
-STATE_ORDER = {"fixed": 0, "blocked": 1, "not_judged": 2, "nothing_to_gain": 3}
-ENGINE_LABEL = {"clickhouse": "ClickHouse", "postgres": "PostgreSQL"}
+STATE_ORDER = {"fixed": 0, "index": 1, "blocked": 2, "not_judged": 3, "nothing_to_gain": 4}
+ENGINE_LABEL = {"clickhouse": "ClickHouse", "postgres": "PostgreSQL", "sqlite": "SQLite", "mongodb": "MongoDB"}
 KIND_LABEL = {"skip_index": "skip index", "projection": "projection", "aggregating_projection": "aggregating projection",
               "ordering_key": "new sorting key", "dedup_on_read": "FINAL rewrite", "index": "index", "partial_index": "partial index",
               "covering_index": "covering index (INCLUDE)", "expression_index": "expression index"}
@@ -33,6 +32,7 @@ REASON_WORDS = {
     "fix_results_differ": "a statement returned other rows with it",
     "regresses_other_statements": "another statement of the table reads more with it",
     "no_variant_reads_less": "measured: the statements it serves read no less",
+    "needs_partial_index_on_states": "the index walks an order to find the rows in a few states: no win on generated data; the fix to try is a partial index on those states",
     "engine_did_not_use_it": "the server did not use it for the statements it was built for",
     "skip_index_locality_unknown": "could not be judged on generated data: where the column's values sit in production is not known",
     "claimed_not_measured": "no statement it serves has a runnable form: claimed, not measured",
@@ -42,9 +42,9 @@ REASON_WORDS = {
     "bench_not_run": "not benchmarked yet",
     "a_projection_serves_it": "a projection with the same order serves the same statements, for less",
     "already_cheap_measured": "the statements it serves already read little",
-    "negligible_gain": "Low value fix: the statements it serves save little per run",
-    "already_indexed": "Low value fix: already indexed (an existing index already finds the rows it reads)",
-    "same_as_another": "verified, the same index as another suggestion (a permutation, a covering twin or a prefix): counted once",
+    "negligible_gain": "Too small to matter: the statements it serves save little per run",
+    "already_indexed": "Already has an index (an existing index already finds the rows it reads)",
+    "same_as_another": "verified, the same index as another suggestion (a permutation, a covering twin, a prefix or a partial copy): counted once",
     "fix_slows_other_statements": "a statement it serves or another of the table reads more or runs clearly slower with it: a trade-off",
     "not_usable_as_written": "the statements bound a column the projection does not keep: the engine can not use it",
     "parameters_match_no_rows": "the statements it serves read nothing on the sandbox: their values match no rows there",
@@ -117,7 +117,8 @@ def pct(share) -> str:
 
 
 def _state(s: dict) -> str:
-    return (s.get("outcome") or {}).get("state") or ""
+    from .indexadd import is_index      # an index to add is its own state here, never "fixed"
+    return "index" if is_index(s.get("outcome")) else (s.get("outcome") or {}).get("state") or ""
 
 
 # ---- the tables -----------------------------------------------------------------------------------------------------
@@ -146,7 +147,10 @@ def table_rows(stage: dict | None) -> list[dict]:
 def what(s: dict) -> str:
     ed = s.get("engine_detail") or {}
     k = s["kind"]
-    if s.get("engine") == "postgres":
+    if s.get("engine") == "mongodb":
+        fix = ed.get("fix") or {}
+        return fix.get("text") or f"index ({', '.join(ed.get('columns') or [])})"
+    if s.get("engine") in ("postgres", "sqlite"):
         out = f"{ed.get('method') or 'btree'} ({', '.join(ed.get('columns') or [])})"
         if ed.get("include"):
             out += f" INCLUDE ({', '.join(ed['include'])})"
@@ -215,6 +219,9 @@ def cost_text(s: dict) -> str:
 
 def reason_text(s: dict) -> str:
     o = s.get("outcome") or {}
+    from . import indexadd
+    if indexadd.is_index(o):
+        return indexadd.words(o["evidence"][indexadd.MARK]) + (f"; {o['words']}" if o.get("words") else "")
     return o.get("words") or REASON_WORDS.get(o.get("reason"), str(o.get("reason") or "").replace("_", " "))
 
 
@@ -233,11 +240,20 @@ def _bars(s: dict, limit: int = 8) -> str:
         label = sv.get("finding") or (sv.get("file") and f"{str(sv['file']).split('/')[-1]}:{sv.get('line')}") or str(sv.get("statement") or "")[:18]
         share = sv.get("weight_share")
         m = (sv.get("measured") or {}).get("typical")
+        if m and s.get("engine") == "mongodb" and m.get("before_rows") is not None:
+            # documents and index keys examined (MongoDB has no bytes-read counter)
+            b = int(m.get("before_rows") or 0) + int(m.get("before_keys") or 0)
+            a = int(m.get("after_rows") or 0) + int(m.get("after_keys") or 0)
+            m = {**m, "before_bytes": b, "after_bytes": a} if b else None
+            examined = True
+        else:
+            examined = False
         if m and m.get("before_bytes"):
             r = (m.get("after_bytes") or 0) / m["before_bytes"]
             cls = "adv-bar worse" if r > 1 else "adv-bar"
             note = f"x{r:.2f}" + ("" if sv.get("engine_used") is not False else " (not used)")
-            title = f"{human_bytes(m.get('after_bytes'))} of {human_bytes(m['before_bytes'])}"
+            title = (f"{m.get('after_bytes'):,} of {m['before_bytes']:,} documents and index keys examined" if examined
+                     else f"{human_bytes(m.get('after_bytes'))} of {human_bytes(m['before_bytes'])}")
             if m.get("before_pages") is not None:
                 title += f" ({m.get('after_pages')} of {m['before_pages']} pages)"
             if (sv.get("engine_detail") or {}).get("fresh_run"):
@@ -277,7 +293,7 @@ def _chips(s: dict) -> str:
     if vis.get("measured") and vis.get("all_visible_share") is not None:
         out.append(_tag(f"index-only reads measured with {pct(vis['all_visible_share'])} of the pages all-visible"))
     worse = [o for o in s.get("others_measured") or [] if o.get("verdict") == "slower"]
-    if s.get("engine") == "postgres" and s.get("others_measured"):
+    if s.get("engine") in ("postgres", "sqlite", "mongodb") and s.get("others_measured"):
         n = len(s["others_measured"])
         out.append(_tag(f"{n - len(worse)} of {n} other statements not worse", "failed" if worse else ""))
     if (s.get("size") or {}).get("bytes_sandbox") is not None:
@@ -293,15 +309,18 @@ def _row(x: dict) -> str:
     return (f"<tr><td class=mono>{_e(x['id'])}</td><td><span class=adv-k>{_e(KIND_LABEL.get(x['kind'], x['kind']))}</span> {_e(what(x))}"
             f"<div class=muted><code>{_e(ddl[:220])}</code></div><div class=chips>{_chips(x)}</div></td>"
             f"<td>{_bars(x)}<div class=muted>{_e(gain_text(x))}</div></td><td>{_e(cost_text(x))}</td>"
-            f"<td>{_tag(STATE_LABEL.get(state, state), state) if state else ''}<div class=muted>{_e(reason_text(x))}</div></td></tr>"
+            f"<td>{_tag(state_words(o), state) if state else ''}<div class=muted>{_e(reason_text(x))}</div></td></tr>"
             f"<tr class=adv-plan><td></td><td colspan=4>{PLAN_MARK.format(_e(x['id']))}</td></tr>")
 
 
-def html_section(stage: dict | None, limit_tables: int = 25) -> str:
-    """The "Access paths, per table" section of report.html: every engine's suggestions, one block per table."""
+def html_section(stage: dict | None, limit_tables: int = 25, hidden: set | None = None) -> str:
+    """The "Access paths, per table" section of report.html: every engine's suggestions, one block per table. `hidden`
+    (engine:id, showless.py): suggestions the default view leaves out, counted in one line instead."""
     stage = advisors.wrap(stage) if stage and "engines" not in stage else stage
     sh = advisors.shared(stage) if stage else {}
     sugg = sh.get("table_suggestions") or []
+    left = [s for s in sugg if f"{s.get('engine')}:{s.get('id')}" in (hidden or set())]
+    sugg = [s for s in sugg if f"{s.get('engine')}:{s.get('id')}" not in (hidden or set())]
     hyg = sh.get("index_hygiene") or []
     if not sugg and not hyg:
         return ""
@@ -311,7 +330,8 @@ def html_section(stage: dict | None, limit_tables: int = 25) -> str:
             states[_state(s)] = states.get(_state(s), 0) + 1
     engines = sorted({s["engine"] for s in sugg} | {h["engine"] for h in hyg}, key=advisors.ENGINES.index)
     cards = (f"<div class=card><b>{len(sugg)}</b>suggestions</div><div class=card><b>{len({(s['engine'], s['table']) for s in sugg})}</b>tables</div>"
-             f"<div class=card><b>{states.get('fixed', 0)}</b>fixed (verified on the sandbox)</div>")
+             f"<div class=card><b>{states.get('fixed', 0)}</b>fixed (verified on the sandbox)</div>"
+             f"<div class=card><b>{states.get('index', 0)}</b>indexes to add (verified; cost write time and storage)</div>")
     st_chips = "".join(_tag(f"{STATE_LABEL[k]} {states[k]}", k) for k in STATE_ORDER if states.get(k)) or _tag("not benchmarked yet", "unverified")
     by_table: dict[tuple, list[dict]] = {}
     for s in sugg:
@@ -329,13 +349,15 @@ def html_section(stage: dict | None, limit_tables: int = 25) -> str:
         h = "".join(f"<div>{_tag(HYGIENE_WORDS.get(x['code'], x['code']), 'unverified')} <span class=mono>{_e(x.get('index'))}</span>"
                     + (f" ({_e(x.get('same_as') or x.get('covered_by'))})" if x.get("same_as") or x.get("covered_by") else "")
                     + (f" <span class=muted>{_e(x.get('caveat'))}</span>" if x.get("caveat") else "") + "</div>" for x in hyg_by.get(key, []))
-        blocks.append(f"<h4>{_e(key[1])} · {_e(ENGINE_LABEL.get(key[0], key[0]))} · {_e(t['facts'])} · {t['statements']} statements · {_e(t['load_text'])}</h4>"
+        blocks.append(f"<h4>{_e(key[1])} · {_e(ENGINE_LABEL.get(key[0], key[0]))} · {_e(t['facts'])} · {plural(t['statements'], 'statement')} · {_e(t['load_text'])}</h4>"
                       + ("<div class=wrap><table><tr><th>Id</th><th>Change</th><th>Statements it serves (read with it / before)</th><th>Cost</th>"
                          f"<th>State</th></tr>{''.join(_row(x) for x in mine)}</table></div>" if mine else "")
                       + (f"<div class=muted><b>Evidence only</b> (index hygiene, never a fix){h}</div>" if h else ""))
     more = f"<p class=muted>{len(keys) - limit_tables} more tables in advisor.json.</p>" if len(keys) > limit_tables else ""
     return (f"<style>{CSS}</style><h2>Access paths, per table</h2><p class=muted>{_e(' and '.join(ENGINE_LABEL[e] for e in engines))} · rule-based, no agent</p>"
             f"<div class=cards>{cards}</div><div class=chips>{st_chips}</div>{''.join(blocks)}{more}"
+            + (f"<p class=muted>{len(left)} more suggestion(s) not shown by default (trade-offs or untrusted ground): in "
+               "findings.json default_view and with codecop report --all.</p>" if left else "") +
             "<p class=muted>Each suggestion is built once on the sandbox table and every runnable statement of the table is measured with it: "
             "the statements it serves (same rows) and the others (no regression), then its insert side. A statement with no runnable form is "
             "claimed, not measured, and never counts toward a gain. A suggestion is fixed only when the sandbox measured it reading less with "
@@ -382,7 +404,7 @@ def summary_lines(stage: dict | None, limit: int = 15) -> list[str]:
             for x in here[:8]:
                 o = x.get("outcome") or {}
                 out.append(f"    {x['id']}  {KIND_LABEL.get(x['kind'], x['kind']):<22} {what(x)[:90]}")
-                out.append(f"           {gain_text(x)}; {cost_text(x)}" + (f"  [{STATE_LABEL.get(display_state(o), '')}: {o.get('reason')}]" if o else ""))
+                out.append(f"           {gain_text(x)}; {cost_text(x)}" + (f"  [{state_words(o)}: {o.get('reason')}]" if o else ""))
             if len(here) > 8:
                 out.append(f"    … {len(here) - 8} more in advisor.json")
     return out

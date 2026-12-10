@@ -72,7 +72,9 @@ def _cmd_rows(table: str) -> str:
 
 def _item(f: dict, group: str, evidence: str, estimate: str, step: tuple[str, str], impact: dict) -> dict:
     site = f.get("site") or {}
-    return {"group": group, "finding": f.get("finding") or f.get("id"), "kind": f.get("kind") or "query", "title": (f.get("title") or "")[:160],
+    from .kinds import family_of
+    return {"group": group, "finding": f.get("finding") or f.get("id"), "kind": f.get("kind") or "query", "family": family_of(f),
+            "title": (f.get("title") or "")[:160],
             "file": site.get("file") or "", "line": int(site.get("line") or 0), "state": (f.get("outcome") or {}).get("state"),
             "reason": (f.get("outcome") or {}).get("reason"), "evidence": evidence[:400], "estimate": estimate[:400],
             "next_step": {"code": step[0], "words": step[1][:240]}, "impact": impact}
@@ -138,7 +140,9 @@ def of_finding(f: dict) -> dict | None:
     if harm in ("correctness", "both") and state in ("blocked", "not_judged"):
         after = str((f.get("fix") or {}).get("after") or "").strip()
         nxt = (after.splitlines()[0][:160] if after and "\n" not in after[:160] else "") or str(o.get("next_step") or "").replace("_", " ")
-        return _item(f, "risk", f.get("summary") or reason, "", (str(o.get("next_step") or "read_by_hand"), nxt or "read it by hand"),
+        # a risk only once measured and reviewed (showgate.py); a claim, or a measurement not reviewed yet, is noticed
+        return _item(f, "risk" if state == "blocked" else "noticed", f.get("summary") or reason, "",
+                     (str(o.get("next_step") or "read_by_hand"), nxt or "read it by hand"),
                      _impact(heat, 0.0, harm))
     if reason in RISKY_BULK:
         return _item(f, "risk", f.get("summary") or reason, "", ("measure_by_hand", "a bulk write CodeCop could not prove batched here: "
@@ -162,7 +166,10 @@ def of_loops(out_dir: Path | None) -> list[dict]:
     except (OSError, ValueError):
         pats = {}
     out = []
+    from .loopcount import REASONS as SET_ASIDE
     for e in loops.get("patterns") or []:
+        if (e.get("outcome") or {}).get("reason") in SET_ASIDE:     # bounded small or a script by hand: low value as a whole
+            continue
         best = None
         for m in e.get("members") or []:
             o = m.get("outcome") or {}
@@ -187,6 +194,9 @@ def of_loops(out_dir: Path | None) -> list[dict]:
                              ("add_a_size", f"say how many items the loop sees: codecop learn expect --about '{about}' --items <typical>"),
                              _impact(UNKNOWN_HEAT, per * DEFAULT_ITEMS, basis=f"at {DEFAULT_ITEMS:,} items (assumed)")))
             out[-1]["question"] = f["question"]
+            from . import precision
+            if precision.is_possible(o):    # same rows per item measured, item count unknown: a "Possible fix"
+                out[-1]["proof"] = "possible"
         elif mf and mf.get("state") not in ("not_faster",):
             out.append(_item(f, "low_value_fix", (o.get("evidence") or {}).get("words") or f"saves {per:.4f} ms per item", mf.get("words") or "",
                              ("none_now", f"nothing now; it matters from ~{int(mf.get('items') or 0):,} items"),
@@ -268,6 +278,7 @@ def loop_questions(fl: dict, out_dir: Path | None) -> int:
 def html(data: dict) -> str:
     """The report's Flagged section: counts as chips, then one dense row per item (impact order)."""
     from .report import e, tag
+    from .fixgroups import STATE_LABEL
     fl = data.get("flagged") or {}
     items = fl.get("items") or []
     if not items:
@@ -277,8 +288,8 @@ def html(data: dict) -> str:
            "noticed": "not_judged"}
     chips = "".join(tag(f"{c.get(g, 0)} {GROUP_WORDS[g].lower()}", cls[g]) for g in GROUPS if c.get(g))
     rows = "".join(
-        f"<tr><td>{tag(GROUP_WORDS[i['group']], cls[i['group']])}</td><td><b>{e(i['finding'])}</b> {e(i['title'][:90])}"
-        f"<div class=muted><code>{e(str(i['file']).split('/')[-1])}:{i['line']}</code> · {e(i['kind'])}</div></td>"
+        f"<tr><td>{tag(STATE_LABEL['possible'] if i.get('proof') == 'possible' else GROUP_WORDS[i['group']], cls[i['group']])}</td><td><b>{e(i['finding'])}</b> {e(i['title'][:90])}"
+        f"<div class=muted><code>{e(str(i['file']).split('/')[-1])}:{i['line']}</code> · {e(i.get('family') or i['kind'])}</div></td>"
         f"<td class=muted>{e(i['estimate'] or i['evidence'])}</td><td>{e(i['next_step']['words'])}</td>"
         f"<td class=num title='{e(i['impact']['words'])}'>{i['impact']['score']:.1f}</td></tr>" for i in items[:200])
     return (f"<h2>Flagged · {c.get('total', 0)}</h2><p class=muted>Worth a look and not verified wins: risks, savings that matter "

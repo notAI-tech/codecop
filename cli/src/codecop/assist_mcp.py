@@ -27,7 +27,10 @@ TOOLS = [
                     "it, your candidates and its rule candidates (stored variants, index advisor, yes/no form) on generated data with "
                     "a same-rows check and an index's insert cost. Answer: the verdict first (Verified better / Trade-off / Nothing to "
                     "gain / Needs another fix / Could not be judged), the statement to use, evidence as ratios and rows read, caveats, "
-                    "and an ask id. A candidate that returns other rows or was not measured is never called better. " + EFFORT_TEXT,
+                    "and an ask id. A candidate that returns other rows or was not measured is never called better. When you tell a "
+                    "person the verdict, use the words they see: Verified better is \"Fixed\", Trade-off is \"Faster here, slower "
+                    "elsewhere\", Nothing to gain is \"Nothing to fix\", Needs another fix is \"Problem found, no fix yet\", Could not "
+                    "be judged is \"Couldn't test\". " + EFFORT_TEXT,
      "inputSchema": {"type": "object", "properties": {
          "sql": {"type": "string", "description": "The statement (one SELECT in this version)."},
          "at": {"type": "string", "description": "file:line, finding id (Q-011) or call-site id of a statement the last scan found."},

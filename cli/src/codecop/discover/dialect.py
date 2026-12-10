@@ -15,6 +15,8 @@ import os
 import re
 from collections import defaultdict
 
+# How a person picks the engine: the setting both `codecop scan` and `codecop discover` read (only discover takes the flag)
+HOW_TO_CHOOSE = "set default_engine under [discover] (or [scan]) in codecop.toml; `codecop discover` also takes --default-engine"
 # Engines that run inside the process: a project that also has a server database uses these for tests,
 # local development or a cache, so they do not make the project's engine unclear.
 EMBEDDED = {"sqlite", "h2"}
@@ -23,33 +25,34 @@ EMBEDDED = {"sqlite", "h2"}
 # `migration_share`.
 MIN_MIGRATION_STATEMENTS = 5
 MIGRATION_SHARE = 0.95
-KNOWN = ("postgres", "clickhouse", "mysql", "sqlite", "mssql", "oracle", "h2")
+KNOWN = ("postgres", "clickhouse", "mysql", "sqlite", "mssql", "oracle", "h2", "mongodb")
 
 # Dependency manifests: the driver a project ships with.
 MANIFEST = re.compile(
-    r"(^|/)(go\.mod|package\.json|deno\.jsonc?|requirements[^/]*\.(?:txt|in)|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|Cargo\.toml|pom\.xml|"
+    r"(^|/)(go\.mod|package\.json|deno\.jsonc?|requirements[^/]*\.(?:txt|in)|requirements/[^/]+\.(?:txt|in)|wrangler[^/]*\.(?:toml|jsonc?)|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|Cargo\.toml|pom\.xml|mix\.exs|"
     r"build\.gradle(?:\.kts)?|[^/]*\.gradle(?:\.kts)?|libs\.versions\.toml|constraints[^/]*\.txt)$")
 DRIVERS = {
     "postgres": re.compile(
         r"github\.com/lib/pq\b|github\.com/jackc/pgx|gorm\.io/driver/postgres|bun/driver/pgdriver|\bpsycopg|\basyncpg\b|\bpg8000\b|"
         r"org\.postgresql|<artifactId>postgresql</artifactId>|\btokio-postgres\b|\bdeadpool-postgres\b|"
         r"\b(?:sqlx|diesel|sea-orm|diesel-async)\b[^\n]*\bpostgres|\bpostgres\s*=\s*[\"{]|\bpgdialect\b|"
-        r"\"(?:pg|postgres|pg-promise|@neondatabase/serverless|@vercel/postgres|@supabase/supabase-js)\"\s*:|^\s*supabase\b", re.I | re.M),
+        r"\"(?:pg|postgres|pg-promise|@neondatabase/serverless|@vercel/postgres|@supabase/supabase-js)\"\s*:|^\s*supabase\b|\{:postgrex\b", re.I | re.M),
     "mysql": re.compile(
         r"github\.com/go-sql-driver/mysql|gorm\.io/driver/mysql|\bpymysql\b|\bmysqlclient\b|\bmysql-connector|\baiomysql\b|"
         r"mariadb-java-client|com\.mysql|<artifactId>mysql-connector|\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bmysql|\bmysql_async\b|"
-        r"\"(?:mysql2?|mariadb|@planetscale/database)\"\s*:", re.I),
+        r"\"(?:mysql2?|mariadb|@planetscale/database)\"\s*:|\{:myxql\b", re.I),
     "clickhouse": re.compile(
         r"github\.com/ClickHouse/(?:clickhouse-go|ch-go)|gorm\.io/driver/clickhouse|\bclickhouse[-_]connect\b|\bclickhouse[-_]driver\b|"
         r"clickhouse-jdbc|com\.clickhouse|ru\.yandex\.clickhouse|\bclickhouse\s*=\s*[\"{]|\bclickhouse-rs\b|\bklickhouse\b|"
-        r"\"@clickhouse/client(?:-web)?\"\s*:", re.I),
+        r"\"@clickhouse/client(?:-web)?\"\s*:|\{:(?:ch|ecto_ch)\b", re.I),
     "sqlite": re.compile(
         r"github\.com/mattn/go-sqlite3|modernc\.org/sqlite|gorm\.io/driver/sqlite|\baiosqlite\b|\brusqlite\b|sqlite-jdbc|"
         r"\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bsqlite|\"(?:better-sqlite3|sqlite3|@libsql/client)\"\s*:|\blibsql[-_](?:client|experimental)\b|"
-        r"^\s*libsql\s*=", re.I | re.M),
-    "mssql": re.compile(r"go-mssqldb|mssql-jdbc|\bpymssql\b|\bpyodbc\b|com\.microsoft\.sqlserver|\btiberius\b|\"(?:mssql|tedious)\"\s*:", re.I),
+        r"^\s*libsql\s*=|\{:(?:ecto_sqlite3|exqlite)\b", re.I | re.M),
+    "mssql": re.compile(r"go-mssqldb|mssql-jdbc|\bpymssql\b|\bpyodbc\b|com\.microsoft\.sqlserver|\btiberius\b|\"(?:mssql|tedious)\"\s*:|\{:tds\b", re.I),
     "oracle": re.compile(r"\bojdbc\d*\b|\bcx_Oracle\b|\boracledb\b|github\.com/godror/godror|com\.oracle\.database", re.I),
     "h2": re.compile(r"com\.h2database", re.I),
+    "mongodb": re.compile(r"\"(?:mongoose|mongodb)\"\s*:|^\s*\"?(?:pymongo|motor|beanie|mongoengine|odmantic)\b(?![-\w])|\{:mongodb_driver\b", re.I | re.M),
 }
 # The dependency blocks of a package.json, where an npm driver is named (devDependencies: tooling and test databases).
 NPM_DEPS = re.compile(r'"(?:dependencies|peerDependencies|optionalDependencies)"\s*:\s*(\{[^{}]*\})', re.S)
@@ -62,6 +65,7 @@ IMPORTS = {
         ("sqlite", re.compile(r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite|libsql_client|libsql_experimental|libsql)\b", re.M)),
         ("mssql", re.compile(r"^\s*(?:import|from)\s+(?:pymssql|pyodbc)\b", re.M)),
         ("oracle", re.compile(r"^\s*(?:import|from)\s+(?:cx_Oracle|oracledb)\b", re.M)),
+        ("mongodb", re.compile(r"^\s*(?:import|from)\s+(?:pymongo|motor|beanie|mongoengine|odmantic)\b", re.M)),
     ],
     ".go": [
         ("postgres", re.compile(r'"github\.com/(?:lib/pq|jackc/pgx[^"]*|jackc/pgconn|uptrace/bun/driver/pgdriver)"|"gorm\.io/driver/postgres"')),
@@ -136,6 +140,33 @@ ORM_CONFIG = [(engine, re.compile("|".join(shape.replace("{n}", names) for shape
 ORM_HINT = re.compile(r"[Dd]ialect|database-platform|databasePlatform|db-kind|jpa\.database|NewEngine\(|\.Open\(|\.Connect\(|"
                       r"create_(?:async_)?engine\(|sql_alchemy_conn|sqlalchemy\.url|SQLALCHEMY_DATABASE_URI|\bclient\s*:")
 ORM_EXTS = CONFIG_EXTS | {".ts", ".js", ".xml", ".kts", ".gradle"}
+# Cloudflare's wrangler configuration: a D1 binding is a SQLite database the Worker reaches as `env.<binding>`.
+WRANGLER = re.compile(r"(^|/)wrangler[^/]*\.(?:toml|jsonc?)$")
+D1_BINDING = re.compile(r"\bd1_databases\b")
+# A settings module that reads the database from an environment URL and falls back to SQLite when none is set
+# (`if os.getenv("DATABASE_URL"): dj_database_url.config() else: {"ENGINE": "...sqlite3"}`, `env.db(default="sqlite:///")`):
+# SQLite there is the local development database, not the one the application runs on.
+ENV_DATABASE = re.compile(r"\bdj_database_url\.\w+\(|\benv\.db(?:_url)?\(|[\"']DATABASE_URL[\"']")
+SQLITE_SETTING = re.compile(r"django\.db\.backends\.sqlite3|[\"']sqlite(?:\+\w+)?://")
+TEST_SETTINGS = re.compile(r"(^|/)(?:tests?|testing)\.py$")
+
+
+def settings_module(rel: str) -> bool:
+    return "settings" in rel or "/conf/" in rel or rel.endswith("conf.py")
+
+
+def test_settings(rel: str) -> bool:
+    """A settings module for the test run (`config/settings/test.py`): it says nothing about the application's database."""
+    return settings_module(rel) and bool(TEST_SETTINGS.search(rel))
+
+
+def sqlite_fallback(text: str) -> int:
+    """The line of the SQLite setting in a settings module that takes its database from an environment URL first; 0 when
+    the module is not that shape."""
+    code = [line if not line.lstrip().startswith("#") else "" for line in text.split("\n")]
+    if not ENV_DATABASE.search("\n".join(code)):
+        return 0
+    return next((i for i, line in enumerate(code, 1) if SQLITE_SETTING.search(line)), 0)
 
 
 # Files that are not the application, whatever drivers they name: coding-agent tooling and its skills (`.claude/`,
@@ -170,6 +201,7 @@ class Evidence:
     def __init__(self, skip_roots: set[str] | None = None) -> None:
         self.found: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         self.skip_roots = skip_roots or set()
+        self.fallbacks: list[str] = []      # "file:line" of a SQLite fallback beside an environment database URL
 
     def note(self, engine: str, source: str, rel: str) -> None:
         files = self.found[engine][source]
@@ -179,10 +211,17 @@ class Evidence:
     def scan(self, rel: str, text: str, is_test: bool) -> None:
         """Read one text file for evidence. Test code is skipped: a test suite brings its own databases. So are agent
         tooling and instrumentation packages (not_app)."""
-        if is_test or not_app(rel, self.skip_roots):
+        if is_test or not_app(rel, self.skip_roots) or test_settings(rel):
             return
         ext = os.path.splitext(rel)[1]
-        if MANIFEST.search(rel):
+        if ext == ".py" and settings_module(rel):
+            line = sqlite_fallback(text)
+            if line:
+                self.fallbacks.append(f"{rel}:{line}")
+        if WRANGLER.search(rel):
+            if D1_BINDING.search(text):
+                self.note("sqlite", "driver", rel)
+        elif MANIFEST.search(rel):
             if rel.endswith("go.mod"):      # a driver another module pulls in is not one this project uses
                 text = "\n".join(line for line in text.split("\n") if "// indirect" not in line)
             if rel.endswith("package.json"):    # the npm packages it depends on, not its scripts or settings
@@ -238,12 +277,28 @@ def _servers(engines: set[str], usage: dict[str, int] | None = None, evidence: "
     return servers or engines
 
 
+def sandboxed() -> set[str]:
+    """The engines CodeCop has a sandbox for."""
+    from .. import engines
+    return set(engines.supported())
+
+
 def stores(evidence: Evidence, usage: dict[str, int] | None = None) -> set[str]:
     """The engines the project's drivers say it keeps data in."""
-    return _servers(evidence.engines("driver", "import"), usage, evidence)
+    return _servers(evidence.engines("driver", "import") - {"mongodb"}, usage, evidence)     # not a SQL store
 
 
 def infer(evidence: Evidence, migrations: dict[str, int] | None = None, usage: dict[str, int] | None = None) -> tuple[str, str]:
+    """(engine, reason) when the evidence names one engine, else ("", why not). A server engine's reason names the
+    settings that fall back to SQLite when no database URL is set (Evidence.fallbacks)."""
+    engine, reason = _infer(evidence, migrations, usage)
+    if engine and engine not in EMBEDDED and evidence.fallbacks:
+        reason += (f"; SQLite at {', '.join(evidence.fallbacks[:2])} is the fallback when no database URL is set, "
+                   "taken as the local development database")
+    return engine, reason
+
+
+def _infer(evidence: Evidence, migrations: dict[str, int] | None = None, usage: dict[str, int] | None = None) -> tuple[str, str]:
     """(engine, reason) when the evidence names one engine, else ("", why not).
 
     Drivers decide: what the project depends on or imports is what it can talk to. Compose files and
@@ -255,20 +310,24 @@ def infer(evidence: Evidence, migrations: dict[str, int] | None = None, usage: d
     if len(drivers) > 1 and "clickhouse" not in drivers and migrations:
         total = sum(migrations.values())
         engine, n = max(migrations.items(), key=lambda kv: kv[1])
-        if engine in drivers and n >= MIN_MIGRATION_STATEMENTS and n >= total * MIGRATION_SHARE:
+        # (not when that engine has no sandbox and another of the drivers has one: the project runs on either, and
+        # only one CodeCop can measure on is of use; choose() then picks among the drivers)
+        measurable = sandboxed()
+        if engine in drivers and n >= MIN_MIGRATION_STATEMENTS and n >= total * MIGRATION_SHARE and \
+                (engine in measurable or not (drivers - EMBEDDED - {engine}) & measurable):
             return engine, (f"several database drivers ({', '.join(sorted(drivers))}), and the schema statements are "
                             f"written for {engine} ({n} of {total} with dialect syntax)")
     if len(drivers) == 1:
         engine = next(iter(drivers))
         embedded = sorted(evidence.engines("driver", "import") - drivers)
         files = (evidence.found[engine].get("driver") or evidence.found[engine].get("import") or [])[:2]
-        reason = f"the only server database driver is {engine} ({', '.join(files)})"
+        reason = f"the only {'server ' if engine not in EMBEDDED else ''}database driver is {engine} ({', '.join(files)})"
         if embedded:
             reason += f"; {', '.join(embedded)} is embedded and taken as the test or local store"
         return engine, reason
     if len(drivers) > 1:
         return "", ("several database drivers: " + ", ".join(sorted(drivers))
-                    + ". Set default_engine under [discover] in codecop.toml, or pass --default-engine, to choose")
+                    + ". To choose, " + HOW_TO_CHOOSE)
     hints = _servers(evidence.engines("compose", "config"))
     if len(hints) == 1:
         engine = next(iter(hints))
@@ -299,21 +358,29 @@ def choose(evidence: Evidence, usage: dict[str, int] | None = None) -> dict:
        application leans on it), without ClickHouse: that is a second store, not an alternative;
     2. each candidate is scored by the files outside tests that favour it: ORM and builder settings (`orm`),
        connection settings (`config`), compose services (`compose`) and CI services (`ci`);
-    3. the highest score wins; among equals an engine the rank stage examines (postgres) wins, then the
+    3. an engine CodeCop has a sandbox for wins over one it has none for (MySQL, SQL Server): the statements run on
+       either, and only a sandbox measures them;
+    4. then the highest score wins; among equals an engine the rank stage examines (postgres) wins, then the
        first by name.
     Returns {engine, alternatives, scores, reason, rule}; engine is "" when there is no candidate. `rule` is
-    only (one candidate) | evidence | tie."""
+    only (one candidate) | sandbox (the only one measurable) | evidence | tie."""
     candidates = sorted(stores(evidence, usage) - {"clickhouse"})
     if not candidates:
         return {"engine": "", "alternatives": [], "scores": {}, "reason": "no server database driver found", "rule": ""}
     scores = {e: {s: len(evidence.found[e].get(s) or ()) for s in CHOICE_SOURCES if evidence.found[e].get(s)} for e in candidates}
     total = {e: sum(by.values()) for e, by in scores.items()}
     # an embedded engine the application leans on is listed as an alternative, and is taken only when there is no server engine
-    pool = [e for e in candidates if e not in EMBEDDED] or candidates
+    servers = [e for e in candidates if e not in EMBEDDED] or candidates
+    measurable = sandboxed()
+    unmeasured = [e for e in servers if e not in measurable] if any(e in measurable for e in servers) else []
+    pool = [e for e in servers if e not in unmeasured]
     best = min(pool, key=lambda e: (-total[e], RANKED.index(e) if e in RANKED else len(RANKED), e))
     tied = [e for e in pool if total[e] == total[best]]
     if len(candidates) == 1:
         rule, reason = "only", f"{best} is the only server engine among the drivers besides ClickHouse"
+    elif len(pool) == 1 and unmeasured:
+        rule, reason = "sandbox", f"{best} is the only server engine among the drivers that CodeCop has a sandbox for"
+        unmeasured = []
     elif len(pool) == 1:
         rule = "evidence"
         reason = f"{best} is the only server engine; {', '.join(e for e in candidates if e != best)} runs inside the process"
@@ -327,4 +394,6 @@ def choose(evidence: Evidence, usage: dict[str, int] | None = None) -> dict:
         reason = ((f"the project's settings favour {' and '.join(tied)} equally ({total[best]} file{'s' if total[best] != 1 else ''} each)"
                    if total[best] else "no setting, compose file or CI service favours one engine")
                   + f"; {best} is taken because " + ("the rank stage examines it" if best in RANKED else "it is first by name"))
+    if unmeasured:
+        reason += f"; {', '.join(unmeasured)} has no CodeCop sandbox, so {best} is the one measured"
     return {"engine": best, "alternatives": [e for e in candidates if e != best], "scores": scores, "reason": reason, "rule": rule}

@@ -50,6 +50,12 @@ CH_PATTERNS = [
     (re.compile(r"SYNTAX_ERROR|Syntax error", re.I), "syntax"),
 ]
 TEMPLATE = re.compile(r"\{\{|\{%|\$\{|%\(\w+\)s|«")
+SLOT = re.compile(r"(?<![\w$])\{[A-Za-z_]\w*\}")
+
+
+def _unquoted(sql: str) -> str:
+    from .engines.base import QUOTED
+    return QUOTED.sub("''", sql or "")
 
 
 def _first_line(error: str) -> str:
@@ -63,6 +69,9 @@ def classify(engine: str, error: str, sql: str, tables_built: set[str]) -> str:
     text = str(error or "")
     if TEMPLATE.search(sql):
         return "template_text"
+    if engine == "clickhouse" and (re.search(r"Syntax error|SYNTAX_ERROR", text) and SLOT.search(_unquoted(sql)) or
+                                   (m := re.search(r"Unknown data type family: (\w+)", text)) and re.search(r"\{\w+\s*:\s*" + m.group(1) + r"\s*\}", sql)):
+        return "template_text"      # `{name}` or `{name:column}`: a slot the code fills with text, not a query parameter
     for pat, kind in (CH_PATTERNS if engine == "clickhouse" else PG_PATTERNS):
         m = pat.search(text)
         if not m:
@@ -162,17 +171,19 @@ def _drop(sb, engine: str, name: str) -> None:
         pass
 
 
-def run(sb, rank: dict, log=lambda msg: None) -> tuple[dict, dict]:
+def run(sb, rank: dict, log=lambda msg: None, settings: dict | None = None, fallback=None) -> tuple[dict, dict]:
     """(rank without the statements that do not plan, the gate's record: {checked, planned, failed, by_class, seconds,
-    results: {finding: {ok, class, reason, error, fingerprint}}}). Only the baseline pass's statements are gated; the
-    agent's candidates and the other kinds' statements go on as before."""
+    repaired, repairs, results: {finding: {ok, class, reason, error, fingerprint, repairs}}}). Only the baseline pass's
+    statements are gated; the agent's candidates and the other kinds' statements go on as before. A statement that does
+    not plan gets up to `[baseline] plan_repair_rounds` repairs of the schema or its stand-in values (planrepair.py)."""
+    from . import planrepair
     from .engines.clickhouse import SandboxError
     engine = rank.get("engine") or "clickhouse"
     began = time.monotonic()
     gated = [c for c in rank.get("candidates") or [] if is_baseline(c.get("finding")) and c.get("baseline_pass")]
     record = {"checked": 0, "planned": 0, "failed": 0, "by_class": {}, "results": {}, "tables_created": 0, "tables_failed": 0}
-    if not gated:
-        return rank, record
+    if not gated or engine == "mongodb":
+        return rank, record         # MongoDB: no planning without data; a command the server refuses fails its baseline
     defs = {_bare(d["name"]): d for d in rank.get("table_definitions") or []}
     loaded = set((getattr(sb, "loaded", None) or {}).keys())
     loaded_bare = {_bare(n) for n in loaded}
@@ -194,8 +205,17 @@ def run(sb, rank: dict, log=lambda msg: None) -> tuple[dict, dict]:
             failed_tables[t] = _first_line(str(e))
     record["tables_created"], record["tables_failed"] = len(created), len(failed_tables)
     built = {_bare(n) for n in created} | loaded_bare
+    rounds = planrepair.settings_of(settings)
+    fixer = planrepair.Repairer(sb, engine, dict(defs), built, [c.get("baseline_sql") or "" for c in gated], log) if rounds else None
     keep, results = [], {}
+    planned_on: dict[str, list[dict]] = {}      # table -> the gated statements that planned on it (a repair must keep them)
+    if fixer:
+        fixer.fallback = fallback       # the agent, where no rule applies (planagent.py; None under --no-agent)
+        fixer.check = lambda bare, joins_only=False: _still_plan(
+            sb, engine, [c for c in planned_on.get(bare) or [] if not joins_only or len({_bare(t) for t in c.get("tables") or []}) > 1])
     by_class: dict[str, int] = {}
+    by_repair: dict[str, int] = {}
+    left: dict[str, int] = {}
     gated_ids = {id(c) for c in gated}
     for c in rank.get("candidates") or []:
         if id(c) not in gated_ids:
@@ -213,30 +233,125 @@ def run(sb, rank: dict, log=lambda msg: None) -> tuple[dict, dict]:
             except SandboxError as e:
                 if type(e).__name__ != "QueryError":
                     raise
-                cls = classify(engine, str(e), c["baseline_sql"], built)
+                error, why = _repair(sb, engine, c, str(e), fixer, rounds, res)
+                if error is None:
+                    results[c["finding"]] = res
+                    record["planned"] += 1
+                    keep.append(c)
+                    for t in c.get("tables") or []:
+                        planned_on.setdefault(fixer.key(t) if fixer else _bare(t), []).append(c)
+                    for r in res["repairs"]:
+                        by_repair[r["kind"]] = by_repair.get(r["kind"], 0) + 1
+                    continue
+                cls = classify(engine, error, c["baseline_sql"], built)
                 if cls in ("stand_in_type", "other", "function") and _retry(sb, engine, c):
                     res["retyped"] = True
                     results[c["finding"]] = res
                     record["planned"] += 1
                     keep.append(c)
                     continue
+                if why:
+                    res["repair_left"] = why
+                    left[why] = left.get(why, 0) + 1
                 res.update(ok=False, reason="table_not_pulled" if cls == "table_not_pulled" else "does_not_plan",
-                           error=_first_line(str(e)), **{"class": cls})
+                           error=_first_line(error), **{"class": cls})
         results[c["finding"]] = res
         if res["ok"]:
             record["planned"] += 1
             keep.append(c)
+            for t in c.get("tables") or []:
+                planned_on.setdefault(fixer.key(t) if fixer else _bare(t), []).append(c)
         else:
             record["failed"] += 1
             by_class[res["class"]] = by_class.get(res["class"], 0) + 1
-    for name in created:
+    for name in created + (list(fixer.copies) if fixer else []):
         _drop(sb, engine, name)
+    definitions = fixer.definitions(rank.get("table_definitions") or []) if fixer else list(rank.get("table_definitions") or [])
+    if fixer and (fixer.notes or fixer.copies):
+        named = {t for c in keep for t in c.get("tables") or []}
+        definitions = [d for d in definitions if not d.get("copy_of") or d["name"] in named]
+        _label_repaired(keep, fixer)
     used_after = {_bare(t) for c in keep for t in c.get("tables") or []}
     used_gated = {_bare(t) for c in gated for t in c.get("tables") or []}
     out = {**rank, "candidates": keep,
-           "table_definitions": [d for d in rank.get("table_definitions") or [] if _bare(d["name"]) in used_after or _bare(d["name"]) not in used_gated]}
-    record.update(by_class=dict(sorted(by_class.items(), key=lambda x: -x[1])), results=results, seconds=round(time.monotonic() - began, 1))
+           "table_definitions": [d for d in definitions if _bare(d["name"]) in used_after or _bare(d["name"]) not in used_gated]}
+    repaired = sum(1 for r in results.values() if r.get("ok") and r.get("repairs"))
+    record.update(by_class=dict(sorted(by_class.items(), key=lambda x: -x[1])), results=results, seconds=round(time.monotonic() - began, 1),
+                  repaired=repaired, repairs=dict(sorted(by_repair.items(), key=lambda x: -x[1])),
+                  repair_left=dict(sorted(left.items(), key=lambda x: -x[1])), repair_rounds=rounds)
+    if fixer and getattr(fallback, "stats", None) is not None:
+        record["agent"] = {**fallback.stats, "spent_usd": round(fallback.stats["spent_usd"], 4)}
     log(f"plan gate: {record['planned']} of {record['checked']} statements plan on the sandbox schema"
+        + (f" ({repaired} after a repair of the assembled schema or a stand-in)" if repaired else "")
         + (f"; not planned: " + ", ".join(f"{k} {v}" for k, v in record["by_class"].items()) if by_class else "")
         + f" ({record['seconds']:.0f} s)")
     return out, record
+
+
+def _repair(sb, engine: str, cand: dict, error: str, fixer, rounds: int, res: dict) -> tuple[str | None, str]:
+    """Up to `rounds` repairs (planrepair.Repairer.one), each followed by a new plan. (None, "") once it plans, else
+    (the last error, why the repairs stopped: no_rule / did_not_help / rounds_used / off). The repairs are kept on
+    `res` either way; a candidate's stand-in changes stay on it (the bench runs what was planned)."""
+    if fixer is None:
+        return error, "off"
+    res["repairs"] = []
+    mark = fixer.mark()
+    error, why = _rounds(sb, engine, cand, error, fixer, rounds, res)
+    if error is not None and res["repairs"]:
+        fixer.restore(mark)         # not planned in the end: its schema repairs are not kept (stand-in changes go with it)
+        res["repairs_tried"] = res.pop("repairs")
+    if error is not None and "sql_as_found" in cand:
+        cand["baseline_sql"] = cand.pop("sql_as_found")       # the agent's completed text did not plan: not kept
+        if cand.get("sql_from") == "agent":
+            cand.pop("sql_from")
+    return error, why
+
+
+def _rounds(sb, engine: str, cand: dict, error: str, fixer, rounds: int, res: dict) -> tuple[str | None, str]:
+    for _ in range(rounds):
+        rep = fixer.one(cand, error)
+        if rep is None:
+            return error, "no_rule"
+        if any(r.get("detail") == rep.get("detail") for r in res["repairs"]):
+            fixer.undo(rep)         # a repair made before: two rules undoing each other, no way forward
+            return error, "did_not_help"
+        res["repairs"].append(rep)
+        if rep["kind"] == "table_copy" and rep["table"] not in (cand.get("tables") or []):
+            cand["tables"] = list(cand.get("tables") or []) + [rep["table"]]       # the bench builds it there too
+        try:
+            sb.execute(_plan_sql(engine, cand["baseline_sql"]), cand.get("params") or {})
+            return None, ""
+        except Exception as e:      # noqa: BLE001 -- a QueryError: the next round reads it
+            if type(e).__name__ != "QueryError":
+                raise
+            if _first_line(str(e)) == _first_line(error):
+                fixer.undo(rep)
+                res["repairs"].pop()
+                return str(e), "did_not_help"
+            error = str(e)
+    return error, "rounds_used"
+
+
+def _still_plan(sb, engine: str, cands: list[dict]) -> bool:
+    for c in cands:
+        try:
+            sb.execute(_plan_sql(engine, c["baseline_sql"]), c.get("params") or {})
+        except Exception as e:      # noqa: BLE001
+            if type(e).__name__ != "QueryError":
+                raise
+            return False
+    return True
+
+
+def _label_repaired(cands: list[dict], fixer) -> None:
+    """A candidate that reads a table a repair changed (or names a copy built in another database) says so: the
+    table is assembled, its finding never a claim about production's table."""
+    changed = set(fixer.notes)
+    for c in cands:
+        hit = [t for t in c.get("tables") or [] if fixer.key(t) in changed]
+        if hit:
+            c["repaired_tables"] = hit
+            c.setdefault("assumptions", []).append(
+                "table(s) " + ", ".join(hit) + " repaired by the plan gate (" + "; ".join(n for t in hit for n in fixer.notes.get(fixer.key(t), []))[:300]
+                + "): assembled, not production's definition")
+

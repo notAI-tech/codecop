@@ -9,6 +9,12 @@ the console read them. A kind the owner did not finish (it failed, or was killed
 
 multi.py sets PLAN before the engine processes start (inherited by fork) and ROLE in each engine; a single-engine scan
 leaves both empty and runs every kind itself.
+
+Judged and reported once: when the owner's kinds are done, its stage files are stamped `shared` (owner, the scan's
+engines), and the copies carry the stamp. Each finding of a stamped stage file has one home engine (`home`): the engine
+it names when that engine is in the scan (a transaction finding proved on PostgreSQL), else the owner. Only the home
+engine's findings.json lists it (kinds.pipeline.merge), so only that engine reviews it and the engines' findings add up
+to distinct items; the others' kind section counts it under `elsewhere`.
 """
 
 from __future__ import annotations
@@ -22,9 +28,9 @@ PLAN: dict = {}       # {"owner": engine name, "owner_dir": Path, "done": an Eve
 ROLE: dict = {}       # {"engine": this process's engine}
 
 
-def begin(owner: str, owner_dir: Path, done) -> None:
+def begin(owner: str, owner_dir: Path, done, names: list[str] | None = None) -> None:
     PLAN.clear()
-    PLAN.update(owner=owner, owner_dir=Path(owner_dir), done=done)
+    PLAN.update(owner=owner, owner_dir=Path(owner_dir), done=done, names=list(names or [owner]))
 
 
 def role(engine: str) -> None:
@@ -60,9 +66,45 @@ def split(names: list[str]) -> tuple[list[str], list[str]]:
 
 
 def finished() -> None:
-    """The owner's kinds (and their heat) are written: the other engines may copy them."""
+    """The owner's kinds (and their heat) are written: stamped `shared`, then the other engines may copy them."""
     if owner():
+        if not PLAN["done"].is_set():
+            try:
+                stamp(PLAN["owner_dir"], PLAN["owner"], PLAN.get("names") or [PLAN["owner"]])
+            except Exception:       # noqa: BLE001 -- unstamped: every engine lists them, as before
+                pass
         PLAN["done"].set()
+
+
+SHARED = "shared"       # the stage file's stamp: {"owner": engine, "engines": [the scan's engines]}
+
+
+def stamp(owner_dir: Path, owner_name: str, names: list[str]) -> list[str]:
+    """Marks the owner's engine-independent stage files as run once for the scan's engines. Returns the kinds stamped."""
+    import json
+    from .kinds import all_kinds, pipeline
+    done = []
+    for k in all_kinds():
+        if getattr(k, "per_engine", False):
+            continue
+        doc = pipeline.load(owner_dir, k.name)
+        if doc is None:
+            continue
+        doc[SHARED] = {"owner": owner_name, "engines": list(names)}
+        pipeline.stage_path(owner_dir, k.name).write_text(json.dumps(doc, indent=1, ensure_ascii=False))
+        done.append(k.name)
+    return done
+
+
+def home(f: dict, shared: dict) -> str:
+    """The one engine whose findings.json lists this finding of a shared stage file."""
+    eng = str(f.get("engine") or "") if isinstance(f, dict) else ""
+    return eng if eng in (shared.get("engines") or []) else str(shared.get("owner") or "")
+
+
+def engine_of(data: dict, out_dir: Path) -> str:
+    """The engine an out dir reports: findings.json's, else its directory's name (multi.py names it after the engine)."""
+    return str(data.get("engine") or "") or Path(out_dir).resolve().name
 
 
 def take(out_dir: Path, names: list[str], log=lambda t: None, wait_s: float | None = None) -> tuple[list[str], list[str]]:

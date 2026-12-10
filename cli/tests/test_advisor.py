@@ -133,6 +133,21 @@ def test_the_four_states_of_a_suggestion():
     assert A.verdict_of(_sugg(), None, bench_ran=True)["reason"] == "statements_not_runnable"
     v = A.verdict_of(_sugg(ok), _measured(ic=ok))
     assert v["evidence"]["claimed_not_measured"] == 1        # claimed statements never count towards a verified gain
+    # an index that finds the rows in a few states (or a "needs work" flag) by walking an order is never a win; a statement
+    # that reads far more than it returns is still a problem, with a partial index on those states to try
+    walk = {"id": "IX-002", "table": "jobs", "key": {"columns": [{"column": "updated_at"}], "where": ""}, "write_cost": ok,
+            "serves": [{"statement": "site:s0", "wanted": {"eq": [], "in": ["status"], "sort": [{"column": "updated_at"}]}}]}
+    for sql, before, state in (
+            ("SELECT id FROM jobs WHERE status IN ('queued', 'running') ORDER BY updated_at LIMIT 100", 9000, "blocked"),
+            ("SELECT id FROM jobs WHERE status IN ('queued', 'running') ORDER BY updated_at LIMIT 100", 100, "not_judged"),
+            ("SELECT id FROM jobs WHERE (rev IS NULL OR rev <> updated_at) ORDER BY updated_at LIMIT 100", 9000, "blocked")):
+        m = _measured(ic=ok)
+        m["statements"][0].update(run_sql=sql, before={"ok": True, "read_rows": before, "result_rows": 100, "node_types": ["Seq Scan"]})
+        s = {**walk, "serves": [{**walk["serves"][0], "wanted": {**walk["serves"][0]["wanted"], "in": ["status"] if "status" in sql else []}}]}
+        v = A.verdict_of(s, m)
+        assert v["state"] == state, (sql, before, v)
+        if state == "blocked":
+            assert v["reason"] == "needs_partial_index_on_states" and "WHERE" in v["evidence"]["partial_index"]
 
 
 def test_pg_variant_setup_replays_only_create_index_on_the_table():
@@ -207,7 +222,8 @@ def test_report_section_bundle_and_schema():
     assert s["verdict"]["state"] == "fixed" and s["read_gain"]["pages_before"] == 900 and s["read_gain"]["pages_after"] == 12
     stage = advisors.wrap(doc)
     page = advisor_view.html_section(stage)
-    assert "inserts x1.2" in page and "WAL x1.4" in page and "Fixed" in page and "12 of 900 pages" in page and "PostgreSQL" in page
+    from codecop.fixgroups import STATE_LABEL      # an index verified faster is an index to add, never Fixed
+    assert "inserts x1.2" in page and "WAL x1.4" in page and STATE_LABEL["index"] in page and "12 of 900 pages" in page and "PostgreSQL" in page
     assert "blocked" not in page.replace("class='tag blocked'", "").lower() and "blocker" not in page.lower()
     up = A.for_upload(doc)
     text = json.dumps(up)
@@ -293,10 +309,10 @@ def test_apply_plans_a_verified_advisor_index(tmp_path):
     sql = [x for s in p["steps"] for x in s["sql"]]
     assert any(x.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS codecop_entries_") for x in sql)
     assert p["rollback"][0]["sql"][0].startswith("DROP INDEX CONCURRENTLY IF EXISTS codecop_entries_")
-    # near the limit: no plan
+    # insert cost near the limit: still an index to add (indexadd.py), so it is planned like any other
     advisors.save(tmp_path, advisors.wrap(_measured_doc({"measured": True, "insert_time_ratio": 1.45, "insert_time_ratio_range": [1.3, 1.7],
                                                          "storage_ratio": 1.0, "rounds": 3})))
-    assert apply_mod.build(tmp_path)["plans"] == []
+    assert [p["recipe"] for p in apply_mod.build(tmp_path)["plans"]] == ["index"]
 
 
 # ---- from test_advisor_tradeoffs ------------------------------------------------------------------------------
@@ -365,3 +381,45 @@ def test_a_permutation_of_a_statement_findings_winning_index_is_that_findings_fi
     got = advisor_worth.apply({"table_suggestions": [perm, other]}, statement_indexes=twins)
     assert perm["verdict"]["reason"] == "same_as_another" and perm["verdict"]["evidence"]["same_fix_as"] == "Q-1"
     assert other["verdict"]["state"] == "fixed" and got["same_as_another"] == 1
+
+
+# MongoDB (advisor_mongo.py): the key the rule proposes for a read command, over the indexes the code declares
+_MONGO = {"name": "items", "columns": [{"name": "tenant", "type": "String"}, {"name": "at", "type": "Date"}, {"name": "done", "type": "Boolean"},
+                                       {"name": "tags[]", "type": "String"}, {"name": "parts[].sku", "type": "String"}]}
+
+
+@pytest.mark.parametrize("cmd, indexes, want", [
+    ({"find": "items", "filter": {"tenant": "«t»"}, "sort": {"at": -1}}, [{"columns": ["tenant"]}], [("tenant", 1), ("at", -1)]),
+    ({"find": "items", "filter": {"tenant": "«t»"}, "sort": {"at": -1}}, [{"columns": ["tenant", "at"]}], None),       # walked backwards
+    ({"find": "items", "filter": {"done": True}, "sort": {"at": -1}}, [{"columns": ["at"], "where": '{"done": false}'}], [("done", 1), ("at", -1)]),
+    ({"find": "items", "filter": {"done": False}, "sort": {"at": -1}}, [{"columns": ["done", "at"], "desc": ["at"], "where": '{"done": false}'}], None),
+    ({"find": "items", "filter": {"tenant": {"$in": ["a", "b"]}, "done": {"$ne": True}, "at": {"$lt": "«c»"}}}, [], [("tenant", 1), ("at", 1)]),
+    ({"find": "items", "filter": {"$or": [{"tenant": "a"}, {"at": {"$gt": "«c»"}}]}}, [], None),
+    ({"find": "items", "filter": {"tags": "x", "parts.sku": "y"}}, [], None),                   # two arrays in one key
+    ({"aggregate": "items", "pipeline": [{"$match": {"tenant": "«t»", "_id": "«id»"}}], "cursor": {}}, [{"columns": ["_id"], "unique": True}], None),
+])
+def test_mongodb_key_and_declared_indexes(cmd, indexes, want):
+    from codecop import advisor_mongo as M
+    key, why = M.key_of(cmd, _MONGO, A.settings_of(None))
+    if key and any(M.serves(ix, key, cmd) for ix in indexes):
+        key = None
+    assert key == want, why
+
+
+def test_a_mongodb_baseline_that_examines_little_is_nothing_to_gain():
+    m = _measured("no_change")
+    m["statements"][0]["reason"] = "the baseline already examines little: 40 documents and index keys"
+    assert A.verdict_of(_sugg(), m)["reason"] == "already_cheap_measured"
+
+
+@pytest.mark.parametrize("before, state", [
+    ({"ok": True, "read_rows": 38, "result_rows": 38, "duration_ms": 0.02, "node_types": ["Bitmap Heap Scan"]}, "nothing_to_gain"),
+    ({"ok": True, "read_rows": 277, "result_rows": 0, "duration_ms": 0.4, "node_types": ["Index Scan"]}, "nothing_to_gain"),
+    ({"ok": True, "read_rows": 9867, "result_rows": 100, "duration_ms": 3.5, "node_types": ["Seq Scan"]}, "blocked"),
+    ({"ok": True, "read_rows": 500, "result_rows": 0, "duration_ms": 0.4, "node_types": ["Seq Scan"]}, "blocked"),
+    ({"ok": True, "read_rows": 8212, "result_rows": 4157, "duration_ms": 9.0, "node_types": ["Seq Scan"]}, "nothing_to_gain"),
+])
+def test_no_index_reads_less_is_a_problem_only_when_the_statement_shows_one(before, state):
+    m = _measured("no_change")
+    m["statements"][0]["before"] = before
+    assert A.verdict_of(_sugg(), m)["state"] == state

@@ -106,13 +106,18 @@ class Server:
             from . import learnmcp
             from .execcli import MCP_TOOL
             from .projectcli import MCP_TOOLS as project_tools
-            local = tools + assist_mcp.TOOLS + [learnmcp.WRITE_TOOL, MCP_TOOL] + project_tools if self.stage else []
+            from . import checks, hunt
+            from .provecli import MCP_TOOLS as prove_tools
+            from . import likely
+            local = tools + assist_mcp.TOOLS + [learnmcp.WRITE_TOOL, MCP_TOOL] + project_tools + checks.MCP_TOOLS + hunt.MCP_TOOLS \
+                + prove_tools + likely.MCP_TOOLS if self.stage else []
             return _result(mid, {"tools": local + self._remote_tools({t["name"] for t in local})})
         if method == "tools/call":
             name = params.get("name")
             from . import assist_mcp
             if self.remote is not None:
-                local = {t["name"] for t in agentfacts.TOOLS} | set(assist_mcp.NAMES) | {"learn", "exec_level", "project", "project_update"}
+                local = {t["name"] for t in agentfacts.TOOLS} | set(assist_mcp.NAMES) | {"learn", "exec_level", "project", "project_update",
+                                                                                           "checks", "check_answer", "hunt", "prove", "likely"}
                 target = str(name)[len("remote_"):] if str(name).startswith("remote_") and str(name)[7:] in local else name
                 if (target != name or target not in local) and self.remote.owns(target):
                     return _result(mid, self.remote.call(target, params.get("arguments") or {}, self.client))
@@ -134,6 +139,25 @@ class Server:
                                          **({"structuredContent": data} if isinstance(data, dict) else {})})
                 except Exception as e:  # a refusal is a result the agent can read, with the reason
                     return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
+            if name in ("checks", "check_answer"):
+                from . import checks
+                try:
+                    return _result(mid, {"content": [{"type": "text", "text": checks.mcp_call(self.stage, name, params.get("arguments") or {}, self.client)}],
+                                         "isError": False})
+                except Exception as e:  # noqa: BLE001 -- a refusal is a result the agent can read
+                    return _result(mid, {"content": [{"type": "text", "text": f"CodeCop: {e}"}], "isError": True})
+            if name == "hunt":         # the hunt's leads and what became of each (hunt.py)
+                from . import hunt
+                return _result(mid, {"content": [{"type": "text", "text": hunt.mcp_call(self.stage, params.get("arguments") or {})}],
+                                     "isError": False})
+            if name == "likely":       # leads no sandbox measured that two reviews call real (likely.py)
+                from . import likely
+                return _result(mid, {"content": [{"type": "text", "text": likely.mcp_call(self.stage, params.get("arguments") or {})}],
+                                     "isError": False})
+            if name == "prove":        # each lead's replica proof (prover.py)
+                from .provecli import mcp_call as prove_call
+                return _result(mid, {"content": [{"type": "text", "text": prove_call(self.stage, params.get("arguments") or {})}],
+                                     "isError": False})
             if name in ("project", "project_update"):
                 from .projectcli import mcp_call as project_call
                 try:

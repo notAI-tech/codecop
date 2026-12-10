@@ -96,6 +96,9 @@ def _use_of(expr, parents, fn) -> str:
     p = parents.get(expr)
     if isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "len" and p.args and p.args[0] is expr:
         q = parents.get(p)
+        if isinstance(q, ast.Compare) and q.left is p and len(q.ops) == 1 and isinstance(q.ops[0], (ast.Eq, ast.NotEq, ast.Gt, ast.LtE)) \
+                and isinstance(q.comparators[0], ast.Constant) and q.comparators[0].value == 1:
+            return "value"      # exactly one row expected: a second row matters, so LIMIT 1 would hide it
         if isinstance(q, ast.Compare) and all(isinstance(c, ast.Constant) and c.value in (0, 1) for c in q.comparators + [q.left] if c is not p):
             return "test"
         if isinstance(q, (ast.If, ast.While, ast.IfExp)) and getattr(q, "test", None) is p:
@@ -290,7 +293,7 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                 depth += {"(": 1, ")": -1}.get(src[j], 0)
                 j += 1
             arg = src[i:j - 1]
-            if re.search(r"\btake\s*:", arg) or (not arg.strip().startswith("{") and arg.strip()):
+            if re.search(r"\b(?:take|limit)\s*:", arg) or (not arg.strip().startswith("{") and arg.strip()):
                 continue
             ln = src.count("\n", 0, m.start()) + 1
             tail = src[j:j + 40]
@@ -310,7 +313,9 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
 
 def sites(root: Path, by_lang: dict, log=None) -> list[dict]:
     out: list[dict] = []
-    for lang, fx in (("python", python_sites), ("typescript", ts_sites)):
+    from . import golang, java, node, rustlang     # the brace languages: one module each (braces.py reads the text)
+    for lang, fx in (("python", python_sites), ("typescript", ts_sites), ("typescript", node.sites), ("go", golang.sites),
+                     ("java", java.sites), ("rust", rustlang.sites)):
         try:
             out.extend(fx(Path(root), list((by_lang or {}).get(lang) or [])))
         except Exception as e:      # noqa: BLE001 -- one language must not lose the others

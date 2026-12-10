@@ -52,6 +52,10 @@ DEFAULTS = {
     "max_loop_lines": 400,              # lines of a loop read from the source to tell a retry or a guarded branch
     "fixed_min_items": 20,              # a literal list or count shorter than this is bounded and small: set aside
     "max_members": 50,                  # call sites listed per pattern (`member_count` keeps the full number)
+    # a loop whose turn reaches statements in at least this many functions, some at least pipeline_min_hop calls down,
+    # runs a whole job per item (sync one account, run one ETL): batching a statement is not the change; set aside
+    "pipeline_min_functions": 5,
+    "pipeline_min_hop": 3,
     "agree_tolerance": 0.25,            # measured per-turn ratio within this share of the code's figure: they agree
     "together_tolerance": 0.01,         # run counts within 1% of each other fire together
     "together_min_runs": 500,           # shapes run fewer times are not grouped
@@ -96,9 +100,11 @@ UNKNOWNS = {
     "heavy_aggregate": ["how_often_the_data_changes"], "large_result": ["what_the_code_does_with_rows"], "offset_paging": ["page_depth"],
     "per_item_write": ["items_per_turn"],
 }
+# a call that adds the statement to a batch the code sends once afterwards: the loop builds one round trip, not one per turn
+QUEUED = re.compile(r"(?:^|\.)(?:Queue|addBatch|AddBatch)$")
 SET_ASIDE = ("already_batches", "retry", "leaves_when_done", "long_running", "small_fixed_list", "time_steps_only", "unknown_loop",
              "loop_writes", "loaded_once_per_instance", "guarded_by_loop_variable", "loop_variable_may_reach", "runs_once_then_leaves",
-             "one_off_code")
+             "one_off_code", "runs_a_pipeline")
 READS = ("select",)
 WRITES = ("insert", "update", "delete", "upsert", "merge", "replace")
 POLL_BASES = ("waits between passes", "ranges over a ticker", "waits on a channel")
@@ -243,6 +249,23 @@ def _lazy_assumed(site: dict) -> bool:
     return o.get("operation") == "lazy_load" and str(o.get("confidence") or "").lower() == "low"
 
 
+_MARK_VAR = re.compile(r"«[A-Za-z_]\w*\.")
+
+
+def _same_lazy_read(site: dict, rows: list[dict], by_id: dict) -> dict | None:
+    """The member already listed that reads the same relation lazily as this site, in another function of the same loop
+    (the loop and a helper it passes the row to, or two such helpers): the same statement but for the row's name."""
+    if (site.get("orm") or {}).get("operation") != "lazy_load":
+        return None
+    sql = _MARK_VAR.sub("«", site.get("sql") or "")
+    for m in rows:
+        o = by_id.get(m.get("site_id")) or {}
+        if (o.get("orm") or {}).get("operation") == "lazy_load" and (o.get("file"), o.get("symbol")) != (site.get("file"), site.get("symbol")) \
+                and _MARK_VAR.sub("«", o.get("sql") or "") == sql:
+            return m
+    return None
+
+
 def _trace_rank(loop: dict) -> tuple:
     """How well one member's path to a loop is traced, best first: resolved calls, the item followed to the query, the
     nearest hop."""
@@ -357,7 +380,7 @@ def _target(lines: list[str], first: int, lp: dict, site: dict) -> int:
     return next((i for i, t in enumerate(lines) if callee and re.search(r"\b%s\s*[(<]" % re.escape(callee), t)), -1)
 
 
-def _same_input_doubt(src: Source, lp: dict, site: dict) -> str | None:
+def _same_input_doubt(src: Source, lp: dict, site: dict, traced: bool = False) -> str | None:
     """Why "the same query every turn" may not hold, read from the loop's text: the query (or the call to it) is under a
     branch on the loop's variable, mentions something the loop body assigns, or leaves the loop right after it runs."""
     got = src.loop(lp.get("file") or "", int(lp.get("line") or 0))
@@ -376,10 +399,14 @@ def _same_input_doubt(src: Source, lp: dict, site: dict) -> str | None:
     assigned = {a for a in assigned if len(a) > 1 and a not in ("err", "ok", "_")}
     if vars_:
         words = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(v) for v in vars_))
-        if any(BRANCH.search(t) and words.search(t) for t in lines[1:target + 1]):
+        # a branch that only skips some items (`if !ok(f) { continue }`) filters the turns; the query still runs on each
+        # of the others
+        skips = lambda i: re.search(r"\bcontinue\b", " ".join(lines[i:i + 2])) is not None     # noqa: E731
+        if any(BRANCH.search(t) and words.search(t) and not (i < target and skips(i)) for i, t in enumerate(lines[1:target + 1], 1)):
             return "guarded_by_loop_variable"
     call = " ".join(lines[target:target + 4])
-    if assigned and re.search(r"\b(?:%s)\b" % "|".join(re.escape(a) for a in assigned), call):
+    # traced (loophoist.item_never_reaches): what the call passes was followed to the statement and does not reach it
+    if not traced and assigned and re.search(r"\b(?:%s)\b" % "|".join(re.escape(a) for a in assigned), call):
         return "loop_variable_may_reach"
     if any(re.match(r"\s*(?:return|break)\b", t) for t in lines[target:target + 3]):
         return "runs_once_then_leaves"
@@ -462,6 +489,8 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
         line = int(lp.get("line") or 0)
         return lines.index(line) if line in lines else 0
 
+    from . import loophoist     # the same read every turn: the item shown not to reach the statement, and the narrow proof
+    code = loophoist.Code(root, loophoist.settings_of(None)) if root else None
     groups: dict[tuple, dict] = {}
     set_aside: Counter = Counter()
     set_aside_loops: dict[str, set] = defaultdict(set)
@@ -482,15 +511,25 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
                     (int(lp.get("hop") or 0) == 0 and key == (s.get("file"), int(s.get("line") or 0))):
                 continue        # the query is what the loop walks: it runs once, before the loop
             loops_seen.add(key)
+            if lp.get("uses_loop_var") is None and code is not None and lp.get("kind") not in ("chunk", "retry-poll") and \
+                    loophoist.item_never_reaches(root, s, lp, code) is True:
+                lp = {**lp, "uses_loop_var": False, "uses_basis": "arguments_traced"}
             reason = _set_aside_reason(lp, cfg["fixed_min_items"])
+            if reason is None and QUEUED.search(str(s.get("sink") or "")):
+                reason = "already_batches"      # queued into a batch sent once (pgx Batch.Queue, JDBC addBatch): no round trip per turn
             kind = None
             if lp.get("kind") == "retry-poll" and reason is None:
                 kind = "poll"
                 reason = _poll_doubt(src, lp, s)
             elif lp.get("uses_loop_var") is False and lp.get("kind") not in ("chunk", "retry-poll"):
                 kind = "same_input"         # whatever the loop is, the statement does not change with it
-                reason = "loop_writes" if key in writing_loops else \
-                    "loaded_once_per_instance" if (s.get("orm") or {}).get("operation") == "lazy_load" else _same_input_doubt(src, lp, s)
+                # a loop that writes: kept, and the pattern says when it writes a table the member reads (loophoist.assess);
+                # a write elsewhere does not change what the member reads on the next turn
+                wrote = written_in_loop.get(key, set()) & {_bare_table(t) for t in s.get("tables") or []} if key in writing_loops else set()
+                reason = "loaded_once_per_instance" if (s.get("orm") or {}).get("operation") == "lazy_load" else \
+                    _same_input_doubt(src, lp, s, traced=lp.get("uses_basis") == "arguments_traced")
+                if reason is None and key in writing_loops and not wrote and lp.get("uses_basis") != "arguments_traced":
+                    reason = "loop_writes"      # as before for a member discover traced: its loop writes other tables
             if one_off and reason is None:
                 reason = "one_off_code"
             if reason is not None:
@@ -564,6 +603,12 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
             got = measured.get(s.get("id"))
             if got:
                 m["measured"] = _measured_site(got[1])
+            same = _same_lazy_read(s, mrows, by_id)
+            if same is not None:
+                # the ORM keeps a loaded relation on the row: read in the loop and in the helpers it hands the row to, it
+                # is one query per item, listed once with every place that reads it
+                same.setdefault("also_read_at", []).append(f"{s.get('file')}:{s.get('line')} {s.get('symbol') or ''}".strip())
+                continue
             mrows.append(m)
         p = {"fingerprint": _fp(kind, file, lp.get("function") or "", ordinal(lp)), "kind": kind, "label": KIND_LABEL[kind],
              "engine": pattern_engine(mrows), "loops": loops, "driver": driver, "members": mrows[: cfg["max_members"]], "member_count": len(mrows),
@@ -581,9 +626,19 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
             # how each write of those tables picks its rows (writes.analyse): the loop benchmark judges the batched read
             # against them (loopbench.results_doc)
             p["loop_write_keys"] = {t: write_keys.get((file, line), {}).get(t, [])[:20] for t in both}
+        if kind == "same_input":
+            p["hoist"] = loophoist.assess(p, by_id, code)
         _measure_static(p, members, driver, measured, workloads, cfg)
         patterns.append(p)
 
+    kept = []
+    for p in patterns:
+        if _runs_a_pipeline(p, cfg):
+            set_aside["runs_a_pipeline"] += p["member_count"]
+            set_aside_loops["runs_a_pipeline"].add(_loop_key(p["loops"][0]))
+        else:
+            kept.append(p)
+    patterns = kept
     seen_in: Counter = Counter(m["site_id"] for p in patterns for m in p["members"] if m.get("measured"))
     for p in patterns:
         if any(seen_in[m["site_id"]] > 1 for m in p["members"] if m.get("measured")):
@@ -612,6 +667,14 @@ def detect(inventory: dict, settings: dict | None = None, workloads: list[Worklo
     return {"schema_version": SCHEMA_VERSION, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "settings": cfg, "window_hours": next((w.window_hours for w in workloads if w.window_hours), None),
             "summary": summary, "accounting": accounting, "patterns": patterns}
+
+
+def _runs_a_pipeline(p: dict, cfg: dict) -> bool:
+    """The loop's turn is a job, not a statement: its statements sit in many functions, some of them several calls down
+    (pipeline_min_functions, pipeline_min_hop). One-hop and two-hop loops are never set aside by this."""
+    members = p.get("members") or []
+    functions = {(m.get("file"), m.get("symbol")) for m in members}
+    return len(functions) >= cfg["pipeline_min_functions"] and max((int(m.get("hop") or 0) for m in members), default=0) >= cfg["pipeline_min_hop"]
 
 
 def _write_shape(site: dict) -> dict:

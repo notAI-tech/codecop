@@ -5,6 +5,8 @@ indexes, projections, a re-key, FINAL rewrites) and the PostgreSQL index advisor
 own document (its tables, its runnable statements, its settings); what leaves it is one shape, `$defs.table_suggestion`
 of run_bundle.schema.json, the same for both (`table_suggestions`). An advisor.json written before both advisors shared
 the file (one engine's document at the top) is read as that engine's.
+The SQLite and MongoDB advisors (advisor_sqlite.py, advisor_mongo.py) write the PostgreSQL advisor's document shape and
+are proved and weighed by its bench (advisor_bench.py, advisor_worth.py).
 
 Which statements are whose: a statement belongs to the advisor of the engine it was found for (the call site's
 `engine`, the pull's engine). A call site with no engine belongs to an advisor only when the inventory names no other
@@ -25,7 +27,7 @@ from pathlib import Path
 FILE = "advisor.json"
 PARTIAL_FILE = "advisor_bench.json"
 SCHEMA_VERSION = 2
-ENGINES = ("clickhouse", "postgres")
+ENGINES = ("clickhouse", "postgres", "sqlite", "mongodb")
 
 
 # ---- which statements are whose -----------------------------------------------------------------------------------
@@ -127,7 +129,11 @@ def shared(stage: dict | None, databases: set[str] | None = None) -> dict:
             out["table_suggestions"] += ch.for_upload(doc) or []
             out["advice"][eng] = {"summary": doc.get("summary") or {}}
         else:
-            up = pg.for_upload(doc, databases) or {}
+            if eng == "mongodb":
+                from . import advisor_mongo
+                up = advisor_mongo.for_upload(doc, databases) or {}
+            else:
+                up = pg.for_upload(doc, databases) or {}
             out["table_suggestions"] += up.get("table_suggestions") or []
             out["index_hygiene"] += up.get("index_hygiene") or []
             if up.get("advice"):
@@ -138,6 +144,12 @@ def shared(stage: dict | None, databases: set[str] | None = None) -> dict:
 def table_advice(advice: dict) -> dict:
     """The bundle's `table_advice` section: per engine, the advisor's summary, basis and hand-offs."""
     return {"schema_version": SCHEMA_VERSION, "engines": advice}
+
+
+def apply_record_of(engine: str):
+    """The function that gives one advisor's document its bench record (the PostgreSQL advisor's, or its sibling's)."""
+    from . import advisor_bench, advisor_mongo, advisor_sqlite
+    return {"sqlite": advisor_sqlite.apply_record, "mongodb": advisor_mongo.apply_record}.get(engine, advisor_bench.apply_record)
 
 
 # ---- the bench record ----------------------------------------------------------------------------------------------

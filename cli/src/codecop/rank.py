@@ -604,6 +604,11 @@ def _path_and_use_text(c: dict) -> str:
                                                  + (f" (`{u['test'][:60]}`)" if u.get("test") else "") for u in uses[:3]))
     for n in c.get("shape_notes") or []:
         lines.append(f"shape measured: {n}")
+    if c.get("ask_flags"):          # `[scan] ask = "flagged"` (askflags.py): why this statement is asked at all
+        from .askflags import NONE_EXISTS
+        lines.append(f"flagged by the free measurement: {', '.join(c['ask_flags'])}. Propose at most two variants that read less "
+                     f"with the same rows; when none can, reject it with code `other` and a detail that starts `{NONE_EXISTS}` "
+                     "and says why")
     return "".join(x + "\n" for x in lines)
 
 

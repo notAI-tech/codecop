@@ -65,12 +65,35 @@ SCAN_DEFAULTS = {
     # results so far as a running run, which the final upload replaces. A scan that
     # reports nowhere uploads nothing. The live event `results_so_far` is sent either way.
     "upload_results_so_far": True,
+    # one budget plan per scan (scanplan.py): an engine waits at most this long for the others' first look to share the
+    # budget; past it, it plans with the part its weight alone gives
+    "split_wait_min": 120.0,
     # after the first look at the small scale: the statements it showed something on (a variant that won, or one that did
     # not win yet) are proven again at the scan's largest scale, that scale only (provelarge.py)
     "prove_at_larger_scale": True,
     # when a proof follows the first look: its results are written (and, with upload_results_so_far, uploaded) as the
     # results so far right away, before the proof
     "results_after_first_look": True,
+    # the size plan (sizeplan.py): when the whole repository's upper estimate is above this, the repository is large and
+    # its budget is spent busiest area first, one whole area at a time; at or under it the scan covers everything as before
+    "whole_repo_usd": 40.0,
+    "area_min_entry_points": 20,    # an area is a directory of entry points; a subdirectory with fewer folds into its parent
+    "plan_areas_listed": 20,        # areas listed one by one in the plan (the rest summed); every area is planned
+    # which statements the model is asked about (askflags.py): "flagged" (owner's default): only those the free measurement
+    # flags by the rules below, or could not measure (a statement measured with no flag is "measured, nothing flagged");
+    # "all": every statement, in value order
+    "ask": "flagged",
+    "flag_min_table_rows": 1000,    # sandbox rows of the largest table it reads, for the share rules
+    "flag_min_granules": 8,         # ClickHouse: granules (and two a part) before a read share is evidence of pruning
+    "flag_read_share": 0.2,         # reads at least this share of that table ...
+    "flag_returns_share": 0.5,      # ... and returns less than this share of what it reads (else it reads by design)
+    "flag_sort_rows": 10000,        # a sort or hash of at least this many rows
+    "flag_unbounded_rows": 10000,   # no LIMIT and at least this many rows returned
+    "flag_loop_rows": 100,          # in a loop and reading at least this many rows a call
+    # the share of a step's statements the rank finds built at run time and the assemble step writes out from their
+    # builders (paid per statement, after the rank): priced into each step before the first assemble call, the repository's
+    # own ledger (assemble items per rank item) after it
+    "assembled_share": 0.25,
 }
 
 
@@ -92,7 +115,8 @@ def pick(spec: str, inventory: dict, include: list[str] | None = None, settings:
     if spec.strip().lower() == "auto":
         # every engine the repository's code reads in one scan (the denominator counts them all). An engine that runs in
         # the application's process (SQLite) beside a server engine runs too unless `[scan] auto_embedded = false`
-        found = [n for n in engines.supported() if counts[n] >= least]
+        # a server engine that is still opt-in (auto False: MongoDB until its hand audit) runs only when named
+        found = [n for n in engines.supported() if counts[n] >= least and (engines.get(n).auto or engines.get(n).in_process)]
         if not cfg["auto_embedded"]:
             found = [n for n in found if engines.get(n).auto] or found
         return found, counts
@@ -238,6 +262,11 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
             crashlog.mark(sub, "scan", crashlog.reason_of(e))
             console.print(f"[red]{name} scan failed:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
         finally:
+            try:
+                from . import scanplan
+                scanplan.gone(pool, name)       # ended without its demand: the others do not wait for it
+            except Exception:       # noqa: BLE001
+                pass
             sharedkinds.finished()      # the owner ending without its kinds: the others run them themselves
             for stream in (sys.stdout, sys.stderr):
                 try:
@@ -251,7 +280,7 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
         link_inventory(out_dir, out_dir / name)
     # the engine-independent kinds run once, in the first engine; the others copy its results (sharedkinds.py)
     shared_done = ctx.Event()
-    sharedkinds.begin(names[0], out_dir / names[0], shared_done)
+    sharedkinds.begin(names[0], out_dir / names[0], shared_done, names)
     console.rule(f"[bold]{', '.join(engines.get(n).label for n in names)}[/bold] side by side → "
                  + ", ".join(str(out_dir / n) for n in names), align="left")
     procs: dict = {}
@@ -262,6 +291,12 @@ def _side_by_side(run_one, names: list[str], pool, out_dir: Path, console, kw_of
         # needing nothing from the others; an engine after the first waits for the first engine's plan only where it plans
         # itself (cli.scan, POOL.planned)
         asks = not (options.get("no_agent") or options.get("yes") or options.get("over_choice")) and interactive()
+        from . import scanplan
+        pool.names, pool.split_path, pool.ask_first = list(names), str(out_dir / scanplan.FILE), asks
+        try:
+            (out_dir / scanplan.FILE).unlink()      # this scan's split, not an earlier one's
+        except OSError:
+            pass
         for i, name in enumerate(names):
             if i == 1 and asks:
                 while not pool.planned.wait(1.0) and procs[names[0]].is_alive():
@@ -392,7 +427,7 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
     if given:
         (out_dir / "inventory.json").write_text(json.dumps(inventory, indent=1, ensure_ascii=False))
         console.print("Statements with no engine of their own: " + ", ".join(f"{n} {c}" for n, c in given.items())
-                      + " (by the tables they read, else the repository's engine; [scan] default_engine sets it).")
+                      + " (by the tables they read, else the repository's engine; \\[scan] default_engine sets it).")
         names, counts = pick(engine, inventory, include, settings)
     console.print("SELECT sites: " + ", ".join(f"{n} {c}" for n, c in counts.items())
                   + f". Running: {', '.join(names) or 'none'}.")
@@ -400,9 +435,17 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
         # no engine has SELECT sites (a repository of writes only, or of the other kinds of finding): one scan of the
         # repository's own engine, as a named engine runs it, so its other stages still run
         choice = (((inventory.get("summary") or {}).get("engine_default") or {}).get("choice") or {}).get("engine") or ""
-        names = [choice if choice in engines.supported() else "clickhouse"]
+        names = [choice if choice in engines.supported() and (engines.get(choice).auto or engines.get(choice).in_process) else "clickhouse"]
     if offline or not names:
         return
+    from . import scanparts
+    kinds_run = [k for k in str(options.get("only") or "").split(",") if k]
+    if len(names) > 1 and engine.strip().lower() == "auto" and kinds_run and not any(
+            scanparts.KIND_PART.get(k) == "database" for k in kinds_run):
+        # no kind of the database part: the engine changes nothing, and a run per engine would split the budget and run
+        # the engine-independent kinds' agent steps (a render profile, a review) in each
+        console.print(f"No database part in this scan: one run ({names[0]}) holds it; the other engines are for the database part.")
+        names = names[:1]
     if len(names) == 1 and engine.strip().lower() == "auto":
         # one engine: the single-engine layout (stage files in the out dir), as `--engine <name>` writes it
         try:
@@ -410,6 +453,8 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
                     scan_id=None, skip_discover=True, **options)
         finally:
             family_outcomes(path, out_dir, console)
+        from .cli import _print_coverage
+        _print_coverage(out_dir)        # the compact coverage line, as a scan of several engines prints at its end
         return
     version_of = versions(engine_version, names)
     # One scan, however many engines: every engine's run carries the same id, so the console lists them as one row.
@@ -439,7 +484,7 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
                                                  **opts), options) if pool is not None and len(names) > 1 else None
     if done is None and len(names) > 1:
         import threading
-        sharedkinds.begin(names[0], out_dir / names[0], threading.Event())
+        sharedkinds.begin(names[0], out_dir / names[0], threading.Event(), names)
     for name in names:
         sub = out_dir / name
         link_inventory(out_dir, sub)
@@ -464,6 +509,11 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
             console.print(f"[red]{name} scan failed:[/red] {crashlog.reason_of(e)}" + (f" (traceback: {where})" if where else ""))
         spent = _spent(sub)
         left = _left(options.get("budget"), spent) if done is None else None
+        from . import prbudget
+        raised = prbudget.take_raised() if done is None else 0.0
+        if raised and isinstance(options.get("budget"), str):
+            # a pull request's budget the engine that reads the change raised for the scan (prbudget.py)
+            left = f"{float(left if left is not None else options['budget']) + raised:.4f}"
         if left is not None:
             options = {**options, "budget": left}
         missed = crashlog.lines(sub)
@@ -489,7 +539,19 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
     whole = coverage_mod.refresh_engines(out_dir)       # one coverage number for the whole repository
     console.rule("[bold]engines[/bold]", align="left")
     if whole:
-        console.print(f"  repository: {coverage_mod.one_line(whole)} → {out_dir / 'coverage.json'}")
+        console.print(f"  repository: {coverage_mod.scan_line(whole)} → {out_dir / 'coverage.json'}", markup=False, highlight=False)
+    from rich.markup import escape
+    from . import coverage_parts     # what failed, said plainly: the engine, the stage, why, what it left unmeasured
+    for line in coverage_parts.lines(whole):
+        console.print(f"  [{'yellow' if line.startswith('Run budget') else 'red'}]{escape(line)}[/]", highlight=False, soft_wrap=True)
+    from . import topup     # what the budget left in every engine, per part, and the command that spends only on it
+    short = (whole.get("checked") or {}).get("budget") if whole else None
+    topup.write(out_dir, short)
+    for line in topup.lines(short, str(path) + (f" --out {out}" if out else "")):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
+    from . import scanplan      # how the scan's one budget was shared between the engines
+    for line in scanplan.lines(out_dir):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
     for e in index["engines"]:
         console.print(f"  {e['engine']}: {e['status']}, reached {e['stage']}, {e['findings']} findings {e['by_status'] or ''} → {out_dir / e['dir']}")
         for line in e.get("could_not_finish") or []:

@@ -12,6 +12,8 @@ head scan's own stage files, never from the agent's opinion:
                  max_execution_time (dbconn)
   per_request    a client, pool or connection built per request or per call (calls `client_per_call`, setup kind, dbconn
                  `connection_per_task`)
+  locks_table    a migration of the change that makes writers or readers of a table wait, measured (migration kind), where
+                 the table's size is not known or no fix passed yet
 
 A finding the scan measured as nothing to gain (already shared, runs once, a library default) is left out, and so is a
 verified win: the comment lists those apart. Every row is worded as a flag with its evidence, never as a win or a fix.
@@ -24,7 +26,7 @@ from pathlib import Path
 
 LARGE_ROWS = 100_000
 WORDS = {"unindexed": "No index behind the filter", "loop": "Statement per item of a loop", "no_timeout": "No timeout",
-         "per_request": "Client built per request"}
+         "per_request": "Client built per request", "locks_table": "Migration makes a table wait"}
 
 
 def _in_hunks(file: str, line: int, hunks: dict | None) -> bool:
@@ -36,6 +38,24 @@ def _in_hunks(file: str, line: int, hunks: dict | None) -> bool:
     return False
 
 
+INDEX_NODES = ("index scan", "index only scan", "bitmap heap scan", "bitmap index scan", "search using index", "search using covering index",
+               "search using integer primary key", "using index", "ixscan")
+
+
+def _measured_through_index(f: dict, table: str) -> bool:
+    """The measured plan (f.scan.nodes) read `table` through an index (PostgreSQL index and bitmap scans, SQLite SEARCH
+    USING INDEX, MongoDB IXSCAN): the static access analysis's "no index serves it" is contradicted."""
+    name = table.split(".")[-1].strip('"`').lower()
+    for n in (f.get("scan") or {}).get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        rel = str(n.get("relation") or "").split(".")[-1].strip('"`').lower()
+        kind = str(n.get("node") or "").lower()
+        if rel == name and (n.get("index") or any(k in kind for k in INDEX_NODES)):
+            return True
+    return False
+
+
 def _unindexed(f: dict, large: int) -> dict | None:
     mf = ((f.get("outcome") or {}).get("evidence") or {}).get("matters_from") or {}
     mf = mf if isinstance(mf, dict) else {}
@@ -43,6 +63,11 @@ def _unindexed(f: dict, large: int) -> dict | None:
         filters = [x for x in a.get("filters") or [] if isinstance(x, dict) and x.get("column")]
         if not filters or any(x.get("key") not in ("none", "skipped", None) for x in filters):
             continue        # another filter on the table reads through an index: the read is narrowed already
+        from .partialidx import implied
+        if any(i.get("where") and implied(f.get("baseline_sql") or "", a.get("table") or "", i["where"]) for i in a.get("indexes") or []):
+            continue        # a partial index whose predicate the filter implies holds only the rows it reads
+        if _measured_through_index(f, str(a.get("table") or "")):
+            continue        # the sandbox's plan read the table through an index: the measurement outranks the static flag
         rows = int(a.get("rows_estimate") or 0)
         basis = a.get("rows_label") or ""
         est = int(mf.get("rows") or 0) if mf.get("table") == str(a.get("table")).split(".")[-1].lower() else 0
@@ -69,16 +94,21 @@ def of_finding(f: dict, large: int) -> dict | None:
         return _unindexed(f, large)
     if o.get("state") == "nothing_to_gain":
         return None         # measured or cited as fine: already shared, runs once, a library default
-    if (kind == "calls" and sc == "no_timeout") or (kind == "dbconn" and sc in ("no_statement_timeout", "no_max_execution_time")):
+    if (kind == "calls" and sc == "no_timeout") or (kind == "dbconn" and sc in ("no_statement_timeout", "no_max_execution_time", "no_pool_wait_timeout")):
         return {"what": "no_timeout", "evidence": f.get("summary") or f.get("title") or sc}
+    if kind == "migration" and isinstance((o.get("evidence") or {}).get("matters_from"), dict):
+        return {"what": "locks_table", "evidence": (f.get("summary") or f.get("title") or sc).split(". Safe form")[0]}
     if (kind == "calls" and sc == "client_per_call") or kind == "setup" or (kind == "dbconn" and sc == "connection_per_task"):
         return {"what": "per_request", "evidence": f.get("summary") or f.get("title") or sc}
     return None
 
 
-def collect(runs: list[dict], hunks: dict | None, new_ids: set | None = None, settings: dict | None = None) -> list[dict]:
+def collect(runs: list[dict], hunks: dict | None, new_ids: set | None = None, settings: dict | None = None,
+            skip_ids: set | None = None, spans: dict | None = None) -> list[dict]:
     """[{what, finding, engine, file, line, title, evidence}] over the head runs (cicmd.head_runs), first by kind of problem.
-    `hunks` None: no diff to read, so only findings in `new_ids` (compare's new) count."""
+    `hunks` None: no diff to read, so only findings in `new_ids` (compare's new) count. `skip_ids`: the fingerprints the base
+    run already has (the same statement in the same function was there before the change, whatever its line: not flagged).
+    `spans`: {id: last line} of a statement, so a change to any of its lines counts."""
     large = int((settings or {}).get("large_table_rows") or LARGE_ROWS)
     rows: list[dict] = []
     seen = set()
@@ -86,7 +116,10 @@ def collect(runs: list[dict], hunks: dict | None, new_ids: set | None = None, se
         for f in (r.get("findings") or {}).get("findings") or []:
             site = f.get("site") or {}
             file, line = str(site.get("file") or ""), int(site.get("line") or 0)
-            if hunks is not None and not _in_hunks(file, line, hunks):
+            if f.get("id") in (skip_ids or ()):
+                continue
+            last = max(line, int((spans or {}).get(f.get("id")) or 0))
+            if hunks is not None and not any(_in_hunks(file, n, hunks) for n in range(line, last + 1)):
                 continue
             if hunks is None and f.get("id") not in (new_ids or set()):
                 continue
@@ -116,10 +149,12 @@ def _loops(out_dir: Path | None, hunks: dict | None, engine: str, seen: set) -> 
             continue
         seen.add(("loop", file, line))
         n = len(p.get("members") or p.get("statements") or []) or 1
-        out.append({"what": "loop", "finding": p.get("id"), "engine": engine, "file": file, "line": line,
+        out.append({"what": "loop", "finding": p.get("id"), "engine": p.get("engine") or engine, "file": file, "line": line,
                     "title": str(p.get("kind") or "loop").replace("_", " "),
+                    "runs": loop.get("bound") if isinstance(loop.get("bound"), int) else None,     # known run count, else None
                     "evidence": f"{n} statement{'s' if n != 1 else ''} run once per item of the loop in {loop.get('function') or 'this function'}"
-                                + (" (code verified)" if loop.get("verified") else "")})
+                                + (" (code verified)" if loop.get("verified") else "")
+                                + (f"; runs at most {loop['bound']} times" if isinstance(loop.get("bound"), int) else "")})
     return out
 
 
@@ -128,7 +163,7 @@ def lines(rows: list[dict], several: bool, cell, where, max_rows: int) -> list[s
     if not rows:
         return []
     out = ["", f"#### New-code problems · {len(rows)} flagged", "",
-           "Read from the code and the scan's own analysis, not from a sandbox win: each is a flag with its evidence.", "",
+           "On lines this change adds or changes. Each is a flag with its evidence, not a verified fix.", "",
            "| Problem | Where | Finding | Evidence |", "|---|---|---|---|"]
     for x in rows[:max_rows]:
         label = str(x["finding"] or "") + (f" ({x['engine']})" if several and x["engine"] else "")

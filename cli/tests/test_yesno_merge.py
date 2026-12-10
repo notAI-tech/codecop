@@ -47,6 +47,8 @@ def test_promote_verifies_the_agents_exists_form():
     other = {**v, "sql": "SELECT 1 FROM t WHERE a = {p1:int} AND b = 2 LIMIT 1"}
     assert yesno_merge.promote("postgres", cand, [v, other]) == 1
     assert v["verdict"] == "win" and v["yes_no"]["id"] == "YN-001" and other["verdict"] == "mixed"
+    cand["yes_no_proof"]["callers_using_value"] = 1        # one caller reads the rows: no evidence every caller only tests
+    assert yesno_merge.promote("postgres", cand, [{**v, "verdict": "mixed", "yes_no": None}]) == 0
 
 
 def test_callers_only_test_is_not_fix_changes_results():

@@ -146,6 +146,8 @@ def test_a_measured_observed_statement_with_no_variant_waits_for_the_paid_step()
     o = blockers.candidate_outcome("clickhouse", {"sql_from": "query_log", "tables": ["t"]}, {"baseline": base}, [], [], {}, {}, s)
     assert (o["state"], o["reason"], o["evidence"]["next_step"], o["sql_from"]) == ("not_judged", "variants_not_asked", "ask_agent_for_variants", "query_log")
     assert blockers.candidate_outcome("clickhouse", {"tables": ["t"]}, {"baseline": base}, [], [], {}, {}, s)["reason"] == "no_variant_proposed"
+    # "Problem found" only with a problem measured: a read of a small share of its table, nothing proposed, is nothing to fix
+    assert blockers.candidate_outcome("clickhouse", {"tables": ["t"]}, {"baseline": base}, [], [], {"t": 100_000}, {}, s)["state"] == "nothing_to_gain"
     roll = blockers.rollup([{"outcome": {"state": "fixed", "reason": "verified"}, "sql_from": "agent"},
                             {"outcome": {"state": "fixed", "reason": "verified"}, "sql_from": "query_log"}], s)
     assert roll["fixed_by_sql_from"] == {"agent": 1, "query_log": 1} and roll["fixed_not_seen_in_production"] == 1

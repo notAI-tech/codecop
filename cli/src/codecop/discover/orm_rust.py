@@ -24,7 +24,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from .base import RawSite, trim
+from .base import RawSite, part_text, trim
 from .orm_jpa import OrmTable
 from .orm_stats import Stats
 
@@ -63,7 +63,7 @@ def _txt(node: Node | None) -> str:
 
 def _ph(node: Node | str) -> str:
     text = node if isinstance(node, str) else _txt(node)
-    return "«" + trim(text, 80).replace("»", ">").replace("«", "<") + "»"
+    return "«" + part_text(text).replace("»", ">").replace("«", "<") + "»"
 
 
 # ---------------------------------------------------------------------------------------------- schema

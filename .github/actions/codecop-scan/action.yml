@@ -42,9 +42,10 @@ inputs:
     default: ""
   pr-budget:
     description: >
-      The run budget of a pull-request scan (`--changed-since`), in US dollars. Empty: `pr_budget_usd` under [agent]
-      in codecop.toml, else 5.
-    default: "5"
+      The run budget of a pull-request scan (`--changed-since`), in US dollars: a fixed budget. Empty: it grows with
+      the change, from `pr_budget_usd` under [agent] in codecop.toml (else 5) up to `pr_budget_cap_usd` (else 15), as
+      the plan says reading the whole change once and one proof need; `pr_budget_scale = false` keeps pr_budget_usd.
+    default: ""
   depth:
     description: "Deprecated: every query of app and job code is judged in value order under the budget. Left empty, it is not passed."
     default: ""

@@ -4,6 +4,7 @@ cheap heuristic flags and the stable fingerprint. No LLM, no database."""
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -17,20 +18,29 @@ from . import sqlglot_compat as compat      # ClickHouse aggregates sqlglot's li
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
 PLACEHOLDER = re.compile(r"«[^»]*»")   # a run-time part of a SQL template (same marker as discover.base)
+RUNTIME_EXPR = re.compile(r"«(?!if\(|or:)[^»]*»")     # one that is an expression of the code, not a conditional SQL clause
 
+# ClickHouse's FINAL modifies a table in FROM or JOIN (`FROM t FINAL`, `FROM t AS a FINAL`); a column named `final` is not it
+CH_FINAL = r"\b(?:FROM|JOIN)\s+[\w.`\"]+(?:\s+(?:AS\s+)?(?!(?:FINAL|WHERE|ON|USING|SET|ORDER|GROUP|HAVING|LIMIT)\b)\w+)?\s+FINAL\b"
 CLICKHOUSE = re.compile(
-    r"\bFINAL\b|\bPREWHERE\b|\{\w+\s*:\s*[A-Z][\w() ,]*\}|\bENGINE\s*=|\btoStartOf\w+\(|\btoYYYYMM|\barrayJoin\(|"
+    CH_FINAL + r"|\bPREWHERE\b|\{\w+\s*:\s*[A-Z][\w() ,]*\}|\bENGINE\s*=|\btoStartOf\w+\(|\btoYYYYMM|\barrayJoin\(|"
     r"\buniq(?:Exact|Combined)?\(|\bSETTINGS\s+\w+\s*=|\bcountIf\(|\bsumIf\(|\bargMax\(|\bargMin\(|\bsystem\.\w+|"
     r"\bFORMAT\s+(?:JSON|TSV|CSV|Vertical)|\bLowCardinality\(|\btoDate(?:Time)?(?:64)?\(|\bALTER\s+TABLE\s+\S+\s+(?:UPDATE|DELETE)\b|"
     r"\bOPTIMIZE\s+TABLE\b|\bquantile\w*\(|\bJSONExtract\w*\(|\bgroupArray\(|\bARRAY\s+JOIN\b|\bLIMIT\s+\d+\s+BY\b|"
     r"\bGLOBAL\s+(?:(?:ANY|ALL|ASOF|SEMI|ANTI|INNER|LEFT|RIGHT|FULL|OUTER|CROSS)\s+)*JOIN\b|\bGLOBAL\s+(?:NOT\s+)?IN\b|"
-    r"\bWITH\s+TOTALS\b|\bcurrentDatabase\(\)|\bON\s+CLUSTER\b|\bNullable\(|"
-    # functions only ClickHouse has (a statement in a project with ClickHouse and another store, no other evidence)
+    r"\bWITH\s+TOTALS\b|\bcurrentDatabase\(\)|\bON\s+CLUSTER\b|\bNullable\(",
+    re.I,
+)
+# functions only ClickHouse has (a statement in a project with ClickHouse and another store, no other evidence). Weak
+# alone: a name like toString( is common in code, so discover takes them as ClickHouse only in a project with ClickHouse
+CLICKHOUSE_FUNCS = re.compile(
     r"\bformatDateTime\(|\btoString\(|\bto(?:U?Int(?:8|16|32|64)|Float(?:32|64)|UUID|Decimal\d+|UnixTimestamp)\(|"
     r"\bfromUnixTimestamp\w*\(|\banyLast\(|\bgroupUniqArray\(|\barray(?:Map|Filter|Exists|Sort|Distinct|StringConcat)\(|"
     r"\bsumMap\(|\bmapKeys\(|\btupleElement\(|\buniqHLL12\(|\btoIntervalDay\(|\bmultiIf\(|\bsimpleJSONExtract\w*\(",
     re.I,
 )
+CLICKHOUSE_SYNTAX = CLICKHOUSE
+CLICKHOUSE = re.compile(CLICKHOUSE_SYNTAX.pattern + "|" + CLICKHOUSE_FUNCS.pattern, re.I)
 POSTGRES = re.compile(r"\$\d+\b|::\w+|\bRETURNING\b|\bILIKE\b|\bON\s+CONFLICT\b|\bpg_\w+|\bFOR\s+UPDATE\b|\bjsonb\w*\b|\bNOW\(\)\s*-\s*INTERVAL\s+'|"
                       # schema statements only PostgreSQL writes (migrations): comments on objects, plpgsql, its own types
                       r"\bCOMMENT\s+ON\s+(?:TABLE|COLUMN|SCHEMA|INDEX|FUNCTION|VIEW|TYPE|CONSTRAINT|MATERIALIZED\s+VIEW)\b|"
@@ -124,7 +134,7 @@ class SqlInfo:
     text_hash: str = ""
 
 
-NON_SQL = ("cypher", "jpql")
+NON_SQL = ("cypher", "jpql", "mongodb")
 
 
 _COMMENT_OR_TEXT = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^'\\]|''|\\.)*'", re.S)
@@ -133,6 +143,13 @@ _COMMENT_OR_TEXT = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^'\\]|''|\\.)*'", re.S)
 def code_only(sql: str) -> str:
     """The statement with its comments removed and every string literal emptied (`'...'` -> `''`)."""
     return _COMMENT_OR_TEXT.sub(lambda m: "''" if m.group(0).startswith("'") else " ", sql or "")
+
+
+def clickhouse_syntax(sql: str) -> bool:
+    """The statement has syntax only ClickHouse writes (FINAL, PREWHERE, ENGINE =, a ClickHouse cast), not only one of
+    its function names."""
+    sql = RUNTIME_EXPR.sub("?", code_only(sql))
+    return len(CLICKHOUSE_SYNTAX.findall(sql)) > len(MYSQL_STORAGE.findall(sql)) or bool(CLICKHOUSE_CAST.search(sql))
 
 
 def guess_engine(sql: str, hint: str, by_receiver: bool = False) -> tuple[str, str]:
@@ -144,6 +161,9 @@ def guess_engine(sql: str, hint: str, by_receiver: bool = False) -> tuple[str, s
     if hint in NON_SQL:
         return hint, "hint"    # Cypher and JPQL are not SQL: the sink decides, never the text
     sql = code_only(sql)       # a comment or a string literal that mentions FINAL or ENGINE says nothing about the dialect
+    # a run-time part is the program's code (`«options.get(i).toString()»`), not SQL: its calls say nothing about the
+    # dialect. A conditional clause («if(c): AND ...», «or: ...») holds SQL and is kept.
+    sql = RUNTIME_EXPR.sub("?", sql)
     ch, pg, lite = len(CLICKHOUSE.findall(sql)), len(POSTGRES.findall(sql)), len(SQLITE.findall(sql))
     my = len(MYSQL.findall(sql))
     ch -= len(MYSQL_STORAGE.findall(sql))      # ENGINE = InnoDB is not a ClickHouse table engine
@@ -288,9 +308,33 @@ def restore(name: str, holes: list[str]) -> str:
     return _restore(name, holes)
 
 
+MONGO_KIND = {"find": "select", "aggregate": "select", "distinct": "select", "count": "select", "insert": "insert",
+              "update": "update", "bulkWrite": "update", "delete": "delete", "findAndModify": "update"}
+
+
+def _mongo(info: SqlInfo, sql: str, in_loop: bool) -> SqlInfo:
+    """A MongoDB command as one line of JSON (discover/orm_ts_mongoose.py): its kind and collection, never parsed as SQL."""
+    try:
+        cmd = json.loads(sql)
+    except ValueError:
+        cmd = None
+    name = next((k for k in MONGO_KIND if isinstance(cmd, dict) and isinstance(cmd.get(k), str)), "")
+    info.engine_basis = "package"
+    info.parse_ok = bool(name)
+    info.kind = "delete" if name == "findAndModify" and cmd.get("remove") is True else MONGO_KIND.get(name, "other")
+    info.tables = [cmd[name]] if name else []
+    info.flags = ["in_loop"] if in_loop else []
+    info.normalized = sql
+    info.sql_hash = hashlib.sha1(sql.encode()).hexdigest()[:12]
+    info.text_hash = hashlib.sha1(re.sub(r"«[^»]*»", "?", sql).encode()).hexdigest()[:12]
+    return info
+
+
 def analyze(sql: str, engine_hint: str = "", in_loop: bool = False) -> SqlInfo:
     info = SqlInfo()
     info.engine, info.engine_basis = guess_engine(sql, engine_hint)
+    if info.engine == "mongodb":
+        return _mongo(info, sql, in_loop)
     parsable, holes = to_parsable(sql)
     tree = None
     dialects = [info.engine] if info.engine in ("clickhouse", "postgres", "sqlite", "mysql") else ["clickhouse", "postgres"]
@@ -385,7 +429,7 @@ def analyze(sql: str, engine_hint: str = "", in_loop: bool = False) -> SqlInfo:
                 flags.add("offset_paging")
             if re.search(r"\bI?LIKE\s+(?:'%|concat\('%)", sql, re.I):
                 flags.add("leading_wildcard_like")
-    if info.kind == "select" and re.search(r"\bFINAL\b", sql):
+    if info.kind == "select" and re.search(CH_FINAL, sql, re.I):
         flags.add("final")
     if in_loop:
         flags.add("in_loop")

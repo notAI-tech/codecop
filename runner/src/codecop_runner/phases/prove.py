@@ -13,7 +13,7 @@ import hashlib
 import io
 import tarfile
 
-from .. import formerly
+from .. import agentenv, formerly
 from . import Phase, PhaseResult
 from .scan import scan_env, wait_for_slot
 
@@ -56,7 +56,7 @@ class ProvePhase(Phase):
         if code != 0:
             return PhaseResult(False, code, "the input bundle could not be unpacked", state_reason="scan_failed")
         env = {k: v for k, v in scan_env(ctx).items()
-               if not k.startswith(("ANTHROPIC_", "CODECOP_SERVER", "CODECOP_TOKEN"))}
+               if not k.startswith((*agentenv.PREFIXES, "CODECOP_SERVER", "CODECOP_TOKEN"))}
         ctx.gateway.open("docker")
         slot = getattr(ctx.opts, "sandbox_slots", None)
         try:

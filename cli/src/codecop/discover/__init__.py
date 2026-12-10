@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .. import __version__, formerly
 from ..sqlinfo import analyze as analyze_sql
-from ..sqlinfo import (NON_SQL, NOT_CLICKHOUSE, analyze, fingerprint, guess_engine, has_template_tokens,
+from ..sqlinfo import (NON_SQL, NOT_CLICKHOUSE, analyze, clickhouse_syntax, fingerprint, guess_engine, has_template_tokens,
                        resolve_template_tokens, write_targets)
 from . import dialect, orm_stats, origins
 from . import schema as schema_mod
@@ -66,23 +66,44 @@ def _learnings_dir(root: Path) -> str:
     return dir_name(root)
 
 
+# Folder names that usually hold build output but are sometimes source: a route segment (`app/api/x/build/route.ts`),
+# a Java or Go package. Such a folder is output unless it holds source a build does not emit and nothing a build leaves.
+BUILD_NAMES = {"dist", "build", "target"}
+BUILD_SOURCE_EXTS = set(LANG_BY_EXT) - {".js", ".mjs", ".cjs"}
+BUILD_LEFTOVER_EXTS = {".class", ".jar", ".map", ".pyc", ".o", ".rlib", ".rmeta", ".tsbuildinfo"}
+TYPE_DECLARATION = re.compile(r"\.d\.[cm]?ts$")
+
+
+def _drop_build_output(files: list[str]) -> list[str]:
+    folder_of, folders = [], {}
+    for f in files:
+        parts = f.split("/")
+        i = next((i for i, p in enumerate(parts[:-1]) if p in BUILD_NAMES), -1)
+        key = "/".join(parts[:i + 1]) if i >= 0 else ""
+        folder_of.append(key)
+        if key:
+            folders.setdefault(key, set()).add(".d.ts" if TYPE_DECLARATION.search(f) else os.path.splitext(f)[1])
+    output = {k for k, exts in folders.items() if not BUILD_LEFTOVER_EXTS.isdisjoint(exts) or BUILD_SOURCE_EXTS.isdisjoint(exts)}
+    return [f for f, key in zip(files, folder_of) if key not in output]
+
+
 def list_files(root: Path) -> list[str]:
     """Tracked files when the repo uses git (so ignored build output is skipped), else a filtered walk."""
+    skip = (SKIP_DIRS - BUILD_NAMES) | {_learnings_dir(root)}
     if (root / ".git").exists():
         try:
             out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
-            files = [f for f in out.decode("utf-8", "replace").split("\0") if f]
-            skip = SKIP_DIRS | {_learnings_dir(root)}
-            return [f for f in files if not any(part in skip for part in f.split("/"))]
+            # a sparse checkout lists files it left out of the working tree: only what is there is read
+            files = [f for f in out.decode("utf-8", "replace").split("\0") if f and os.path.lexists(os.path.join(root, f))]
+            return _drop_build_output([f for f in files if not any(part in skip for part in f.split("/"))])
         except (OSError, subprocess.CalledProcessError):
             pass
     found = []
-    notes_dir = _learnings_dir(root)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != notes_dir]
+        dirnames[:] = [d for d in dirnames if d not in skip]
         for name in filenames:
             found.append(os.path.relpath(os.path.join(dirpath, name), root))
-    return found
+    return _drop_build_output(found)
 
 
 def git_info(root: Path) -> dict:
@@ -189,6 +210,7 @@ def _outside_evidence(r: RawSite, engine: str, basis: str, tables: list[str] | N
 
 def apply_settings(settings: dict | None) -> None:
     """Limits are settings: `[discover]` keys in codecop.toml override the defaults for this run."""
+    from . import base as base_mod
     from . import go as go_mod
     from . import python as python_mod
 
@@ -196,6 +218,7 @@ def apply_settings(settings: dict | None) -> None:
     orm_stats.apply_settings(settings)   # orm_in_tests: the one setting for ORM translation of test code
     if "orm_in_tests" in settings or "orm_tests" in settings:      # every translator reads the same answer
         settings = {**settings, "orm_in_tests": orm_stats.IN_TESTS, "orm_tests": orm_stats.IN_TESTS}
+    base_mod.PART_TEXT_CHARS = int(settings.get("part_text_chars", base_mod.DEFAULT_PART_TEXT_CHARS))
     from . import orm_ts
     orm_ts.configure(settings)       # the orm_* limits of TypeScript ORM and builder translation
     go_mod.MAX_VARIANTS = int(settings.get("max_variants", go_mod.DEFAULT_MAX_VARIANTS))
@@ -331,7 +354,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
                 files_read += 1
                 versions.extend(schema_mod.find_versions(f, text))
             continue
-        if ext not in TEXT_EXTS and not base.startswith(TEXT_NAMES) and base not in MANIFEST_NAMES:
+        if ext not in TEXT_EXTS and not base.startswith(TEXT_NAMES) and base not in MANIFEST_NAMES and not dialect.WRANGLER.search(f):
             continue
         text = read_text(root / f)
         if text is None:
@@ -439,7 +462,7 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
         info.engine, info.engine_basis = _outside_evidence(r, info.engine, info.engine_basis, info.tables)
         if info.engine_basis == "hint" and (r.engine_evidence or {}).get("basis"):
             info.engine_basis = r.engine_evidence["basis"]      # the handle's type or source, or the package (engine_go)
-        if r.resolution == "orm" and r.engine_hint and info.engine_basis != "receiver":
+        if r.resolution == "orm" and r.engine_hint and info.engine_basis not in ("receiver", "package"):
             info.engine, info.engine_basis = r.engine_hint, "hint"      # the ORM's schema names the engine; the text is synthesised
         analysed.append((r, info))
     # A query assembled from fragments names a CTE that a sibling fragment defines. Such a name is
@@ -630,6 +653,12 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
     `default` when configured, `inferred` when the project's drivers and configuration name one engine. In a
     project with ClickHouse and one other server engine, a statement whose tables are all defined as plain SQL
     tables belongs to the other engine. `engine_scope` on a site is file | folder (the .sql files beside it) | tables | project."""
+    if not any((evidence.found.get("clickhouse") or {}).values()):
+        # no ClickHouse driver, import, compose service or setting anywhere: a statement read as ClickHouse only by a
+        # function name (toString(, multiIf() is not ClickHouse evidence enough; the rules below give it an engine
+        for s in sites:
+            if s["engine"] == "clickhouse" and s["engine_basis"] == "sql" and not clickhouse_syntax(s["sql"] or ""):
+                s["engine"], s["engine_basis"] = "", ""
     schema_dialect = Counter(
         s["engine"] for s in sites
         if not s["is_test"] and s["engine"] and s["engine_basis"] == "sql" and (s["kind"] == "sql_file" or s["statement"] == "ddl"))
@@ -734,10 +763,10 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
         choice = {**choice, "basis": ("project_choice" if alternatives else "inferred") if chosen else "",
                   "sites": placed["orm_sites"] + placed["raw_sites"], "orm_sites": placed["orm_sites"], "raw_sites": placed["raw_sites"],
                   "refused_sites": placed["refused"],
-                  "how_to_choose": "pass --default-engine, or set default_engine under [discover] in codecop.toml"}
+                  "how_to_choose": dialect.HOW_TO_CHOOSE}
     return {
         "engine": engine, "basis": basis,
-        "reason": "set in codecop.toml or --default-engine" if configured else reason,
+        "reason": "set by default_engine in codecop.toml or --default-engine" if configured else reason,
         "sites": counts.get("project", 0), "sites_from_file": counts.get("file", 0), "sites_from_folder": counts.get("folder", 0),
         "sites_from_tables": counts.get("tables", 0),
         "choice": choice,

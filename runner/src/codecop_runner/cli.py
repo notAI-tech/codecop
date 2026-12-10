@@ -72,7 +72,8 @@ def cmd_local(args) -> int:
     return run_local(_cfg(args), args.repo or "", pr=args.pr, ref=args.ref, free=args.free, budget=args.budget,
                      engine=args.engine, out=args.out, audit_exec=args.audit_exec,
                      git_credential_stdin=args.git_credential_stdin, prove_bundle=args.prove,
-                     prove_command=shlex.split(args.command) if args.command else None)
+                     prove_command=shlex.split(args.command) if args.command else None, paths=args.path or [],
+                     map_steps=args.map)
 
 
 def cmd_gateway(args) -> int:
@@ -139,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", help="an https clone URL or a local git directory")
     r.add_argument("--prove", metavar="BUNDLE", help="a prove job: this input.tar.gz of stage files instead of a repository")
     r.add_argument("--command", help="with --prove: the CodeCop command (default `codecop bench /work --out /out`)")
+    r.add_argument("--path", action="append", help="scope: only this folder of the repository (repeatable)")
+    r.add_argument("--map", default=None, help="a map job (`codecop arch`): '' free, or the paid steps (areas,lines,values)")
     r.add_argument("--pr", type=int, help="scan this pull request (GitHub URL) against the default branch")
     r.add_argument("--ref", help="branch or ref to scan (default: the remote's HEAD)")
     r.add_argument("--free", action="store_true", help="no agent: rules, the advisor and sandbox proof only")

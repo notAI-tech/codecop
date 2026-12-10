@@ -36,10 +36,11 @@ from .go import (CASE_TYPES, FUNC_DECL, STRING_TYPES, GoFile, _strip_parens, _tx
                  callee_name, decode_string, param_names, param_type)
 from . import orm_go_types as T
 from .orm_go_types import Model, TypeRef, Types
+from . import orm_go_pop
 
 # ---- settings (`[discover]` in codecop.toml) --------------------------------------------------------------------
 # Longest source text kept inside one run-time part: `orm_marker_chars`.
-DEFAULT_MARKER_CHARS = 240
+DEFAULT_MARKER_CHARS = 2000
 MARKER_CHARS = DEFAULT_MARKER_CHARS
 # How many rounds wrappers of wrappers are followed: `orm_wrapper_rounds`.
 DEFAULT_WRAPPER_ROUNDS = 4
@@ -54,8 +55,8 @@ LOOP_STATEMENTS = DEFAULT_LOOP_STATEMENTS
 # test suites of ORM projects hold several times more calls than the application.
 IN_TESTS = False
 
-TRANSLATED = ("xorm", "gorm", "squirrel", "sqlbuilder", "xbuilder", "bun")
-MUTABLE = ("xorm", "sqlbuilder", "bun")       # a method call changes the receiver; the others return a new value
+TRANSLATED = ("xorm", "gorm", "squirrel", "sqlbuilder", "xbuilder", "bun", "pop")
+MUTABLE = ("xorm", "sqlbuilder", "bun", "pop")       # a method call changes the receiver; the others return a new value
 
 TERMINALS = {
     "xorm": {"Find", "Get", "Count", "Exist", "Iterate", "Rows", "FindAndCount", "Insert", "InsertOne", "InsertMulti",
@@ -69,6 +70,7 @@ TERMINALS = {
     "xbuilder": {"ToSQL", "ToBoundSQL"},
     "bun": {"Scan", "Exec", "Count", "Exists", "ScanAndCount", "Rows"},
     "goqu": {"ToSQL", "Executor", "ScanStructs", "ScanStruct", "ScanVals", "ScanVal", "Exec", "Count", "Pluck"},
+    "pop": orm_go_pop.TERMINALS,
 }
 RAW_TERMINALS = {"xorm": {"Exec", "Query", "QueryString", "QueryInterface", "QuerySliceString"}, "gorm": {"Exec", "Raw"}}
 ALL_TERMINALS = set().union(*TERMINALS.values())
@@ -353,8 +355,8 @@ class Ev:
         if state is None:
             return None
         events: list[tuple[int, str, object]] = [(e.node.start_byte, "assign", e) for e in later if e.kind == "assign" and e.value is not None]
-        # a bun DB or Tx is not changed by its methods (tx.Rollback(), db.NewSelect()...): only a query is
-        if isinstance(state, Q) and state.lib in MUTABLE and not (state.lib == "bun" and not state.kind):
+        # a bun DB or Tx (a pop Connection) is not changed by its methods (tx.Rollback(), db.NewSelect()...): only a query is
+        if isinstance(state, Q) and state.lib in MUTABLE and not (state.lib in ("bun", "pop") and not state.kind):
             lo = decl.node.end_byte if decl.kind != "param" else 0
             for m in self.muts(gf).get((top.id, name), ()):
                 if lo <= m.start_byte and m.end_byte <= at.start_byte:
@@ -1040,7 +1042,7 @@ class Ev:
             if name == "NewWhereClause":
                 return Cond()
             return None
-        if lib in ("goqu", "bun", "ent"):
+        if lib in ("goqu", "bun", "ent", "pop"):
             return Q(lib)
         if (lib == "gorm" and name == "Open") or (lib == "xorm" and name.startswith("NewEngine")):
             return Q(lib)
@@ -1068,7 +1070,7 @@ class Ev:
         if q.cond_mode and not (q.lib == "sqlbuilder" and name in self.SB_VALUES):
             return self._runtime(q, name, args, call, gf, at, env, depth)
         fn = {"xorm": self._xorm, "gorm": self._gorm, "squirrel": self._squirrel, "sqlbuilder": self._sqlbuilder, "bun": self._bun,
-              "xbuilder": self._xbuilder}.get(q.lib)
+              "xbuilder": self._xbuilder, "pop": self._pop}.get(q.lib)
         if fn is None:
             return q
         return fn(q, name, args, call, gf, at, env, depth)
@@ -1083,7 +1085,7 @@ class Ev:
             probe = Q(q.lib, q.kind)
             probe.model, probe.table = q.model, q.table
             handler = {"xorm": self._xorm, "gorm": self._gorm, "squirrel": self._squirrel, "sqlbuilder": self._sqlbuilder, "bun": self._bun,
-                       "xbuilder": self._xbuilder}.get(q.lib)
+                       "xbuilder": self._xbuilder, "pop": self._pop}.get(q.lib)
             text = ""
             try:
                 out = handler(probe, name, args, call, gf, at, env, depth) if handler else None
@@ -1184,6 +1186,13 @@ class Ev:
     def _bun_final(self, q: Q, name: str, args: list[Node], call: Node, gf: GoFile, bind: dict | None) -> list[Stmt]:
         from . import orm_go_bun
         return orm_go_bun.final(self, q, name, args, call, gf, bind)
+
+    # ---- pop (orm_go_pop) -----------------------------------------------------------------------------
+    def _pop(self, q: Q, name: str, args: list[Node], call: Node, gf: GoFile, at: Node, env: Env | None, depth: int):
+        return orm_go_pop.apply(self, q, name, args, call, gf, at, env, depth)
+
+    def _pop_final(self, q: Q, name: str, args: list[Node], call: Node, gf: GoFile, bind: dict | None) -> list[Stmt]:
+        return orm_go_pop.final(self, q, name, args, call, gf, bind)
 
     def _set_table(self, q: Q, gf: GoFile, arg: Node, at: Node, env: Env | None, lib: str) -> None:
         a = _strip_parens(arg)
@@ -1625,7 +1634,7 @@ class Ev:
             raise Unresolved(q.opaque)
         if "raw" in q.flags:
             raise Unresolved("raw SQL in the chain: the string extractor reports it")
-        fn = {"xorm": self._xorm_final, "gorm": self._gorm_final, "bun": self._bun_final}.get(q.lib)
+        fn = {"xorm": self._xorm_final, "gorm": self._gorm_final, "bun": self._bun_final, "pop": self._pop_final}.get(q.lib)
         if fn is not None:
             return fn(q, name, args, call, gf, bind)
         if q.lib in ("squirrel", "sqlbuilder", "xbuilder"):

@@ -61,6 +61,7 @@ from sqlglot import exp
 
 from . import bench as bench_mod
 from . import loopwrites
+from .sqlcut import for_prompt
 from .engines.base import Measurement, QueryError, SandboxError
 
 
@@ -85,7 +86,7 @@ DEFAULTS = {
     "runs": 1,                      # timed runs of each batched statement (the per-item statements run once each)
     "agent_cost_per_member_usd_low": 0.03,
     "agent_cost_per_member_usd_high": 0.06,
-    "agent_max_sql_chars": 12000,
+    "agent_max_sql_chars": 60_000,  # a statement longer than this is cut in the prompt, and the prompt says so
     "orm_limit_value": 50,
     "agent_sites_per_call": 12,     # member call sites per agent call of the paid step
     "agent_rounds": 3,              # `codecop scan`: rounds of the loop step, an answer opening the next question (a path then its batch)
@@ -108,7 +109,7 @@ REASONS = {
                    "loop_member_not_runnable", "loop_member_not_a_read", "loop_writes_rows_it_reads", "loop_key_not_found",
                    "loop_variants_not_asked", "sameness_not_shown", "parameters_match_no_rows", "sandbox_table_not_loaded",
                    "sandbox_could_not_run", "bench_not_run", "statement_known_at_run_time", "loop_sized_by_assumption"),
-    "nothing_to_gain": ("one_item_per_run", "negligible_gain"),
+    "nothing_to_gain": ("one_item_per_run", "negligible_gain", "loop_count_small", "loop_in_script_run_by_hand"),
 }
 NEXT_STEP = {
     "batch_verified": "batch_the_loop",
@@ -134,6 +135,8 @@ NEXT_STEP = {
     "loop_body_does_more": "read_the_loop_by_hand",
     "negligible_gain": "none",
     "loop_sized_by_assumption": "count_the_loop_items",
+    "loop_count_small": "none",
+    "loop_in_script_run_by_hand": "none",
 }
 WORDS = {
     "batch_verified": "Fixed: one batched statement gives every item its own rows and reads no more than the per-item statements",
@@ -168,6 +171,11 @@ WORDS = {
     "loop_sized_by_assumption": "Verified, sized by assumption: one batched statement gives every item its own rows, and how many "
                                 "items the loop sees is not known, so the gain is shown per item and at 10, 100 and 1,000 items, "
                                 "not judged",
+    "loop_count_small": "Low value: the code bounds how many items the loop sees at a few (a literal or constant list, a "
+                        "capped read, every loop around it bounded too), so batching saves a few round trips at most "
+                        "(loopcount.py; evidence.basis says what shows it)",
+    "loop_in_script_run_by_hand": "Low value: the loop runs only in a script started by hand (its statements are reached "
+                                  "only from programs, and its file is one's entry), not on a hot path",
 }
 STATE_WORDS = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 NOT_TRACED_WHY = ("guessed_call", "named_not_called", "framework_calls_per_row", "loop_variable_not_traced", "driver_guessed", "lazy_load_eager_unknown")
@@ -556,7 +564,7 @@ def _call_text(root, member: dict) -> str:
     return "\n".join(lines[max(i - 1, 0): i + 1]) if lines else ""
 
 
-PLACEHOLDER = re.compile(r"\$(\d+)|\?(?![?|&])")
+PLACEHOLDER = re.compile(r"[$?](\d+)|\?(?![?|&])")      # $1, SQLite's ?1, ?
 COMPARE_LEFT = re.compile(r"(\"?[A-Za-z_][\w]*\"?(?:\.\"?[A-Za-z_][\w]*\"?)?)\s*(?:=|<>|!=|<=|>=|<|>|\bLIKE\b|\bILIKE\b)\s*$", re.I)
 TABLE_ALIAS = re.compile(r"\b(?:FROM|JOIN)\s+([`\"\w.]+)(?:\s+(?:AS\s+)?(?!(?:WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|USING|GROUP|ORDER|LIMIT|UNION|NATURAL)\b)(\w+))?", re.I)
 COMPARE_RIGHT = re.compile(r"^\s*(?:=|<>|!=|<=|>=|<|>)\s*(\"?[A-Za-z_][\w]*\"?(?:\.\"?[A-Za-z_][\w]*\"?)?)", re.I)
@@ -571,6 +579,18 @@ true union unique user using variadic when where window with authorization binar
 inner is isnull join left like natural notnull outer overlaps right similar tablesample verbose""".split())
 VALUE_SLOT = re.compile(r"(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bILIKE)\s*$", re.I)
 LIMIT_SLOT = re.compile(r"\b(LIMIT|OFFSET)\s*$", re.I)
+# an item of an IN list or of a VALUES row, the array of ANY / ALL, a bound of BETWEEN
+LIST_SLOT = re.compile(r"(?:\b(?:IN|ANY|ALL)\s*\(|\bVALUES\s*(?:\((?:[^()]|\([^()]*\))*\)\s*,\s*)*\()(?:[^()]|\([^()]*\))*$|"
+                       r"\bBETWEEN\s*$|\bBETWEEN\s+\S+\s+AND\s*$", re.I)
+# builders that send every value as a bound parameter: a «…» where a value stands is one, whatever expression made it
+BOUND_VALUE_LIBS = {"drizzle", "prisma", "supabase"}
+# a list bound whole (`lists`): an ORM's `IN («ids»)` (ActiveRecord where(id: ids), Django __in, SQLAlchemy in_(),
+# Prisma in) and a named value alone in an IN list, `IN (:ids)` (JPA, Spring, SQLAlchemy's expanding bindparam), are
+# written bare (`IN «ids»`, `IN :ids`) so typedparams.bind types them as an array; a bare `IN` before a slot is one
+ORM_IN_LIST = re.compile(r"\b((?:NOT\s+)?IN)\s*\(\s*(«[^«»]*»)\s*\)", re.I)
+Q_IN_LIST = re.compile(r"\b((?:NOT\s+)?IN)\s*\(\s*(\?)\s*\)", re.I)
+NAMED_IN_LIST = re.compile(r"\b((?:NOT\s+)?IN)\s*\(\s*(:[A-Za-z_]\w*)\s*\)", re.I)
+BARE_IN_SLOT = re.compile(r"\bIN\s*$", re.I)
 NAMED_PARAM = re.compile(r"%\((\w+)\)s|%s|(?<![:\w]):([A-Za-z_]\w*)")
 
 
@@ -600,7 +620,7 @@ def _outside_quotes(sql: str):
     yield start, n
 
 
-def member_text(site: dict | None, engine: str, limit_value: int = 50) -> tuple[str | None, list[str], str]:
+def member_text(site: dict | None, engine: str, limit_value: int = 50, lists: bool = False) -> tuple[str | None, list[str], str]:
     """The member's statement as the sandbox runs it, with its parameters as `$n`: (sql, notes, why_not).
 
     literal / constant  the code's own text; driver placeholders `%s`, `%(name)s` (psycopg) and `:name` (SQLAlchemy
@@ -620,15 +640,29 @@ def member_text(site: dict | None, engine: str, limit_value: int = 50) -> tuple[
     if res not in ("literal", "constant", "orm", "template"):
         return None, [], "the statement is not fixed text in the code"
     notes: list[str] = []
+    if lists and engine in ("postgres", "clickhouse"):
+        # `lists`: an IN list's one value bound as the whole list (ORM_IN_LIST); SQLite has no array to bind it as
+        if res == "orm" or site.get("orm_lists"):
+            sql = ORM_IN_LIST.sub(r"\1 \2", sql)
+        if site.get("orm_lists"):
+            sql = Q_IN_LIST.sub(r"\1 \2", sql)        # a variant of an ORM call's family: its list slot written `IN (?)`
+        sql = NAMED_IN_LIST.sub(r"\1 \2", sql)
     if "«" in sql:
         out, last, n = [], 0, len(re.findall(r"\$(\d+)", sql))
+        bound = ((site.get("orm") or {}).get("library") or "") in BOUND_VALUE_LIBS
         for m in re.finditer(r"«([^«»]*)»", sql):
             before = sql[last:m.start()]
             inner = m.group(1).strip()
+            slot = bool(VALUE_SLOT.search(before)) or (bound and bool(LIST_SLOT.search(("".join(out[-40:]) + before)[-1500:])))
+            listed = lists and bool(BARE_IN_SLOT.search(before))
+            slot = slot or listed
             # a value: a name, a field, an item of a mapping, or one call on such a value (`str(row.id)`)
-            if not re.fullmatch(r"(?:[\w.]+\()*[\w.]+(?:\[[\w.'\"]+\])*(?:\.\w+)*\)*", inner) or inner.count("(") != inner.count(")"):
+            plain = re.fullmatch(r"(?:[\w.]+\()*[\w.]+(?:\[[\w.'\"]+\])*(?:\.\w+)*\)*", inner) and inner.count("(") == inner.count(")")
+            # an ORM's list: one expression that makes it (`keys.map(&:last)`, `ids`), never words describing it
+            plain = plain or (listed and re.fullmatch(r"[^\s«»]+", inner) and inner.count("(") == inner.count(")"))
+            if not plain and not (bound and (slot or LIMIT_SLOT.search(before)) and not inner.startswith(("optional:", "columns of ", "..."))):
                 return None, [], f"a part of the statement is only known at run time: «{inner[:60]}»"
-            if VALUE_SLOT.search(before):
+            if slot:
                 n += 1
                 out.append(before + f"${n}")
             elif LIMIT_SLOT.search(before):
@@ -773,6 +807,8 @@ def prepare(patterns_doc: dict, rank: dict | None, inventory: dict | None, setti
     cfg = settings_of(settings)
     by_site, by_place = _site_maps(rank, rank)
     sites = {s.get("id"): s for s in (inventory or {}).get("call_sites") or []}
+    # a write whose statement another call site also sends has no candidate of its own (writes.py keeps one per statement)
+    by_hash = {sites[i].get("sql_hash"): c for i, c in by_site.items() if i in sites and sites[i].get("sql_hash")}
     engine = (rank or {}).get("engine") or "clickhouse"
     loaded = {d["name"].split(".")[-1].lower(): d for d in (rank or {}).get("table_definitions") or []}
     plans = []
@@ -786,7 +822,8 @@ def prepare(patterns_doc: dict, rank: dict | None, inventory: dict | None, setti
         dsite = sites.get(drv_ids[0]) if drv_ids else None
         for i, m in enumerate(qualifying_members(p)):
             if p["kind"] == loopwrites.KIND:
-                plans.append(loopwrites.prepare(p, m, i, by_site.get(m["site_id"]), sites.get(m["site_id"]), engine, root, inventory))
+                wcand = by_site.get(m["site_id"]) or by_hash.get((sites.get(m["site_id"]) or {}).get("sql_hash"))
+                plans.append(loopwrites.prepare(p, m, i, wcand, sites.get(m["site_id"]), engine, root, inventory))
                 continue
             plan = {"id": f"{p['id']}.{i + 1}", "pattern": p["id"], "fingerprint": p["fingerprint"], "kind": p["kind"],
                     "site_id": m["site_id"], "file": m.get("file"), "line": m.get("line"), "symbol": m.get("symbol"),
@@ -794,6 +831,10 @@ def prepare(patterns_doc: dict, rank: dict | None, inventory: dict | None, setti
                     "measured_per_driver_run": (p.get("measured") or {}).get("executions_per_driver_run"),
                     "measured_driver_rows": (p.get("measured") or {}).get("driver_rows_per_run")}
             cand = by_site.get(m["site_id"]) or by_place.get(m["site_id"])
+            if engine == "mongodb":     # a command as JSON, not SQL: its key, batched form and run are loopmongo's
+                from . import loopmongo
+                plans.append(loopmongo.prepare_read(plan, p, m, cand, sites.get(m["site_id"]), lp, root, inventory))
+                continue
             # no candidate of this benchmark's engine: a member on another engine is that engine's to judge, one on an
             # engine CodeCop has no sandbox for (MySQL, say) is never runnable, whatever else is known of it
             why_engine = engine_reason(m.get("engine") or (sites.get(m["site_id"]) or {}).get("engine") or "", engine) if cand is None else None
@@ -1180,6 +1221,9 @@ def run_plan(sb, plan: dict, runs: int, cfg: dict, log=lambda msg: None, tables:
     from . import fidelity
     if plan.get("write_loop"):
         return loopwrites.run_plan(sb, plan, cfg, log, tables)
+    if plan.get("mongo_loop"):
+        from . import loopmongo
+        return loopmongo.run_read(sb, plan, cfg, log, tables)
     started = time.monotonic()
     out = {"id": plan["id"], "pattern": plan["pattern"], "fingerprint": plan["fingerprint"], "site_id": plan["site_id"], "runs": {}, "variants": []}
     if plan.get("skip"):
@@ -1353,7 +1397,8 @@ class Collector:
         loaded = {t["name"] for t in tables or [] if t.get("ok")}
         from . import benchorder
         todo = benchorder.hottest([p for p in self.plans if p["id"] not in seen and (p.get("skip") or findings is None or p.get("finding") in set(findings)
-                                                                                    or (p.get("synthesized") and set(p["cand"]["tables"]) <= loaded))],
+                                                                                    or ((p.get("synthesized") or p.get("mongo_loop"))
+                                                                                        and set(p["cand"]["tables"]) <= loaded))],
                                   lambda p: p.get("finding"))
         if todo:
             self.log(f"{sum(1 for p in todo if not p.get('skip'))} loop member(s) benchmarked: N statements against one batched statement")
@@ -1740,11 +1785,11 @@ def prompt(loops_doc: dict, rank: dict, engine: str, version: str, settings: dic
             lines.append(f"ORM call: `{s.get('expr') or s.get('sink')}` ({o.get('library')} {o.get('operation')} on {o.get('model_or_table')}"
                          + (f"; {o.get('notes')}" if o.get("notes") else "") + ")")
         if c.get("baseline_sql"):
-            lines.append("The statement as CodeCop runs it:\n```sql\n" + c["baseline_sql"][: cfg["agent_max_sql_chars"]] + "\n```")
+            lines.append("The statement as CodeCop runs it:\n```sql\n" + for_prompt(c["baseline_sql"], cfg["agent_max_sql_chars"], "loops.agent_max_sql_chars") + "\n```")
             if key:
                 lines.append(f"The item is parameter `{key.get('param')}` ({key.get('column')}).")
         elif s.get("sql"):
-            lines.append("CodeCop's reading of it (`«expr»` is a part known only at run time):\n```sql\n" + s["sql"][: cfg["agent_max_sql_chars"]] + "\n```")
+            lines.append("CodeCop's reading of it (`«expr»` is a part known only at run time):\n```sql\n" + for_prompt(s["sql"], cfg["agent_max_sql_chars"], "loops.agent_max_sql_chars") + "\n```")
         if m.get("write"):
             lines.append("This is a WRITE loop (see \"Write loops\" above): answer `statement` with the per-item write"
                          + (" and `sql` with the batched write" if ask == "batch" else ", and `sql` with the batched write when one exists") + ".")
@@ -1762,7 +1807,7 @@ def prompt(loops_doc: dict, rank: dict, engine: str, version: str, settings: dic
         for t in (m.get("tables") or s.get("tables") or [])[:6]:
             txt = _table_text(inventory, rank, t, int(cfg["agent_max_columns"]))
             if txt:
-                lines.append(f"Table `{t}`: {txt[: cfg['agent_max_sql_chars']]}")
+                lines.append(f"Table `{t}`: {for_prompt(txt, cfg['agent_max_sql_chars'], 'loops.agent_max_sql_chars')}")
         parts.append("\n".join(lines))
     from . import engines
     eng = engines.get(engine).label if engine else engine

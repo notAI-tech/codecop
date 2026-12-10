@@ -11,6 +11,9 @@ ops (CodeCop's templates):
                every call against once, each followed by one use of the built object on a generated input
   loop_helper  the lifted sync helper called by `handlers` concurrent asyncio handlers on the loop (before), in a thread
                and in a process pool, with a heartbeat measuring the loop's lateness; one call alone timed apart
+  diff_pair    one function as it was (codecop_snippet_old) and as it is (codecop_snippet), each called twice on every
+               input of the plan (CodeCop's own, made outside); the outputs that are not the same go back as records with
+               a short text of each
 """
 
 import json
@@ -116,6 +119,8 @@ class InputsNotGeneratable(Exception):
 # --- loop_helper -----------------------------------------------------------------------------------------------------------
 
 def make_input(family, size, seed):
+    if family == "snippet":         # a replay program of CodeCop's own makes its input (an image of `size` pixels)
+        return _snippet().codecop_input(size, seed)
     P = _payloads()
     if family == "json":
         return json.loads(P.make("json", size, seed))
@@ -397,7 +402,100 @@ def op_setup_build(plan):
     return {"sides": sides, "outs": outs, "calls": N, "runs": runs, "ok_share": round(ok / max(len(probe), 1), 3)}
 
 
-OPS = {"loop_helper": op_loop_helper, "setup_build": op_setup_build, "probe": lambda plan: {"probe": 1}}
+# --- diff_pair -------------------------------------------------------------------------------------------------------------
+
+CONV = {"tuple": tuple, "set": set, "frozenset": frozenset}
+NOW = 1_767_225_600.0       # 2026-01-01T00:00:00Z: the one moment every call of diff_pair sees
+
+
+def freeze_clock():
+    """Both versions of a function read the same clock on every call: a time in an output is not a difference, and a
+    clock that ticks between two calls cannot look like one. Before the snippet is imported."""
+    import datetime as dt
+    time.time = lambda: NOW
+    time.time_ns = lambda: int(NOW * 1e9)
+    for name in ("monotonic", "perf_counter", "process_time"):
+        setattr(time, name, lambda: 1000.0)
+        setattr(time, name + "_ns", lambda: 1000 * 10 ** 9)
+    real_dt, real_date = dt.datetime, dt.date
+
+    def _utc():
+        return real_dt.fromtimestamp(NOW, dt.timezone.utc).replace(tzinfo=None)
+
+    class datetime(real_dt):       # noqa: N801 -- stands where datetime.datetime stood
+        @classmethod
+        def now(cls, tz=None):
+            return real_dt.fromtimestamp(NOW, tz) if tz is not None else _utc()
+
+        @classmethod
+        def utcnow(cls):
+            return _utc()
+
+        @classmethod
+        def today(cls):
+            return _utc()
+
+    class date(real_date):       # noqa: N801
+        @classmethod
+        def today(cls):
+            return _utc().date()
+    dt.datetime, dt.date = datetime, date
+
+
+def _window(a, b, cap):
+    """The two texts cut to `cap` characters around the first place they differ."""
+    if len(a) <= cap and len(b) <= cap:
+        return a, b
+    i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+    start = max(0, min(i - cap // 4, max(len(a), len(b)) - cap))
+    return tuple(("…" if start else "") + t[start:start + cap] + ("…" if len(t) > start + cap else "") for t in (a, b))
+
+
+def op_diff_pair(plan):
+    import copy
+    name, params, cap = plan["func"], plan["params"], int(plan.get("text_chars") or 160)
+    sides = (getattr(importlib.import_module("codecop_snippet_old"), name), getattr(_snippet(), name))
+
+    def call(fn, args, i):
+        pos, kw = [], {}
+        for p, v in zip(params, copy.deepcopy(args)):
+            v = CONV[p["conv"]](v) if p.get("conv") in CONV and isinstance(v, list) else v
+            if p.get("kw"):
+                kw[p["name"]] = v
+            else:
+                pos.append(v)
+        seeded(i)
+        try:
+            return ("ok", fn(*pos, **kw))
+        except ImportError:         # an import inside the function that the snippet cannot satisfy: not the function's output
+            raise
+        except (Exception, SystemExit) as e:      # noqa: BLE001 -- the exception's type is the output
+            return ("exc", type(e).__name__)
+
+    def text(r):
+        try:
+            return repr(r[1]) if r[0] == "ok" else r[1]
+        except Exception:       # noqa: BLE001
+            return "<%s>" % type(r[1]).__name__
+    rows, n, returned = [], 0, 0
+    for i, inp in enumerate(plan["inputs"]):
+        outs = [call(fn, inp["a"], i) for fn in sides for _ in (0, 1)]
+        recs = [_rec(o) for o in outs]
+        if recs[0]["h"] != recs[1]["h"] or recs[2]["h"] != recs[3]["h"]:
+            raise NotDeterministic()
+        n += 1
+        returned += outs[0][0] == "ok" or outs[2][0] == "ok"
+        if recs[0]["h"] != recs[2]["h"]:
+            ta, tb = text(outs[0]), text(outs[2])
+            a, b = _window(ta, tb, cap)
+            rows.append({"i": i, "old": recs[0], "new": recs[2], "old_ok": outs[0][0] == "ok", "new_ok": outs[2][0] == "ok",
+                         "old_text": a, "new_text": b, "old_chars": len(ta), "new_chars": len(tb)})
+    if returned * 10 < n:           # nearly every call raised on both sides: these inputs do not reach the function's work
+        raise InputsNotGeneratable()
+    return {"compared": n, "rows": rows}
+
+
+OPS = {"loop_helper": op_loop_helper, "setup_build": op_setup_build, "diff_pair": op_diff_pair, "probe": lambda plan: {"probe": 1}}
 
 
 def main():
@@ -406,6 +504,10 @@ def main():
     sys.addaudithook(_hook)
     answer = {}
     try:
+        if plan.get("op") == "diff_pair":
+            import warnings
+            warnings.simplefilter("ignore")
+            freeze_clock()
         _snippet()          # the snippet's own module-level code runs here, after the hook
         answer = OPS[plan["op"]](plan)
     except NotDeterministic:

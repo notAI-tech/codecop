@@ -127,7 +127,8 @@ def test_call_patterns_and_not_asked(tmp_path):
 
 def _spawn(out: Path) -> subprocess.Popen:
     env = {**os.environ, "PYTHONPATH": str(SRC) + os.pathsep + os.environ.get("PYTHONPATH", "")}
-    return subprocess.Popen([sys.executable, "-m", "codecop.cli", "mcp", "--out", str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    # --no-remote: a signed-in machine would add the console's tools (and reach the server) to the local list
+    return subprocess.Popen([sys.executable, "-m", "codecop.cli", "mcp", "--out", str(out), "--no-remote"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env=env)
 
 
@@ -144,7 +145,9 @@ def test_a_real_stdio_round_trip(tmp_path):
     assert p.returncode == 0, stderr
     assert [r["id"] for r in replies] == [1, 2, 3], "one reply per request, none for the notification, nothing else on stdout"
     assert replies[0]["result"]["serverInfo"]["name"] == "codecop" and replies[0]["result"]["protocolVersion"] == "2025-11-25"
-    assert len(replies[1]["result"]["tools"]) == 16
+    names = [t["name"] for t in replies[1]["result"]["tools"]]
+    assert len(names) == len(set(names)) and {"priorities", "statement", "hunt", "prove", "likely"} <= set(names)
+    assert not any(n.startswith(("remote_", "console_")) for n in names), "the local tools only"
     text = replies[2]["result"]["content"][0]["text"]
     assert replies[2]["result"]["isError"] is False and "## Q-001 app/orders.py:40" in text and "bytes read x0.072" in text
 

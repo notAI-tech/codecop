@@ -19,7 +19,7 @@ from .. import measure as k_measure, outcome as k_outcome, proof as k_proof, sam
 from .scenarios import VERDICT, WORKER_SENSITIVE, Scenario
 from .schedule import WAIT_FLOOR_MS, RunResult, mark_duplicates, run_once
 
-CORRECTNESS = ("duplicates", "lost_updates", "deadlocks", "busy_errors", "failed_writes")
+CORRECTNESS = ("duplicates", "lost_updates", "deadlocks", "busy_errors", "failed_writes", "over_limit")
 class OverTime(Exception):
     """The kind's time bound (`max_seconds`) was reached before this scenario's next run: it is not judged, not cut short."""
 
@@ -34,7 +34,7 @@ def metrics(scn: Scenario, r: RunResult, sessions: int) -> dict:
     if scn.code == "queue_claim":
         out["throughput"] = (c.get("done") or 0) / r.elapsed_s if r.elapsed_s else 0
         out["duplicates"] = c.get("duplicates", 0)
-    elif scn.code == "poll_then_mark":
+    elif scn.code in ("poll_then_mark", "act_without_claim"):
         out["duplicates"] = c.get("duplicates", 0)
         out["throughput"] = (c.get("items") or 0) / r.elapsed_s if r.elapsed_s else 0
     elif scn.code == "fk_without_index":
@@ -49,6 +49,16 @@ def metrics(scn: Scenario, r: RunResult, sessions: int) -> dict:
     elif scn.code == "read_modify_write":
         applied = int(c.get("sum") or 0)
         out["lost_updates"] = max(0, r.ops - applied)
+        out["throughput"] = r.throughput
+    elif scn.code == "check_then_insert":
+        out["duplicates"] = c.get("duplicates", 0)
+        out["throughput"] = r.throughput
+    elif scn.code == "check_then_debit":
+        out["over_limit"] = c.get("over_limit", 0)
+        out["throughput"] = r.throughput
+    elif scn.code in ("next_number", "next_number_cliff"):
+        # a create that failed on the unique key, or a row that shares its number with another
+        out["failed_writes"] = int(r.errors.get("unique", 0)) + int(c.get("duplicates") or 0)
         out["throughput"] = r.throughput
     elif scn.code in ("lock_order", "row_lock_order"):
         out["deadlocks"] = r.errors.get("deadlock", 0)
@@ -109,7 +119,7 @@ def measure(scn: Scenario, make_db: Callable, settings: dict | None = None, log=
                 log(f"    {scn.code} {v} run {rep + 1}: " + ", ".join(f"{k} {round(x, 2)}" for k, x in by[v][-1].items())
                     + (f"; {r.sessions_cut} session(s) still running when its time ran out: stopped, their unfinished work not counted"
                        if getattr(r, "sessions_cut", 0) else ""))
-            if r.ops == 0 and r.errors.get("first_error"):
+            if (r.ops == 0 and r.errors.get("first_error")) or r.errors.get("internal"):
                 broken = True       # every operation failed on an error no contention explains: the caller says why; no more runs
                 break
         if broken or cut:
@@ -126,7 +136,7 @@ def measure(scn: Scenario, make_db: Callable, settings: dict | None = None, log=
     lanes = {}
     for v in ("before", "after"):
         if raw[v]:
-            lanes[v] = mark_duplicates(raw[v][0].lanes) if scn.code in ("poll_then_mark", "queue_claim") else _strip(raw[v][0].lanes)
+            lanes[v] = mark_duplicates(raw[v][0].lanes) if scn.code in ("poll_then_mark", "queue_claim", "act_without_claim") else _strip(raw[v][0].lanes)
     late = sum(int(getattr(r, "sessions_cut", 0) or 0) for rs in raw.values() for r in rs)
     return {"runs": by, "results": raw, "workers": workers, "lanes": lanes, "cfg": cfg, **({"cut_by_bound": True} if cut else {}),
             **({"sessions_cut": late} if late else {})}
@@ -152,7 +162,7 @@ MEASURE_META = {
     # code: (unit, better, verdict)
     "throughput": ("ops/s", "higher", True), "duplicates": ("count", "lower", True), "lost_updates": ("count", "lower", True),
     "deadlocks": ("count", "lower", True), "busy_errors": ("count", "lower", True), "failed_writes": ("count", "lower", True),
-    "delete_ms": ("ms", "lower", True), "lock_wait_share": ("%", "lower", False), "idle_in_tx_share": ("%", "lower", False),
+    "over_limit": ("count", "lower", True), "delete_ms": ("ms", "lower", True), "lock_wait_share": ("%", "lower", False), "idle_in_tx_share": ("%", "lower", False),
     "p95_wait_ms": ("ms", "lower", False), "lock_hold_ms": ("ms", "lower", True), "lock_wait_ms": ("ms", "lower", False),
 }
 
@@ -161,7 +171,7 @@ def build_measures(scn: Scenario, m: dict, fix_variant: str = "after") -> list[d
     """The proof's measures, the verdict's first."""
     before, after = m["runs"]["before"], m["runs"][fix_variant]
     keys = [scn.verdict] + [k for k in ("throughput", "duplicates", "lost_updates", "deadlocks", "busy_errors", "failed_writes",
-                                        "delete_ms", "p95_wait_ms", "lock_wait_ms", "lock_wait_share", "idle_in_tx_share")
+                                        "over_limit", "delete_ms", "p95_wait_ms", "lock_wait_ms", "lock_wait_share", "idle_in_tx_share")
                             if k != scn.verdict and any(k in r for r in before + after)]
     out = []
     for k in keys:
@@ -226,6 +236,10 @@ def _judge_one(scn: Scenario, m: dict, variant: str, gain_min: float) -> dict:
             return {"variant": variant, "state": "nothing_to_gain", "reason": "transaction.not_reproduced", "held": held, "basis": basis, "evidence": ev}
         if any(a):
             return {"variant": variant, "state": "blocked", "reason": "no_gain_measured", "held": held, "basis": basis, "evidence": ev}
+        if not all(b):
+            # it collided in some runs only: a fix whose runs show none may just have drawn the quiet ones
+            ev["runs_with_problem"] = f"{sum(1 for x in b if x)} of {len(b)}"
+            return {"variant": variant, "state": "not_judged", "reason": "transaction.not_repeated", "held": held, "basis": basis, "evidence": ev}
         if held is False:
             return {"variant": variant, "state": "blocked", "reason": "fix_results_differ", "held": held, "basis": basis, "evidence": ev}
         # the same work done on both sides (every update or act ran; errors would make the side before the fix finish

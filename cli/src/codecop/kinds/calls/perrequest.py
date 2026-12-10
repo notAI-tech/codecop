@@ -85,10 +85,12 @@ def special(kind, ctx, c, j, info, site, title) -> dict | None:
     if err == "dependent":
         why = str(c.get("dependent_why") or "")
         info["dependent_why"] = why
-        o = outcome(kind.name, "not_judged", "calls.independence_not_shown_flag_only", source="claimed", evidence={"why": why[:160]},
+        over = f" over `{c['items_from']}` (line {c.get('loop_line')})" if c.get("items_from") else ""
+        o = outcome(kind.name, "not_judged", "calls.independence_not_shown_flag_only", source="claimed",
+                    evidence={"why": why[:160], **({"loop_line": c.get("loop_line"), "items": c["items_from"]} if over else {})},
                     next_step="read_by_hand")
         return finding(kind.name, id=c["id"], title=title, site=site, outcome=o, severity="low", confidence="low",
-                       summary=f"Calls one after another in a loop; not measured as a win: {why}."[:300], extra={"calls": info})
+                       summary=f"Calls one after another in a loop{over}{helper_words(c)}; not measured as a win: {why}."[:300], extra={"calls": info})
     if err == "exec":
         from ..execproof import failed
         return finding(kind.name, id=c["id"], title=title, site=site, outcome=failed(kind.name, j["r"]), severity="low", confidence="low",
@@ -145,7 +147,7 @@ def _loop_proof(c, m) -> tuple[dict, dict | None, dict]:
           kmeasure("peak_in_flight", "count", b.get("peak_in_flight"), a.get("peak_in_flight"), better="higher", verdict=False),
           kmeasure("connections_opened", "count", b.get("connections"), a.get("connections"), verdict=False)]
     fix_words = (f"one call with every input (up to {M.SETTINGS['batch_max']} a call)" if batch else
-                 f"at most {bound} in flight ({'a thread pool' if c.get('mode') == 'sync' else 'a bounded asyncio.gather'}), answers in item order")
+                 f"at most {bound} in flight ({'an errgroup with a limit' if c.get('runtime') == 'go' else 'a thread pool' if c.get('mode') == 'sync' else 'a bounded asyncio.gather' if c.get('runtime') == 'python' else 'a bounded pool'}), answers in item order")
     settings = {"round trip": f"{m['rtt_ms']:g} ms (simulated)", "in flight in the fix": str(1 if batch else bound),
                 "TLS": "yes, stand-in certificate" if m.get("tls") else "no"}
     if m.get("item_ms"):
@@ -157,16 +159,7 @@ def _loop_proof(c, m) -> tuple[dict, dict | None, dict]:
                schedule={"items": n, "bound": 1 if batch else bound, "rtt_ms": m["rtt_ms"]},
                inputs={"family": "the stand-in server; the same request bodies in the same order", "typical": fix_words}, level="replay")
     lib = c.get("lib") or ""
-    if batch:
-        after = ("vecs = []\nfor i in range(0, len(texts), 2048):   # the API takes a list\n"
-                 "    r = await client.embeddings.create(input=texts[i:i + 2048], model=...)\n    vecs += [d.embedding for d in r.data]")
-    elif c.get("mode") == "sync":
-        after = (f"with concurrent.futures.ThreadPoolExecutor(max_workers={bound}) as ex:   # a session per thread for requests\n"
-                 "    results = list(ex.map(fetch_one, items))   # answers in item order")
-    else:
-        after = (f"sem = asyncio.Semaphore({bound})   # the upstream's rate limit decides the bound\n"
-                 "async def one(x):\n    async with sem:\n        return await ...   # the same call\n"
-                 "results = await asyncio.gather(*(one(x) for x in items))   # answers in item order")
+    after = bounded_fix_text(c.get("runtime") or "", c.get("mode") or "", bound, batch)
     fix = {"change": "batch_calls" if batch else "bounded_concurrency", "before": c.get("code") or c["call"], "after": after}
     panel = {"loop": {"items": n, "bound": 1 if batch else bound, "before_ms": b.get("ms"), "after_ms": a.get("ms"),
                       "requests": [b.get("requests"), a.get("requests")], "peak_in_flight": [b.get("peak_in_flight"), a.get("peak_in_flight")],
@@ -176,13 +169,51 @@ def _loop_proof(c, m) -> tuple[dict, dict | None, dict]:
     return pr, fix, panel
 
 
+# The bounded form in the call site's own language; any other runtime gets the words, not another language's code.
+BOUNDED = {
+    "python": ("sem = asyncio.Semaphore({bound})   # the upstream's rate limit decides the bound\n"
+               "async def one(x):\n    async with sem:\n        return await ...   # the same call\n"
+               "results = await asyncio.gather(*(one(x) for x in items))   # answers in item order"),
+    "python_sync": ("with concurrent.futures.ThreadPoolExecutor(max_workers={bound}) as ex:   # a session per thread for requests\n"
+                    "    results = list(ex.map(fetch_one, items))   # answers in item order"),
+    "node": ("// at most {bound} in flight; the upstream's rate limit decides the bound\n"
+             "const results = new Array(items.length);\nlet next = 0;\n"
+             "await Promise.all(Array.from({{ length: {bound} }}, async () => {{\n"
+             "  while (next < items.length) {{ const i = next++; results[i] = await one(items[i]); }}   // the same call\n"
+             "}}));   // answers in item order"),
+    "go": ("g, ctx := errgroup.WithContext(ctx)\ng.SetLimit({bound})   // the upstream's rate limit decides the bound\n"
+           "results := make([]Result, len(items))\nfor i, x := range items {{\n"
+           "\ti, x := i, x\n\tg.Go(func() error {{ r, err := one(ctx, x); results[i] = r; return err }})   // the same call\n}}\n"
+           "if err := g.Wait(); err != nil {{ return err }}   // answers in item order"),
+    "rust": ("let results: Vec<_> = futures::stream::iter(items)\n    .map(|x| async move {{ one(x).await }})   // the same call\n"
+             "    .buffered({bound})   // at most {bound} in flight, answers in item order\n    .collect().await;"),
+    "java": ("ExecutorService pool = Executors.newFixedThreadPool({bound});   // the upstream's rate limit decides the bound\n"
+             "List<Future<Result>> futures = pool.invokeAll(items.stream().map(x -> (Callable<Result>) () -> one(x)).toList());\n"
+             "// read the futures in order: answers in item order"),
+}
+
+
+def bounded_fix_text(runtime: str, mode: str, bound: int, batch: bool) -> str:
+    """The fix of calls in a loop, written in the call site's language (in words for a runtime with no template)."""
+    if batch:
+        if runtime == "python":
+            return ("vecs = []\nfor i in range(0, len(texts), 2048):   # the API takes a list\n"
+                    "    r = await client.embeddings.create(input=texts[i:i + 2048], model=...)\n    vecs += [d.embedding for d in r.data]")
+        return "Send the inputs in one call (the API takes a list; keep its per-call limit), and map the answers back in item order."
+    key = "python_sync" if runtime == "python" and mode == "sync" else runtime
+    if key in BOUNDED:
+        return BOUNDED[key].format(bound=bound)
+    return (f"Run the independent calls with at most {bound} in flight (a bounded pool or semaphore), keep the answers in item "
+            "order, and choose the bound from the upstream's rate limit, not the item count.")
+
+
 def loop_outcome(kind, ctx, c, m, verdict, info, pr) -> dict:
     """The outcome of a measured loop: fixed when the time drops by `min_gain` beyond the spread with the same answers, judged at
     the item count of a note, the code, or a stated default ("sized by assumption", with from how many items it matters)."""
     if verdict == "differs":
         return outcome(kind.name, "blocked", "fix_results_differ")
-    if verdict != "gain":
-        return outcome(kind.name, "blocked", "no_gain_measured", next_step="measure another fix")
+    if verdict != "gain":     # no saving beyond the spread: no problem was measured
+        return outcome(kind.name, "nothing_to_gain", "already_cheap_measured", evidence={"no_gain_beyond_spread": True})
     # A trade-off is never a win: time bought with many more calls in flight or connections opened than as written.
     rise = float(M.settings_of(ctx.settings)["loop_max_rise"])
     b, a = m.get("before") or {}, m.get("after") or {}
@@ -227,19 +258,52 @@ def loop_outcome(kind, ctx, c, m, verdict, info, pr) -> dict:
                    next_step="" if known else "answer the item-count question (codecop learn expect --items)")
 
 
+HIGH_MS, MEDIUM_MS = 100, 20        # time one run loses: the loop kind's lines
+
+
 def severity(c, info, state) -> str:
+    """From the time one run loses (what was measured, times the items of a loop), never from the scenario alone: a saved
+    handshake per call is not high. A call without a timeout loses no measured time: a risk, low when the runtime gives up by
+    itself. A size or duration nobody stated (an assumed item count, a stated call time) is never high."""
     if state != "fixed":
         return "low"
     lp = info.get("loop") or {}
-    if c["scenario"] == "calls_in_loop":
+    sc = c["scenario"]
+    if sc == "calls_in_loop":
         if lp.get("sized_by") not in ("note", "code"):
             return "medium"
-        return "high" if (lp.get("saved_per_item_ms") or 0) * (lp.get("judged_at") or 0) >= 100 else "medium"
-    return "high" if (info.get("per_call") or {}).get("saved_ms", 0) >= 20 else "medium"
+        return "high" if (lp.get("saved_per_item_ms") or 0) * (lp.get("judged_at") or 0) >= HIGH_MS else "medium"
+    if sc == "no_timeout":
+        return "low"            # a guard with no measured loss
+    if sc == "blocking_in_async":
+        st = info.get("stall") or {}
+        lost = (st.get("before") or 0) - (st.get("after") or 0)
+        literal = bool(c.get("sleep_s") or c.get("iterations"))        # else the call's time is a stated stand-in
+        return "high" if lost >= HIGH_MS and literal else "medium" if lost >= MEDIUM_MS else "low"
+    lost = (info.get("per_call") or {}).get("saved_ms") or 0
+    return "high" if lost >= HIGH_MS else "medium" if lost >= MEDIUM_MS else "low"
+
+
+def helper_words(c) -> str:
+    h = c.get("helper") or {}
+    return f" (through helper {h.get('name')}, {h.get('file')}:{h.get('at')})" if h else ""
+
+
+def helper_summary(c) -> str:
+    """What a site found through a helper says when nothing was measured (no stand-in for its library or protocol)."""
+    if not c.get("helper"):
+        return ""
+    if c["scenario"] == "client_per_call":
+        return (f"Each item of the loop opens and closes its own {c['call']} connection{helper_words(c)}; one connection for the "
+                "whole loop would serve every item. Not measured: no stand-in for this protocol yet.")
+    return f"Once per item of the loop{helper_words(c)}: {c['call']}. Not measured: no stand-in for this library yet."
 
 
 def title(c) -> str:
     fn = c.get("function") or c.get("symbol") or "a function"
+    if c.get("helper"):
+        how = "one item at a time" if c.get("mode") == "sync" else "awaited one after another"
+        return f"{c['call']} {how} in a loop ({fn}), through helper {c['helper'].get('name')}"
     if c.get("batch"):
         return f"{c['call']} once per text in a loop ({fn}): the API takes a list"
     if c.get("mode") == "sync":
@@ -252,7 +316,7 @@ def summary(c, info) -> str:
     if lp:
         how = "one batched call" if lp.get("batch") else f"at most {lp.get('bound')} in flight"
         return (f"{lp.get('items')} calls at {lp.get('rtt_ms', 0):g} ms round trip: {lp.get('before_ms', 0):.0f} ms one after another, "
-                f"{lp.get('after_ms', 0):.0f} ms with {how}; same answers in the same order. "
+                f"{lp.get('after_ms', 0):.0f} ms with {how}; same answers in the same order{helper_words(c)}. "
                 + (f"{lp.get('matters_from')}" if lp.get("sized_by") not in ("note", "code") and lp.get("matters_from") else ""))[:300]
     return ""
 
@@ -263,5 +327,5 @@ def handoff_lines(cl: dict) -> list[str]:
     lp = cl.get("loop") or {}
     if lp.get("batch"):
         return ["Fix: send the inputs in one call (the API takes a list; keep its per-call limit), and map the answers back in order."]
-    return ["Fix: run the independent calls with a bound (asyncio.Semaphore + gather, or a thread pool for sync code); keep the "
+    return ["Fix: run the independent calls with a bound (a semaphore or a bounded pool in the call site's language); keep the "
             "answers in item order. Choose the bound from the upstream's rate limit, not the item count."]

@@ -57,6 +57,9 @@ class Config:
     # Extra networks the gateway joins (never a job container): where a console running on this same host in a
     # container is reachable when the host's firewall keeps containers from the host's own ports.
     gateway_networks: list[str] = field(default_factory=list)
+    # Extra `--security-opt` values for the gateway container only (never a job container). On an SELinux host (Fedora,
+    # RHEL, a Podman machine) the gateway cannot reach the Docker socket without `label=disable`.
+    gateway_security_opts: list[str] = field(default_factory=list)
     # I/O: every job container and sandbox database gets a blkio weight (a share, never a stall). Hard byte-rate caps
     # (io_write_mbps / io_read_mbps) are OFF by default and should stay off: a write throttle can
     # stall writeback for the whole disk. A sandbox's load is limited instead by max_sandbox_loads. io_device: the block

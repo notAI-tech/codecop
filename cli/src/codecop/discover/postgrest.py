@@ -384,6 +384,7 @@ class Request:
     args_runtime: str = ""           # rpc arguments only known at run time
     single: bool = False
     body: str = "«body»"             # the written value when its keys are not in the source
+    one_row: bool = False            # that value is one object (its declared type is not a list): one row
     notes: list = field(default_factory=list)
     level: int = 2                   # 2 high, 1 medium, 0 low
 
@@ -464,6 +465,7 @@ class Builder:
                 lim = (cap, lim[1] if lim else None)
                 r.lower(r.level, f"capped at max_rows {cap} (PostgREST's db-max-rows, Supabase's [api] max_rows)")
             elif re.fullmatch(r"\d+", lim[0]) and int(lim[0]) > int(cap):
+                r.lower(r.level, f"capped at max_rows {cap} (the code asks for {lim[0]}; PostgREST's db-max-rows, Supabase's [api] max_rows)")
                 lim = (cap, lim[1])
         if lim is not None:
             limit, offset = lim
@@ -571,7 +573,7 @@ class Builder:
                 raise Untranslatable("insert values only known at run time and the table is not in the migrations")
             # the body's keys are not in the source: PostgREST's own form, every column of the table from the JSON body
             r.lower(1, "written columns only known at run time: every column read from the JSON body")
-            sql = f"INSERT INTO {full} SELECT * FROM json_populate_recordset(NULL::{full}, {r.body})"
+            sql = f"INSERT INTO {full} SELECT * FROM json_populate_record{'' if r.one_row else 'set'}(NULL::{full}, {r.body})"
             r.columns = cols if r.method == "upsert" else []
         else:
             rows = r.values or [[f"«{c}»" for c in r.columns]]
@@ -593,9 +595,12 @@ class Builder:
         r = self.r
         full = qi(self.s.qualified(r.table))
         if not r.columns:
-            raise Untranslatable("update values only known at run time")
-        row = r.values[0] if r.values else [f"«{c}»" for c in r.columns]
-        sets = ", ".join(f"{q(c)} = {v}" for c, v in zip(r.columns, row))
+            # the body's keys are not in the source: the rows it changes are known, the columns it sets are not
+            r.lower(1, "written columns only known at run time")
+            sets = "«columns of the body» = «body»"
+        else:
+            row = r.values[0] if r.values else [f"«{c}»" for c in r.columns]
+            sets = ", ".join(f"{q(c)} = {v}" for c, v in zip(r.columns, row))
         wheres = [c.sql(full) for p, c in r.filters if p == ()]
         return f"UPDATE {full} SET {sets}" + (" WHERE " + " AND ".join(wheres) if wheres else "") + " " + self.returning()
 

@@ -39,7 +39,7 @@ REASONS = {
     "fixed": ("yes_no_form_verified",),
     "blocked": ("yes_no_answer_differs",),
     "not_judged": ("yes_no_no_rule", "yes_no_no_candidate", "yes_no_empty_case_not_shown", "sandbox_table_not_loaded",
-                   "sandbox_could_not_run", "other_engine_run", "bench_not_run", "statement_known_at_run_time"),
+                   "sandbox_could_not_run", "other_engine_run", "bench_not_run", "statement_known_at_run_time", "yes_no_callers_use_rows"),
     "nothing_to_gain": ("yes_no_reads_no_less",),
 }
 NEXT_STEP = {
@@ -49,6 +49,7 @@ NEXT_STEP = {
     "yes_no_no_candidate": "ask_agent_for_statement",
     "yes_no_empty_case_not_shown": "measure_by_hand",
     "yes_no_reads_no_less": "none",
+    "yes_no_callers_use_rows": "read_the_callers_by_hand",
     "sandbox_table_not_loaded": "fix_table_build",
     "sandbox_could_not_run": "read_the_server_error",
     "other_engine_run": "run_codecop_bench_for_that_engine",
@@ -62,6 +63,7 @@ WORDS = {
     "yes_no_no_candidate": "Not judged: the statement has no runnable form (its text has a run-time part, or a table is not defined)",
     "yes_no_empty_case_not_shown": "Not judged: the answer on empty tables could not be compared on this engine",
     "yes_no_reads_no_less": "Nothing to gain: the yes/no form reads as much as the statement",
+    "yes_no_callers_use_rows": "Not judged: a caller uses the rows or the count, not only whether there are any",
 }
 
 
@@ -118,6 +120,9 @@ def variant(sql: str, engine: str, k: int) -> tuple[dict | None, str]:
         return None, "already a yes/no form"
     if not re.match(r"^\s*SELECT\b", s, re.I):
         return None, "not a plain SELECT (a CTE or another statement)"
+    from .winrules import locks
+    if locks(s):
+        return None, "a row-locking clause (FOR UPDATE / FOR SHARE): the yes/no form would drop the lock"
     frm = _find_top(s, "FROM")
     if frm < 0:
         return None, "no FROM"
@@ -200,7 +205,9 @@ def prepare(inventory: dict, rank: dict | None, settings: dict | None = None) ->
         plan = {"id": f"YN-{len(plans) + 1:03d}", "site_id": s.get("id"), "file": s.get("file"), "line": s.get("line"),
                 "symbol": s.get("symbol"), "engine": s.get("engine") or "", "k": k,
                 "tests": [{k2: u.get(k2) for k2 in ("hop", "file", "line", "function", "use", "n", "test") if u.get(k2) is not None} for u in tests][:8],
-                "callers_testing": len(tests), "callers_using_value": rec.get("uses_value", 0)}
+                "callers_testing": len(tests), "callers_using_value": rec.get("uses_value", 0),
+                # callers whose use was not followed to a test or a value (handed on further, only counted, sampled)
+                "callers_other": len(rec.get("callers") or []) - len(tests) - int(rec.get("uses_value", 0) or 0)}
         if s.get("engine") and engine and s["engine"] != engine:
             plan["skip"] = "other_engine_run"
             plans.append(plan)
@@ -335,6 +342,11 @@ def outcome(plan: dict, result: dict | None) -> dict:
     less = (a["read_bytes"] < b["read_bytes"]) if r.get("bytes_ratio") is not None else (a["read_rows"] < b["read_rows"])
     if r.get("worse") or not less:
         return done("nothing_to_gain", "yes_no_reads_no_less", reads=r)
+    from .winrules import yes_no_shown
+    if not yes_no_shown(plan):
+        # a caller uses the rows or the count (or its use was not followed): the yes/no form is not its answer
+        return done("not_judged", "yes_no_callers_use_rows", reads=r, callers_using_value=int(plan.get("callers_using_value") or 0),
+                    callers_other=int(plan.get("callers_other") or 0))
     return done("fixed", "yes_no_form_verified", reads=r, with_rows=w, empty_tables=e)
 
 
@@ -378,7 +390,7 @@ def results_doc(plans: list[dict], collector: Collector | None, engine: str | No
     for p in plans:
         r = (collector.done.get(p["id"]) if collector else None)
         e = {k: p.get(k) for k in ("id", "site_id", "file", "line", "symbol", "engine", "k", "tests", "callers_testing",
-                                   "callers_using_value", "finding", "no_rule") if p.get(k) is not None}
+                                   "callers_using_value", "callers_other", "finding", "no_rule") if p.get(k) is not None}
         if p.get("variant"):
             e["variant"] = {k: p["variant"][k] for k in ("rule", "form", "k", "sql")}
             e["statement"] = p["cand"]["baseline_sql"]

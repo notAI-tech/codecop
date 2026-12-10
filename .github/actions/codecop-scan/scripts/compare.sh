@@ -7,6 +7,8 @@ set -uo pipefail
 output() { if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1=$2" >> "$GITHUB_OUTPUT"; fi; }
 
 out="${CODECOP_CI_OUT:?}"
+# questions on the change (a function that gives a different result than before): shown in the comment, never a failure
+codecop ci questions "${CODECOP_CI_PATH:-.}" --out "$out" --changed-since "origin/${CODECOP_CI_BASE_BRANCH:-main}" > /dev/null 2>&1 || true
 code=0
 codecop ci compare "${CODECOP_CI_PATH:-.}" --out "$out" --base-branch "${CODECOP_CI_BASE_BRANCH:-main}" --fail-on "${CODECOP_CI_FAIL_ON:-never}" \
   --markdown "$out/comment.md" --json "$out/compare.json" --quiet || code=$?

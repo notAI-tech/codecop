@@ -21,17 +21,57 @@ from .orm_ts_schema import climb, spine
 NAME = "drizzle"
 DEFINERS = {"pgTable": "postgres", "mysqlTable": "mysql", "sqliteTable": "sqlite", "singlestoreTable": "mysql",
             "cockroachTable": "postgres", "gelTable": "postgres"}
-_TABLE = re.compile(
-    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:[\w$]+\.)?(pgTable|mysqlTable|sqliteTable|singlestoreTable|cockroachTable|"
-    r"gelTable|[\w$]*[sS]chema\.table|table)\s*(?:<[^>]*>)?\(\s*(['\"`])([\w.$-]+)\3\s*,\s*(?=\{)")
+_TABLE_RX = (r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:/\*.*?\*/\s*)?(?:[\w$]+\.)?(pgTable|mysqlTable|sqliteTable|"
+             r"singlestoreTable|cockroachTable|gelTable|[\w$]*[sS]chema\.table|table{})\s*(?:<[^>]*>)?\(\s*(['\"`])([\w.$-]+)\3\s*,\s*(?=\{{)")
+_TABLE = re.compile(_TABLE_RX.format(""))
+# `import { sqliteTable as table } from "drizzle-orm/sqlite-core"`: the definer under a local name
+_DEFINER_AS = re.compile(r"\b(" + "|".join(DEFINERS) + r")\s+as\s+([A-Za-z_$][\w$]*)")
 _COLUMN = re.compile(r"^\s*(?:['\"]?)([\w$]+)(?:['\"]?)\s*:\s*([\w.$]+)\s*(?:<[^>]*>)?\(\s*(?:(['\"`])([^'\"`]*)\3)?")
 _COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|//[^\n]*|/\*.*?\*/""", re.S)
 _RELATIONS = re.compile(r"\brelations\(\s*([\w$.]+)\s*,")
+# `export const NOT_DELETED = sql`${users.deletedAt} IS NULL``: a module-level fragment, used by name here or elsewhere
+_FRAGMENT = re.compile(r"(?m)^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*sql\s*(?:<[^`;]*?>)?\s*`")
+
+
+def template_text(text: str, i: int) -> str | None:
+    """The body of the template literal whose opening backtick is just before text[i], each `${...}` as «...»
+    (`${sql.join(xs.map(...), sql`, `)}` as one «values»). None when it does not close."""
+    out, n = [], len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+        elif c == "`":
+            return "".join(out).strip()
+        elif text.startswith("${", i):
+            j, depth, tick = i + 2, 1, 0
+            while j < n and depth:
+                d = text[j]
+                if d == "`":
+                    tick ^= 1
+                elif d == "{" and not (tick and text[j - 1] != "$"):
+                    depth += 1
+                elif d == "}":
+                    depth -= 1
+                j += 1
+            if depth:
+                return None
+            hole = " ".join(text[i + 2:j - 1].split())
+            out.append("«" + ("values" if hole.startswith("sql.join(") else hole.replace("«", "<").replace("»", ">")) + "»")
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return None
+
+
 PRE = re.compile(rb"\.\s*(?:select|selectDistinct|selectDistinctOn|insert|update|delete)\s*\(|\.query\s*\.\s*[\w$]+\s*\.\s*(?:findMany|findFirst)\s*\(")
 ROOTS = {"select": "select", "selectDistinct": "select", "selectDistinctOn": "select", "insert": "insert", "update": "update",
          "delete": "delete"}
 COMPARE = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "like": "LIKE", "notLike": "NOT LIKE",
            "ilike": "ILIKE", "notIlike": "NOT ILIKE", "arrayContains": "@>", "arrayContained": "<@", "arrayOverlaps": "&&"}
+VECTOR = {"l2Distance": "<->", "l1Distance": "<+>", "innerProduct": "<#>", "cosineDistance": "<=>"}     # pgvector
 AGG = {"count": "COUNT", "countDistinct": "COUNT", "sum": "SUM", "sumDistinct": "SUM", "avg": "AVG", "avgDistinct": "AVG",
        "min": "MIN", "max": "MAX"}
 JOINS = {"innerJoin": "INNER JOIN", "leftJoin": "LEFT JOIN", "rightJoin": "RIGHT JOIN", "fullJoin": "FULL JOIN",
@@ -52,11 +92,13 @@ class Table:
 def read_tables(rel: str, text: str) -> list[Table]:
     from .schema_ts import _balanced, _split_top
     out = []
-    for m in _TABLE.finditer(text):
+    local = {m.group(2): m.group(1) for m in _DEFINER_AS.finditer(text)}
+    rx = re.compile(_TABLE_RX.format("".join("|" + re.escape(n) for n in local))) if local else _TABLE
+    for m in rx.finditer(text):
         end = _balanced(text, m.end(), "{", "}")
         if end < 0:
             continue
-        t = Table(m.group(1), m.group(4), rel, DEFINERS.get(m.group(2), ""))
+        t = Table(m.group(1), m.group(4), rel, DEFINERS.get(local.get(m.group(2), m.group(2)), ""))
         body = _COMMENT.sub(lambda c: c.group(1) or " ", text[m.end() + 1: end - 1])     # a comment may hold commas
         for part in _split_top(body):
             cm = _COLUMN.match(part)
@@ -76,11 +118,12 @@ class Library:
         self.active = True
         self.tables: dict[str, list[Table]] = {}
         self.relation_texts: list[tuple[str, str]] = []
+        self.fragments: dict[str, list[str]] = {}       # exported sql`...` constants by name, holes as «…»
         self.maybe: list[str] = []      # files with builder-shaped calls in packages that do not list drizzle-orm
         self.snake = False              # drizzle({ casing: "snake_case" }): keys are sent snake_case
 
     def wants(self, rel: str, src: bytes, deps) -> bool:
-        if (b"Table(" in src or b".table(" in src) and (b"drizzle-orm" in src or b".table(" in src):
+        if (b"Table(" in src or b".table(" in src or b"Table as " in src) and (b"drizzle-orm" in src or b".table(" in src):
             text = src.decode("utf-8", "replace")
             try:
                 for t in read_tables(rel, text):
@@ -93,6 +136,12 @@ class Library:
             self.relation_texts.append((rel, src.decode("utf-8", "replace")))
         if b"casing" in src and b"snake_case" in src and b"drizzle" in src:
             self.snake = True
+        if b"sql" in src and b"drizzle-orm" in src and b"const " in src:
+            text = src.decode("utf-8", "replace")
+            for m in _FRAGMENT.finditer(text):
+                body = template_text(text, m.end())
+                if body:
+                    self.fragments.setdefault(m.group(1), []).append(body)
         if not PRE.search(src):
             return False
         if "drizzle-orm" in deps or b"drizzle-orm" in src:
@@ -138,6 +187,11 @@ class Library:
         cands = self.tables.get(var)
         if not cands:
             return None
+        if len(cands) > 1 and len({c.name for c in cands}) == 1 and len({c.engine for c in cands}) > 1:
+            # one table per dialect (a pgTable and a sqliteTable of one name): the dialect is the connection's, not the table's
+            t = Table(cands[0].var, cands[0].name, cands[0].rel, "")
+            t.columns, t.relations = cands[0].columns, cands[0].relations
+            return t
         if len(cands) == 1 or len({c.name for c in cands}) == 1:
             return cands[0]
         a = rel.split("/")
@@ -243,6 +297,8 @@ class Statement:
         self.main = ""
         self.alias = ""
         self.locals: dict[str, Table] = {}       # callback parameters that stand for a table
+        self.opt_values = 0
+        self.alias_of: dict[str, Table] = parent.alias_of if parent is not None else {}      # alias label -> its table
 
     @property
     def level(self) -> int:
@@ -280,9 +336,32 @@ class Statement:
         t = self.locals.get(txt(obj)) if obj.type == "identifier" else None
         if t is None:
             t = self.lib.table_of(obj, self.f.rel)
+        if t is None and obj.type == "identifier":
+            t = self.aliased(txt(obj))
         if t is None or prop not in t.columns:
             return None
         return f"{self.tname(t)}.{self.q(t.columns[prop])}"
+
+    def aliased(self, name: str) -> Table | None:
+        """`const parent = alias(users, "parent")`: the table under its alias (a self-join's second copy)."""
+        try:
+            decl = self.f._decl(name, self.root)
+        except Exception:
+            decl = None
+        value = unwrap(decl[0].child_by_field_name("value")) if decl is not None and decl[0].type == "variable_declarator" else None
+        if value is None or value.type != "call_expression" or txt(unwrap(value.child_by_field_name("function"))) not in ("alias", "aliasedTable"):
+            return None
+        a = value.child_by_field_name("arguments")
+        args = [c for c in a.named_children if c.type != "comment"] if a is not None else []
+        base = self.lib.table_of(args[0], self.f.rel) if len(args) == 2 else None
+        label = o.string_value(args[1]) if base is not None else None
+        if not label:
+            return None
+        t = Table(name, label, base.rel, base.engine)
+        t.columns, t.relations = base.columns, base.relations
+        self.locals[name] = t
+        self.alias_of[label] = base
+        return t
 
     def template(self, node: Node) -> str | None:
         try:
@@ -293,7 +372,7 @@ class Statement:
             return None
         return self.columns_in(res.text.strip())
 
-    def columns_in(self, text: str) -> str:
+    def columns_in(self, text: str, depth: int = 0) -> str:
         def swap(m: re.Match) -> str:       # ${users.id} inside sql`...` is a column, not a value
             inner = m.group(1)
             mm = re.fullmatch(r"([\w$]+)\.([\w$]+)", inner)
@@ -302,6 +381,8 @@ class Statement:
                 if t is not None and mm.group(2) in t.columns:
                     return f"{self.tname(t)}.{self.q(t.columns[mm.group(2)])}"
             t = self.lib.table(inner, self.f.rel) if re.fullmatch(r"[\w$]+", inner) else None
+            if t is None and re.fullmatch(r"[\w$]+", inner) and depth < 4:
+                return self.held_name(inner, depth + 1) or m.group(0)
             return self.tname(t) if t is not None else m.group(0)
         return re.sub(r"«([^»]*)»", swap, text)
 
@@ -352,6 +433,8 @@ class Statement:
                 if op.endswith("ILIKE") and self.engine == "mysql":
                     op = op.replace("ILIKE", "LIKE")
                 return f"{self.expr(args[0])} {op} {self.expr(args[1])}"
+            if name in VECTOR and len(args) == 2:
+                return f"{self.expr(args[0])} {VECTOR[name]} {self.expr(args[1])}"
             if name in ("and", "or"):
                 parts = []
                 for a in args:
@@ -364,9 +447,9 @@ class Statement:
                             parts.append(mark_node(ua))
                         else:           # const conditions = [eq(...)]; if (x) conditions.push(...)
                             parts.extend(self.expr(i) for i in held[0])
-                            parts.extend(mark("optional: " + txt(i)) for i in held[1])
+                            parts.extend(self.optional(i, i) for i in held[1])
                     elif ua.type in ("ternary_expression", "binary_expression", "identifier") and o.literal(ua) is None:
-                        parts.append(mark("optional: " + txt(ua)) if ua.type != "identifier" else self.held(ua))
+                        parts.append(self.optional(ua) if ua.type != "identifier" else self.held(ua))
                     else:
                         parts.append(self.expr(ua))
                 if not parts:
@@ -375,7 +458,7 @@ class Statement:
             if name == "not" and args:
                 return f"NOT ({self.expr(args[0])})"
             if name in ("inArray", "notInArray") and len(args) == 2:
-                got = self.sub(args[1])
+                got = self.sub(args[1]) or self.sub(self.builder_held(args[1]))
                 inner = got[0] if got is not None else o.in_list(args[1])
                 return f"{self.expr(args[0])} {'NOT IN' if name == 'notInArray' else 'IN'} ({inner})"
             if name in ("isNull", "isNotNull") and args:
@@ -397,24 +480,119 @@ class Statement:
             typed = o.typed_template(self.f, node)
             if typed:
                 return self.columns_in(typed[0]) + (f" AS {self.q(typed[1])}" if typed[1] else "")
+        if t in ("ternary_expression", "binary_expression"):
+            got = self.optional(node)
+            if got != mark("optional: " + txt(node)):
+                return got
         return mark_node(node)
+
+    def builder_held(self, node: Node | None) -> Node | None:
+        """`const ids = db.select(...).from(t)...` declared before: the builder a name holds (a subquery), else None."""
+        un = unwrap(node)
+        if un is None or un.type != "identifier":
+            return None
+        try:
+            decl = self.f._decl(txt(un), self.root)
+        except Exception:
+            return None
+        if not decl or decl[2] or decl[0].type != "variable_declarator":
+            return None
+        value = unwrap(decl[0].child_by_field_name("value"))
+        if value is None or value.type != "call_expression" or value.start_byte <= self.root.start_byte <= value.end_byte:
+            return None
+        return value
 
     def held(self, node: Node) -> str:
         """A name bound to a condition / fragment built just before: read it when it is one expression."""
+        return self.held_name(txt(node), 0) or mark_node(node)
+
+    def held_name(self, name: str, depth: int) -> str | None:
         try:
-            decl = self.f._decl(txt(node), self.root)
+            decl = self.f._decl(name, self.root)
         except Exception:
             decl = None
-        if decl is not None and not decl[2] and decl[0].type == "variable_declarator":
-            value = unwrap(decl[0].child_by_field_name("value"))
-            if value is not None and value.type == "call_expression" and not (value.start_byte <= self.root.start_byte <= value.end_byte):
-                fn = unwrap(value.child_by_field_name("function"))
-                a = value.child_by_field_name("arguments")
-                name = txt(fn) if fn is not None and fn.type == "identifier" else ""
-                if name in COMPARE or name in ("and", "or", "not", "inArray", "isNull", "isNotNull", "between", "exists") or \
-                        (a is not None and a.type == "template_string"):
-                    return self.expr(value)
-        return mark_node(node)
+        if decl is None:
+            # a module-level sql`...` constant of another module: imported here, or named inside an imported fragment
+            imp = self.f.imports.get(name)
+            found = self.lib.fragments.get(imp[1] if imp and imp[1] not in ("*", "default") else name) if imp or depth else None
+            return self.columns_in(found[0], depth) if found and len(set(found)) == 1 else None
+        if decl[2] or decl[0].type != "variable_declarator":
+            return None
+        value = unwrap(decl[0].child_by_field_name("value"))
+        if value is None or value.start_byte <= self.root.start_byte <= value.end_byte:
+            return None
+        if value.type == "ternary_expression":
+            # const expr = flag ? sql`a` : sql`b`: one of the forms the statement runs in
+            a = unwrap(value.child_by_field_name("consequence"))
+            b = unwrap(value.child_by_field_name("alternative"))
+            if a is not None and b is not None and not o.is_undefined(a) and not o.is_undefined(b) and \
+                    a.type in ("call_expression", "binary_expression") and b.type in ("call_expression", "binary_expression"):
+                got = self.fragment(a)
+                if got is not None:
+                    self.lower(1, f"`{name}` is one of two fragments chosen at run time: the first is shown")
+                return got
+            got = self.optional(value)          # const byDate = from ? gte(t.date, from) : undefined
+            return got if got != mark("optional: " + txt(value)) else None
+        if value.type == "binary_expression" and txt(value.child_by_field_name("operator")) == "&&":
+            got = self.optional(value)
+            return got if got != mark("optional: " + txt(value)) else None
+        return self.fragment(value)
+
+    def fragment(self, value: Node) -> str | None:
+        """A condition helper call or an sql`...` / sql<T>`...` template, as SQL; None for anything else."""
+        if value.type == "call_expression":
+            fn = unwrap(value.child_by_field_name("function"))
+            a = value.child_by_field_name("arguments")
+            name = txt(fn) if fn is not None and fn.type == "identifier" else ""
+            if name in COMPARE or name in ("and", "or", "not", "inArray", "isNull", "isNotNull", "between", "exists") or \
+                    (a is not None and a.type == "template_string"):
+                return self.expr(value)
+        elif value.type == "binary_expression" and o.typed_template(self.f, value):
+            return self.expr(value)
+        return None
+
+    def optional(self, node: Node, cond: Node | None = None) -> str:
+        """A condition the code adds only when it has a value for it (`x ? eq(t.a, x) : undefined`, `x && eq(t.a, x)`,
+        a condition pushed under an `if`): `«optional: <the condition as SQL>»`, its values left as the code's names."""
+        if cond is None:
+            un = unwrap(node)
+            if un is not None and un.type == "ternary_expression":
+                a, b = unwrap(un.child_by_field_name("consequence")), unwrap(un.child_by_field_name("alternative"))
+                cond = b if a is None or o.is_undefined(a) or a.type == "null" else a
+            elif un is not None and un.type == "binary_expression" and txt(un.child_by_field_name("operator")) == "&&":
+                cond = unwrap(un.child_by_field_name("right"))
+        raw = mark("optional: " + txt(node))
+        while cond is not None and cond.type == "non_null_expression" and cond.named_children:
+            cond = unwrap(cond.named_children[0])       # or(...)!
+        if cond is None or cond.type != "call_expression":
+            return raw
+        sql = self.expr(cond)
+        if sql.startswith("«") and sql.count("«") == 1 and sql.endswith("»"):
+            return raw              # not a condition this module reads
+        composite = txt(unwrap(cond.child_by_field_name("function"))) in ("and", "or")
+        if "«optional:" in sql:
+            return sql if composite else raw        # `xs.length ? and(...xs) : undefined`: the list's own parts
+        top = self
+        while top.parent is not None:
+            top = top.parent
+        out, last, used = [], 0, 0
+        for m in re.finditer(r"«([^«»]*)»", sql):
+            inner, left = m.group(1), "".join(out) + sql[last:m.start()]
+            if re.search(r"(?:=|<>|<=|>=|<|>|\bLIKE)\s*$", left, re.I) and self.lib.table(inner.split(".")[0], self.f.rel) is None:
+                if re.fullmatch(r"[A-Za-z_][\w.]*", inner):
+                    name = inner
+                else:
+                    name = re.sub(r"\W+", "_", inner).strip("_")[:48]
+                    name = name if re.match(r"[A-Za-z_]", name) else "v_" + name
+            elif re.search(r"\b(?:IN|ANY|ALL)\s*\((?:[^()]|\([^()]*\))*$|\bBETWEEN\s*$|\bBETWEEN\s+\S+\s+AND\s*$", left, re.I):
+                used += 1
+                name = f"${8000 + top.opt_values + used}"       # a list or a bound: a name only reads as a value after an operator
+            else:
+                return sql if composite else raw    # a part that is not a value: nothing to write as one filter
+            out.append(sql[last:m.start()] + name)
+            last = m.end()
+        top.opt_values += used
+        return "«optional: " + "".join(out) + sql[last:] + "»"
 
     def all_columns(self, t: Table) -> list[str]:
         return [f"{self.tname(t)}.{self.q(c)}" for c in t.columns.values()]
@@ -429,6 +607,10 @@ class Statement:
             if uv is not None and uv.type == "object":      # a nested selection: { team: { id: teams.id, name: teams.name } }
                 out.extend(self.fields(uv) or [mark_node(uv)])
                 continue
+            whole = self.lib.table_of(uv, self.f.rel) if uv is not None and uv.type in ("identifier", "member_expression") else None
+            if whole is not None and (uv.type == "identifier" or self.column(uv) is None):
+                out.extend(self.all_columns(whole))         # { user: users }: every column of the table
+                continue
             e = self.expr(uv)
             needs_alias = uv is not None and uv.type == "call_expression" and " AS " not in e
             out.append(e + (f" AS {self.q(k)}" if needs_alias else ""))
@@ -441,6 +623,12 @@ class Statement:
         if t is not None:
             self.use(t)
             return self.tname(t), t
+        un = unwrap(node)
+        t = (self.locals.get(txt(un)) or self.aliased(txt(un))) if un is not None and un.type == "identifier" else None
+        if t is not None and t.name in self.alias_of:
+            base = self.alias_of[t.name]
+            self.use(base)
+            return f"{self.tname(base)} AS {self.q(t.name)}", t
         got = self.sub(node)
         if got is not None:
             return f"({got[0]})" + (f" AS {self.q(got[1])}" if got[1] else ""), None
@@ -618,9 +806,16 @@ class Statement:
             c = self.column(unwrap(it)) if unwrap(it) is not None else None
             cols.append(c.split(".")[-1] if c else mark_node(it))
         tgt = f" ({', '.join(cols)})" if cols else ""
+
+        def cond(key: str) -> str:
+            node = obj.get(key) if obj is not None else None
+            return f" WHERE {self.expr(self._callback(node, target))}" if node is not None and tgt else ""
+        # onConflictDoNothing's `where` and `targetWhere` choose the partial index; DoUpdate's `where` (older) and
+        # `setWhere` guard the update
         if name == "onConflictDoNothing":
-            return f" ON CONFLICT{tgt} DO NOTHING"
-        return f" ON CONFLICT{tgt} DO UPDATE SET " + (", ".join(sets) or f"{mark('columns')} = {mark('values')}")
+            return f" ON CONFLICT{tgt}{cond('targetWhere') or cond('where')} DO NOTHING"
+        return (f" ON CONFLICT{tgt}{cond('targetWhere')} DO UPDATE SET " + (", ".join(sets) or f"{mark('columns')} = {mark('values')}")
+                + (cond("setWhere") or cond("where")))
 
     # -- relational queries: db.query.users.findMany({ where, with, columns, orderBy, limit }) --------------
     def relational(self, accessor: str, args: list[Node]) -> str:

@@ -34,7 +34,10 @@ SETTINGS = {
     "think_ms": 20,             # pause standing in for the act between statements (a post, a computation)
     "call_ms": 50,              # pause standing in for the external call inside a transaction
     "work_ms": 5,               # a queue job's work inside its claim
-    "hot_rows": 2,              # rows concurrent requests touch (call in a transaction, read-modify-write)
+    "hot_rows": 2,              # rows concurrent requests touch (call in a transaction, read-modify-write; check, then insert: new keys a round)
+    "check_gap_ms": 1,          # check, then insert: from the read's answer to the insert (a round trip); last number + 1 too
+    "cliff_creates": 3,         # last number + 1 past its cliff: creates made one at a time on the table seeded up to it
+    "cliff_rows": 1000000,      # the most rows seeded to reach a cliff (lpad to w digits needs 10^w - 1); above it, not run
     "items": 100,               # queue items of a poll or a claim
     "batch": 20,                # rows a poll asks for when its LIMIT is a placeholder
     "workers": [1, 2],          # worker counts measured beside `sessions` for scenarios that need two workers
@@ -52,8 +55,14 @@ SETTINGS = {
     # that asks nothing also starts it before the first look); false: after the benches, in their turn, as before
     "beside_bench": True,
     "sample_ms": 20,            # PostgreSQL wait sampler interval inside the sandbox
-    "pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "deadlock_timeout": "1s",
+    # deadlock_timeout: how long a lock wait lasts before the server looks for a deadlock. Each deadlock of a schedule
+    # stalls its sessions this long; at 1 s a schedule that deadlocks a hundred times a run took minutes per run. The
+    # count of deadlocks decides those verdicts, not the wait, so the sandbox looks sooner (shown with the runtime)
+    "pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "deadlock_timeout": "100ms",
     "max_sites": 5000,
+    # one row's status checked, then acted on (act_without_claim): the act's stand-in, when a second request comes, how
+    # many requests and items; the real send time is not known and the finding says so
+    "send_ms": 200, "second_ms": 100, "claim_sessions": 2, "claim_rounds": 10, "mongo_version": "8.0",
 }
 TITLES = {
     # the shape, never the verdict: the state says whether it collided
@@ -66,9 +75,15 @@ TITLES = {
     "sqlite_deferred_begin": "SQLite transaction reads, then writes, under a deferred BEGIN",
     "sqlite_no_wal_timeout": "SQLite opened {how}",
     "row_lock_order": "{t}: many rows locked in the caller's list order",
+    "check_then_insert": "{t}: checked for a row by key, then inserted, with nothing that makes the key unique",
+    "next_number": "{t}.{col}: the next number read from the last row, plus one",
+    "next_number_cliff": "{t}.{col}: the last number + 1 breaks {how}",
+    "act_without_claim": "{t}: status checked, acted on, then set, with no claim first",
+    "check_then_debit": "{t}.{col}: checked in the application, then debited by a write that does not check it",
     "unknown": "Transaction shape the rules could not classify",
 }
-PG_ONLY = {"queue_claim", "fk_without_index", "lock_order", "row_lock_order"}
+PG_ONLY = {"queue_claim", "fk_without_index", "lock_order", "row_lock_order", "check_then_insert", "next_number", "next_number_cliff",
+           "check_then_debit"}
 SQLITE_ONLY = {"sqlite_deferred_begin", "sqlite_no_wal_timeout"}
 ANSWER_SCHEMA = {"type": "object", "properties": {"answers": {"type": "array", "items": {"type": "object", "properties": {
     "id": {"type": "string"},
@@ -86,6 +101,21 @@ class Transaction(Kind):
     label = "Transactions"
     one = "transaction"
     prefix = "T"
+    # a numbering that breaks past a size (no concurrency needed): "Fails at scale", not a correctness bug
+    rule_harm = {"next_number_cliff": ("fails at scale: the last number + 1 breaks past a size (the finding states it)", "scale"),
+                 # a lead's replica measured by size (prover.py): a capped read or a limit past a size
+                 "replica_size": ("fails at scale: a replica of the code path breaks past a size (the finding states it)", "scale"),
+                 # a general lead's function run as it is and fixed (generalprove.py): a wrong result of the code's own logic
+                 "general": ("a wrong result of the code's own logic, shown by running the repository's function", "bug")}
+    # the hunts' proved leads filed here that are not about transactions: a capped read past a size, the code's own logic
+    rule_family = {"general": "logic", "replica_size": "row cap"}
+
+    def family(self, f: dict) -> str:
+        """A lead's replica run once (not sessions side by side, not by size): a logic bug, not a transaction's."""
+        rep = f.get("replica") if isinstance(f.get("replica"), dict) else {}
+        if f.get("scenario") == "replica" and rep.get("mode") and rep.get("mode") != "concurrent":
+            return "logic"
+        return ""
     reasons = {
         "transaction.not_reproduced": ("nothing_to_gain", "the schedule ran; nothing collided"),
         "transaction.already_safe": ("nothing_to_gain", "already safe: the lock clause, claim or atomic form is there"),
@@ -94,11 +124,19 @@ class Transaction(Kind):
         "transaction.no_schema": ("not_judged", "its tables are not defined in the repository or the catalog"),
         "transaction.engine_not_supported": ("not_judged", "no contention sandbox for this engine"),
         "transaction.not_replayable": ("not_judged", "its statements could not be replayed"),
+        "transaction.not_repeated": ("not_judged", "it collided in some runs only, not in every run"),
         "transaction.claimed": ("not_judged", "proposed, not measured"),
+        # generalprove.py: measured and reviewed, but a test of the repository asserts the behaviour: a question for the owner
+        "transaction.test_pins_it": ("not_judged", "a test of the repository expects this behaviour: a question for the owner"),
+        # prover.py, generalprove.py: measured and reviewed, but nothing in the repository states the intended result
+        "transaction.intent_not_stated": ("not_judged", "nothing in the code states the intended result: a question for the owner"),
         "transaction.not_run": ("not_judged", "not run: over the scan's schedule limit (max_scenarios) or time bound (max_seconds)"),
     }
     measures = {"throughput": ("operations per second", "ops/s"), "duplicates": ("duplicates", "count"), "lost_updates": ("updates lost", "count"),
                 "deadlocks": ("deadlocks", "count"), "busy_errors": ("busy errors", "count"), "failed_writes": ("writes failed", "count"),
+                "over_limit": ("debits past the value", "count"),
+                "wrong_end_states": ("runs ending unlike one at a time (or the intended result)", "runs"),
+                "wrong_results": ("trigger inputs whose output differs from the intended one", "cases"),
                 "delete_ms": ("parent delete time", "ms"), "lock_wait_share": ("samples with a lock wait", "%"),
                 "p95_wait_ms": ("p95 wait", "ms"), "idle_in_tx_share": ("samples idle in a transaction", "%"),
                 "lock_hold_ms": ("lock held per transaction", "ms"), "lock_wait_ms": ("wait for the lock per transaction", "ms")}
@@ -131,7 +169,7 @@ class Transaction(Kind):
                     b.update(file=rel, language=lang, shape="tx", calls=shapes.block_calls(text, lang, b), callees=shapes.callees(text, b),
                              text=f"tx:{b['form']}:{(text.splitlines()[b['line'] - 1] if b['line'] <= len(text.splitlines()) else '').strip()[:120]}")
                     out.append(b)
-                for o in shapes.sqlite_opens(text, lang):
+                for o in shapes.sqlite_opens(text, lang, _go_mod_driver(ctx.root, rel) if lang == "go" else ""):
                     o.update(file=rel, language=lang, shape="sqlite_open", symbol="", text=f"sqlite:{o['text']}")
                     out.append(o)
                 for r in shapes.orm_rmw(text, lang):
@@ -239,4 +277,23 @@ def _save_counts(ctx, counts: dict, sites: int) -> None:
         pass
 
 
-__all__ = ["Transaction", "TITLES", "SETTINGS", "PG_ONLY", "SQLITE_ONLY", "finding", "outcome", "proof"]
+def _go_mod_driver(root, rel: str) -> str:
+    """The only SQLite driver the nearest go.mod requires directly ("" for none or both): the driver a Go file opens
+    when it imports none itself (a blank import in main.go registers it)."""
+    d = Path(rel).parent
+    while True:
+        p = Path(root) / d / "go.mod"
+        if p.is_file():
+            try:
+                lines = [ln.split() for ln in p.read_text(errors="replace").splitlines() if "// indirect" not in ln]
+            except OSError:
+                return ""
+            mods = " ".join(f'"{w[1] if w[0] == "require" and len(w) > 1 else w[0]}"' for w in lines if w)
+            found = [name for name, rx in shapes.GO_SQLITE_DRIVER.items() if rx.search(mods)]
+            return found[0] if len(found) == 1 else ""
+        if d == d.parent:
+            return ""
+        d = d.parent
+
+
+__all__ =["Transaction", "TITLES", "SETTINGS", "PG_ONLY", "SQLITE_ONLY", "finding", "outcome", "proof"]

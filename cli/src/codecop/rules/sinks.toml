@@ -51,8 +51,21 @@ args = [0]
 kwargs = []
 
 [[rust.sink]]
-names = ["sqlx::query", "sqlx::query_as", "sqlx::query_scalar", "sqlx::query_with", "sqlx::query_as_with",
+names = ["sqlx::query", "sqlx::query_scalar", "sqlx::query_with", "sqlx::query_as_with",
          "sqlx::query_scalar_with", "sqlx::raw_sql", "sqlx::QueryBuilder::new", "QueryBuilder::new"]
+engine = "postgres"
+args = [0]
+kwargs = []
+
+# sqlx::query_as("..") and the macro sqlx::query_as!(Type, "..", binds): the statement is the first string of the two
+[[rust.sink]]
+names = ["sqlx::query_as", "sqlx::query_as_unchecked"]
+engine = "postgres"
+args = [0, 1]
+kwargs = []
+
+[[rust.sink]]
+names = ["sqlx::query_unchecked", "sqlx::query_scalar_unchecked"]
 engine = "postgres"
 args = [0]
 kwargs = []
@@ -94,13 +107,13 @@ libsql_client = "sqlite"
 # Query text that is Cypher is reported with engine "cypher" whatever the sink says.
 # Methods that pass a parameter to a sink are found automatically and need no entry here.
 
-# JDBC, Spring JdbcTemplate / NamedParameterJdbcTemplate, jOOQ plain SQL, clickhouse-java client,
+# JDBC, Spring JdbcTemplate / NamedParameterJdbcTemplate / JdbcClient (`sql`), jOOQ plain SQL, clickhouse-java client,
 # Hibernate native SQL: the SQL text and the file's imports decide the engine.
 [[java.sink]]
 names = ["executeQuery", "executeUpdate", "executeLargeUpdate", "execute", "prepareStatement", "prepareCall",
          "addBatch", "nativeSQL", "createStatement",
          "query", "queryForObject", "queryForList", "queryForMap", "queryForRowSet", "queryForStream",
-         "update", "batchUpdate",
+         "update", "batchUpdate", "sql",
          "createNativeQuery", "createSQLQuery", "createNativeMutationQuery",
          "fetch", "fetchOne", "fetchMany", "resultQuery"]
 engine = ""
@@ -197,6 +210,13 @@ engine = ""
 args = [0]
 kwargs = ["weak"]
 
+# pop (gobuffalo) c.RawQuery(sql, values...).
+[[go.sink]]
+names = ["RawQuery"]
+engine = ""
+args = [0]
+kwargs = []
+
 # neo4j: session.Run / tx.Run(ctx, cypher, params), neo4j.ExecuteQuery(ctx, driver, cypher, ...).
 # Only applied in packages that import the neo4j driver.
 [[go.sink]]
@@ -230,6 +250,7 @@ kwargs = ["passthrough"]
 "github.com/jmoiron/sqlx" = ""
 "gorm.io/gorm" = ""
 "github.com/uptrace/bun" = ""
+"github.com/gobuffalo/pop" = ""
 
 [typescript]
 # TypeScript and JavaScript (.ts .tsx .js .jsx .mjs .cjs). Names: the last segment of the callee
@@ -342,6 +363,8 @@ kwargs = []
 "drizzle-orm/better-sqlite3" = "sqlite"
 "drizzle-orm/libsql" = "sqlite"
 "drizzle-orm/d1" = "sqlite"
+# The SQL a Worker's runtime types reach is SQLite: a D1 binding (D1Database) or a Durable Object's storage.sql.
+"@cloudflare/workers-types" = "sqlite"
 "drizzle-orm" = ""
 "kysely" = ""
 "knex" = ""
@@ -379,3 +402,27 @@ names = ["diesel::sql_query", "diesel::dsl::sql_query", "diesel_async::sql_query
 engine = ""
 args = [0]
 kwargs = []
+
+# ---- Statements that are network requests (appended; read by shapes/series.py) ----
+# Module specifier -> how a statement reaches the database:
+#   "http"             each statement is its own HTTP request
+#   "http-call:<fn>"   only when the importing file calls <fn> (Neon's `neon(url)` is HTTP; its Pool and Client
+#                      keep a WebSocket and are not counted)
+#   "url"              the client's URL decides: a literal file: URL is in-process (libSQL), a libsql:// or https://
+#                      URL is remote; a URL from the environment is said as "when the database URL is remote"
+#   "library"          only the statements the client builds itself (supabase-js through PostgREST)
+# A wrangler d1_databases binding (discover/dialect.py D1_BINDING) counts as "http" for SQLite: each statement is a
+# request from the Worker to D1.
+[typescript.requests]
+"drizzle-orm/neon-http" = "http"
+"@neondatabase/serverless" = "http-call:neon"
+"drizzle-orm/d1" = "http"
+"drizzle-orm/libsql" = "url"
+"drizzle-orm/turso" = "url"
+"@libsql/client" = "url"
+"@planetscale/database" = "http"
+"drizzle-orm/planetscale-serverless" = "http"
+"@supabase/supabase-js" = "library"
+"@supabase/ssr" = "library"
+"@supabase/postgrest-js" = "library"
+"@supabase/auth-helpers-nextjs" = "library"

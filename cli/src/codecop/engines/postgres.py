@@ -63,6 +63,7 @@ OPCLASS_EXTENSION = {"gin_trgm_ops": "pg_trgm", "gist_trgm_ops": "pg_trgm", "vec
                      "vector_ip_ops": "vector", "gist_ltree_ops": "ltree"}
 
 
+PSQL_WAITS = re.compile(r"\\(?:watch|prompt)\b")
 CLOCK_CALL = re.compile(r"\b(?:now|transaction_timestamp|statement_timestamp|clock_timestamp)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b(?:\s*\(\s*\d+\s*\))?", re.I)
 
 
@@ -408,8 +409,10 @@ class PostgresSandbox:
                 sess = self._session_start()
             proc, qo, qe = sess
             token = f"codecop-end-{uuid.uuid4().hex}"
-            # `;` first: a script whose last statement has no semicolon runs it, as psql does at the end of its input
-            tail = (f"\n;\n\\set ON_ERROR_STOP 0\nROLLBACK;\nDISCARD ALL;\n\\set ON_ERROR_STOP 1\n\\o\n\\echo {token}\n\\warn {token}\n")
+            # `;` first: a script whose last statement has no semicolon runs it, as psql does at the end of its input. Then
+            # `\r`: a statement psql still holds as unfinished (more `(` than `)`: psql does not end a statement on a `;`
+            # inside parentheses) is dropped, else every later script of the session is appended to it and never runs
+            tail = (f"\n;\n\\r\n\\set ON_ERROR_STOP 0\nROLLBACK;\nDISCARD ALL;\n\\set ON_ERROR_STOP 1\n\\o\n\\echo {token}\n\\warn {token}\n")
             head = "\\set ON_ERROR_STOP 0\n" if keep_on_error else ""
             try:
                 proc.stdin.write(head + script.rstrip("\n") + tail)
@@ -481,6 +484,9 @@ class PostgresSandbox:
         return out
 
     def _psql_run(self, script: str, timeout: int) -> tuple[str, str]:
+        if PSQL_WAITS.search(script):
+            # a repository's string can hold a psql command (a sampler's `\watch 1`): psql would repeat it until the timeout
+            raise QueryError("the statement holds a psql command that repeats or waits for input (\\watch, \\prompt): not SQL")
         if self.persistent and not open_quote(script):
             # (a script that leaves a quote open would swallow the session's end marker: psql waits for the rest of the
             # string until the timeout, 30 minutes. Run on its own, psql reaches the end of its input and says so.)
@@ -502,7 +508,10 @@ class PostgresSandbox:
         return self._psql(prefix + render_params(sql.strip().rstrip(";"), params) + ";")
 
     def rows(self, sql: str, params: dict | None = None) -> list[dict]:
-        text = self._psql(f"SELECT coalesce(json_agg(t), '[]'::json) FROM ({render_params(sql.strip().rstrip(';'), params)}) t;")
+        # under the query time limit: callers pass statements built from the project's SQL (a write's rows, the parts of a
+        # statement that returns nothing), and one with tables joined without a condition can otherwise run for hours
+        text = self._psql(f"SET statement_timeout = '{int(self.statement_timeout_s * 1000)}ms';\n"
+                          f"SELECT coalesce(json_agg(t), '[]'::json) FROM ({render_params(sql.strip().rstrip(';'), params)}) t;")
         return json.loads(text) if text.strip() else []
 
     def server_version(self) -> str:

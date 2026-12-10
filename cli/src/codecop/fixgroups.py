@@ -16,7 +16,9 @@ from .access_postgres import new_index
 INDEX_KINDS = {"index", "btree_index", "covering_index", "partial_index", "expression_index"}
 ORDER_KINDS = {"ordering_key", "sorting_key"}
 LAYOUT_KINDS = {"skip_index", "projection", "partition_key", "partitioning", "materialized_view", "column_type"}
-TRADE_OFF_REASONS = {"fix_costs_inserts", "insert_cost_near_limit", "fix_costs_memory", "fix_costs_cpu", "resource_cost_near_limit"}
+TRADE_OFF_REASONS = {"fix_costs_inserts", "insert_cost_near_limit", "fix_costs_memory", "fix_costs_cpu", "resource_cost_near_limit",
+                     "dbshape.trigram_costs_inserts", "dbshape.fulltext_costs_inserts", "dbshape.count_capped_tradeoff",
+                     "dbshape.estimate_tradeoff", "dbshape.sample_tradeoff", "dbshape.batched_write_slower_total"}
 _NAME = re.compile(r"\bADD\s+(INDEX|PROJECTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\w.]+", re.I)
 
 
@@ -102,21 +104,79 @@ def suggested_words(o: dict) -> str:
     return " \u00b7 ".join(parts)
 
 
+def _is_index(o: dict) -> bool:
+    from .indexadd import is_index
+    return is_index(o)
+
+
 def display_state(o) -> str:
-    """The outcome's state as drawn: "suggested" for a fix that is faster only by sending many calls at once."""
+    """The outcome's state as drawn: "suggested" for a fix that is faster only by sending many calls at once, "possible"
+    for one measured at a size nobody stated."""
     o = o if isinstance(o, dict) else {}
-    return "suggested" if o.get("reason") in SUGGESTED_REASONS else (o.get("state") or "")
+    from . import precision
+    return "suggested" if o.get("reason") in SUGGESTED_REASONS else "possible" if precision.is_possible(o) else \
+        "good_practice" if precision.is_good_practice(o) else "index" if _is_index(o) else "trade_off" if o.get("reason") in TRADE_OFF_REASONS or (
+            o.get("state") == "blocked" and (o.get("evidence") or {}).get("trade_off") is True) else \
+        "measured" if o.get("reason") == "measured_not_reviewed" and (o.get("evidence") or {}).get("verified") else (o.get("state") or "")
 # verified in the sandbox and still not a fix worth doing (worth.py): outcome nothing_to_gain with one of these reasons
-VERIFIED_NOT_WORTH = {"negligible_gain": "negligible", "already_indexed": "already_indexed", "same_as_another": "same_fix"}
-PROOF_WORDS = {"proven": "Verified win", "suggested": "Faster, can choke the service it calls", "trade_off": "Trade-off", "write_cost_unknown": "Reads less, write cost not measured",
-               "negligible": "Low value fix", "already_indexed": "Low value fix: already indexed",
-               "same_fix": "Same fix as another finding",
-               "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain",
-               "unverified": "Not verified"}
+VERIFIED_NOT_WORTH = {"negligible_gain": "negligible", "already_indexed": "already_indexed", "same_as_another": "same_fix",
+                      "rare_path": "rare_path"}
+# The states as a person reads them (terminal, report.html, the pull-request comment): the one place the CLI keeps these
+# words. Display only: the codes, the stored reason words, the hand-off texts and what `codecop mcp` returns keep their
+# own tables (STATE_WORDS in kinds, loopbench, groupbench; agentfacts.STATE), which older output and the API still use.
+# "Good practice": the one place the CLI words this group (the server's is plain.GOOD_PRACTICE); rename it here.
+GOOD_PRACTICE = "Good practice"
+STATE_LABEL = {"suggested": "Faster, can choke the service it calls", "possible": "Possible fix", "good_practice": GOOD_PRACTICE,
+               "trade_off": "Faster here, slower elsewhere", "fixed": "Fixed", "index": "Index to add", "blocked": "Problem found, no fix yet",
+               "not_judged": "Couldn't test", "nothing_to_gain": "Nothing to fix",
+               # a measured fix with its same-output check passed that the review did not read yet: never "Couldn't test"
+               "measured": "Measured, not reviewed yet"}
+# After a count, lowercase: (one, many).
+STATE_COUNT_WORDS = {"fixed": ("fixed", "fixed"), "index": ("index to add", "indexes to add"), "blocked": ("problem with no fix yet", "problems with no fix yet"),
+                     "not_judged": ("couldn't be tested", "couldn't be tested"),
+                     "nothing_to_gain": ("nothing to fix", "nothing to fix"),
+                     # not_judged by design (read_from_code): nothing was run, so never "couldn't be tested"
+                     "read_from_code": ("read from code, not tested", "read from code, not tested")}
+
+
+def read_from_code(reason) -> bool:
+    """A finding flagged from the code by design (a model call: the llm kind's `<rule>_flag_only` reasons): nothing was
+    run, so it is counted as "read from code, not tested", never "couldn't be tested". Display only: its state stays
+    not_judged (the server's plain.read_from_code)."""
+    return isinstance(reason, str) and reason.startswith("llm.") and reason.endswith("_flag_only")
+
+
+def state_count(n, state: str) -> str:
+    """A count and its state, agreeing: '1 problem with no fix yet', '3 problems with no fix yet', '2 fixed'."""
+    one, many = STATE_COUNT_WORDS.get(state, (state, state))
+    return f"{int(n or 0):,} {one if n == 1 else many}"
+
+
+def plural(n, one: str, many: str = "") -> str:
+    """A count and its noun, agreeing: '1 finding', '3 findings', '1 index' / plural(3, 'index', 'indexes')."""
+    return f"{int(n or 0):,} {one if n == 1 else many or one + 's'}"
+
+
+def noun(n, one: str, many: str = "") -> str:
+    """The noun alone, agreeing with n (a number shown elsewhere, e.g. rounded): noun(1, 'row') = 'row'."""
+    return one if n == 1 else many or one + "s"
+
+
+def states_line(states: dict) -> str:
+    """The four states of a stage with their counts, in one line."""
+    return ", ".join(state_count(states.get(s, 0), s) for s in ("fixed", "blocked", "not_judged", "nothing_to_gain"))
+
+
+PROOF_WORDS = {"proven": "Fixed", "possible": "Possible fix", "good_practice": GOOD_PRACTICE, "suggested": "Faster, can choke the service it calls", "trade_off": STATE_LABEL["trade_off"],
+               "write_cost_unknown": "Reads less, cost to writes not measured", "index": STATE_LABEL["index"],
+               "negligible": "Minor fix", "already_indexed": "Already has an index", "rare_path": "Minor fix",
+               "same_fix": "Covered by the same fix",
+               "blocked": STATE_LABEL["blocked"], "not_judged": STATE_LABEL["not_judged"], "nothing_to_gain": "Already fast",
+               "unverified": "Not confirmed"}
 
 
 def proof_state(f: dict) -> str:
-    """proven, trade_off, write_cost_unknown, negligible, already_indexed, same_fix, blocked, not_judged, nothing_to_gain or
+    """proven, index, possible, good_practice, trade_off, write_cost_unknown, negligible, already_indexed, same_fix, blocked, not_judged, nothing_to_gain or
     unverified: the one rule every "verified fix" count of the CLI uses (the summary, report.html, the pull-request
     comment). A finding is proven only when the sandbox verified its best variant (status verified) and its own outcome
     says Fixed (or it has none); a trade-off is never proven; reads verified with the insert side not measured is its own
@@ -126,16 +186,41 @@ def proof_state(f: dict) -> str:
     state = o.get("state") if isinstance(o.get("state"), str) else ""
     if o.get("reason") in SUGGESTED_REASONS:
         return "suggested"
+    from . import precision
+    if precision.is_possible(o):        # measured with the same results at a size nobody stated: never proven
+        return "possible"
+    if precision.is_good_practice(o):   # right at any size, measured at an assumed one: never proven, never possible
+        return "good_practice"
     if f.get("status") == "verified":
         if is_trade_off(f):
             return "trade_off"
+        if _is_index(o):            # faster reads for write time and storage (indexadd.py): listed apart, never Fixed
+            return "index"
         if not state or state == "fixed":
             return "proven"
         if o.get("reason") in WRITE_COST_UNKNOWN_REASONS:
             return "write_cost_unknown"
         if state == "nothing_to_gain" and o.get("reason") in VERIFIED_NOT_WORTH:
             return VERIFIED_NOT_WORTH[o["reason"]]
+    ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else {}
+    if state == "nothing_to_gain" and o.get("reason") == "negligible_gain" and ev.get("verified") \
+            and isinstance(ev.get("was"), dict) and ev["was"].get("state") == "fixed":       # a measured fix the review called too small
+        return "negligible"
     return state if state in ("blocked", "not_judged", "nothing_to_gain") else "unverified"
+
+
+# "Minor fix": same results, a real but small saving. A display group over these proof states; the codes stay.
+MINOR = ("negligible", "rare_path")
+
+
+def state_words(o) -> str:
+    """The words for an outcome alone (an index advisor suggestion has no status): a verified fix not worth doing reads as
+    a statement finding's does ("Minor fix", "Covered by the same fix", "Already has an index"), else its state's label."""
+    o = o if isinstance(o, dict) else {}
+    if o.get("state") == "nothing_to_gain" and o.get("reason") in VERIFIED_NOT_WORTH and (o.get("evidence") or {}).get("verified"):
+        return PROOF_WORDS[VERIFIED_NOT_WORTH[o["reason"]]]
+    state = display_state(o)
+    return STATE_LABEL.get(state, state)
 
 
 def place(f: dict) -> tuple:
@@ -177,6 +262,9 @@ def headline(findings: list[dict], suggestions: list[dict] | None = None, engine
     own = {place(f) for f in findings if proof_state(f) == "proven"}
     adv = [s for s in suggestions or [] if isinstance(s, dict) and ((s.get("outcome") or {}).get("state") == "fixed" if isinstance(s.get("outcome"), dict)
                                                                    else s.get("verdict") == "fixed")]
+    # an index to add (indexadd.py) is its own count, never a verified fix
+    indexes = sum(1 for f in findings if proof_state(f) == "index") + sum(1 for s in adv if _is_index(s.get("outcome")))
+    adv = [s for s in adv if not _is_index(s.get("outcome"))]
     # an advisor index a proven statement finding already proposes is that fix, counted once
     have = {"|".join(fix["index"].split("|")[2:]) for f in findings if proof_state(f) == "proven"
             for fix in [fix_of(f, engine)] if fix and fix.get("index")}
@@ -193,7 +281,7 @@ def headline(findings: list[dict], suggestions: list[dict] | None = None, engine
                 adv_sites.add((x.get("file"), x.get("line")))
     all_sites = sites | own | adv_sites
     return {"fixes": fx["fixes"] + len(adv), "call_sites": len(all_sites), "statement_fixes": fx["fixes"], "advisor_fixes": len(adv),
-            "sites_of_same_fix": len(sites - own)}
+            "sites_of_same_fix": len(sites - own), "indexes": indexes}
 
 
 def words(fixes: int, sites: int) -> str:

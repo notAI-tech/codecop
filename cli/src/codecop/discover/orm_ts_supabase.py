@@ -118,8 +118,17 @@ class Library:
             try:
                 made = Chain(f, base, top, self.schema()).run()
             except (Skip, P.Untranslatable) as e:
-                self.stats.miss(NAME, f.test, str(e)[:120], f.rel, line)
-                continue
+                # `function readTable(table, col) { supabase.from(table)... }` called with literals in this file: one site
+                # per call's values
+                made = []
+                for bound in (caller_values(f, top) if str(e).startswith("table chosen") else []):
+                    try:
+                        made += Chain(f, base, top, self.schema(), bound).run()
+                    except (Skip, P.Untranslatable):
+                        continue
+                if not made:
+                    self.stats.miss(NAME, f.test, str(e)[:120], f.rel, line)
+                    continue
             except Exception as e:
                 if os.environ.get("CODECOP_ORM_DEBUG"):
                     raise
@@ -135,11 +144,35 @@ class Library:
         return bool(Chain.held_in(top))
 
 
+def caller_values(f, top: Node) -> list[dict]:
+    """The literal arguments each call in this file passes to the function holding `top`, by parameter name
+    ({param: value, "": call line}); [] when the function is not named or a call passes no literal."""
+    from .typescript import func_name, params_of
+    func = next(iter(f._scopes(top)), None)
+    name = func_name(func) if func is not None else ""
+    if not name:
+        return []
+    params = [txt(p.child_by_field_name("left") if p.type == "assignment_pattern" else p) for p in params_of(func)]
+    out, seen = [], set()
+    for call in f.calls:
+        fn = unwrap(call.child_by_field_name("function"))
+        if fn is None or fn.type != "identifier" or txt(fn) != name or (func.start_byte <= call.start_byte < func.end_byte):
+            continue
+        vals = {p: _str(a) for p, a in zip(params, _args(call))}
+        vals = {p: v for p, v in vals.items() if v is not None and re.fullmatch(r"[\w.]+", v)}
+        key = tuple(sorted(vals.items()))
+        if vals and key not in seen:
+            seen.add(key)
+            out.append({**vals, "": str(call.start_point[0] + 1)})
+    return out
+
+
 class Chain:
-    def __init__(self, f, base: Node, top: Node, schema: P.Schema):
+    def __init__(self, f, base: Node, top: Node, schema: P.Schema, bound: dict | None = None):
         self.f, self.base, self.top, self.schema = f, base, top, schema
         self.req = P.Request()
         self.cond_skipped = 0
+        self.bound = bound or {}
 
     @staticmethod
     def held_in(top: Node) -> str:
@@ -153,6 +186,8 @@ class Chain:
     # -- values -------------------------------------------------------------------------------------------------
     def name_of(self, node: Node | None, what: str) -> str:
         s = _str(node)
+        if s is None and node is not None and unwrap(node) is not None and unwrap(node).type == "identifier":
+            s = self.bound.get(txt(unwrap(node)))
         if s is None and node is not None:
             try:
                 r = self.f.resolve(unwrap(node), self.top)
@@ -302,10 +337,15 @@ class Chain:
                 notes.append("the count PostgREST adds for count: 'exact' beside a range (pgrst_source_count)")
             elif op == "select":
                 notes.append("PostgREST wraps the read in WITH pgrst_source AS (...) and aggregates it as JSON (not written)")
+            if self.bound:
+                notes.append(f"the table as the call at line {self.bound['']} gives it")
             site = o.make_site(self.f, line_node, f"supabase.{steps[0][0]}", "postgres", sql, line_node, library=NAME,
                                table=r.table, operation="select" if op == "count" else op,
                                confidence=o.CONFIDENCE[r.level], notes=notes)
             site.orm["mechanism"] = "postgrest"
+            if self.bound:
+                # the caller's literal arguments this site was read with (`bound[""]`: the call's line)
+                site.orm["bound"] = dict(self.bound)
             if r.count:
                 site.orm["count"] = r.count
             sites.append(site)
@@ -316,7 +356,12 @@ class Chain:
         if name in NO_OP:
             return
         if name == "select":
-            r.select = self.name_of(a[0], "select list") if a else "*"
+            try:
+                r.select = self.name_of(a[0], "select list") if a else "*"
+            except Skip:
+                # the columns are chosen at run time; the rows read are not: shown as every column
+                r.select = "*"
+                r.lower(1, "select list chosen at run time: every column shown")
             if len(a) > 1:
                 op = self.opts(a[1])
                 r.count = (op.get("count") or "").strip("'") or r.count
@@ -444,9 +489,62 @@ class Chain:
             r.lower(1, "the written values are only known at run time")
             r.columns = []
             r.body = mark_node(n)
+            r.one_row = self.one_object(n)
             return
         cols = list(dict.fromkeys(k for ob in objs for k in ob.keys()))
         if any(ob.extra for ob in objs):
             r.lower(1, "some written columns come from a spread only known at run time")
         r.columns = cols
         r.values = [[self.val(ob.get(c)) if ob.get(c) is not None else "DEFAULT" for c in cols] for ob in objs]
+
+    def one_object(self, n: Node | None) -> bool:
+        """A body named by a parameter or variable whose declared type is not a list: one row (supabase-js writes an
+        object as one row, an array as many). No declared type, `any` or a type that can be a list: not known."""
+        if n is None or n.type != "identifier":
+            return False
+        from .typescript import params_of
+        name, ann = txt(n), None
+        try:
+            decl = self.f._decl(name, n)
+        except Exception:       # noqa: BLE001
+            decl = None
+        if decl is not None and decl[0].type == "variable_declarator":
+            ann = decl[0].child_by_field_name("type")
+        else:
+            for func in self.f._scopes(n):
+                p = next((p for p in params_of(func) if p.type == "identifier" and txt(p) == name), None)
+                if p is not None:
+                    ann = p.parent.child_by_field_name("type") if p.parent is not None else None
+                    break
+                state = self.state_type(func, name)
+                if state is not None:
+                    return state
+        t = txt(ann).lstrip(":").strip() if ann is not None else ""
+        return self.not_a_list(t)
+
+    @staticmethod
+    def not_a_list(t: str) -> bool:
+        return bool(t) and not re.search(r"\[\s*\]|\b(?:Readonly)?Array\s*<|^\[|\b(?:any|unknown)\b", t)
+
+    def state_type(self, func: Node, name: str) -> bool | None:
+        """React state `const [name, setName] = useState<T>(init)` in `func`: one object when T is not a list, or with no
+        T when `init` is an object literal. None when `name` is not such a state."""
+        stack = [func.child_by_field_name("body")]
+        while stack:
+            x = stack.pop()
+            if x is None or (x is not func.child_by_field_name("body") and x.type in o.FUNC_TYPES):
+                continue
+            if x.type == "variable_declarator":
+                pat, val = x.child_by_field_name("name"), unwrap(x.child_by_field_name("value"))
+                first = pat.named_children[0] if pat is not None and pat.type == "array_pattern" and pat.named_children else None
+                if first is not None and txt(first) == name and val is not None and val.type == "call_expression" \
+                        and txt(val.child_by_field_name("function")).split(".")[-1] == "useState":
+                    targs = val.child_by_field_name("type_arguments")
+                    if targs is not None:
+                        return self.not_a_list(txt(targs)[1:-1].strip())
+                    args = val.child_by_field_name("arguments")
+                    init = unwrap(args.named_children[0]) if args is not None and args.named_children else None
+                    return init is not None and init.type == "object"
+                continue
+            stack.extend(x.named_children)
+        return None

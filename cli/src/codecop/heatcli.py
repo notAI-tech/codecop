@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 import urllib.parse
 from pathlib import Path
 from typing import Optional
@@ -27,7 +28,7 @@ err = Console(stderr=True)
 
 def _paths(path: Path, out: Optional[Path]) -> tuple[Path, Path]:
     root = path.resolve()
-    return root, (out or root / ".codecop")
+    return root, (out or statedir.default_out(root))
 
 
 def _rewrite(root: Path, out_dir: Path, workload: list[str]) -> tuple[dict, heat_mod.Facts]:
@@ -61,7 +62,7 @@ def _rewrite(root: Path, out_dir: Path, workload: list[str]) -> tuple[dict, heat
 @heat_app.command("show")
 def show(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     workload: list[str] = typer.Option([], "--workload", help="A pulled workload (db_match.json or the directory holding it) "
                                        "besides <out>/db_match.json. Repeatable. Also [heat] workload in codecop.toml."),
     top: int = typer.Option(10, "--top", help="Findings listed per kind."),
@@ -96,9 +97,9 @@ def show(
 @heat_app.command("ask")
 def ask(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     budget: Optional[str] = typer.Option(None, "--budget", help="Run budget in USD for these questions (default: [agent] budget_usd)."),
-    agent: str = typer.Option("claude", "--agent", help="Agent CLI."),
+    agent: str = typer.Option("", "--agent", help="Agent CLI."),
     workload: list[str] = typer.Option([], "--workload", help="A pulled workload besides <out>/db_match.json. Repeatable."),
 ) -> None:
     """One question per verified finding whose heat no other source tells: "how often does this run and from where?". The

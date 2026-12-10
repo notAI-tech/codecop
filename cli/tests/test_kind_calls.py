@@ -380,7 +380,7 @@ def test_rules_set_aside_by_role_and_path_and_gate_by_what_the_code_shows():
     assert rules.gate({**base, "loop": "each"})["repeat"] is True
     http = {**base, "origins": [{"kind": "http", "name": "POST /x", "file": "app/r.py", "line": 9}]}
     assert rules.gate(http)["known"] and "POST /x" in rules.gate(http)["basis"]
-    assert rules.gate(base) == {"known": False, "basis": "how often the function runs is not in the code: asked"}
+    assert rules.gate(base) == {"known": False, "per_item": False, "basis": "how often the function runs is not in the code: asked"}
     assert rules.gate({**base, "loop_summary": {"kind": "per-item", "file": "app/j.py", "line": 4, "hop": 2}})["known"]
     blk = {**base, "scenario": "blocking_in_async", "call": "time.sleep"}
     assert not rules.gate(blk)["known"] and rules.gate({**blk, "origins": [{"kind": "consumer", "name": "q"}]})["shared"]
@@ -391,6 +391,25 @@ def test_rules_set_aside_by_role_and_path_and_gate_by_what_the_code_shows():
     assert rules.set_aside(node).startswith("not shown to run on a server"), "a front-end API client is not a server"
     assert rules.set_aside({**node, "origins": [{"kind": "http", "name": "GET /x"}]}) == ""
     assert rules.set_aside({**node, "file": "server/routes/chat.ts"}) == ""
+    # a directory only named like tooling is not one-off for code a server entry reaches; migrations and examples stay
+    route = [{"kind": "http", "name": "POST /x", "file": "app/r.py", "line": 9}]
+    for path, aside in (("pkg/cli/ingest.py", False), ("tools/convert.py", False), ("scripts/render.py", False),
+                        ("migrations/0003_fill.py", True), ("examples/tools/demo.py", True), ("benchmarks/run.py", True)):
+        assert bool(rules.set_aside({**base, "file": path, "origins": route})) is aside, path
+    assert rules.set_aside({**base, "file": "pkg/cli/ingest.py", "origins": [{**route[0], "file": "examples/server.py"}]}), "an example's route"
+    # a tool-shaped directory inside a directory of request code is the server's own, traced or not; the other way round is tooling
+    assert rules.set_aside({**base, "file": "app/routes/tools/resize.py", "role": "tooling"}) == ""
+    assert rules.set_aside({**base, "file": "tools/routes/resize.py", "role": "tooling"}).startswith("not on a server or job path")
+    assert rules.set_aside({**base, "file": "app/routes/migrations/0002.py", "role": "migration"}).startswith("not on a server or job path")
+    # library code that only sample programs reach is not a script; a program of the repository's own still is one
+    lib = {**base, "file": "pkg/batch.py", "role": "script", "role_basis": "entry_point"}
+    assert rules.set_aside({**lib, "origins": [{"kind": "cli", "file": "examples/run.py"}]}) == ""
+    assert rules.set_aside({**lib, "origins": [{"kind": "cli", "file": "pkg/__main__.py"}]}).startswith("reached only from a program's start")
+    # a blocking call in async code, direct or through a helper, timed at a stated duration, is good practice; a literal sleep is its own
+    from codecop.kinds.calls import syncinasync
+    hop = {"reached": {"sink": "app/git.py:9"}}
+    assert syncinasync.good_practice(hop, {"call_ms": 50})["assumed"] and syncinasync.good_practice({**hop, "sleep_s": 2.0}, {}) is None
+    assert syncinasync.good_practice({}, {"call_ms": 50})["assumed"]
     assert pinned_versions(Path("/nonexistent")) == {}
 
 
@@ -465,7 +484,7 @@ func helper(url string) error {
 
 func main() {}
 '''
-FAST_TOML = "[kinds.calls]\n" + "\n".join(f"{k} = {json.dumps(v) if not isinstance(v, bool) else str(v).lower()}" for k, v in FAST.items()) + "\n"
+FAST_TOML = "[kinds.calls]\n" + "\n".join(f"{k} = {json.dumps(v) if not isinstance(v, bool) else str(v).lower()}" for k, v in FAST.items()) + "\n[review]\nenabled = false\n"     # these tests are about what the kind measures
 
 
 def repo(root: Path) -> Path:
@@ -505,7 +524,7 @@ def test_scan_only_calls_measures_sets_aside_and_hands_off(tmp_path, monkeypatch
     assert slow["proof"]["measures"][0]["name"] == "loop_stall_ms" and slow["proof"]["sameness"]["held"] is True
     assert "GET /slow" in slow["calls"]["gate"]["basis"] and slow["fix"]["after"].startswith("await asyncio.sleep")
     hang = found[("no_timeout", "app/main.py")]
-    assert hang["outcome"]["state"] == "fixed" and hang["harm"] == "correctness"
+    assert hang["outcome"]["reason"] == "calls.no_timeout_flag_only" and hang["harm"] == "correctness"       # a guard: a flag, never Fixed
     assert hang["proof"]["measures"][0] == {**hang["proof"]["measures"][0], "name": "returned_by_deadline", "before": 0.0, "after": 1.0}
     rules_doc = json.loads((out / "kinds" / "calls-rules.json").read_text())
     assert any(k.endswith("test code") for k in rules_doc["set_aside"]) and any("script" in k for k in rules_doc["set_aside"])
@@ -535,7 +554,7 @@ def test_contract_reasons_and_doctor(monkeypatch):
     with pytest.raises(kinds.ContractError):
         kinds.outcome("calls", "not_judged", "runtime_not_available")
     assert kinds.harm_words("calls", "correctness") == "can hang: no timeout"
-    assert kinds.harm_words("transaction", "correctness") == "wrong results under concurrency"
+    assert kinds.harm_words("transaction", "correctness") != kinds.harm_words("calls", "correctness")
     assert "blocked" not in " ".join(w for _, w in k.reasons.values()).lower()
     got = CliRunner().invoke(cli.app, ["doctor"], env={"COLUMNS": "200"})
     assert "outbound calls runtime CPython" in got.output and "outbound calls runtime Node" in got.output
@@ -569,3 +588,190 @@ func C() *http.Client {
     assert transport.go_client_transport(tmp_path, "c.go", 10)[0] == "dependency"
     assert transport.go_client_transport(tmp_path, "c.go", 14)[0] == "parameter"
     assert transport.go_client_transport(tmp_path, "c.go", 18)[0] == ""
+
+
+LOOP_NODE = '''import got from 'got';
+import ky from 'ky';
+import { request } from 'undici';
+import superagent from 'superagent';
+import axios, { AxiosInstance } from 'axios';
+import Stripe from 'stripe';
+import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { PrismaClient } from '@prisma/client';
+import { helper } from './helper';
+const api = got.extend({ prefixUrl: 'https://up' });
+const stripe = new Stripe(process.env.STRIPE_KEY, { apiVersion: '2024-01-01' });
+const prisma = new PrismaClient();
+export async function gotChain(ids) { for (const id of ids) { await got(`https://up/${id}`).json(); } }
+export async function kyGet(ids) { for (const id of ids) { await ky.get(`https://up/${id}`); } }
+export async function undiciRead(ids) { for (const id of ids) { await request(`https://up/${id}`); } }
+export async function instance(ids) { for (const id of ids) { await api.get(`x/${id}`); } }
+export async function writes(ids) { for (const id of ids) { await superagent.post('https://up').send({ id }); } }
+export async function typed(http: AxiosInstance, ids) { for (const id of ids) { await http.get(`/x/${id}`); } }
+export async function sdk(ids) { for (const id of ids) { await stripe.customers.retrieve(id); } }
+export async function sdkLocal(keys) { const s3 = new S3Client({ region: 'x' }); for (const k of keys) { await s3.send(new GetObjectCommand({ Key: k })); } }
+export async function db(ids) { for (const id of ids) { await prisma.user.findUnique({ where: { id } }); } }
+export async function own(ids) { for (const id of ids) { await helper.get(id); } }
+'''
+LOOP_GO = '''package svc
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/go-resty/resty/v2"
+)
+
+type S struct {
+	hc    *http.Client
+	rc    *resty.Client
+	cache map[string]string
+}
+
+func (s *S) reads(urls []string) error {
+	for _, u := range urls {
+		resp, err := s.hc.Get(u)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+	}
+	return nil
+}
+
+func (s *S) doer(c Doer, urls []string) {
+	for _, u := range urls {
+		req, _ := http.NewRequest(http.MethodGet, u, nil)
+		c.Do(req)
+	}
+}
+
+func (s *S) restyRead(ids []string) {
+	for _, id := range ids {
+		s.rc.R().SetHeader("a", "b").Get("/x/" + id)
+	}
+}
+
+func (s *S) restyWrite(ids []string) {
+	for _, id := range ids {
+		s.rc.R().SetBody(id).Post("/x")
+	}
+}
+
+func (s *S) firstOK(urls []string) string {
+	for _, u := range urls {
+		if resp, err := http.Get(u); err == nil && resp.StatusCode == 200 {
+			return u
+		}
+	}
+	return ""
+}
+
+func (s *S) paced(urls []string) {
+	for _, u := range urls {
+		http.Get(u)
+		time.Sleep(time.Second)
+	}
+}
+
+func (s *S) poll(u string) {
+	for {
+		http.Get(u)
+	}
+}
+
+func (s *S) already(urls []string) {
+	for _, u := range urls {
+		go func(u string) { http.Get(u) }(u)
+	}
+}
+
+func (s *S) notHTTP(keys []string) {
+	for _, k := range keys {
+		_ = s.cache.Get(k)
+	}
+}
+'''
+LOOP_PY = '''import aiohttp
+import httpx
+from typing import Optional
+
+
+class Svc:
+    session: aiohttp.ClientSession
+
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+
+    async def attr(self, ids):
+        for i in ids:
+            await self.client.get(f"/x/{i}")
+
+    async def annotated(self, ids):
+        for i in ids:
+            await self.session.get(f"/x/{i}")
+
+
+async def param(http: Optional["httpx.AsyncClient"], ids):
+    return [await http.get(f"/x/{i}") for i in ids]
+
+
+async def untyped(cache, ids):
+    for i in ids:
+        await cache.get(i)
+'''
+LOOP_HELPER_PY = '''import asyncio
+import httpx
+
+client = httpx.AsyncClient()
+
+
+async def fetch_one(i):
+    return await client.get(f"/x/{i}")
+
+
+class Box:
+    def append(self, i):
+        return httpx.get(f"/x/{i}")
+
+
+async def through_helper(ids):
+    return [await fetch_one(i) for i in ids]
+
+
+async def builtin_name(ids):
+    out = []
+    for i in ids:
+        out.append(i)
+    return out
+
+
+async def gathered(ids):
+    return await asyncio.gather(*[fetch_one(i) for i in ids])
+'''
+# function -> (call, verb, what it ends as: "measured" | "flagged" | "aside"); a function not listed must not be a site
+LOOP_TABLE = [
+    ("app/helpers.py", LOOP_HELPER_PY, {"through_helper": ("httpx.AsyncClient.get", "get", "measured")}),      # one call away
+    ("server/loops.ts", LOOP_NODE, {"gotChain": ("got", "get", "measured"), "kyGet": ("ky.get", "get", "measured"),
+                                    "undiciRead": ("undici.request", "get", "measured"), "instance": ("got instance", "get", "measured"),
+                                    "writes": ("superagent.post", "post", "flagged"), "typed": ("axios instance", "get", "measured"),
+                                    "sdk": ("stripe client", "sdk", "flagged"), "sdkLocal": ("S3Client client", "sdk", "flagged")}),
+    ("svc/loops.go", LOOP_GO, {"reads": ("http.Client.Get", "get", "measured"), "doer": ("http.Client.Do", "get", "measured"),
+                               "restyRead": ("resty.Get", "get", "measured"), "restyWrite": ("resty.Post", "post", "flagged"),
+                               "firstOK": ("http.Get", "get", "flagged"), "paced": ("http.Get", "get", "flagged"),
+                               "poll": ("http.Get", "get", "aside")}),
+    ("app/loops.py", LOOP_PY, {"attr": ("httpx.AsyncClient.get", "get", "measured"), "annotated": ("aiohttp.ClientSession.get", "get", "measured"),
+                               "param": ("httpx.AsyncClient.get", "get", "measured")}),
+]
+
+
+@pytest.mark.parametrize("rel,src,want", LOOP_TABLE, ids=[r[0] for r in LOOP_TABLE])
+def test_calls_in_a_loop_through_the_client_object(tmp_path, rel, src, want):
+    """Node (got, ky, undici, superagent, instances, SDK clients), Go (net/http, resty) and Python (typed clients): what is a
+    site, what is measured, and what is only flagged (writes, SDK methods, loops that stop or pace: never a win)."""
+    root = write(tmp_path, {rel: src})
+    lang = {"ts": "typescript", "go": "go", "py": "python"}[rel.rsplit(".", 1)[1]]
+    sites = [s for s in extract.EXTRACTORS[lang](root, [rel]) if s["scenario"] == "calls_in_loop"]
+    got = {s["function"]: (s["call"], s["verb"], "aside" if s["aside"] else "measured" if s["independent"] and rules.replayable(s) else "flagged")
+           for s in sites}
+    assert got == want

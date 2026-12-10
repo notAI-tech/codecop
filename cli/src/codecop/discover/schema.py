@@ -155,6 +155,13 @@ def unquote_name(raw: str) -> str:
 CODE_EXTS = {"py", "go", "ts", "tsx", "js", "mjs", "cjs", "rs", "java", "kt", "scala", "rb", "php", "cs", "ex", "exs"}
 
 
+def _string_opener(text: str, start: int) -> str:
+    """The quote that opens the string literal a CREATE at `start` begins: `"`, `'`, a backtick, or a triple quote right
+    before it (blanks between), else ""."""
+    m = re.search(r'(?:"""|\'\'\'|[`"\'])\s*$', text[max(0, start - 200): start])
+    return m.group(0).strip() if m else ""
+
+
 def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) -> list[Table]:
     out: list[Table] = []
     local = find_name_constants(text) if "CREATE" in text.upper() else {}
@@ -185,6 +192,13 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
         if not re.fullmatch(r"[A-Za-z_][\w.]*", names[0]):
             basis = "unresolved"
         tail = text[close: close + MAX_TABLE_TAIL_CHARS]
+        opener = _string_opener(text, m.start()) if rel.rsplit(".", 1)[-1].lower() in CODE_EXTS else ""
+        if opener:
+            # DDL in a string literal of application code: the clauses after the column list end where the string does,
+            # never in the host code after it (`...ORDER BY id")) require.NoError(t, conn.Exec(ctx, "INSERT ...`)
+            shut = re.search(r"(?<!\\)" + re.escape(opener), tail)
+            if shut:
+                tail = tail[: shut.start()]
         end = STRING_END.search(tail)
         if end:
             tail = tail[: end.start()]
@@ -206,6 +220,9 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
         for part in _split_top(body):
             if not table.engine:
                 table.indexes.extend(_unique_constraint(part, name, table.defined_at[0]))
+                pk = TABLE_PRIMARY.match(part)      # a key declared as a table constraint is an index like any other
+                if pk and not table.primary_key:
+                    table.primary_key = ", ".join(_bare(c.strip()) for c in pk.group(1).split(",") if c.strip())
             cm = COLUMN.match(part)
             # a quoted name is a column even when it is a keyword (`index` UInt64)
             if cm and (cm.group(1).lower() not in NOT_COLUMNS or part.lstrip()[:1] in "`\""):
@@ -215,7 +232,11 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
                     end = _balanced(part, op)        # nested types: SimpleAggregateFunction(f, Array(Enum8('a' = 1)))
                     if end > 0:
                         ctype = part[cm.start(2):end]
-                table.columns.append({"name": cm.group(1), "type": " ".join(ctype.split())})
+                table.columns.append({"name": cm.group(1), "type": " ".join(ctype.split())}
+                                     | ({"default": True} if not table.engine and re.search(
+                                         r"\bDEFAULT\b|\bAS\s+IDENTITY\b|^\s*(?:big|small)?serial\b", part[cm.start(2):], re.I) else {}))
+                if not table.engine and not table.primary_key and re.search(r"\bPRIMARY\s+KEY\b(?!\s*\()", part[cm.end():], re.I):
+                    table.primary_key = cm.group(1)      # `id uuid PRIMARY KEY`: the column's own key is the table's
         if table.columns:
             out.append(table)
             for other in names[1:]:
@@ -315,11 +336,12 @@ def _param_names(text: str, at: int, param: str, local: dict[str, str], consts: 
 def _source_rank(location: str) -> int:
     """Application code beats tests, tests beat docs and fixtures."""
     path = location.rsplit(":", 1)[0]
-    if path.endswith((".md", ".json", ".txt")):
-        return 0
+    if path.endswith((".md", ".json", ".txt")) or DOCS_DIR.search(path):
+        return 0        # a definition in documentation (a doc's shell or SQL example) is never the application's
     return 1 if _in_tests(path) else 2
 
 
+DOCS_DIR = re.compile(r"(^|/)(docs?|documentation)/")
 TEST_HINT = re.compile(r"(^|/)(tests?|testdata|fixtures|page_tests)(/|$)|(^|/)test_|_test\.")
 
 
@@ -427,12 +449,17 @@ def last_functions(found: list[dict]) -> list[dict]:
     return list(by_name.values())
 
 
+TEMPLATED_SCHEMA = re.compile(r"(\bON\s+(?:ONLY\s+)?)(?:\{\{[^{}\n]*\}\}|%(?:\[\d+\])?[qsvI]|[$#]\{[^{}\n]*\}|\{\w*\})\.", re.I)
+
+
 def find_indexes(rel: str, text: str) -> list[dict]:
     """`CREATE [UNIQUE] INDEX name ON table [USING m] (columns) [INCLUDE (...)] [WHERE ...]` in any text, in file order:
     {table, name, columns | expr, unique, where?, include?, method?, at}."""
     out = []
     if "INDEX" not in text.upper():
         return out
+    # a schema written as a template part (`ON {{ .Namespace }}.t`, `ON %q.t`, `ON ${schema}.t`) names the table all the same
+    text = TEMPLATED_SCHEMA.sub(r"\1", text)
     for m in CREATE_INDEX.finditer(text):
         close = _balanced(text, m.end() - 1)
         if close < 0:
@@ -466,6 +493,7 @@ def find_indexes(rel: str, text: str) -> list[dict]:
 
 
 TABLE_UNIQUE = re.compile(r"^\s*(?:CONSTRAINT\s+[`\"]?(\w+)[`\"]?\s+)?UNIQUE\s*(?:KEY|INDEX)?\s*[`\"]?\w*[`\"]?\s*\(([^()]*)\)", re.I)
+TABLE_PRIMARY = re.compile(r"^\s*(?:CONSTRAINT\s+[`\"]?\w+[`\"]?\s+)?PRIMARY\s+KEY\s*\(([^()]*)\)", re.I)
 COLUMN_UNIQUE = re.compile(r"\bUNIQUE\b(?!\s*\()", re.I)
 DROP_INDEX = re.compile(r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?((?:[`\"\w.]+\s*,\s*)*[`\"\w.]+)", re.I)
 # a migration's down side (`x.down.sql`, `down.sql`, `.../down/...`): what it creates is what an up migration dropped
@@ -544,9 +572,14 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
         t = cands[0] if cands else None
         if t is None or t.engine:          # a ClickHouse table's skip indexes are part of its definition
             return None
-        if len(several.get(t.name.split(".")[-1].lower(), ())) > 1 and _top_dir(at) != _top_dir(t.defined_at[0]):
+        # ... unless the kept table merged a definition from the statement's own directory (a model and its migrations)
+        if len(several.get(t.name.split(".")[-1].lower(), ())) > 1 and _top_dir(at) not in {_top_dir(d) for d in t.defined_at}:
             return None
-        if _in_tests(at.rsplit(":", 1)[0]) and not t.test_only:
+        if _in_tests(at.rsplit(":", 1)[0]) and not t.test_only and not (
+                # the table's schema is its test fixtures' (merge's "test_fixtures"): the statements beside the fixture
+                # definition (its indexes, its later columns) are part of that same schema
+                t.schema_source == "test_fixtures"
+                and at.rsplit(":", 1)[0].rpartition("/")[0] in {d.rsplit(":", 1)[0].rpartition("/")[0] for d in t.defined_at}):
             return None
         return t
     for a in sorted(added, key=lambda r: _order_key(r["at"])):
@@ -682,6 +715,10 @@ def merge_tables(found: list[Table], referenced: set[str] | None = None, renames
         if t.test_only and app_reads and t.name.split(".")[-1] in app_reads and \
                 any(_source_rank(d) == 1 for d in t.defined_at):
             t.test_only, t.schema_source = False, "test_fixtures"
+        elif t.test_only and app_reads and t.name.split(".")[-1] in app_reads and \
+                any(DOCS_DIR.search(d.rsplit(":", 1)[0]) and not d.rsplit(":", 1)[0].endswith((".md", ".json", ".txt")) for d in t.defined_at):
+            # defined only in the documentation's scripts: still the repository's own words, better than a guess
+            t.test_only, t.schema_source = False, "docs"
     merged = sorted(by_name.values(), key=lambda t: t.name)
     if indexes or added or dropped:
         apply_alters(merged, indexes or [], added or [], several, dropped)

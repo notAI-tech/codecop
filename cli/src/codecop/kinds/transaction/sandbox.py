@@ -14,7 +14,7 @@ from ...engines.base import SandboxError, find_runtime, publish_args, reap_orpha
 from .schedule import PgDb
 
 IMAGE = "docker.io/library/postgres"
-DEFAULTS = {"pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "max_connections": 80, "deadlock_timeout": "1s"}
+DEFAULTS = {"pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "max_connections": 80, "deadlock_timeout": "100ms"}
 
 
 DRIVER_MISSING = ("not run: the PostgreSQL driver pg8000 is not installed (pip install 'codecop[postgres]'); "
@@ -44,6 +44,10 @@ class PgSandbox:
         self.version = ""
         self.dbs = 0
         self.log = log
+        # more container ports to publish (a companion that shares the server's network, such as an HTTP proxy): their
+        # host ports land in self.ports once started
+        self.extra_ports: tuple[int, ...] = ()
+        self.ports: dict[int, int] = {}
 
     @property
     def server_settings(self) -> dict:
@@ -60,7 +64,8 @@ class PgSandbox:
         reap_orphans(self.runtime)
         image = f"{IMAGE}:{self.cfg['pg_version']}"
         cmd = [self.runtime, "run", "-d", "--name", self.name, *sandbox_run_args(self.runtime, self.name, "/var/lib/postgresql/data", image),
-               "--memory", str(self.cfg["memory"]), *publish_args(5432), "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image,
+               "--memory", str(self.cfg["memory"]), *publish_args(5432),
+               *[a for p in (() if sandbox_network() else self.extra_ports) for a in publish_args(p)], "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image,
                "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", f"shared_buffers={self.cfg['shared_buffers']}",
                "-c", f"max_connections={int(self.cfg['max_connections'])}", "-c", f"deadlock_timeout={self.cfg['deadlock_timeout']}",
                "-c", "listen_addresses=*", "-c", "autovacuum=off", "-c", "log_min_messages=fatal"]
@@ -80,6 +85,10 @@ class PgSandbox:
                     out = subprocess.run([self.runtime, "port", self.name, "5432/tcp"], capture_output=True, text=True).stdout.strip()
                 if out:
                     self.port = int(out.splitlines()[0].rsplit(":", 1)[1])
+                    for p in () if sandbox_network() else self.extra_ports:
+                        got = subprocess.run([self.runtime, "port", self.name, f"{p}/tcp"], capture_output=True, text=True).stdout.strip()
+                        if got:
+                            self.ports[p] = int(got.splitlines()[0].rsplit(":", 1)[1])
                     try:
                         c = self.db("postgres").admin()
                         self.version = c.run("SHOW server_version")[0][0].split()[0]

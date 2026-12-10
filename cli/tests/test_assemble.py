@@ -109,6 +109,14 @@ def test_the_run_queue_carries_what_an_earlier_rank_could_not_resolve(tmp_path):
     assert got == ["s1"], "s2 was answered by the assembled pass already; s3's SQL comes from outside the code"
     p = budget.plan(q["items"], 50.0, budget.Estimator(cfg), concurrency=6, items_per_call=cfg["items_per_call"])
     assert any(k["kind"] == "assembled" for k in p["by_kind"])
+    # ask = "flagged" (askflags.leave_out -> set aside): what was measured with nothing flagged is neither asked nor priced
+    aside = {"s1": "measured, nothing flagged (B-1)", "s4": "measured, nothing flagged (B-2)"}
+    qf = cli._agent_queue(tmp_path, out, "postgres", "17", depth="app", include=[], fresh=False, estimator=budget.Estimator(cfg), cfg=cfg,
+                          set_aside=aside)
+    left = {it["ref"] for it in qf["items"] if it["kind"] in ("assembled", "statement")}
+    assert not left & set(aside) and qf["set_aside"]["codes"].get("sandbox")
+    pf = budget.plan(qf["items"], 50.0, budget.Estimator(cfg), concurrency=6, items_per_call=cfg["items_per_call"])
+    assert pf["est_high_usd"] < p["est_high_usd"], "the plan prices the flagged order, not every statement"
 
 
 def test_the_repositorys_sql_functions_are_created_with_the_table_that_needs_them():

@@ -72,14 +72,26 @@ def function_calls(expr: str, functions: dict) -> list[tuple[str, str, int, int]
     return out
 
 
+CONSTANT_ARGS = re.compile(r"(?:'[^']*'(?:::\w+)?|\d+|\s|,|\(\s*select\s+auth\.\w+\(\)\s*\)|auth\.\w+\(\))*", re.I)
+IN_ANY = re.compile(r"\b(?:any|all)\s*\(\s*$", re.I)
+
+
+def hoistable(args: str) -> bool:
+    """No argument names a column: constants and the auth calls (wrapped or not) only. Such a call can run once."""
+    return not args or bool(CONSTANT_ARGS.fullmatch(args))
+
+
 def wrap_functions(expr: str, functions: dict) -> tuple[str, list[str]]:
-    """The expression with each argument-free (or argument-constant) call to a repository function wrapped in a select."""
+    """The expression with each argument-free (or argument-constant) call to a repository function wrapped in a select.
+    The sole argument of `= ANY (...)` becomes `ARRAY(SELECT unnest(f()))`: `ANY ((select f()))` would read as ANY over a
+    subquery's rows (one array row: "uuid = uuid[]")."""
     done, out, last = [], [], 0
     for name, args, s, e in function_calls(expr, functions):
-        if _wrapped(expr, s) or (args and not re.fullmatch(r"(?:'[^']*'|\d+|\s|,|\(\s*select\s+auth\.\w+\(\)\s*\)|auth\.\w+\(\))*", args, re.I)):
+        if _wrapped(expr, s) or not hoistable(args):
             continue
         out.append(expr[last:s])
-        out.append(f"(select {expr[s:e]})")
+        any_arg = IN_ANY.search(expr[:s]) and re.match(r"\s*\)", expr[e:])
+        out.append(f"ARRAY(SELECT unnest({expr[s:e]}))" if any_arg else f"(select {expr[s:e]})")
         last = e
         done.append(name)
     out.append(expr[last:])
@@ -87,14 +99,13 @@ def wrap_functions(expr: str, functions: dict) -> tuple[str, list[str]]:
 
 
 def per_row_calls(expr: str, functions: dict) -> list[str]:
-    return [n for n, args, s, _e in function_calls(expr, functions)
-            if args and not _wrapped(expr, s) and re.search(r"[A-Za-z_]\w*", re.sub(r"'[^']*'|auth\.\w+\(\)", "", args))]
+    return [n for n, args, s, _e in function_calls(expr, functions) if not _wrapped(expr, s) and not hoistable(args)]
 
 
-def rewrite_policy(p, using: str, check: str) -> str:
+def rewrite_policy(p, using: str, check: str, on: str = "") -> str:
     """CREATE POLICY with the new expressions, everything else as written."""
     roles = ", ".join(p.roles)
-    sql = f'CREATE POLICY "{p.name}" ON {_q(p.table)} AS {"PERMISSIVE" if p.permissive else "RESTRICTIVE"} FOR {p.command} TO {roles}'
+    sql = f'CREATE POLICY "{p.name}" ON {on or _q(p.table)} AS {"PERMISSIVE" if p.permissive else "RESTRICTIVE"} FOR {p.command} TO {roles}'
     if using:
         sql += f" USING ({using})"
     if check:
@@ -104,6 +115,13 @@ def rewrite_policy(p, using: str, check: str) -> str:
 
 def _q(name: str) -> str:
     return ".".join('"' + x + '"' for x in name.split("."))
+
+
+def _on(project, table: str) -> str:
+    """The table as its CREATE TABLE spells it (a quoted mixed-case name stays mixed case)."""
+    t = project.table(table)
+    name = t.name.replace('"', "") if t is not None else table
+    return _q(name if "." in name else f"{_qualify(table).split('.')[0]}.{name}")
 
 
 # ---- what the policy's predicates filter on --------------------------------------------------------------------------
@@ -193,19 +211,20 @@ def rules(project, site_of) -> list[dict]:
     for (table, _name), p in sorted(project.policies.items()):
         base = site_of(p)
         using, check = p.using, p.check
+        on = _on(project, p.table)
         auth = unwrapped_auth(using) + unwrapped_auth(check)
         if auth:
             u2, c2 = wrap_auth(using), wrap_auth(check)
             out.append({**base, "rule": "initplan", "calls": sorted(set(re.sub(r"\s+", "", a).lower()[:40] for a in auth)),
-                        "fix": {"change": "rewrite_policy", "before": p.sql, "after": rewrite_policy(p, u2, c2)},
-                        "fix_sql": [f'DROP POLICY "{p.name}" ON {_q(p.table)}', rewrite_policy(p, u2, c2)], "lint": "splinter 0003 auth_rls_initplan"})
+                        "fix": {"change": "rewrite_policy", "before": p.sql, "after": rewrite_policy(p, u2, c2, on)},
+                        "fix_sql": [f'DROP POLICY "{p.name}" ON {on}', rewrite_policy(p, u2, c2, on)], "lint": "splinter 0003 auth_rls_initplan"})
         u3, wrapped_u = wrap_functions(using, fns)
         c3, wrapped_c = wrap_functions(check, fns)
         if wrapped_u or wrapped_c:
             u3, c3 = wrap_auth(u3), wrap_auth(c3)
             out.append({**base, "rule": "function_initplan", "calls": sorted(set(wrapped_u + wrapped_c)),
-                        "fix": {"change": "rewrite_policy", "before": p.sql, "after": rewrite_policy(p, u3, c3)},
-                        "fix_sql": [f'DROP POLICY "{p.name}" ON {_q(p.table)}', rewrite_policy(p, u3, c3)],
+                        "fix": {"change": "rewrite_policy", "before": p.sql, "after": rewrite_policy(p, u3, c3, on)},
+                        "fix_sql": [f'DROP POLICY "{p.name}" ON {on}', rewrite_policy(p, u3, c3, on)],
                         "lint": "Supabase RLS guidance: wrap functions in select"})
         per_row = per_row_calls(using, fns) + per_row_calls(check, fns)
         if per_row:
@@ -222,11 +241,11 @@ def rules(project, site_of) -> list[dict]:
                 if not index_leads(ixs, sq["columns"]):
                     lead = [sq["user_column"]] if sq["user_column"] else []
                     lead += [c for c in sq["columns"] if c not in lead][:2 - len(lead)]
-                    ddl = f"CREATE INDEX ON {_q(_qualify(sq['table']))} ({', '.join(chr(34) + c + chr(34) for c in lead)})"
+                    ddl = f"CREATE INDEX ON {_on(project, sq['table'])} ({', '.join(chr(34) + c + chr(34) for c in lead)})"
                     out.append({**base, "rule": "subquery_index", "index_table": _qualify(sq["table"]), "index_columns": lead,
                                 "fix": {"change": "add_index", "before": "", "after": ddl}, "fix_sql": [ddl]})
             if pr["top"] and not index_leads(project.indexes_on(p.table), pr["top"]):
-                ddl = f"CREATE INDEX ON {_q(p.table)} (\"{pr['top'][0]}\")"
+                ddl = f"CREATE INDEX ON {on} (\"{pr['top'][0]}\")"
                 out.append({**base, "rule": "owner_index", "index_table": p.table, "index_columns": pr["top"][:1],
                             "fix": {"change": "add_index", "before": "", "after": ddl}, "fix_sql": [ddl]})
     # permissive policies per table, role and command

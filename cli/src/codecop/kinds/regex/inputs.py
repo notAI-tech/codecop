@@ -45,10 +45,35 @@ SHORT_WORDS = {"domain", "domains", "host", "hostname", "url", "uri", "origin", 
 REQUEST_ENTRY = {"http", "consumer", "job", "workflow", "activity"}
 
 
+_CONVERT = re.compile(r"^(?:str|String|repr|unicode|text_type|to_string|toString)\s*\(")
+_GETATTR = re.compile(r"^getattr\s*\(\s*([A-Za-z_]\w*(?:\.\w+)*)\s*,\s*[\"'](\w+)[\"']")
+
+
+def _unwrap(arg: str) -> str:
+    """The text a conversion wraps: `str(getattr(exc, "message", "") or exc)` -> `exc.message`, `String(err)` -> `err`."""
+    t = (arg or "").strip()
+    for _ in range(4):
+        m = _CONVERT.match(t)
+        if m:
+            depth, end = 0, len(t)
+            for i in range(m.end() - 1, len(t)):
+                depth += {"(": 1, ")": -1}.get(t[i], 0)
+                if depth == 0:
+                    end = i
+                    break
+            t = t[m.end():end].strip()
+            continue
+        g = _GETATTR.match(t)
+        if g:
+            t = f"{g.group(1)}.{g.group(2)}"
+        break
+    return t
+
+
 def _root(arg: str) -> str:
     """The leftmost name chain of the expression the pattern runs on: `(a.b || c).trim()` -> `a.b`, `companyName .normalize()`
-    -> `companyName`."""
-    t = (arg or "").strip().lstrip("(").strip()
+    -> `companyName`, `str(getattr(exc, "message", ""))` -> `exc.message`."""
+    t = _unwrap(arg).lstrip("(").strip()
     m = re.match(r"(?:await\s+)?([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)", t)
     if not m:
         return ""
@@ -72,6 +97,9 @@ def classify(c: dict) -> dict:
     words = _words(root)
     last = words[-1] if words else ""
     on_path = any((o or {}).get("kind") in REQUEST_ENTRY for o in c.get("origins") or [] if isinstance(o, dict))
+    if words and words[0] in ERROR_WORDS - {"e"}:      # `e` is as often an event
+        # an error object's text (`exc.message`): the word that marked the call as request text is the error's attribute
+        return {"class": "error_text", "basis": f"`{root}` is an error's text"}
     if c.get("flows") == "request":
         return {"class": "external_text", "basis": "the request's text flows into the call"}
     if SETTING.search(arg) or (root and re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", root.split(".")[-1])):
@@ -85,6 +113,61 @@ def classify(c: dict) -> dict:
     if last in TEXT_WORDS and on_path:
         return {"class": "external_text", "basis": f"`{root}` is text on a request or job path"}
     return {"class": "unknown", "basis": f"where `{(root or arg or 'the text')[:40]}` comes from is not in the call"}
+
+
+CONTENT_DIR = re.compile(r"(^|/)(content|contents)/", re.I)
+CONTENT_SOURCE = re.compile(r"\.mdx\b|\bMDX\b|gray-matter|contentlayer|content-collections|fumadocs|next-mdx-remote|@next/mdx|\bvelite\b|astro:content")
+COMPONENT_TAG = re.compile(r"^\^?<\(?/?\??\)?[A-Z][A-Za-z]+")
+
+
+def own_content(root, rel: str, pattern: str = "") -> bool:
+    """The text is content shipped in the repository (MDX pages a content pipeline reads at build or serves as written): a
+    file under content/ that names an MDX library or whose pattern looks for a JSX component tag. Nobody outside writes it."""
+    if not rel or not CONTENT_DIR.search(rel):
+        return False
+    if COMPONENT_TAG.search(pattern or ""):
+        return True
+    if root is None:
+        return False
+    try:
+        with open(f"{root}/{rel}", encoding="utf-8", errors="replace") as fh:
+            return bool(CONTENT_SOURCE.search(fh.read(200_000)))
+    except OSError:
+        return False
+
+
+def crosses(curve: dict | None, ms: float, cap: float) -> int | None:
+    """The smallest length, inside what was measured and up to `cap`, at which the time as written reaches `ms`."""
+    top = min(measured_to(curve), cap)
+    if not top or (time_at(curve, top) or 0) < ms:
+        return None
+    lo, hi = 1.0, top
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        if (time_at(curve, mid) or 0) >= ms:
+            hi = mid
+        else:
+            lo = mid
+    return int(math.ceil(hi))
+
+
+def ms_words(ms: float) -> str:
+    return f"{ms / 1000:.1f} s" if ms >= 1000 else f"{ms:.0f} ms"
+
+
+def stall_from(j: dict, st: dict) -> dict | None:
+    """{ms, from_chars}: the smallest measured length at which one match takes `stall_ms` as written, when the pattern grows
+    faster than linear on the measured points; None when it never does inside what was measured."""
+    if (j.get("order") or "") not in ("exponential", "cubic", "quadratic", "super-linear"):
+        return None
+    stall = float(st.get("stall_ms", 100))
+    x = crosses(j.get("curve"), stall, measured_to(j.get("curve")))
+    return {"ms": stall, "from_chars": x, "stall_ms": stall} if x else None
+
+
+def measured_to(curve: dict | None) -> float:
+    """The largest text length the curve was measured at (0 when none)."""
+    return max((float(p[0]) for p in (curve or {}).get("points") or [] if p[1] is not None), default=0.0)
 
 
 def time_at(curve: dict | None, n: float) -> float | None:

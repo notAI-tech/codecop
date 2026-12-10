@@ -22,6 +22,9 @@ ENV = [re.compile(p) for p in (
     r"""process\.env\.([A-Za-z_]\w*)""", r"""process\.env\[\s*['"]([\w.\-]+)['"]""", r"""os\.(?:Getenv|LookupEnv)\(\s*"([\w.\-]+)\"""",
     r"""System\.getenv\(\s*"([\w.\-]+)\"""", r"""\bgetenv\(\s*['"]([\w.\-]+)['"]""", r"""env::var\(\s*"([\w.\-]+)\"""", r"""@Value\(\s*"\$\{([\w.\-]+)""",
     r"""(?:settings|config|cfg|conf|CONFIG|Config)\.([A-Za-z_]\w*)""")]
+# a project's own env helper (`env_first("API_URL", default)`, `env_str("X")`, `getEnv("X")`): its first argument is
+# the variable NAME (never the default value)
+ENV_HELPER = re.compile(r"""[\w.]*(?:env|Env|ENV)\w*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"][\s\S]*\)""")
 VERBS = {"get", "post", "put", "patch", "delete", "head", "options"}
 JAVA_VERB = {"getforobject": "GET", "getforentity": "GET", "postforobject": "POST", "postforentity": "POST",
              "patchforobject": "PATCH", "put": "PUT", "delete": "DELETE"}
@@ -100,6 +103,9 @@ def _parts(expr: str, src: str, pos: int, depth: int = 0) -> list[tuple[str, str
         m = rx.fullmatch(expr) or (rx.match(expr) if expr.startswith(("os.", "process.", "System.", "env::")) else None)
         if m:
             return [("var", m.group(1))]
+    m = ENV_HELPER.fullmatch(expr)
+    if m:
+        return [("var", m.group(1))]
     m = _LIT.match(expr)
     if m:
         return [("lit", m.group(1) if m.group(1) is not None else m.group(2))]
@@ -193,6 +199,12 @@ def _var(name: str, src: str, pos: int, depth: int) -> list:
                      + re.escape(short) + r"\s*(?::\s*[\w\[\]<>|. ]+)?\s*(?::=|=(?!=))\s*(.+?)\s*;?\s*$")
     before = [m for m in pat.finditer(src, 0, pos)]
     m = before[-1] if before else pat.search(src, pos)
+    if m and not before and not re.match(r"\s*(?:const|let|var|final|static|private|public|String)\b|\S", m.group(0)):
+        m = None        # below the call, only a declaration or a module-level name counts: not a JSX `id="x"` attribute
+    if m and re.fullmatch(r"[\w.]*(?:env|Env|ENV)\w*\(", m.group(1)):     # an env helper whose arguments start on the next line
+        nxt = re.match(r"""\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""", src[m.end():m.end() + 200])
+        if nxt:
+            return [("var", nxt.group(1))]
     if m and depth < 3:
         got = _parts(m.group(1), src, m.start(), depth + 1)
         if got:
@@ -282,7 +294,7 @@ def find(root: Path, by_lang: dict[str, list[str]], settings: dict | None = None
                     if len(calls) >= limit:
                         counts["over_limit"] += 1
                         break
-                    got = _one(r, m, src, task_names)
+                    got = _one(r, m, src, task_names, bool(cfg.get("keep_runtime_urls")))
                     if isinstance(got, str):
                         counts[got] += 1
                         continue
@@ -294,10 +306,14 @@ def find(root: Path, by_lang: dict[str, list[str]], settings: dict | None = None
         if k not in seen:
             seen.add(k)
             out.append(c)
-    return out, {k: v for k, v in counts.items()}
+    from . import workflow_starts       # names from constants elsewhere; starts through HTTP API wrappers
+    return workflow_starts.extend(root, by_lang, out), {k: v for k, v in counts.items()}
 
 
-def _one(r: dict, m: re.Match, src: str, task_names: set) -> dict | str:
+def _one(r: dict, m: re.Match, src: str, task_names: set, keep_runtime: bool = False) -> dict | str:
+    """One call, or why it is not kept. `keep_runtime` (the `keep_runtime_urls` setting, off by default; the
+    architecture map sets it): an HTTP call whose address is a name known only at run time is kept with that NAME as
+    `host_hint`, an empty or partial path and `no_constant_path`, so the map can ask where it goes (path:line)."""
     kind = r["kind"]
     if r.get("recv_not") and m.lastindex and re.search(r["recv_not"], m.group(1) or ""):
         return "route_registration"
@@ -346,10 +362,18 @@ def _one(r: dict, m: re.Match, src: str, task_names: set) -> dict | str:
     parts = _parts(expr, src, m.start())
     if kind == "http":
         got = _url(parts or [])
+        if got is None and keep_runtime and parts and parts[0][0] == "var" and parts[0][1]:
+            got = (parts[0][1], "")
         if got is None:
             return "not_a_url"
         hint, path = got
         if not path or not re.search(r"/[^/{}]+", path):
+            # only a name that says it is an address (`service_url`, `baseURI`, `API_HOST`): `session.delete(bill)` and
+            # `client.get(key)` are not HTTP calls
+            if keep_runtime and hint and re.fullmatch(r"[A-Za-z_][\w.\-]*", hint) and \
+                    re.search(r"(?i)ur[li]|endpoint|host|base|addr", hint):
+                return {"kind": "http", "method": method or "ANY", "path": path[:300], "host_hint": hint[:120], "lib": "http",
+                        "no_constant_path": True}
             return "no_constant_path"
         return {"kind": "http", "method": method or "ANY", "path": path[:300], "host_hint": hint[:120], "lib": "http"}
     if r.get("queue_url"):

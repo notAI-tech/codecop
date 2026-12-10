@@ -7,14 +7,16 @@ Entry-point rules live in `rules/entry_points.toml` under `[typescript]`:
                               BullMQ / pg-boss / node-cron handlers, commander actions
 * `[[typescript.new]]`        a constructor that takes a handler: `new Worker("queue", processor)`
 * `[[typescript.decorator]]`  NestJS controllers, resolvers, processors, cron and event handlers
-* `[[typescript.file]]`       file conventions: Next.js `app/**/route.ts`, `pages/api/**`, SvelteKit `+server.ts`
+* `[[typescript.file]]`       file conventions: Next.js `app/**/route.ts`, `pages/api/**`, SvelteKit `+server.ts`,
+                              Nuxt `server/api/**`, Astro `src/pages/**/*.ts`; `method = "$2"` is a group of `match`
+                              (the verb in `users.get.ts`), `by_export` names each export rather than the file's route
 * `[[typescript.directive]]`  `"use server"` modules: every export is a server action
 
 A call is followed when the name is bound in the file (a declaration, an import, a `require`, a dynamic
 `await import()`), when the receiver's type is known (`this`, a constructor-injected field, `new X()`, a
 typed parameter, an exported object or class), or when a method name is unique in the repo. Imports are
 followed through default exports, `export const x = () =>`, barrels (`export * from`, `export { a } from`),
-tsconfig paths and workspace packages.
+tsconfig paths, `package.json` subpath imports (`#lib/x`) and workspace packages.
 """
 
 from __future__ import annotations
@@ -62,6 +64,11 @@ SCAN_QUERY = """
     (shorthand_property_identifier) @ref
     (variable_declarator name: (identifier) value: (yield_expression)) @yieldvar
     (pair value: (call_expression)) @callpair
+"""
+# a server component rendered by another: `<Stats />` runs `Stats` (TSX only: the TS grammar has no JSX nodes)
+JSX_QUERY = """
+    (jsx_self_closing_element name: (identifier) @jsx)
+    (jsx_opening_element name: (identifier) @jsx)
 """
 # Effect: `Layer.effect(Tag, Effect.gen(function* () { ... return { method, ... } }))` and `Layer.succeed(Tag, { ... })`
 # provide a service; `const repo = yield* Tag` takes it, so `repo.method()` runs the layer's `method`.
@@ -153,6 +160,14 @@ def chain_text(node: Node | None, depth: int = 0) -> str:
     return "?"
 
 
+def _awaited(call: Node) -> bool:
+    """The call's value is awaited: `await (x.get("/p", h()) as T)`."""
+    p = call.parent
+    while p is not None and p.type in UNWRAP_TYPES:
+        p = p.parent
+    return p is not None and p.type == "await_expression"
+
+
 def _chain_root(node: Node | None) -> str:
     node = _unwrap(node)
     for _ in range(20):
@@ -174,7 +189,8 @@ class TypeScript(Lang):
     def __init__(self, index, rules):
         super().__init__(index, rules)
         self.parsers = {id(LANG_TS): Parser(LANG_TS), id(LANG_TSX): Parser(LANG_TSX)}
-        self.queries = {id(LANG_TS): Query(LANG_TS, SCAN_QUERY), id(LANG_TSX): Query(LANG_TSX, SCAN_QUERY)}
+        self.queries = {id(LANG_TS): Query(LANG_TS, SCAN_QUERY), id(LANG_TSX): Query(LANG_TSX, SCAN_QUERY + JSX_QUERY)}
+        self.client_files: set[str] = set()
         self.call_rules = self._compile("call")
         self.new_rules = self._compile("new")
         self.dec_rules = self._compile("decorator")
@@ -259,6 +275,7 @@ class TypeScript(Lang):
         if len(src) > 20_000 and len(src) / (src.count(b"\n") + 1) > 1000:
             return                                          # a bundle: no call graph worth having
         lang = language_for(rel)
+        self._src, self._file_text = src, {}
         tree = self.parsers[id(lang)].parse(src)
         if origins.TREE_HOOK is not None:
             origins.TREE_HOOK(self.name, lang, rel, src, tree)
@@ -492,6 +509,11 @@ class TypeScript(Lang):
             elif f.type == "import":
                 self._dynamic_import(rel, node, at)
                 continue
+            elif f.type == "call_expression":          # createFileRoute("/x")({ loader }): a curried registration
+                inner = _unwrap(f.child_by_field_name("function"))
+                if inner is not None and inner.type == "identifier" and _t(inner) in self.reg_names:
+                    added |= self._registration(rel, node, f, _t(inner), at, node_fn, reg_args, is_test)
+                continue
             else:
                 continue
             if last == "require":
@@ -646,6 +668,15 @@ class TypeScript(Lang):
                 owner = at(rel, node.start_byte)
                 if owner is not None:
                     owner.calls.append(("c", "constructor", "new:" + _t(ctor), node.start_point[0] + 1, -1))
+        if _directive(src) == b"use client":
+            self.client_files.add(rel)
+            return
+        for node in caps.get("jsx", []):                    # <Stats /> renders Stats; -2 marks the edge as a render
+            name = _t(node)
+            if name[:1].isupper() and (name in names or name in imports):
+                owner = at(rel, node.start_byte)
+                if owner is not None:
+                    owner.calls.append(("c", name, "", node.start_point[0] + 1, -2))
 
     # ---- Effect layers ----------------------------------------------------------------
     def _effect_layers(self, rel: str, calls: list[Node], node_fn: dict[int, Fn], is_test: bool) -> None:
@@ -979,12 +1010,25 @@ class TypeScript(Lang):
             pos.append(u if u is not None else a)
         return pos, kw
 
+    def _file_has(self, rel: str, pattern: str) -> bool:
+        key = (rel, pattern)
+        if key not in self._file_text:
+            if len(self._file_text) > 64:
+                self._file_text.clear()
+            self._file_text[key] = bool(re.search(pattern.encode(), self._src))
+        return self._file_text[key]
+
     def _registration(self, rel: str, node: Node, f: Node, last: str, at, node_fn: dict[int, Fn], reg_args: set[int],
                       is_test: bool) -> bool:
         chain = chain_text(f)
         owner = at(rel, node.start_byte)
         pos, kw = self._pos_kw(node)
+        if f.type == "call_expression":             # curried: the first call's arguments come first
+            ipos, ikw = self._pos_kw(f)
+            pos, kw = ipos + pos, {**ikw, **kw}
         line = node.start_point[0] + 1
+        if f.type == "member_expression" and _unwrap(f.child_by_field_name("object")).type == "call_expression":
+            line = f.child_by_field_name("property").start_point[0] + 1     # a chain: each `.get(...)` has its own line
         root = _chain_root(f)
         key = (rel, root)
         if last in self.mount_names and pos:
@@ -1023,8 +1067,20 @@ class TypeScript(Lang):
             m = rx.search(chain)
             if not m:
                 continue
+            if rule.get("not_on") and re.search(rule["not_on"], chain):
+                continue
+            if rule.get("not_awaited") and _awaited(node):
+                continue
+            if rule.get("file_text") and not self._file_has(rel, rule["file_text"]):
+                continue
             rpos, rkw = pos, kw
             path_from_chain = None
+            if rule.get("route_object"):
+                # app.openapi(createRoute({ method, path }), handler): method and path are the route object's
+                rkw = self._route_object(node, pos[0] if pos else None, rule["route_object"])
+                if rkw is None:
+                    continue
+                rpos = pos[1:]
             if rule["kind"] == "http" and rule.get("path", 0) == 0 and (not pos or pos[0].type not in ("string", "template_string",
                                                                                                     "identifier", "binary_expression", "member_expression")):
                 # router.route("/x").get(handler)
@@ -1043,6 +1099,9 @@ class TypeScript(Lang):
             hit = apply_rule(self, rel, rule, m, rpos, rkw, chain_text=chain)
             if hit is None:
                 continue
+            if rule.get("route_object") and hit.path:
+                hit.path = re.sub(r"\{(\w+)\}", r":\1", hit.path)       # OpenAPI `{id}` is the router's `:id`
+                hit.name = re.sub(r"\{(\w+)\}", r":\1", hit.name)
             refs, targets, seen = [], [], set()
             for h in hit.handlers:
                 self._handler(rel, h, owner, refs, targets, seen, node_fn)
@@ -1074,6 +1133,21 @@ class TypeScript(Lang):
                 self.entry_owner.append((e, self._router_key(node, key, sep), sep))
             break
         return added
+
+    def _route_object(self, call: Node, arg: Node | None, makers: list[str]) -> dict[str, Node] | None:
+        """The options of a route object: `createRoute({...})` inline, or a module-level constant bound to one."""
+        arg = _unwrap(arg)
+        if arg is not None and arg.type == "identifier":
+            root = call
+            while root.parent is not None:
+                root = root.parent
+            arg = _unwrap(self._top_declarator(root, _t(arg)))
+        if arg is None or arg.type != "call_expression":
+            return None
+        f = _unwrap(arg.child_by_field_name("function"))
+        if f is None or _t(f).rsplit(".", 1)[-1] not in makers:
+            return None
+        return self._pos_kw(arg)[1]
 
     @staticmethod
     def _param_owner(owner: Fn | None, name: str) -> tuple[Fn, int] | None:
@@ -1364,11 +1438,13 @@ class TypeScript(Lang):
                 if not want.search(exported):
                     continue
                 method = rule.get("method", "")
+                if method[:1] == "$" and method[1:].isdigit():      # a group of `match`: `users.get.ts`
+                    method = ((m.group(int(method[1:])) if m is not None and (m.lastindex or 0) >= int(method[1:]) else "") or "").upper()
                 method = exported if method == "$export" else method
                 if rule["kind"] == "http":
-                    name = f"{method} {exported}" if m is None else _http_name(method, route)
+                    name = f"{method} {exported}" if m is None or rule.get("by_export") else _http_name(method, route)
                 else:
-                    name = rule.get("name", "") or exported
+                    name = rule.get("name", "") or route.lstrip("/") or exported
                 line = 1
                 targets, refs = [], []
                 fn = self.top[rel].get(local)
@@ -1576,6 +1652,8 @@ class TypeScript(Lang):
 
     def resolve(self, fn, call, depth: int = 0):
         _, name, qual, _, nargs = call
+        if nargs == -2:         # a render: a "use client" component runs in the browser, not on this request
+            return [t for t in self.resolve(fn, call[:4] + (-1,), depth) if t.file not in self.client_files]
         rel = fn.file
         if qual.startswith("import:"):
             target = qual[7:]

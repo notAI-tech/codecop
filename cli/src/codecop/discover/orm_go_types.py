@@ -33,6 +33,7 @@ LIB_IMPORTS = {
     "github.com/doug-martin/goqu": "goqu",
     "github.com/uptrace/bun": "bun",
     "entgo.io/ent": "ent",
+    "github.com/gobuffalo/pop": "pop",
 }
 # type name -> what a value of it is, per library
 LIB_TYPES = {
@@ -51,6 +52,7 @@ LIB_TYPES = {
     "bun": {"DB": "session", "IDB": "session", "Tx": "session", "Conn": "session", "SelectQuery": "select",
             "InsertQuery": "insert", "UpdateQuery": "update", "DeleteQuery": "delete", "RawQuery": "raw"},
     "ent": {"Client": "session", "Tx": "session"},
+    "pop": {"Connection": "session", "Query": "select"},
 }
 # A repository's own package shaped like bun (uptrace's `pkg/clickhouse/ch`, go-clickhouse's `ch`): a `DB` type with
 # NewSelect() and a `SelectQuery` type. Its values are read as bun's, with these kinds.
@@ -257,6 +259,7 @@ class Col:
     pk: bool = False
     autoincr: bool = False
     role: str = ""            # created | updated | deleted | version
+    under: str = ""           # the underlying type of a named type the repository declares (`type Kind int` -> int)
 
 
 @dataclass
@@ -312,6 +315,58 @@ _GO_SCALARS = {"string", "bool", "int", "int8", "int16", "int32", "int64", "uint
                "float32", "float64", "byte", "rune", "any", "interface{}", "error"}
 
 
+_GO_COLUMN = {"string": "text", "bool": "boolean", "int": "bigint", "int64": "bigint", "uint": "bigint", "uint64": "bigint",
+              "int32": "integer", "uint32": "bigint", "int16": "smallint", "uint16": "integer", "int8": "smallint", "uint8": "smallint",
+              "byte": "smallint", "rune": "integer", "float64": "double precision", "float32": "real", "[]byte": "blob",
+              "time.Time": "datetime", "gorm.DeletedAt": "datetime", "json.RawMessage": "json", "datatypes.JSON": "json",
+              "uuid.UUID": "uuid", "decimal.Decimal": "numeric", "time.Duration": "bigint"}
+_GO_NULL = {"NullString": "string", "NullInt64": "int64", "NullInt32": "int32", "NullInt16": "int16", "NullByte": "uint8",
+            "NullBool": "bool", "NullFloat64": "float64", "NullTime": "time.Time"}
+
+
+def go_column_type(text: str) -> tuple[str, bool]:
+    """(an SQL type both sandboxes build, known) for a Go field type: pointers and `sql.Null*` by what they hold, a named
+    type by its underlying type (resolved by the caller); an SQL type from a tag is kept; anything else is text."""
+    t = (text or "").strip()
+    if not t:
+        return "", True
+    if not re.fullmatch(r"[\w.*\[\]]+", t) or (t.islower() and t not in _GO_COLUMN and not re.search(r"[.*\[]", t)):
+        return t, True                         # an SQL type already (`type:varchar(64)`, `text`)
+    if t.startswith("[]") and t != "[]byte":
+        return "text", False
+    t = t.lstrip("*")
+    m = re.fullmatch(r"(?:sql|null)\.(Null\w+)", t) or re.fullmatch(r"sql\.Null\[(.+)\]", t)
+    if m:
+        t = _GO_NULL.get(m.group(1), m.group(1)) if m.group(1).startswith("Null") else m.group(1).lstrip("*")
+    if t in _GO_COLUMN:
+        return _GO_COLUMN[t], True
+    if t.endswith(".Time") or t.endswith("Time") and "." in t:
+        return "datetime", True
+    return "text", False
+
+
+def _gorm_index_spec(value: str) -> dict[str, str]:
+    """`idx_name,priority:2,where:a LIKE '%,%'` -> {"": name, "priority": "2", "where": ...}: commas inside quotes kept."""
+    parts, cur, quote = [], "", ""
+    for ch in value:
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == ",":
+            parts.append(cur)
+            cur = ""
+            continue
+        cur += ch
+    parts.append(cur)
+    out = {"": parts[0].strip()} if ":" not in parts[0] else {}
+    for p in parts[(1 if "" in out else 0):]:
+        k, sep, v = p.partition(":")
+        if k.strip():
+            out[k.strip().lower()] = v.strip().replace('\\"', '"') if sep else ""
+    return out
+
+
 def struct_tags(tag_node: Node | None) -> dict[str, str]:
     if tag_node is None:
         return {}
@@ -332,6 +387,7 @@ class Types:
         self.libs: set[str] = set()
         self.local: dict[tuple[str, str], list[Node]] = {}
         self.xorm_gonic = False
+        self.gorm_naming: tuple[str, bool] | tuple = ()      # (TablePrefix, SingularTable) of gorm's NamingStrategy, when set
         self._lib_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
         self._model_cache: dict[tuple[str, str, str], Model | None] = {}
         self._type_cache: dict[tuple[str, int, int], TypeRef | None] = {}
@@ -345,6 +401,12 @@ class Types:
                     self.libs.add(lib)
             if b"GonicMapper" in gf.src:
                 self.xorm_gonic = True
+            if not gf.test and not self.gorm_naming and b"NamingStrategy{" in gf.src:
+                # gorm's `schema.NamingStrategy{TablePrefix: "t_", SingularTable: true}`: the first one in application code
+                cfg = re.search(rb"NamingStrategy\{([^}]*)\}", gf.src)
+                pre = re.search(rb"TablePrefix:\s*\"([\w.]*)\"", cfg.group(1)) if cfg else None
+                self.gorm_naming = (pre.group(1).decode() if pre else "",
+                                    bool(cfg and re.search(rb"SingularTable:\s*true", cfg.group(1))))
             for n in gf.root.named_children:
                 if n.type == "type_declaration":
                     for spec in n.named_children:
@@ -808,7 +870,9 @@ class Types:
             hit = self.struct_node(ref)
             if hit is not None:
                 base = TypeRef(key[1], hit[0])
-                self._model_cache[ck] = (self._gorm_model(base, key) if lib == "gorm" else
+                from . import orm_go_pop
+                self._model_cache[ck] = (orm_go_pop.model(self, base, key) if lib == "pop" else
+                                         self._gorm_model(base, key) if lib == "gorm" else
                                          self._bun_model(base, key) if lib == "bun" else self._xorm_model(base, key))
         return self._model_cache[ck]
 
@@ -824,7 +888,7 @@ class Types:
         dgf, spec = self.decls[key[0]][key[1]]
         named = self._table_name(TypeRef(key[1], dgf), key)
         if named is None:
-            named = (plural(gorm_name(key[1])) if lib == "gorm" else plural(gonic_name(key[1])) if lib == "bun"
+            named = (self.gorm_table(key[1]) if lib == "gorm" else plural(gorm_name(key[1])) if lib == "pop" else plural(gonic_name(key[1])) if lib == "bun"
                      else (gonic_name if self.xorm_gonic else snake_name)(key[1]))
         m = Model(name=key[1], dir=key[0], lib=lib, table=named, table_basis="TableName", cols=list(inner.cols),
                   indexes=[], relations=dict(inner.relations), defined_at=f"{dgf.rel}:{spec.start_point[0] + 1}")
@@ -922,19 +986,29 @@ class Types:
                 out.append({"name": im.group(2), "columns": cols, "unique": im.group(3).lower().startswith("unique")})
         return out
 
+    def gorm_table(self, name: str) -> str:
+        """gorm's default table name of a struct: the snake name, plural unless SingularTable, behind the TablePrefix."""
+        prefix, singular = self.gorm_naming or ("", False)
+        return prefix + (gorm_name(name) if singular else plural(gorm_name(name)))
+
     def _gorm_model(self, ref: TypeRef, key: tuple[str, str]) -> Model:
         gf, spec = self.decls[key[0]][key[1]]
         named = self._table_name(ref, key)
-        m = Model(name=key[1].split("@")[0], dir=key[0], lib="gorm", table=named or plural(gorm_name(key[1].split("@")[0])),
+        m = Model(name=key[1].split("@")[0], dir=key[0], lib="gorm", table=named or self.gorm_table(key[1].split("@")[0]),
                   table_basis="TableName" if named else "convention", defined_at=f"{gf.rel}:{spec.start_point[0] + 1}")
-        groups: dict[tuple[str, bool], list[str]] = {}
+        groups: dict[tuple[str, bool], list[tuple]] = {}
         self._gorm_fields(ref, m, groups, "", 0)
         if not any(c.pk for c in m.cols):
             for c in m.cols:
                 if c.name == "id":
                     c.pk = True
         for (name, unique), cols in groups.items():
-            m.indexes.append({"name": name, "columns": cols, "unique": unique})
+            cols = sorted(cols, key=lambda x: (x[0], x[1]))       # gorm orders a composite index by priority, then field
+            entry = {"name": name, "columns": [x[2] for x in cols], "unique": unique}
+            where = next((x[3] for x in cols if x[3]), "")
+            if where:
+                entry["partial"], entry["where"] = True, where
+            m.indexes.append(entry)
         return m
 
     def _gorm_fields(self, ref: TypeRef, m: Model, groups: dict, prefix: str, depth: int) -> None:  # noqa: C901
@@ -943,10 +1017,12 @@ class Types:
             if tag is not None:
                 m.tagged = True
             opts: dict[str, str] = {}
+            entries: list[tuple[str, str]] = []       # a key may repeat: `index:a;index:b,priority:2`
             for part in (tag or "").split(";"):
                 k, _, v = part.partition(":")
                 if k.strip():
                     opts[k.strip().lower()] = v.strip()
+                    entries.append((k.strip().lower(), v.strip()))
             if "-" in opts or (tag or "").strip() == "-":
                 continue
             fref = TypeRef(ftype, fgf)
@@ -973,19 +1049,27 @@ class Types:
                         kind = "belongs_to"
                 m.relations[fname] = Rel(fname, kind, fref, fk, opts.get("references", ""), opts.get("many2many", ""))
                 continue
-            col = Col(name=prefix + (opts.get("column") or gorm_name(fname)), field=fname, type=ftype)
+            col = Col(name=prefix + (opts.get("column") or gorm_name(fname)), field=fname, type=opts.get("type") or ftype)
+            if not opts.get("type") and not self._is_valuer(fref):
+                col.under = self.underlying(fref)
             col.pk = "primarykey" in opts or "primary_key" in opts
             col.autoincr = "autoincrement" in opts
             if ext is not None and import_lib(ext[0]) == "gorm" and ext[1] == "DeletedAt":
                 col.role = "deleted"
             elif fname in ("CreatedAt", "UpdatedAt") and "autocreatetime" not in opts:
                 col.role = "created" if fname == "CreatedAt" else "updated"
-            for k, unique in (("index", False), ("uniqueindex", True), ("unique", True)):
-                if k in opts:
-                    spec = opts[k].split(",")
-                    name = spec[0].strip() or f"idx_{m.table}_{col.name}"
-                    unique = unique or any(s.strip().lower() == "unique" for s in spec[1:])
-                    groups.setdefault((name, unique), []).append(col.name)
+            for k, v in entries:
+                if k not in ("index", "uniqueindex", "unique"):
+                    continue
+                spec = _gorm_index_spec(v)
+                name = spec.get("", "") or f"{'uni' if k == 'unique' else 'idx'}_{m.table}_{col.name}"
+                unique = k != "index" or "unique" in spec or spec.get("class", "").upper() == "UNIQUE"
+                try:
+                    priority = int(spec.get("priority") or 10)
+                except ValueError:
+                    priority = 10
+                group = groups.setdefault((name, unique), [])
+                group.append((priority, len(group), col.name, spec.get("where", "")))
             m.cols.append(col)
 
     # ---- bun -------------------------------------------------------------------------
@@ -1058,6 +1142,15 @@ class Types:
                 col.role = "scanonly"
             m.cols.append(col)
 
+    def underlying(self, ref: TypeRef, depth: int = 0) -> str:
+        """`int` for a field of type `Kind` when the repository declares `type Kind int`; "" when it is not such a type."""
+        hit = self.decl(TypeRef(base_type(ref.text)[0], ref.gf)) if depth < 4 else None
+        typ = hit[1].child_by_field_name("type") if hit is not None else None
+        if typ is None or typ.type in ("struct_type", "interface_type"):
+            return ""
+        text = _txt(typ)
+        return self.underlying(TypeRef(text, hit[0]), depth + 1) or text
+
     def _is_valuer(self, ref: TypeRef) -> bool:
         key = self.named(ref)
         if key is None:
@@ -1067,6 +1160,7 @@ class Types:
 
     def tagged_models(self) -> list[Model]:
         """Every struct that carries an ORM tag, as a model: the schema the project declares in Go."""
+        from . import orm_go_pop
         out = []
         for dir_, names in self.decls.items():
             for name, (gf, spec) in names.items():
@@ -1079,4 +1173,8 @@ class Types:
                         m = self.model(TypeRef(name, gf), lib)
                         if m is not None and m.cols:
                             out.append(m)
+                if "pop" in self.libs and orm_go_pop.declared(self, gf, name, text):
+                    m = self.model(TypeRef(name, gf), "pop")
+                    if m is not None and m.cols:
+                        out.append(m)
         return out

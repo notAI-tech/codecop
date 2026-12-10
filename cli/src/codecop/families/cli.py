@@ -169,9 +169,26 @@ def scan_step(path: Path, out_dir: Path, inventory: dict, console_) -> None:
         if cfg.get("evaluate", _hosted()):
             from . import goslice
             goslice.evaluate(out_dir, root, inventory, settings=cfg.get("evaluate_settings"))
+        if cfg.get("evaluate_builders", True):
+            _evaluate_builders(out_dir, root, inventory, cfg, console_)
         doc = build.build(out_dir, root=root, org=_org([], cfg), settings=cfg)
         s = doc["summary"]
         console_.print(f"Statement families: {s['sites']} run-time-built sites, {s['with_statement']} with a statement "
                        f"({s['sites_by_best_basis']}) → {out_dir / build.FILE}", highlight=False)
     except Exception as e:          # noqa: BLE001 — a family step must never lose the scan
         console_.print(f"[yellow]Statement families not built: {e}[/yellow]")
+
+
+def _evaluate_builders(out_dir: Path, root: Path, inventory: dict, cfg: dict, console_) -> None:
+    """Builder evaluation (evalbuild.py) in the exec container; the statements it took go on the call sites of inventory.json."""
+    from .. import evalbuild
+    try:
+        s = evalbuild.evaluate(out_dir, root, inventory, settings=cfg.get("evaluate_builders_settings"))
+    except Exception as e:          # noqa: BLE001 — never loses the scan
+        console_.print(f"[yellow]Builders not evaluated: {e}[/yellow]")
+        return
+    if s.get("sites_with_statement"):
+        (Path(out_dir) / "inventory.json").write_text(json.dumps(inventory, indent=1, ensure_ascii=False))
+    if s.get("sites"):
+        console_.print(f"Builders evaluated: {s['sites_with_statement']} of {s['sites']} run-time-built sites got a statement "
+                       f"({s['ran']} of {s['units']} functions ran)", highlight=False)

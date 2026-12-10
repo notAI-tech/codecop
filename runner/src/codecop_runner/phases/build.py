@@ -6,7 +6,7 @@ run. Steps, each in the job image's container shape (non-root, read-only root, n
 
   build-unpack   the tarball into /build, `git init` and one base commit; no network
   build-before   discover on /src/<name> with /build's CLI (PYTHONPATH): sites, tables defined, the gap's sites
-  build-agent    `claude -p` with the prompt below, on the control network only (gateway route `anthropic`)
+  build-agent    `claude -p` with the prompt below, on the control network only (gateway route `anthropic` or `bedrock`)
   build-after    the same discover, then the gates: the tests the agent named (and an import check), before -> after,
                  scripts/public-snapshot.sh's deny-list, no added line of 40+ characters found verbatim in /src, no name
                  of the repository or its owner; the change as build.patch and build_files.json
@@ -20,7 +20,7 @@ import base64
 import hashlib
 import json
 
-from .. import docker as dk
+from .. import agentenv, docker as dk
 from . import Phase, PhaseResult
 
 UNPACK = ("set -eu; base64 -d | tar -xzf - -C /build --strip-components=1 --no-same-owner --no-same-permissions; cd /build; "
@@ -162,7 +162,14 @@ try:
     spent = float(json.load(open("/out/claude.json")).get("total_cost_usd") or 0)
 except (OSError, ValueError, AttributeError):
     pass
-json.dump({"runs": [{"calls": [{"cost_usd": spent}]}]}, open("/out/agent_ledger.json", "w"))
+# one run appended, never the file replaced: the runner counts the runs added after the ones /out already held
+try:
+    ledger = json.load(open("/out/agent_ledger.json"))
+    assert isinstance(ledger, dict) and isinstance(ledger.get("runs"), list)
+except (OSError, ValueError, AssertionError):
+    ledger = {"runs": []}
+ledger["runs"].append({"calls": [{"cost_usd": spent}], "by": "builder"})
+json.dump(ledger, open("/out/agent_ledger.json", "w"))
 report = {"gap_key": key, "summary": str(claude.get("summary") or "")[:2000], "files": sorted(files), "gates": gates,
           "before": before, "after": after, "agent_cost_usd": spent, "agent_said": {k: claude.get(k) for k in ("before", "after")}}
 json.dump(report, open("/out/build_report.json", "w"), indent=1)
@@ -193,7 +200,7 @@ def agent_env(ctx) -> dict[str, str]:
            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"}
     if ctx.agent_mode == "agent":
         # placeholders only: the gateway puts the real key on the way out
-        env.update({"ANTHROPIC_BASE_URL": "http://gateway:8080/anthropic", "ANTHROPIC_API_KEY": "job"})
+        env.update(agentenv.env(ctx.job, ctx.secrets.get("agent")))
     return env
 
 
@@ -206,6 +213,9 @@ class BuildPhase(Phase):
     def run(self, ctx) -> PhaseResult:
         if ctx.agent_mode != "agent":
             return PhaseResult(False, None, "a build needs the agent (no key in the job document)", state_reason="scan_failed")
+        route = agentenv.provider(ctx.job)
+        if route == "openai":
+            return PhaseResult(False, None, "a build runs Claude Code: it needs the anthropic or bedrock provider", state_reason="scan_failed")
         data = ctx.input_bundle() if callable(getattr(ctx, "input_bundle", None)) else None
         if not data:
             return PhaseResult(False, None, "no input tarball", state_reason="image_failed", retry=True)
@@ -229,13 +239,13 @@ class BuildPhase(Phase):
                           env={**henv, "QB_MODE": "before"}, stdin=HARNESS)
         ctx.run_container("build-prompt", ["sh", "-c", "cat > /out/prompt.md"], mounts=base, networks=[], user=ctx.SCAN_UID,
                           stdin=prompt(ctx.job))
-        ctx.gateway.open("anthropic")
+        ctx.gateway.open(route)
         try:
             agent = ctx.run_container("build-agent", ["sh", "-c", "cd /build && claude -p --output-format json "
                                                       "--allowedTools Read,Edit,Write,Glob,Grep,Bash < /out/prompt.md > /out/claude.json"],
                                       mounts=mounts, networks=[ctx.networks["ctl"]], user=ctx.SCAN_UID, env=env)
         finally:
-            ctx.gateway.close("anthropic")
+            ctx.gateway.close(route)
         if ctx.cancelled():
             return PhaseResult(False, agent, "cancelled", state_reason=ctx.cancel_reason or "cancelled")
         code = ctx.run_container("build-after", ["python", "-I", "-"], mounts=mounts, networks=[], user=ctx.SCAN_UID,

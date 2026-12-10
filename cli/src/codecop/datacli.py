@@ -11,6 +11,7 @@ remove it.
 from __future__ import annotations
 
 import json
+from . import statedir
 from pathlib import Path
 from typing import Optional
 
@@ -27,7 +28,7 @@ err = Console(stderr=True)
 
 
 def _out(path: Path, out: Optional[Path]) -> Path:
-    return out or (path.resolve() / ".codecop")
+    return out or (statedir.default_out(path.resolve()))
 
 
 def _settings(path: Path) -> dict:
@@ -77,7 +78,7 @@ def list_(path: Path = typer.Argument(Path(".")), out: Optional[Path] = typer.Op
     for r in recs:
         tables = r.get("tables") or {}
         t.add_row(r.get("id", ""), r.get("kind", ""), f"{r.get('engine', '')} {r.get('engine_version', '')}".strip(),
-                  "Needs another fix" if r.get("state") == "blocked" else str(r.get("state", "")),
+                  "Problem found, no fix yet" if r.get("state") == "blocked" else str(r.get("state", "")),
                   f"{_size(int(r.get('size_bytes') or 0))} of {_size(s['max_bytes'])}" if s["max_bytes"] else _size(int(r.get("size_bytes") or 0)),
                   f"{len(tables)} ({sum(int(x.get('rows') or 0) for x in tables.values()):,} rows)",
                   str(r.get("data_clock", "")), str(r.get("last_used_at", "")), str(r.get("uses", 0)))

@@ -415,12 +415,22 @@ export async function open(teamId: string, status?: string) {
     .limit(10);
 }
 export const all = async (ids: string[]) => await db.select().from(users).where(inArray(users.id, ids));
+const paid = sql<boolean>~${invoices.status} = 'paid'~;
+export async function filtered(userId?: string, ids?: string[]) {
+  return await db.select({ invoice: invoices, email: users.email }).from(invoices).innerJoin(users, eq(users.id, invoices.userId))
+    .where(and(paid, userId ? eq(invoices.userId, userId) : undefined, ids && inArray(invoices.id, ids)));
+}
 ''')
     s = one(inv, "open")
     assert s["sql"] == (
         'SELECT "invoices"."id", COALESCE(SUM("invoices"."amount"), 0) FROM "invoices" INNER JOIN "users" ON "users"."id" = '
-        '"invoices"."user_id" WHERE ("users"."team_id" = «teamId» AND "users"."email" IS NULL AND «optional: eq(invoices.status, status)») '
+        '"invoices"."user_id" WHERE "users"."team_id" = «teamId» AND "users"."email" IS NULL AND «optional: "invoices"."status" = status» '
         'GROUP BY "invoices"."id" ORDER BY "invoices"."amount" DESC LIMIT 10')
+    # a whole table as a field, a fragment held in a module constant, optional filters written as SQL
+    assert one(inv, "filtered")["sql"] == (
+        'SELECT "invoices"."id", "invoices"."user_id", "invoices"."amount", "invoices"."status", "users"."email" FROM "invoices" '
+        'INNER JOIN "users" ON "users"."id" = "invoices"."user_id" WHERE ("invoices"."status" = \'paid\' AND '
+        '«optional: "invoices"."user_id" = userId» AND «optional: "invoices"."id" IN ($8001)»)')
     assert s["orm"] == {"library": "drizzle", "model_or_table": "invoices", "operation": "select", "confidence": "high"}
     assert s["tables"] == ["invoices", "users"] and s["parse_ok"] and s["engine"] == "postgres"
     assert one(inv, "all")["sql"] == ('SELECT "users"."id", "users"."team_id", "users"."email", "users"."created_at" FROM "users" '

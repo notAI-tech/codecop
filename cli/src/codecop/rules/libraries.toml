@@ -17,7 +17,8 @@ category = "orm"
 names = ["github.com/gobuffalo/pop", "github.com/gobuffalo/pop/v5", "github.com/gobuffalo/pop/v6"]
 import = '"github\.com/gobuffalo/pop(?:/v\d+)?"'
 calls = '\.(?:Q|Where|Find|Eager|RawQuery|Select|Order|Paginate|Join|LeftJoin|First|Last|All|Count|Exists|Create|ValidateAndCreate|Update|ValidateAndUpdate|UpdateColumns|Save|ValidateAndSave|Destroy|Load)\('
-handled = false
+handled = true
+by = "orm_go_pop.py"
 
 [[lib]]
 key = "fizz"
@@ -240,6 +241,24 @@ names = ["typeorm"]
 handled = true
 by = "orm_ts_typeorm.py"
 
+[[lib]]
+key = "mongoose"
+ecosystem = "npm"
+category = "orm"
+names = ["mongoose"]
+handled = true
+by = "orm_ts_mongoose.py"
+
+[[lib]]
+key = "mongodb"
+ecosystem = "npm"
+category = "driver"
+names = ["mongodb"]
+import = '''(?:from\s+|require\s*\(\s*)['"]mongodb['"]'''
+calls = '\.collection\(|\.(?:find|findOne|aggregate|insertOne|insertMany|updateOne|updateMany|deleteOne|deleteMany|bulkWrite|countDocuments|createIndex)\('
+handled = true
+by = "orm_ts_mongoose.py"
+
 # ---- Python ---------------------------------------------------------------------------------------------------------
 [[lib]]
 key = "pypika"
@@ -318,6 +337,16 @@ category = "query_builder"
 names = ["org.jooq:jooq"]
 handled = true
 by = "orm_jooq.py"
+
+[[lib]]
+key = "querydsl"
+ecosystem = "maven"
+category = "query_builder"
+names = ["com.querydsl:querydsl-jpa", "com.querydsl:querydsl-sql", "com.querydsl:querydsl-sql-spring", "com.querydsl:querydsl-core",
+         "io.github.openfeign.querydsl:querydsl-jpa", "io.github.openfeign.querydsl:querydsl-sql",
+         "io.github.openfeign.querydsl:querydsl-sql-spring", "io.github.openfeign.querydsl:querydsl-core"]
+handled = true
+by = "orm_querydsl.py"
 
 [[lib]]
 key = "mybatis"

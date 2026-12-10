@@ -34,3 +34,49 @@ def fixed_console_width(monkeypatch):
         monkeypatch.setattr(c, "_width", None)
         monkeypatch.setattr(c, "_height", None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def own_state_dir(monkeypatch, tmp_path_factory):
+    """Default out dirs, ledgers and confirmed budgets live in CodeCop's state dir (statedir.py): a test's, never the user's."""
+    monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path_factory.mktemp("state")))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def own_pass_costs(monkeypatch, tmp_path_factory):
+    """Finished hunt passes are stored per machine (passprice.py): a test writes its own store, never the user's."""
+    monkeypatch.setenv("CODECOP_PASS_COSTS", str(tmp_path_factory.mktemp("passcosts") / "pass_costs.json"))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def no_real_agent(monkeypatch):
+    """No test spends money: every paid step gets its runner from agent.get_runner, and here it answers as on a machine
+    without an agent CLI. A test that wants an agent patches get_runner (or cli.KIND_RUNNER) with a fake of its own."""
+    from codecop import agent
+
+    def refuse(name=None):
+        raise agent.AgentError("tests run no real agent: patch codecop.agent.get_runner or cli.KIND_RUNNER with a fake")
+    monkeypatch.setattr(agent, "get_runner", refuse)
+    yield
+
+
+def pytest_configure(config):
+    """The test run's own process must never be replaced or ended from inside a test: os.exec* starts another program in
+    its place and os._exit skips the summary, so later tests never run, their output is lost and the exit code is whatever
+    the replacement returned (once: a re-exec that ran the whole suite again out of sight and ended green). Here both raise
+    in this process instead, so the test that does it fails; a forked child (another pid) still exits or execs as usual."""
+    import os
+
+    main = os.getpid()
+
+    def guard(name, real):
+        def call(*args, **kwargs):
+            if os.getpid() == main:
+                raise RuntimeError(f"os.{name} called in the pytest process: it would end the test run without a summary")
+            return real(*args, **kwargs)
+        return call
+
+    for name in ("_exit", "execv", "execve"):       # execl*, execvp* go through these two
+        setattr(os, name, guard(name, getattr(os, name)))

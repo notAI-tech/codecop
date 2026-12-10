@@ -456,6 +456,8 @@ SETTINGS = {
     "max_drop": 5.0,
     # how many scans `coverage_history.json` keeps
     "history": 200,
+    # entry points and file names `checked` lists (coverage_checked.py); the counts are always whole
+    "list_rows": 5000,
 }
 
 
@@ -464,7 +466,7 @@ def coverage_settings(config: dict | None) -> dict:
     out = dict(SETTINGS)
     for k, v in (config or {}).items():
         if k in SETTINGS and isinstance(v, (int, float)) and not isinstance(v, bool):
-            out[k] = float(v) if k != "history" else int(v)
+            out[k] = float(v) if k not in ("history", "list_rows") else int(v)
     if 0 < out["min_judged_share"] <= 1:
         out["min_judged_share"] *= 100
     return out
@@ -507,9 +509,12 @@ class EngineRun:
         """(outcome by sql_hash, hashes asked about, hashes whose baseline ran and read rows)."""
         f = self.findings
         oc: dict[str, dict] = {}
+        rank = {"fixed": 4, "blocked": 3, "nothing_to_gain": 2}
         for x in f.get("findings") or []:
             o = dict(x.get("outcome") or {})
             o["_finding"] = x.get("finding") or x.get("label") or ""
+            if rank.get(str((oc.get(x["id"]) or {}).get("state")), 0) > rank.get(str(o.get("state")), 0):
+                continue        # a site measured in several shapes (writes shape_sites) keeps its most telling outcome
             oc[x["id"]] = o
         # what the free baseline pass measured (bench.json outcomes by finding label, baseline.json: label -> call sites),
         # also for statements the report then filed under the agent's verdict
@@ -614,7 +619,8 @@ def _reason_of(site: dict, got: str, run_engines: set[str], run: dict) -> str:
     if got == "none":
         return "no_statement_text"
     if got == "partial":
-        return "run_time_parts"
+        from .sqlcut import cut_parts
+        return "sql_cut_off" if cut_parts(site.get("sql") or "") else "run_time_parts"
     if not site.get("parse_ok"):
         return "does_not_parse"
     plan = site.get("plan")
@@ -751,6 +757,8 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         plan = s.get("plan")
         flags_plans = judged or (flags_obtained and bool(s.get("parse_ok")) and not (isinstance(plan, dict) and plan.get("ok") is False))
         flags_runs = judged or (flags_plans and ran_)
+        if isinstance(plan, dict) and plan.get("ok") and plan.get("repaired"):
+            row["plan_repaired"] = True         # planned after the plan gate repaired its assembled schema or a stand-in
         row["stage"] = "outcome" if judged else "runs" if flags_runs else "plans" if flags_plans else "obtained" if flags_obtained else "sites"
         if not judged:
             row["reason"] = _reason_of(s, got, run_engines, {"state": state, "reason": reason_o, "asked": asked, "ran": ran_})
@@ -767,6 +775,7 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         d = d or n
         return round(100 * k / d, 1) if d else 0.0
 
+    once_n = sum(1 for r in rows if r.get("basis") == "runs_once")
     reached = {st: sum(1 for r in rows if order[r["stage"]] >= order[st]) for st in STAGES}
     judged_rows = [r for r in rows if r["state"] != "not_judged"]
     measured_n = sum(1 for r in judged_rows if r["measured"])
@@ -787,6 +796,8 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
     funnel = []
     for i, st in enumerate(STAGES):
         step = {"stage": st, "label": STAGE_LABELS[st], "sites": reached[st], "share": share(reached[st])}
+        if st == "plans":
+            step["repaired"] = sum(1 for r in rows if r.get("plan_repaired") and order[r["stage"]] >= order[st])
         if i:
             step["lost"] = [{"reason": k, "sites": v, "label": R.get(k).label, "next_step": R.get(k).next_step, "action": R.get(k).action}
                             for k, v in (lost.get(st) or Counter()).most_common()]
@@ -820,6 +831,8 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         "judged": len(judged_rows), "judged_share": share(len(judged_rows)),
         "judged_measured": measured_n, "judged_measured_share": share(measured_n),
         "judged_on_word": len(judged_rows) - measured_n, "judged_on_word_share": share(len(judged_rows) - measured_n),
+        # the share without the statements judged by the runs-once rule (migrations, seeds, backfills): what the app sends
+        "runs_once": once_n, "app_judged_share": share(len(judged_rows) - once_n, n - once_n) if n - once_n else 0.0,
         "outcomes": outcomes,
         "funnel": funnel,
         "not_judged": [{"reason": k, "sites": v, **{f: getattr(R.get(k), f) for f in ("stage", "label", "next_step", "action")}}
@@ -894,16 +907,38 @@ def probes_for(inventory: dict, repo_root: Path | None = None) -> dict | None:
     return probes.missed(root, inventory.get("call_sites") or [])
 
 
-def from_out_dir(out_dir: Path, repo_root: Path | None = None, *, with_sites: bool = False) -> dict | None:
+def from_out_dir(out_dir: Path, repo_root: Path | None = None, *, with_sites: bool = False, settings: dict | None = None) -> dict | None:
     """Repository coverage from an out directory (single engine, `--engine auto`, or one engine's directory of it)."""
     top, index, runs = out_layout(Path(out_dir))
     inventory = _load(top / "inventory.json")
     if not isinstance(inventory, dict):
         return None
     from .families.coverage_hook import load as _families
-    out = repository(inventory, runs, probes_for(inventory, repo_root), with_sites=with_sites, families=_families(top))
+    out = repository(inventory, runs, probes_for(inventory, repo_root), with_sites=True, families=_families(top))
+    rows = out["site_rows"] if with_sites else out.pop("site_rows")
+    try:
+        from . import coverage_checked
+        top_reason = out["not_judged"][0]["reason"] if out["not_judged"] else ""
+        out["checked"] = coverage_checked.compute(inventory, rows, top, repo_root, settings,
+                                                  {**{k: out[k] for k in ("sites", "judged", "judged_measured")}, "top_reason": top_reason})
+    except Exception:  # noqa: BLE001 - the judged share is counted without it
+        out["checked"] = None
+    from . import coverage_parts     # per engine and part, and what failed (coverage_parts.py)
+    for key, fn in (("engine_parts", lambda: coverage_parts.engines(top, runs, rows, index)),
+                    ("failures", lambda: coverage_parts.failures(top, index, runs, rows, ((out.get("checked") or {}).get("budget") or {}).get("command") or ""))):
+        try:
+            out[key] = fn()
+        except Exception:  # noqa: BLE001 - the judged share is counted without it
+            pass
     if index:
         out["engines_index"] = [{k: e.get(k) for k in ("engine", "dir", "status")} for e in index.get("engines") or []]
+    try:
+        from .kinds.ui import states as ui_states       # the frontend part: one state per interactive element
+        fe = ui_states.load(top)
+        if fe:
+            out["frontend"] = {**{k: v for k, v in fe.items() if k != "rows"}, "part": ui_states.part(fe)}
+    except Exception:  # noqa: BLE001 - the judged share is counted without it
+        pass
     return out
 
 
@@ -1003,8 +1038,33 @@ def check(cov: dict, settings: dict, previous: dict | None) -> tuple[bool, list[
 def one_line(cov: dict, previous: dict | None = None) -> str:
     """For the PR comment and logs: "coverage 20.0% of 1,000 query and write sites (3.0% measured), -0.4"."""
     s = f"coverage {cov['judged_share']:.1f}% of {cov['sites']:,} query and write sites ({cov['judged_measured_share']:.1f}% measured)"
+    if cov.get("runs_once"):
+        s += f", {cov['app_judged_share']:.1f}% without migrations and seeds"
     if previous and previous.get("judged_share") is not None:
         s += f", {cov['judged_share'] - float(previous['judged_share']):+.1f}"
+    if cov.get("frontend"):
+        from .kinds.ui.states import clause
+        s = clause(cov["frontend"]) if not cov.get("sites") else f"{s} · {clause(cov['frontend'])}"
+    return s
+
+
+def scan_line(cov: dict) -> str:
+    """The end of every scan in the terminal: one_line, plus the census (an independent read) and what the ledger carried
+    from earlier scans, when present, each as short counts. The rest is `codecop coverage`."""
+    s = one_line(cov)
+    ch = cov.get("checked") or {}
+    c = ch.get("census")
+    if c:
+        e, d, f = c.get("entry") or {}, c.get("db") or {}, c.get("files") or {}
+        s += (f" · census of {f.get('read', 0):,}/{f.get('total', 0):,} server files: entry points {e.get('found', 0):,}/{e.get('total', 0):,} "
+              f"and statements {d.get('found', 0):,}/{d.get('total', 0):,} found by discovery")
+    if (cov.get("frontend") or {}).get("checks_not_run_short"):
+        s += " · " + cov["frontend"]["checks_not_run_short"]
+    led = ch.get("ledger")
+    if led:
+        st, cd = led.get("statements") or {}, led.get("code") or {}
+        if st.get("carried") or cd.get("carried"):
+            s += f" · carried from earlier scans: {st.get('carried', 0):,} statements judged, {cd.get('carried', 0):,} files read"
     return s
 
 
@@ -1017,13 +1077,20 @@ def text_lines(cov: dict, previous: dict | None = None, settings: dict | None = 
     """`codecop coverage` in the terminal."""
     n = cov["sites"] or 1
     head = f"Judged   {cov['judged_share']:.1f}% of {cov['sites']:,} query and write sites"
+    if cov.get("runs_once"):
+        head += (f" · {cov['app_judged_share']:.1f}% of the {cov['sites'] - cov['runs_once']:,} the app sends "
+                 f"({cov['runs_once']:,} migration or seed statements judged by rule)")
     tail = []
     if previous and previous.get("judged_share") is not None:
         tail.append(f"previous scan {previous['judged_share']:.1f}%")
     if settings and settings.get("min_judged_share"):
         tail.append(f"check floor {settings['min_judged_share']:.1f}%")
-    lines = [head + ("     " + " · ".join(tail) if tail else ""),
-             f"         {cov['judged_measured_share']:.1f}% by measurement · {cov['judged_on_word_share']:.1f}% on the agent's word, catalog or rule (runs once)"]
+    lines = []
+    if cov.get("checked"):
+        from .coverage_checked import text_lines as checked_lines
+        lines += checked_lines(cov["checked"]) + [""]
+    lines += [head + ("     " + " · ".join(tail) if tail else ""),
+              f"         {cov['judged_measured_share']:.1f}% by measurement · {cov['judged_on_word_share']:.1f}% on the agent's word, catalog or rule (runs once)"]
     for label, key in (("Reads", "reads"), ("Writes", "writes")):
         v = cov.get(key)
         if not v or not v.get("sites"):

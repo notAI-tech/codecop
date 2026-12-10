@@ -43,6 +43,43 @@ def test_the_runner_reads_stream_json_and_a_single_json_object(monkeypatch, tmp_
     assert agent.ClaudeRunner().run("p", {}, tmp_path).output == {"n": 3}
 
 
+def test_the_codex_agent_has_no_shell_and_reads_only_inside_the_repository(monkeypatch, tmp_path):
+    """Safety: the OpenAI provider is as read-only as Claude's Read, Grep and Glob. Cost: an estimate from token counts."""
+    from codecop import agent_codex, agent_tools
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.txt").write_text("inside\n")
+    (tmp_path / "secret.txt").write_text("OUTSIDE\n")
+    (repo / "link").symlink_to(tmp_path / "secret.txt")
+    root = str(repo.resolve())
+    assert "inside" in agent_tools.read_file(root, "a.txt")
+    for path in ("../secret.txt", str(tmp_path / "secret.txt"), "link"):
+        with pytest.raises(agent_tools.Refused):
+            agent_tools.read_file(root, path)
+    assert agent_tools.grep(root, "OUTSIDE") == "no matches"
+    seen = {}
+
+    class Proc:
+        stderr, returncode = "", 0
+        stdout = stream({"type": "item.completed", "item": {"type": "agent_message", "text": '{"n": 1, "note": null}'}},
+                        {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 400_000, "output_tokens": 100_000}})
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, env=kw.get("env"))
+        return Proc()
+    monkeypatch.setattr(agent_codex.subprocess, "run", run)
+    monkeypatch.setenv("OPENAI_API_KEY", "placeholder")
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    r = agent.CodexRunner().run("p", {"type": "object", "properties": {"n": {"type": "integer"}, "note": {"type": "string"}}, "required": ["n"]},
+                                repo, model="balanced")
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--disable") + 1] == "shell_tool" and cmd[cmd.index("--sandbox") + 1] == "read-only"
+    assert "--ignore-user-config" in cmd and root in " ".join(cmd)
+    assert r.output == {"n": 1} and r.model == "gpt-6.2-sol"
+    assert r.cost_usd == pytest.approx(0.6 * 2.00 + 0.4 * 0.10 + 0.1 * 10.00)
+
+
 # ---- a pause, not a failure --------------------------------------------------------------------------------------------
 
 class Limited:

@@ -20,7 +20,7 @@ from .redact import Redactor
 log = logging.getLogger("codecop_runner.events")
 
 FLUSH_SECONDS = 2.0
-LOG_CHUNK_BYTES = 64 * 1024
+LOG_CHUNK_BYTES = 60 * 1024      # UTF-8 bytes of one chunk's text: under the console's limit per chunk (64 KB)
 STREAMS = {"stdout": 1, "stderr": 2, "runner": 3}
 PHASES = ("prepare", "fetch", "pull", "scan", "publish", "cleanup")
 STAGES = ("discover", "rank", "profile", "bench", "report", "run")
@@ -30,6 +30,21 @@ TYPE = re.compile(r"[a-z][a-z0-9_]{0,31}(\.[a-z][a-z0-9_]{0,31}){0,2}")
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def pieces(text: str, limit: int = LOG_CHUNK_BYTES) -> list[str]:
+    """`text` in order, each piece at most `limit` bytes of UTF-8: cut after a line end where there is one, and never
+    inside a character."""
+    data, out, at = text.encode("utf-8", "replace"), [], 0
+    while len(data) - at > limit:
+        cut = data.rfind(b"\n", at, at + limit) + 1
+        if cut <= at:
+            cut = at + limit
+            while cut > at + 1 and data[cut] & 0xC0 == 0x80:
+                cut -= 1
+        out.append(data[at:cut].decode("utf-8"))
+        at = cut
+    return out + ([data[at:].decode("utf-8")] if at < len(data) else [])
 
 
 class Sink:
@@ -89,9 +104,7 @@ class Sink:
 
     def _cut(self, key) -> None:
         buf = self.pending_text.pop(key, [])
-        text = "".join(buf)
-        while text:
-            piece, text = text[:LOG_CHUNK_BYTES], text[LOG_CHUNK_BYTES:]
+        for piece in pieces("".join(buf)):       # already redacted, line by line
             self.chunks.append({"seq": self.log_seq, "phase": key[0], "stream": key[1], "at": now(), "text": piece})
             self.log_seq += 1
 

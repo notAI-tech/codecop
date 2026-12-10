@@ -8,7 +8,9 @@ write theirs, coding agents write theirs through MCP. The next scan, your coding
 A note never changes a verdict, a count or "Fixed". The values code acts on are an `expect` note's: its row count, which the
 profile step uses when no pull gives the real count (the real catalog wins); a size the loop and setup kinds measure at
 (the proof says "sized by your answer"); a rate heat reads (`calls_per_day`). A note changes the size a proof is measured at,
-never the verdict's rule.
+never the verdict's rule. One `decision` value is acted on too: the owner's tenancy rule (the answer to a `scope` check,
+`{"tenancy": {"column", "must", "tables", "optional", "aside"}}`), which decides which statements the `tenancy` rule of
+statement shapes measures; edit its `tables` or `aside` (functions as `file#name`) in the file to change the rule.
 
 ## Files
 
@@ -54,7 +56,7 @@ so a scan does not change your working tree unless something changed.
 | `about` | up to 3 of `table:<name>`, `file:<path>`, `dir:<path>`, `symbol:<file>#<name>`, `area:<tag>` (a lowercase slug), `statement:<sql hash>`, `finding:<id>`, `entry:<route or job>`, `engine:<name>`; none = the repository |
 | `basis` | `production` / `sandbox`: measured by the scan that wrote it; `code`: read from a line of the code by a rule (`source.line`), not measured; `user`: said by a person; `claimed`: said by a coding agent, not checked. Trust: claimed < code < sandbox < production < user |
 | `status` | `active`, `stale` (shown last, marked "check", with why), `retired` (kept with its history) |
-| `value` | `expect` only: one number, `{<key>: N}` with key `rows`, `calls_per_day`, `body_bytes`, `text_chars`, `file_bytes`, `items`, `concurrency`, `workers` or `load_ms`, and optionally `max` (the largest, at least N): `{"body_bytes": 200000, "max": 10000000}`. A code-scope expect (about a `symbol:` or `file:`) gets a title from a template ("Expected body size of ...") |
+| `value` | a `decision` may hold the tenancy rule (above); an `expect`: one number, `{<key>: N}` with key `rows`, `calls_per_day`, `body_bytes`, `text_chars`, `file_bytes`, `items`, `concurrency`, `workers`, `load_ms` or `image_pixels`, and optionally `max` (the largest, at least N): `{"body_bytes": 200000, "max": 10000000}`; or `{"model": "<model id>"}` (below). A code-scope expect (about a `symbol:` or `file:`) gets a title from a template ("Expected body size of ...") |
 | `source` | `scan`, `commit`, `rule` (a scan's rule), `ask` (the open question it answers), `line` (the `file:line` a `code` note was read from) |
 
 ## Who writes
@@ -110,13 +112,88 @@ with a value, a cloud or API key, a PEM header, or three or more quoted values i
 The loop and setup kinds measure at a size: a note first (an `expect` of basis user or production about the entry point,
 the function, the file or the repository), then a limit read from the code, then `[expect.defaults]` of codecop.toml
 (`body_bytes` 1,000,000; `text_chars` 100,000; `file_bytes` 5,000,000; `items` 1,000; `rows` 100,000; `concurrency` 20;
-`workers` 4). A finding sized by a default is marked "sized by assumption", is never high severity, and lists an open
+`workers` 4; `image_pixels` 12,000,000). A finding sized by a default is marked "sized by assumption", is never high severity, and lists an open
 question: `<out>/questions.json` (`{id: Q-<4 hex>, key, about, default, findings[], why_code}`), printed at the end of the
 scan with the command that answers it, `codecop learn questions`, MCP `learnings {questions: true}`, and the bundle's
 `questions`. An answer is an ordinary `expect` with `source.ask`; the next scan measures at it. A scan never waits for one.
+
+One value is not a number: `model`, the model a request sends to, which the llm kind asks when the code does not name it
+(configuration or a gateway picks it). It is one short model id (`{"model": "claude-sonnet-5"}`: letters, digits and
+`. _ : / @ + -`, at most 100 characters, no `max`); free text and anything that looks like a key are refused, on the CLI and
+the server alike. The question is asked once per sending function (a wrapper, never each caller): "Which model does
+app/llm/client.py#complete send to?", answered with `codecop learn expect --about 'symbol:<file>#<function>' --model
+<id> --ask ASK-xxxx`, the console's Answer form, the API, or MCP `answer {ask, model}` (stored as claimed until a person
+accepts it, as every agent's answer). An answer about a caller's own function, its file or the repository also counts.
+Until answered, the findings that depend on the model say so; after, they fire or clear as usual and say "Model from your
+answer".
 The console's Learnings page lists the latest scan's open questions that no expect answers yet, each with an Answer form
 and the command; the API lists them with `GET .../learnings?questions=1` and answers with `POST .../learnings`
 `{kind: expect, about, value, ask}`.
+
+### Real table sizes
+
+Whether a measured fix is worth doing depends on how many rows its table holds, which reading the code cannot tell.
+Give real sizes and worth is judged at them; CodeCop connects to no database for this. Run one read-only query yourself
+(catalog statistics only, no table data): `codecop learn sizes --query postgres` (or `clickhouse`) prints it, the console's
+repository page and MCP `table_sizes` show it too.
+
+```sql
+-- PostgreSQL: psql "$DATABASE_URL" -At -f table_sizes.sql > table_sizes.json
+SELECT json_build_object('engine', 'postgres', 'source', 'pg_class.reltuples', 'tables', coalesce(json_object_agg(name, n), '{}'::json))
+FROM (SELECT ns.nspname || '.' || coalesce(parent.relname, c.relname) AS name,
+             CASE WHEN bool_and(c.reltuples < 0) THEN NULL ELSE sum(greatest(c.reltuples, 0))::bigint END AS n
+      FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+      LEFT JOIN pg_inherits i ON i.inhrelid = c.oid LEFT JOIN pg_class parent ON parent.oid = i.inhparent
+      WHERE c.relkind = 'r' AND ns.nspname NOT IN ('pg_catalog', 'information_schema') AND ns.nspname NOT LIKE 'pg_toast%'
+      GROUP BY 1) t;
+
+-- ClickHouse: clickhouse-client --queries-file table_sizes.sql > table_sizes.json
+SELECT concat('{"engine": "clickhouse", "source": "system.tables.total_rows", "tables": {',
+  arrayStringConcat(groupArray(concat('"', database, '.', name, '": ', toString(total_rows))), ', '), '}}')
+FROM system.tables
+WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') AND total_rows IS NOT NULL AND NOT is_temporary
+FORMAT TSVRaw
+```
+
+Give the output with `codecop learn sizes table_sizes.json` (or `-` for stdin; lines `table rows` work too), the console's
+Table sizes panel on the repository page, MCP `table_sizes {repo, text}`, or the API (`PATCH .../repos/{id}/settings`
+`{"database.table_sizes": "<the output>"}`). A table the catalog never counted (never analyzed) is left out, not read as
+empty. By hand: `[sizes]` in codecop.toml (`"public.orders" = 1200000`) or `codecop learn expect orders --rows N`. Order: a
+real catalog a scan pulled, then `learn expect`, then `[sizes]`, then the listing. Sizes are kept per repository
+(`<learnings dir>/table_sizes.json`; hosted: the repository setting) and every later scan and `codecop report` uses them.
+
+What they change: a saving measured on a larger sandbox table is carried down to the stated size (linearly, when one size
+was measured) and judged against `negligible_saved_ms`; "Problem found, no fix yet" on a table measured larger than its
+stated size is "nothing to fix" when every statement would take under that floor there; a stated size never lets a
+saving "grow" past it. A stated size larger than the one measured changes nothing when only one size was measured: growth
+is not carried up. Without a size the worth words say the measured size was assumed, the report counts "worth judged from
+stated sizes for N of M tables", and when at least `[report] ask_sizes_min_findings` (3) measured fixes assumed a size it
+asks for them in one line.
+
+## Checks
+
+A check is one thing a scan could not settle, written for the coding agent that works in the repository: the size nobody
+stated behind a possible fix (the open question above, with what was measured), an answer the review of the code could
+not give, a measured problem with no fix, a flag whose evidence asks something (how many items a loop sees, whether a
+timeout is set by a caller, how many rows a table holds), a pull request's refactor question, and anything odd the
+review noticed while reading (labelled `N-`). Each has where to look (file, lines, up to 12 lines of code), what was
+measured, what is not known, the answers taken and what happens after each. Its id is stable across scans.
+
+- Read: `codecop checks [--files PATH ...]`, MCP `checks` (local) or `console_checks` (`files` or `pr_number`), the
+  Checks tab of the Learnings page, `GET /orgs/{org}/projects/{project}/checks`. Most valuable first.
+- Answer: `codecop checks answer ID`, MCP `check_answer` / `console_check_answer`, the console, `POST .../checks/{id}/answer`.
+  One of: a size, `no_limit`, yes or no, intended or not, `not_a_problem` with a reason; `evidence` (one `path:line`);
+  `commit`.
+- Trust: what CodeCop can verify is accepted, the rest is kept as said. A size is used by the next scan, which measures at
+  it and settles the check (proven, or too small to matter). A line reference is read (by the next scan when the server
+  does not hold the line): shown, the answer is accepted; not shown, the check is open again with the line CodeCop read.
+  A commit is checked by the next scan. A reason ("intended", "not a problem") settles the check as claimed (an agent)
+  or as said (a person); a person can open it again.
+- Nothing replies live: CodeCop's entries in a check's thread are written when a scan uploads and when an answer arrives.
+- A settled answer is a learning marked as coming from a check (`source.check`): an `expect` for a size, a `decision` for a
+  reason. It is accepted when the answer was verified, claimed otherwise.
+- A rescan never deletes a check or its thread. A check the scan no longer asks is kept as dropped.
+- Settings: `[checks]` in codecop.toml: `enabled` (true), `max_per_run` (200), `snippet_lines` (3 per cited line).
 
 ## Commands
 
@@ -129,6 +206,8 @@ codecop learn show L-3fa91c2e                    # one note with its history and
 codecop learn add "Admin search keeps OFFSET paging: few pages" --about file:api/search.py --kind decision
 codecop learn add "..." --replaces L-3fa91c2e    # supersede
 codecop learn expect orders --rows 40000000 --why "from the dashboard"
+codecop learn sizes --query postgres             # the read-only catalog query (clickhouse too); run it yourself
+codecop learn sizes table_sizes.json             # its output (or lines `table rows`): real sizes for every table
 codecop learn expect --about entry:'POST /documents' --body-bytes 200k --max 10m --ask Q-41c2
 codecop learn expect --about entry:'POST /documents' --calls-per-day 50000   # heat reads it
 codecop learn questions [--json]                 # the open questions of the last scan

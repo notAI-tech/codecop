@@ -29,7 +29,7 @@ LIBRARY = "activerecord"
 DEFAULTS = {
     "ar_max_inline_depth": 3,       # scopes / class methods inlined inside one another
     "ar_max_preload_depth": 4,      # nested includes followed from one call
-    "ar_marker_chars": 80,          # longest source expression kept inside one «run-time part»
+    "ar_marker_chars": 2000,        # longest source expression kept inside one «run-time part»
     "ar_batch_size": 1000,          # find_each / in_batches default batch size (ActiveRecord's own default)
     "ar_page_size": 25,             # Kaminari `page` default page size
 }
@@ -199,7 +199,9 @@ def pair_key(pair) -> str | None:
 
 
 def pair_value(pair):
-    return pair.child_by_field_name("value")
+    """The value of a pair; for a shorthand pair (`find_by(account:)`, Ruby 3.1) the key, which names the local."""
+    v = pair.child_by_field_name("value")
+    return v if v is not None or pair.child_by_field_name("key") is None else pair.child_by_field_name("key")
 
 
 def const_text(node) -> str | None:
@@ -247,6 +249,7 @@ class Model:
     prefix: str | None = None                                       # module table_name_prefix
     discard_column: str = ""                                        # the discard gem's column, when set
     database: str = ""                                              # `connects_to database: {writing: :x}`: x
+    consts: dict = field(default_factory=dict)                      # NAME -> value node (`STATUSES = %i[a b].freeze`)
 
 
 def _params(node) -> list[str]:
@@ -297,6 +300,7 @@ class Models:
     def __init__(self) -> None:
         self.by_name: dict[str, Model] = {}
         self.schema_tables: dict[str, set[str]] = {}       # table -> columns (from schema.rb / migrations)
+        self.schema_unique: dict[str, list[set[str]]] = {}  # table -> column sets of its unique indexes and primary key
 
     # -- collection
     def collect(self, rel: str, root) -> None:
@@ -330,6 +334,8 @@ class Models:
             t = s.type
             if t == "assignment":
                 left, right = s.child_by_field_name("left"), s.child_by_field_name("right")
+                if left is not None and left.type == "constant" and right is not None:
+                    m.consts[txt(left)] = right
                 if left is not None and left.type == "call" and txt(left.child_by_field_name("receiver")) == "self":
                     attr = txt(left.child_by_field_name("method"))
                     if attr == "table_name":
@@ -453,12 +459,28 @@ class Models:
         else:                                          # enum status: { a: 0 }
             for k, v in opts.items():
                 if k and not k.startswith("_") and k not in ("prefix", "suffix", "default", "scopes") and v is not None \
-                        and v.type in ("hash", "array"):
+                        and self._enum_mapping(m, v):
                     col, values = k, v
                     break
         if col is None or values is None:
             return
+        mapping = self._enum_mapping(m, values)
+        if mapping:
+            self._enum_add(m, col, mapping, opts)
+
+    def _enum_mapping(self, m: Model, values, depth: int = 0) -> dict[str, str]:
+        """{name: stored value sql} of an enum's values: a hash, an array, %i[] / %w[], a constant holding one, or
+        `A.merge(B)` of two."""
+        values = self._const_value(m, values)
         mapping: dict[str, str] = {}
+        if values is None or depth > 3:
+            return mapping
+        if values.type == "call" and txt(values.child_by_field_name("method")) == "merge":
+            a = values.child_by_field_name("arguments")
+            args = list(a.named_children) if a is not None else []
+            left = self._enum_mapping(m, values.child_by_field_name("receiver"), depth + 1)
+            right = self._enum_mapping(m, args[0], depth + 1) if len(args) == 1 else {}
+            return {**left, **right} if left and right else {}
         if values.type == "hash":
             for p in values.named_children:
                 if p.type == "pair":
@@ -473,8 +495,22 @@ class Models:
         elif values.type == "string_array" or values.type == "symbol_array":
             for i, c in enumerate(values.named_children):
                 mapping[txt(c)] = str(i)
-        if mapping:
-            self._enum_add(m, col, mapping, opts)
+        return mapping
+
+    def _const_value(self, m: Model, node, depth: int = 0):
+        """`STATUSES` (a constant of the model or around it, `.freeze` aside) -> the literal it holds."""
+        while node is not None and node.type == "call" and txt(node.child_by_field_name("method")) in ("freeze", "dup") \
+                and node.child_by_field_name("arguments") is None:
+            node = node.child_by_field_name("receiver")
+        if node is None or node.type not in ("constant", "scope_resolution") or depth > 3:
+            return node
+        name = const_text(node) or ""
+        owner, _, short = name.rpartition("::")
+        for cand in ([self.lookup(owner, m.name.split("::"))] if owner else []) + [m] + \
+                [self.by_name.get("::".join(m.name.split("::")[:i])) for i in range(len(m.name.split("::")) - 1, 0, -1)]:
+            if cand is not None and short in cand.consts:
+                return self._const_value(cand, cand.consts[short], depth + 1)
+        return node
 
     @staticmethod
     def _enum_value(v) -> str:
@@ -605,7 +641,16 @@ class Models:
 
     def assoc_model(self, m: Model, a: Assoc) -> Model | None:
         cname = a.class_name or classify(a.name)
-        return self.model(cname, m.name.split("::")) or self.model(cname, m.nesting)
+        # Rails resolves the class name from the class that declares the association (an inherited `has_many :items`
+        # on `Order` is `Order::Item` for every subclass too): m first, then its parents
+        x, seen = m, set()
+        while x is not None and id(x) not in seen:
+            seen.add(id(x))
+            got = self.model(cname, x.name.split("::")) or self.model(cname, x.nesting)
+            if got is not None:
+                return got
+            x = self.parent(x)
+        return None
 
     def default_scopes(self, m: Model) -> list:
         out = []
@@ -1150,8 +1195,17 @@ class Translator:
                 q.notes.append(f"class method `{meth}` is not a single query expression: its conditions are a run-time part")
                 return True
         if sc is None:
+            if meth.rstrip("!") == "find_by_token_for":
+                # Rails generates_token_for: the signed token is checked in Ruby, then the record is read by its key
+                q.wheres.append(f"{self.col(q.table, 'id')} = «id from the signed token»")
+                q.limit = "1"
+                return True
             if meth.startswith(("find_by_", "find_all_by_")):    # dynamic finders
                 cols = meth.split("_by_", 1)[1].rstrip("!").split("_and_")
+                known = self.models.columns(q.table)
+                if known is not None and not set(cols) <= set(known):
+                    # not a finder on columns the table has (a method a library or concern adds): not read as one
+                    return False
                 for c, v in zip(cols, pos):
                     q.wheres.append(self.predicate(q.table, c, v, ctx, q.model))
                 q.limit = "1" if meth.startswith("find_by_") else q.limit
@@ -1797,8 +1851,14 @@ class Translator:
             sel.limit = "1"
             if meth.startswith("create_or_find"):
                 body, _ = self.insert(q, pos, pairs, ctx)
-                out.append((body, "insert", "first; on a unique violation the row is read"))
-                out.append((self.render_select(sel), "select", ""))
+                keys = self.models.schema_unique.get(t)
+                eq = {c for w in sel.wheres for c in re.findall(r'(?:^|\s)"?\w+"?\."?(\w+)"?\s*=\s', " " + w)}
+                if keys is not None and not any(k and k <= eq for k in keys):
+                    # the read runs only after RecordNotUnique, and no unique key covers these columns: it cannot happen
+                    out.append((body, "insert", "the read after a unique violation cannot happen: no unique key covers the columns"))
+                else:
+                    out.append((body, "insert", "first; on a unique violation the row is read"))
+                    out.append((self.render_select(sel), "select", "only after a unique violation"))
             else:
                 out.append((self.render_select(sel), "select", ""))
                 if not meth.endswith("initialize_by"):

@@ -27,9 +27,8 @@ CHANGE_LABEL = {"filter_first_prewhere": "key predicates in PREWHERE", "probe_be
 PROOF_LABEL = {"sandbox": "provable in the sandbox", "needs_agent": "needs the agent (paid step)", "evidence_only": "evidence only",
                "trade_off": "trade-off"}
 PROOF_CLASS = {"sandbox": "verified", "needs_agent": "unverified", "evidence_only": "unverified dashed", "trade_off": "unverified dashed"}
-from .fixgroups import display_state  # noqa: E402
+from .fixgroups import STATE_LABEL, display_state  # noqa: E402
 
-STATE_LABEL = {"suggested": "Faster, can choke the service it calls", "fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 SHORT = {"empty_reads": "Empty runs", "key_unusable": "Key or time bound", "heavy_columns": "Heavy columns", "count_page": "Count + page"}
 COLORS = {"empty_reads": "#2f5fd0", "key_unusable": "#b3261e", "heavy_columns": "#9a6700", "count_page": "#6a4fc7", "none": "#c9ccd1"}
 VERIFY_LABEL = {"reads_the_same_table": "reads the same table", "keeps_every_row": "keeps every row (no filter, grouping or join)",

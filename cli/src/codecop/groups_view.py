@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import html
 
-from .groupbench import STATE_WORDS, WORDS
+from .groupbench import WORDS
+from .fixgroups import STATE_LABEL as STATE_WORDS   # the words a person reads; groupbench.STATE_WORDS stays the hand-off's
 from .patterns_view import human_bytes, pct
 from .formerly import code as _code  # next-step codes stored before the rename
 

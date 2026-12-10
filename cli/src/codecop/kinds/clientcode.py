@@ -7,7 +7,9 @@ that holds a worker, a regex that holds a request) set these aside; the rules ar
   served to browsers        a plain JS file under public/, static/, assets/ or www/: a server serves it, browsers run it
   listed in an ignore file  a path matched by .gitignore (any level), .prettierignore or .eslintignore at the root
                             (generated or local files that a copy without git still carries)
-  client package            the nearest package.json depends on react-native or expo (an app or SDK on a phone)
+  client package            the nearest package.json depends on react-native or expo (an app or SDK on a phone), or is an
+                            editor plugin or a browser extension (obsidian, vscode, chrome)
+  browser source            `browser_source`: a file that fetches a relative URL or uses the page, storage or keepalive
 
 Reads files only; nothing of the repository runs. Results are cached per root.
 """
@@ -27,6 +29,14 @@ MINIFIED = re.compile(r"[.-]min\.[cm]?js$", re.I)
 BUNDLE_HEAD = re.compile(r"var __defProp\s*=\s*Object\.defineProperty|__webpack_require__|/\*{3,}/|\bSystem\.register\(|"
                          r"//# sourceMappingURL=|^\s*\(\(\)\s*=>\s*\{\s*$|^\s*!function\(\w,\w\)\{", re.M)
 CLIENT_DEPS = ("react-native", "expo")
+# a plugin that runs on the user's machine (listed under devDependencies as often as dependencies)
+PLUGIN_DEPS = ("obsidian", "@types/vscode", "@types/chrome", "webextension-polyfill")
+BUNDLE_NAME = re.compile(r"[.-](standalone|bundle|umd)\.[cm]?js$", re.I)
+# what only a browser has: a relative URL given to fetch (Node's fetch refuses one), the page, storage, a request kept
+# alive past the page
+BROWSER_API = re.compile(r"\bfetch\(\s*[`'\"]/(?!/)|(?<![\w.$])document\.(?:querySelector|getElementById|createElement|addEventListener|cookie|body)\b|"
+                         r"(?<![\w.$])window\.(?:location|addEventListener|localStorage)\b|(?<![\w.$])(?:localStorage|sessionStorage)\.\w|"
+                         r"\bnavigator\.sendBeacon\b|\bkeepalive\s*:\s*true")
 # a front-end tree: an entry point the trace finds into it is a guess across the network
 FRONT_END_TREE = re.compile(r"(^|/)(frontend|front-end|web-ui|webui|webapp|client|ui|extension|chrome-extension|renderer)/", re.I)
 ROOT_IGNORES = (".prettierignore", ".eslintignore")
@@ -142,7 +152,8 @@ def _client_package(root: Path, rel: str) -> str:
                 deps = {}
                 for k in ("dependencies", "peerDependencies"):
                     deps.update(doc.get(k) or {} if isinstance(doc, dict) else {})
-                got = next((d for d in CLIENT_DEPS if d in deps), "") or "-"
+                dev = dict(deps, **(doc.get("devDependencies") or {} if isinstance(doc, dict) else {}))
+                got = next((d for d in CLIENT_DEPS if d in deps), "") or next((d for d in PLUGIN_DEPS if d in dev), "") or "-"
             with _LOCK:
                 _MEMO[key] = got
         if got and got != "-":
@@ -152,12 +163,68 @@ def _client_package(root: Path, rel: str) -> str:
         p = p.parent
 
 
+# a browser UI framework, and what makes a package run on a server too (a server or full-stack framework, a worker
+# runtime, a data-store driver or ORM); listed in dependencies or devDependencies
+UI_DEPS = ("react-dom", "vue", "svelte", "@angular/core", "preact", "solid-js", "inferno", "lit")
+SERVER_DEPS = re.compile(r"^(?:next|nuxt|@nuxt/.+|@sveltejs/kit|@remix-run/(?:node|serve|server-runtime|cloudflare)|@react-router/(?:node|serve)|"
+                         r"astro|gatsby|vike|vite-plugin-ssr|@tanstack/(?:react-)?start|@solidjs/start|@builder\.io/qwik-city|"
+                         r"@angular/ssr|@nguniversal/.+|express|fastify|koa|hono|@hapi/hapi|restify|@nestjs/core|@trpc/server|"
+                         r"@apollo/server|apollo-server(?:-.+)?|graphql-yoga|inferno-server|electron|wrangler|@cloudflare/workers-types|"
+                         r"@temporalio/worker|bullmq|pg|postgres|mysql2?|mongodb|mongoose|redis|ioredis|better-sqlite3|sqlite3|"
+                         r"prisma|@prisma/client|typeorm|sequelize|drizzle-orm|knex|@mikro-orm/core|kysely)$")
+# a file that serves or reaches the machine itself: kept as server code even inside a front-end package
+SERVER_SOURCE = re.compile(r"""\b(?:https?|net|http2)\.createServer\(|\b(?:Deno|Bun)\.serve\(|addEventListener\(\s*['"]fetch['"]|"""
+                           r"""(?:from\s+|require\(\s*)['"](?:node:)?(?:http|https|http2|net|child_process|express|fastify|koa|hono)['"]""")
+
+
+def front_end_package(root: Path, rel: str) -> str:
+    """The UI framework of a front-end-only package holding `rel` ('' when none): the nearest package.json that names a
+    browser UI framework or a server dependency names a UI framework and nothing that runs on a server. A browser bundle
+    (a React/Vue/Svelte single-page app) sends its requests over the network; Next.js, Nuxt, SvelteKit, Node servers,
+    workers and packages with a database driver stay server code. Deno and packages with no package.json are not judged."""
+    p = (Path(root) / rel).parent
+    top = Path(root).resolve()
+    while True:
+        pj = p / "package.json"
+        key = ("fe", str(pj))
+        with _LOCK:
+            got = _MEMO.get(key)
+        if got is None:
+            got = ""
+            if pj.is_file():
+                try:
+                    doc = json.loads(_read(pj))
+                except ValueError:
+                    doc = {}
+                deps: dict = {}
+                for k in ("dependencies", "peerDependencies", "devDependencies"):
+                    v = doc.get(k) if isinstance(doc, dict) else None
+                    deps.update(v if isinstance(v, dict) else {})
+                if any(SERVER_DEPS.match(d) for d in deps):
+                    got = "-"
+                else:
+                    got = next((d for d in UI_DEPS if d in deps), "")
+            with _LOCK:
+                _MEMO[key] = got
+        if got:
+            return "" if got == "-" else got
+        if p.resolve() == top or p == p.parent:
+            return ""
+        p = p.parent
+
+
+def browser_source(src: str) -> str:
+    """The browser-only API a source file uses ('' when none): its code runs in a page, not on a server."""
+    m = BROWSER_API.search(src or "")
+    return " ".join(m.group(0).split())[:40] if m else ""
+
+
 def reason(root, rel: str) -> str:
     """Why a file is not server code ('' when nothing here says so)."""
     if not rel:
         return ""
     js = bool(JS_FILE.search(rel))
-    if MINIFIED.search(rel) or js and BUILT_DIR.search(rel):
+    if MINIFIED.search(rel) or js and (BUILT_DIR.search(rel) or BUNDLE_NAME.search(rel)):
         return "built or bundled output"
     if root is None:
         return ""

@@ -29,10 +29,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .sqlcut import for_display
+
 RULES = ("Rules: nothing is a win unless the sandbox verified it (same rows, reads less). A trade-off is not a win. "
          "Sandbox figures are ratios on generated data, never production time or size. \"Not judged\" means the sandbox "
          "is not like production for that measure: use the ratio for direction only. An estimate is not a saving.")
 
+# The words `codecop mcp` returns (kept as they are: tool results do not change). What people read is
+# fixgroups.STATE_LABEL; SHOWN below tells the agent which words to use with people.
+SHOWN = ('When you tell a person a state, use the words they see: "Needs another fix" is shown to people as "Problem found, '
+         'no fix yet", "Not judged" / "Could not be judged" as "Couldn\'t test", "Nothing to gain" as "Nothing to fix".')
 STATE = {"suggested": "Faster, can choke the service it calls (suggested, not proven)", "fixed": "Fixed (verified in the sandbox)", "blocked": "Needs another fix", "not_judged": "Not judged",
          "nothing_to_gain": "Nothing to gain", "": "Not examined"}
 GRADE = {"close": "close (within x1.5 of production)", "near": "near (within x3 of production)", "off": "off (not like production)",
@@ -112,12 +118,15 @@ class Stage:
     def learnings(self):
         """The repository's learnings store (learnings.py), made on first use; None when there is no repository to read."""
         if self._learnings is None:
-            root = self.learn_root or self.repo or (self.out.parent if self.out.name == ".codecop" else None)
+            from . import statedir
+            root = self.learn_root or self.repo or statedir.root_of(self.out)
             import os
             from . import learnings as learnings_mod
             if root is None and not os.environ.get(learnings_mod.ENV_DIR):
                 return None
             self._learnings = learnings_mod.Store(root, self.out)
+            if root is not None and Path(self.out).resolve() == statedir.out_dir(root, migrate=False).resolve():
+                learnings_mod.asked(self._learnings)    # the default out dir: a calling agent's note goes to the repository's
         return self._learnings
 
     def notes_lines(self, **match) -> list[str]:
@@ -258,7 +267,8 @@ class Stage:
             from .fixgroups import SUGGESTED_REASONS, suggested_words
             if o.get("reason") in SUGGESTED_REASONS:
                 return "suggested", suggested_words(o)
-            return o.get("state") or "", REASON_LABEL.get(o.get("reason"), (o.get("reason") or "").replace("_", " "))
+            from .sceptic import said
+            return o.get("state") or "", REASON_LABEL.get(o.get("reason"), (o.get("reason") or "").replace("_", " ")) + said(f)
         for c in self.scen_by_site.get(sid or "", []):
             o = c.get("outcome") or {}
             if o.get("state"):
@@ -275,7 +285,7 @@ def _tail(st: Stage, files: list[str], basis: str) -> str:
 
 # --- 1. priorities -----------------------------------------------------------------------------------------------------
 
-def priorities(st: Stage, limit: int = 10, state: str = "") -> str:
+def priorities(st: Stage, limit: int = 10, state: str = "", show_all: bool = False) -> str:
     """What to fix first: statements by their measured share of all bytes the database read, with their state."""
     st.refresh()
     limit = max(1, min(int(limit or 10), 100))
@@ -309,32 +319,42 @@ def priorities(st: Stage, limit: int = 10, state: str = "") -> str:
         # no pull: what CodeCop found, by its own order; nothing is ranked by cost
         out = ["No production load in this out dir (run `codecop db pull`, then `codecop scan`): nothing can be ranked by cost. "
                "Findings in CodeCop's order, NOT measured in production:"]
-        for f in st.findings[:limit]:
+        from . import showless      # by default: proven, measured problems, possible fixes (the rest: _flagged_lines' count)
+        for f in [f for f in st.findings if show_all or state or not showless.finding_why(f)][:limit]:
             if state and (f.get("outcome") or {}).get("state") != state:
                 continue
             s, why = st.state_of(None, f)
             site = f.get("site") or {}
             out.append(f"- {f.get('finding')} {site.get('file')}:{site.get('line')} {site.get('symbol') or ''}".rstrip()
                        + f" | {f.get('title', '')} | state: {STATE.get(s, s)}" + (f" ({why})" if why else ""))
-        return "\n".join(out + _flagged_lines(st, limit) + ["", _tail(st, ["findings.json", "inventory.json"], "[claimed] CodeCop's order (static score, severity); no production figures")])
+        return "\n".join(out + _flagged_lines(st, limit, show_all) + ["", _tail(st, ["findings.json", "inventory.json"], "[claimed] CodeCop's order (static score, severity); no production figures")])
     rows.sort(key=lambda r: -r[0])
     total = sum(1 for _ in rows)
     out = [f"{total} statement{'s' if total != 1 else ''} with measured load; top {min(limit, total)} by share of all bytes read "
            f"({st.window()['text']}):"]
     for i, (_, line) in enumerate(rows[:limit], 1):
         out.append(f"{i}. {line}")
-    return "\n".join(out + _flagged_lines(st, limit) + ["", "Next: `statement` with a file:line or id for the evidence; `not_asked` for what CodeCop has not asked yet.",
+    return "\n".join(out + _flagged_lines(st, limit, show_all) + ["", "Next: `statement` with a file:line or id for the evidence; `not_asked` for what CodeCop has not asked yet.",
                             _tail(st, files, "[production] the pulled query log; states from CodeCop's sandbox and rules")])
 
 
-def _flagged_lines(st: Stage, limit: int) -> list[str]:
-    """Flagged (flagged.py): worth a look and not verified wins, by estimated impact at the plausible size, each with its next step."""
-    from . import flagged
-    fl = (st.docs.get("findings.json") or {}).get("flagged") or {}
+def _flagged_lines(st: Stage, limit: int, show_all: bool = False) -> list[str]:
+    """Flagged (flagged.py): worth a look and not verified wins, by estimated impact at the plausible size, each with its next step.
+    By default only the possible fixes among them, and one line of counts for the rest (showless.py); all of it with all=true."""
+    from . import flagged, notmeasured, showless
+    fd = st.docs.get("findings.json") or {}
+    fl = showless.shown_flagged(fd.get("flagged"), "all" if show_all else "proven")
     items = fl.get("items") or []
+    # what looks like a problem and no sandbox measured: one line, the items with `likely` {"unmeasured": true}
+    nm = notmeasured.line(fd.get("not_measured")) if show_all else ""
+    nm_lines = ["", nm + " (not findings, never wins; list: `likely` with unmeasured=true)"] if nm else []
+    rest = "" if show_all else showless.line(fd.get("default_view"))
+    lk = [] if show_all else showless.likely_lines(showless.split_not_measured(fd.get("not_measured"))[0], limit)
+    nm_lines += ["", *lk] if lk else []
+    nm_lines += ["", rest + "; every one with all=true"] if rest else []
     if not items:
-        return []
-    out = ["", flagged.headline(fl) + " (estimates are said as estimates; none of these is a verified win):"]
+        return nm_lines
+    out = nm_lines + ["", flagged.headline(fl) + " (estimates are said as estimates; none of these is a verified win):"]
     for i, x in enumerate(items[:limit], 1):
         out.append(f"{i}. [{flagged.GROUP_WORDS[x['group']]}] {x['file']}:{x['line']} | {x['finding']} | {x['title'][:100]}"
                    f"\n   {(x['estimate'] or x['evidence'])[:300]}\n   next: {x['next_step']['words'][:200]}")
@@ -412,7 +432,7 @@ def _site_block(st: Stage, sid: str) -> list[str]:
     s = st.sites.get(sid) or {}
     out = [f"## {st.place(sid)} (call site {sid}, {s.get('statement') or '?'} on {', '.join(short(t) for t in s.get('tables') or []) or 'unknown tables'})"]
     if s.get("sql"):
-        out.append("SQL: " + re.sub(r"\s+", " ", s["sql"]).strip()[:600])
+        out.append("SQL: " + for_display(re.sub(r"\s+", " ", s["sql"]).strip(), 600))
     row = st.site_load.get(sid)
     out.append(st.load_line(row) if isinstance(row, dict) else "[production] not seen in the query log" if st.site_load
                else "[production] no pull in this out dir: not measured")
@@ -531,10 +551,10 @@ def _handoff(f: dict, judged: bool) -> str:
 
 # --- findings of any kind ---------------------------------------------------------------------------------------------
 
-def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, agent: str = "") -> str:
+def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, agent: str = "", show_all: bool = False) -> str:
     """Findings of one kind (query, regex, transaction, ...) or of every kind, with their state, harm and best measure."""
-    from .kinds import STATE_WORDS, harm_words, proof_lines, reason_words
-    from . import attribution
+    from .kinds import HIGH_THROUGHPUT, STATE_WORDS, harm_words, high_throughput, proof_lines, reason_words
+    from . import attribution, fixgroups, precision, showless
     st.refresh()
     limit = max(1, min(int(limit or 20), 200))
     index = attribution.site_index(st.docs["inventory.json"])
@@ -542,6 +562,14 @@ def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, a
     rows = [f for f in st.findings + st.other if (not kind or (f.get("kind") or "query") == kind)
             and (not state or (f.get("outcome") or {}).get("state") == state)
             and (not agent or ((by[id(f)] or {}).get("agent") or "unknown").lower() == agent.lower())]
+    # by default (no state asked): only what was proven, measured problems and possible fixes; the rest as counts
+    left: dict[str, int] = {}
+    if not show_all and not state:
+        for f in rows:
+            why = showless.finding_why(f)
+            if why:
+                left[why] = left.get(why, 0) + 1
+        rows = [f for f in rows if not showless.finding_why(f)]
     if not kind:
         # every kind together: proven gain first, then how hot the code path is × the gain (heat.py); a finding without
         # heat keeps its place after those that have it
@@ -550,16 +578,27 @@ def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, a
     counts = {"query": len(st.findings), **{k: int(v.get("findings") or 0) for k, v in st.kinds.items()}}
     out = ["Findings by kind: " + ", ".join(f"{k} {n}" for k, n in counts.items()) + f". Shown: {min(limit, len(rows))} of {len(rows)}"
            + (f" ({kind})" if kind else "") + (f" in state {state}" if state else "") + "."]
+    if left:
+        out.append(f"Not shown by default: {sum(left.values())} (" + " · ".join(f"{n} {showless.WORDS.get(r, r)}" for r, n in left.items())
+                   + "); every one with all=true or a state.")
     for f in rows[:limit]:
         site, o = f.get("site") or {}, f.get("outcome") or {}
         k = f.get("kind") or "query"
         best = next((line[2:] for line in proof_lines(k, f.get("proof"))[1:2] if line.startswith("- ")), "")
-        out.append(f"- {f.get('finding')} [{k}] {site.get('file')}:{site.get('line')} | {f.get('title', '')} | "
-                   f"{STATE_WORDS.get(o.get('state'), 'no state')}" + (f" ({reason_words(k, o['reason'])})" if o.get("reason") else "")
-                   + (f" | {harm_words(k, f['harm'])}" if f.get("harm") in ("correctness", "both") else "")
+        ps = fixgroups.proof_state(f)       # a possible or a minor fix is said as that, never as fixed
+        said = (f"Possible fix: {precision.possible_words(f) or 'measured at a size nobody stated'}" if ps == "possible"
+                else f"{fixgroups.GOOD_PRACTICE}{' [' + HIGH_THROUGHPUT + ']' if high_throughput(f) else ''}: "
+                     f"{precision.good_practice_words(f)} (not counted as a fix)" if ps == "good_practice"
+                else "Minor fix: same results, a small saving; worth doing only if you are already editing this code" if ps in fixgroups.MINOR
+                else STATE_WORDS.get(o.get('state'), 'no state') + (f" ({reason_words(k, o['reason'])})" if o.get("reason") else ""))
+        out.append(f"- {f.get('finding')} [{k}] {site.get('file')}:{site.get('line')} | {f.get('title', '')} | {said}"
+                   + (f" | {harm_words(k, f['harm'], f.get('rule') or f.get('scenario') or '')}" if f.get("harm") in ("correctness", "both") else "")
                    + (f" | {best}" if best else "")
                    + (f" | heat: {f['heat'].get('words')} [{f['heat'].get('source')}]" if isinstance(f.get("heat"), dict) else "")
                    + (f" | written by: {attribution.label(by[id(f)])} [best effort]" if by[id(f)] else ""))
+        if k == "loop":         # event-loop flags of one file: one entry, its sites beneath
+            from .kinds.loop import wide
+            out += wide.site_lines(f)
     return "\n".join(out + ["", "Next: `statement` with a finding id for its proof and hand-off.",
                             _tail(st, ["findings.json"], "[sandbox] proof measured on generated inputs or schedules; [claimed] not measured")])
 
@@ -737,14 +776,14 @@ TOOLS = [
     {"name": "priorities",
      "description": "What to fix first: the application's database statements ranked by their MEASURED share of all bytes "
                     "the production database read (from the pulled query log), each with its file:line and its state "
-                    "(Fixed = verified in the sandbox, Needs another fix, Not judged, Nothing to gain, Not examined). Use "
+                    "(Fixed = verified in the sandbox, Needs another fix, Not judged, Nothing to gain, Not examined). " + SHOWN + " Use "
                     "it before choosing database work; code alone cannot rank statements by cost. "
                     "Then the Flagged list: risks, savings that matter only at a larger size (estimates), trade-offs, "
                     "what a rule noticed and did not prove, ordered by estimated impact, each with its next step; never verified wins.",
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "How many statements (default 10)."},
          "state": {"type": "string", "enum": ["", "fixed", "blocked", "not_judged", "nothing_to_gain"],
-                   "description": "Only statements in this state (blocked = needs another fix)."}}, "additionalProperties": False}},
+                   "description": "Only statements in this state (blocked = problem found, no fix yet; printed as \"Needs another fix\")."}, "all": {"type": "boolean", "description": "Everything, not only what was proven on trustworthy ground (default: fixes measured with the same output, measured problems, possible fixes; the rest as one line of counts)."}}, "additionalProperties": False}},
     {"name": "statement",
      "description": "The evidence for one statement or call site: give file:line (as in the code), a finding id (Q-011, "
                     "O-002) or a call-site id. Returns today's production load, every change CodeCop measured in the sandbox "
@@ -768,13 +807,14 @@ TOOLS = [
     {"name": "findings",
      "description": "Findings of every kind CodeCop checks (query: database statements; regex; transaction; others as they are "
                     "added), or of one kind: each with its place, state (Fixed = verified, Needs another fix, Not judged, "
-                    "Nothing to gain), whether the harm is a wrong result under concurrency, and its best measure before -> after.",
+                    "Nothing to gain), whether it is a correctness bug (a wrong result measured) or fails at scale (an error past a size "
+                    "the sandbox reached, the size stated), and its best measure before -> after. " + SHOWN,
      "inputSchema": {"type": "object", "properties": {
          "kind": {"type": "string", "description": "query, regex, transaction, ... (empty: every kind)."},
          "state": {"type": "string", "enum": ["", "fixed", "blocked", "not_judged", "nothing_to_gain"]},
          "agent": {"type": "string", "description": "Best effort, from git history: the coding agent that wrote the line (Claude, "
                                                     "Codex, Cursor, ...), `none` (no agent signal) or `unknown`."},
-         "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, "additionalProperties": False}},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 200}, "all": {"type": "boolean", "description": "Everything, not only what was proven on trustworthy ground (default: fixes measured with the same output, measured problems, possible fixes; the rest as one line of counts)."}}, "additionalProperties": False}},
     {"name": "not_asked",
      "description": "What CodeCop has not asked its agent about yet (the run's budget stopped before it) and the statements "
                     "waiting for a variant, with the command that asks them. Use it when a statement is Not judged.",
@@ -789,7 +829,7 @@ def call(st: Stage, name: str, args: dict) -> str:
     """Run one tool by name; ValueError for an unknown tool or a missing argument."""
     args = args if isinstance(args, dict) else {}
     if name == "priorities":
-        return priorities(st, int(args.get("limit") or 10), str(args.get("state") or ""))
+        return priorities(st, int(args.get("limit") or 10), str(args.get("state") or ""), args.get("all") is True)
     if name == "statement":
         if not args.get("at"):
             raise ValueError("`at` is required: file:line, a finding id or a call-site id")
@@ -809,5 +849,5 @@ def call(st: Stage, name: str, args: dict) -> str:
         return learnmcp.read(st, args)
     if name == "findings":
         return findings_list(st, str(args.get("kind") or ""), str(args.get("state") or ""), int(args.get("limit") or 20),
-                             str(args.get("agent") or ""))
+                             str(args.get("agent") or ""), args.get("all") is True)
     raise ValueError(f"unknown tool {name!r}")

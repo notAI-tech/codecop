@@ -1722,7 +1722,8 @@ def repository_definition(inventory: dict, name: str, engine: str) -> dict | Non
         pk = t.get("primary_key") or ""
         sql = f'CREATE TABLE {name} (\n  {cols}' + (f",\n  PRIMARY KEY ({pk})" if pk else "") + "\n)"
         extra = [f"CREATE {'UNIQUE ' if ix.get('unique') and not ix.get('primary') else ''}INDEX ON {name} ({', '.join(ix['columns'])})"
-                 for ix in t.get("indexes") or [] if ix.get("columns") and not ix.get("primary")]
+                 + (f" WHERE {ix['where']}" if ix.get("where") else "")
+                 for ix in t.get("indexes") or [] if ix.get("columns") and not ix.get("primary") and not (ix.get("partial") and not ix.get("where"))]
         sql = ";\n".join([sql] + extra)
     return {"name": name, "create_sql": sql, "inferred": True, "source": "repository",
             "basis": f"Written by CodeCop from the repository's definition at {(t.get('defined_at') or [''])[0]}."}

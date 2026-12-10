@@ -88,3 +88,35 @@ def test_data_commands_grow_within_the_budget_and_list(tmp_path):
     assert saved["targets"]["tables"] == {"users": 20000}
     listed = r.invoke(app, ["data", "list", str(tmp_path), "--out", str(out), "--json"])
     assert listed.exit_code == 0 and json.loads(listed.output)[0]["targets"]["tables"] == {"users": 20000}
+
+
+def test_volume_cap_removes_the_oldest_unused_test_data_volumes_only(monkeypatch):
+    """testdata.max_volumes: across out dirs, the oldest volumes past the cap go; never one a container uses, a live
+    run's working copy, or a volume without CodeCop's name."""
+    import os
+    import subprocess
+    vols = {"codecop-td-a-postgres-1": ("saved", "", "2026-01-01"), "codecop-td-b-postgres-1": ("saved", "", "2026-01-02"),
+            "codecop-td-c-postgres-1": ("work", str(os.getpid()), "2026-01-03"), "other-volume": ("saved", "", "2026-01-04"),
+            "codecop-td-d-postgres-1": ("saved", "", "2026-01-05"), "codecop-td-e-postgres-1": ("saved", "", "2026-01-06"),
+            "codecop-td-f-postgres-1": ("saved", "", "2026-01-07")}
+    used, removed = {"codecop-td-b-postgres-1"}, []
+
+    def fake(runtime, *args, timeout=600, input=None):
+        out = ""
+        if args[:2] == ("volume", "ls"):
+            out = "\n".join(vols)
+        elif args[:2] == ("volume", "inspect"):
+            kind, pid, created = vols[args[-1]]
+            out = json.dumps({td.LABEL: kind, td.OUT_LABEL: "x", **({td.OWNER_LABEL: pid} if pid else {})}) + "|" + created
+        elif args[0] == "ps":
+            out = "abc" if args[3].split("=", 1)[1] in used else ""
+        elif args[:2] == ("volume", "rm"):
+            removed.append(args[-1])
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(td, "_rt", fake)
+    got = td.sweep_local("podman", None, {"max_volumes": 3})
+    assert got["over_count"] == 4
+    assert removed == ["codecop-td-a-postgres-1", "codecop-td-d-postgres-1", "codecop-td-e-postgres-1", "codecop-td-f-postgres-1"]
+    removed.clear()
+    assert td.sweep_local("podman", None, {"max_volumes": 0})["over_count"] == 0 and removed == []

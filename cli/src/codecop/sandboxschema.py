@@ -203,7 +203,7 @@ def build_postgres(sb, catalog: dict | None, inventory: dict | None, facts=None,
         # the keys the repository declares stay keys here: an ON CONFLICT names them (the data load builds them plain)
         pk = [c.strip().strip('"`') for c in re.split(r"\s*,\s*", t.get("primary_key") or "") if c.strip()]
         uniques = [pk] if len(pk) > 1 else []
-        uniques += [ix["columns"] for ix in t.get("indexes") or [] if ix.get("unique") and ix.get("columns")]
+        uniques += [ix["columns"] for ix in t.get("indexes") or [] if ix.get("unique") and ix.get("columns") and not ix.get("partial")]
         script = d["create_sql"]
         for cols in uniques:
             script += ";\nCREATE UNIQUE INDEX ON " + _pg_name(exact) + " (" + ", ".join(_pg_name(c) for c in cols) + ")"

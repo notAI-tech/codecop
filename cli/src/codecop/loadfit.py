@@ -8,6 +8,11 @@ when the message names none every column whose profile carries values of its own
 expression) on a column that is not plain text, is replaced by a generator chosen from the column's type alone, the
 fixtures lose their values for it, and the table is loaded once more. What was replaced is recorded on the table's entry
 (`degraded_columns`), so a measurement on it says which column holds made-up values.
+
+The columns of the table's partition key (other than its time columns) get a few distinct values together
+(PARTITION_KEY_DISTINCT, shared out by per_column) instead of one per row: a type-only UUID or text column is unique,
+and a table partitioned by it got one partition, and one part, per row, which no index,
+projection or key rebuild on it finishes in time. The schema-only profile (loopschema.schema_profile) does the same.
 """
 
 from __future__ import annotations
@@ -16,6 +21,8 @@ import re
 
 TEXTISH = re.compile(r"^(?:text|varchar|character varying|citext|string|name)\b", re.I)
 _WRAP = re.compile(r"^(?:Nullable|LowCardinality)\((.*)\)$", re.S)
+PARTITION_KEY_DISTINCT = 4    # setting partition_key_distinct under [bench]: generated combinations of a partition key
+TIME_TYPE = re.compile(r"(?i)^(date|timestamp|datetime)")
 
 
 def _base(t: str) -> str:
@@ -27,11 +34,30 @@ def _base(t: str) -> str:
         t = m.group(1).strip()
 
 
-def type_only(col: dict, col_type: str) -> dict:
-    """A generator for the column from its type alone: no pinned, listed or computed values of the profile."""
+def partition_columns(create_sql: str, names) -> set[str]:
+    """The columns a table's PARTITION BY names (inside expressions too: toYYYYMM(day), (tenant, day))."""
+    from .apply.clickhouse import clause
+    span = clause(create_sql or "", r"PARTITION\s+BY")
+    if not span:
+        return set()
+    words = set(re.findall(r"[`\"]?(\w+)[`\"]?", create_sql[span[0]:span[1]]))
+    return {n for n in names if n in words}
+
+
+def per_column(keyed: int) -> int:
+    """Distinct values for each of `keyed` generated partition-key columns: together about PARTITION_KEY_DISTINCT."""
+    return max(int(max(int(PARTITION_KEY_DISTINCT), 1) ** (1.0 / max(keyed, 1)) + 1e-9), 1)
+
+
+def type_only(col: dict, col_type: str, distinct: int | None = None) -> dict:
+    """A generator for the column from its type alone: no pinned, listed or computed values of the profile.
+    `distinct`: the column is in the table's partition key, so it gets this many values (per_column), not one per row."""
     bt = _base(col_type)
     low = bt.lower()
     keep = {k: col[k] for k in ("name", "null_fraction") if k in col}
+    if distinct and not re.match(r"(?i)^(enum|bool)", bt) and not TIME_TYPE.match(bt) and not \
+            low.startswith(("array(", "map(", "tuple(", "json", "nested(")):
+        return {**keep, "kind": "key", "distinct": distinct}
     if low.startswith(("array(", "map(", "tuple(", "json", "nested(")) or low.endswith("[]") or low in ("json", "jsonb"):
         return {**keep, "kind": "text", "avg_len": 8}
     if re.match(r"(?i)^enum", bt):
@@ -92,14 +118,16 @@ def suspects(error: str, columns: list[dict], fixtures: list[dict] | None, types
     return out
 
 
-def degrade(columns: list[dict], fixtures: list[dict] | None, names: list[str], types: dict[str, str]) -> tuple[list[dict], list[dict], list[dict]]:
+def degrade(columns: list[dict], fixtures: list[dict] | None, names: list[str], types: dict[str, str],
+            partition: set[str] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """(columns, fixtures, what was replaced): `names` generated from their type alone, their fixture values dropped (a
-    fixture left with no value is dropped too)."""
+    fixture left with no value is dropped too). `partition`: the table's partition-key columns (partition_columns)."""
     gone = set(names)
+    partition = {n for n in partition or () if not TIME_TYPE.match(_base(types.get(n, "")))}
     cols, replaced = [], []
     for c in columns:
         if c.get("name") in gone:
-            new = type_only(c, types.get(c["name"], ""))
+            new = type_only(c, types.get(c["name"], ""), per_column(len(partition)) if c["name"] in partition else None)
             replaced.append({"column": c["name"], "type": types.get(c["name"], ""), "was": c.get("kind"), "now": new["kind"]})
             cols.append(new)
         else:

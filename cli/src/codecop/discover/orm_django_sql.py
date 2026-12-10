@@ -64,6 +64,10 @@ def merge_qs(a: QS, b: QS) -> QS | None:
         k += 1
     if k == len(a.ops) == len(b.ops):
         return a
+    # a branch that returns `.none()` sends nothing and walks no rows: what the other loads with is all that runs
+    none_a, none_b = (any(o.kind == "none" and not o.optional for o in q.ops[k:]) for q in (a, b))
+    if none_a != none_b:
+        return b if none_a else a
     ops = a.ops[:k] + tuple(o.opt() for o in a.ops[k:]) + tuple(o.opt() for o in b.ops[k:])
     notes = a.notes + tuple(n for n in b.notes if n not in a.notes)
     out = QS(a.model, ops, a.roots | b.roots, max(a.conf, b.conf, MEDIUM), notes, a.lazy or b.lazy, a.sink or b.sink, a.qcls or b.qcls)

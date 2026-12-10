@@ -32,6 +32,7 @@
 #                 repo, compared by name) that matches
 #   path_attrs    class attributes whose first string is the path (`PATH = "/x"`)
 #   name_attrs    class attributes whose first string names a non-http entry point
+#   name_file     else the name of a non-http entry point from its file: `{stem}` is the file name without extension
 # `views` on a `[[python.call]]` rule: the handler is a class, not a function.
 #   "class"    its HTTP verb methods, viewset actions and `@action` methods (see `[python.views]`),
 #              one entry point each. `X.as_view()` as the handler of any route rule means the same.
@@ -39,6 +40,11 @@
 #   path_literal  the path argument must be a string literal, else the rule does not apply
 #   "service"  every public method (a gRPC servicer), named `<method> <group 1>/<name>`;
 #              `each_class` is the suffix of the generated base class that lists the service's methods.
+# `[[python.decorator]]` rules also take
+#   built_from    regex: the decorator's receiver is a variable the same file builds from a class that matches
+#   dispatch      true: the function hands each request to a function chosen by its first parameter (`if name == "x":
+#                 return await handle_x(args)`, `case "x":`, `HANDLERS[name](args)` with a module-level mapping):
+#                 one entry point per name, the function it calls as its handler
 
 [common]
 # Names too generic to resolve by name alone. A call to one of these is only
@@ -102,12 +108,28 @@ kind = "http"
 method = "kw:methods"
 path_kwargs = ["path", "rule"]
 
-# MCP servers (FastMCP): a tool, resource or prompt is called by a client request
+# MCP servers (FastMCP): a tool, resource or prompt is called by a client request. The receiver is a variable whose
+# name says so (`mcp`, `notes_mcp`, `server`, `app`), or any variable the file builds from the server class.
 [[python.decorator]]
-match = '^(mcp|server|app)\.(tool|resource|prompt)$'
+match = '^(\w*(?:mcp|MCP|Mcp)\w*|server|app)\.(tool|resource|prompt)$'
 kind = "http"
 method = "MCP"
 path = -1
+
+[[python.decorator]]
+match = '^\w+\.(tool|resource|prompt)$'
+built_from = '(?:^|\.)(?:FastMCP|McpServer|MCPServer)$'
+kind = "http"
+method = "MCP"
+path = -1
+
+# the low-level MCP server: one `@server.call_tool()` function receives every tool call and hands it on by name
+[[python.decorator]]
+match = '^\w+\.(call_tool|read_resource|get_prompt)$'
+kind = "http"
+method = "MCP"
+path = -1
+dispatch = true
 
 # Django REST framework `@api_view(["GET"])` (the path lives in urls.py)
 [[python.decorator]]
@@ -163,6 +185,29 @@ kind = "job"
 match = '(?:^|\.)(subscriber|subscribe|consumer|on_message|kafka_listener|agent)$'
 kind = "consumer"
 name = 0
+
+# Django signals: `@receiver(post_save, sender=Order)`, `@some_signal.connect` (also Celery's signals) and
+# `post_delete.connect(handler, sender=Model)`: the framework calls the handler when the signal is sent (a row saved or
+# deleted, migrations applied, a request started, a task failed).
+[[python.decorator]]
+match = '(?:^|\.)receiver$|^\w+(?:\.\w+)*\.connect$'
+kind = "consumer"
+bare = ["receiver"]
+
+[[python.call]]
+match = '(?:^|\.)(pre_init|post_init|pre_save|post_save|pre_delete|post_delete|m2m_changed|pre_migrate|post_migrate|request_started|request_finished|got_request_exception|setting_changed|user_logged_in|user_logged_out|user_login_failed|connection_created|class_prepared)\.connect$'
+kind = "consumer"
+handler = 0
+handler_kwargs = ["receiver"]
+
+# Template context processors run before every template rendered with a request (`RENDER <function>`): Flask
+# `@app.context_processor` / `@bp.app_context_processor`, and Django's settings list ([[python.setting]] below).
+# Only what the function runs itself counts; a queryset it hands to the template unevaluated runs only where used.
+[[python.decorator]]
+match = '(?:^|\.)(app_)?context_processor$'
+kind = "http"
+method = "RENDER"
+path = -1
 
 # click / typer commands
 [[python.decorator]]
@@ -232,6 +277,7 @@ method = "kw:methods"
 path = 0
 handler = -1
 handler_kwargs = ["endpoint", "view"]
+rooted = true       # `path("x/")` is `/x/`
 
 # APScheduler `scheduler.add_job(fn, "interval", ...)`, `schedule.every().do(fn)`, RQ `queue.enqueue(fn)`
 [[python.call]]
@@ -239,6 +285,13 @@ match = '(?:^|\.)(add_job|add_periodic_task|enqueue|enqueue_in|enqueue_at|add_cr
 kind = "job"
 handler = 0
 handler_kwargs = ["func"]
+
+# arq `cron_jobs = [cron(fn, minute=0)]` (the worker's `functions = [fn, ...]` list is read in origins.py)
+[[python.call]]
+match = '^cron$'
+kind = "job"
+handler = 0
+handler_kwargs = ["coroutine"]
 
 [[python.call]]
 match = '\.do$'
@@ -380,6 +433,7 @@ methods = '^(?:mutate|mutate_and_get_payload|perform_mutation)$'
 bases = 'Mutation$'
 kind = "http"
 method = "GRAPHQL"
+inherit = true          # a mutation that inherits perform_mutation from a base of the repository is one too
 
 # Falcon resources: `on_get(self, req, resp)`
 [[python.class]]
@@ -404,6 +458,7 @@ kind = "job"
 methods = '^handle$'
 bases = '^BaseCommand$'
 kind = "cli"
+name_file = "manage.py {stem}"
 
 # Celery class-based tasks: `class X(Task): def run(...)`
 [[python.class]]
@@ -411,6 +466,14 @@ methods = '^run$'
 bases = '^(Task|PeriodicTask)$'
 kind = "job"
 name_attrs = ["name"]
+
+# Settings that name functions by dotted path, each called by the framework: `"<key>": ["pkg.module.fn", ...]` in any
+# Python file (a list or tuple of strings; paths outside the repository resolve to nothing).
+#   key     the dictionary key or setting name
+[[python.setting]]
+key = "context_processors"
+kind = "http"
+method = "RENDER"
 
 [python.tests]
 function = '^test'
@@ -438,6 +501,20 @@ match = '^(?:\w+::)*route$'
 kind = "http"
 method = "kw:method"
 path = 0
+
+# Tauri: `#[tauri::command] fn save_note(..)`, called by name from the webview (`invoke("save_note")`)
+[[rust.attribute]]
+match = '^tauri::command$'
+kind = "http"
+method = "TAURI"
+name = "fn"
+
+# rmcp: `#[tool(description = "..")] fn get_issue(..)` inside a `#[tool_router]` impl, called by name by an MCP client
+[[rust.attribute]]
+match = '^(rmcp::)?tool$'
+kind = "http"
+method = "MCP"
+name = "fn"
 
 [[rust.attribute]]
 match = '^(tokio|actix_web|actix_rt|async_std|rocket|ntex)::main$|^(rocket::)?launch$'
@@ -534,6 +611,18 @@ structs = true
 each_method = true
 each_interface = "Server"
 
+# connect-go (protoc-gen-connect-go): `path, h := foov1connect.NewFooServiceHandler(impl, opts...)`. As with gRPC, every
+# method of the generated `FooServiceHandler` interface is an entry point of its own.
+[[go.call]]
+match = 'connect\.New(\w+)Handler$'
+kind = "http"
+method = "RPC"
+path = -1
+handler = 0
+structs = true
+each_method = true
+each_interface = "Handler"
+
 # robfig/cron `c.AddFunc("@every 1m", fn)`, gocron `s.Every(1).Minute().Do(fn)`
 [[go.call]]
 match = '\.(AddFunc|AddJob)$'
@@ -599,7 +688,7 @@ kind = "http"
 method = "$1"
 
 [[java.annotation]]
-match = '^(Scheduled|Schedules|SchedulerLock)$'
+match = '^(Scheduled|Schedules|SchedulerLock|Async)$'
 kind = "job"
 
 # Spring GraphQL, Spring WebSocket / STOMP, Spring Cloud Stream function beans are not covered
@@ -646,6 +735,34 @@ via = '^(run|onApplicationEvent|start|afterPropertiesSet)$'
 match = '^(Job|QuartzJobBean|Tasklet)$'
 kind = "job"
 via = '^(execute|executeInternal)$'
+
+# Spring Batch chunk steps and listeners: the job runs the step's reader, processor and writer
+[[java.interface]]
+match = '^(ItemReader|ItemStreamReader|ItemProcessor|ItemWriter|ItemStreamWriter|StepExecutionListener|JobExecutionListener|ChunkListener)$'
+kind = "job"
+via = '^(read|process|write|beforeStep|afterStep|beforeJob|afterJob|beforeChunk|afterChunk)$'
+
+# The command pattern: a command bus hands each command to the handler registered for it (by a class annotation such
+# as `@CommandType(entity = "X", action = "Y")`, a generic type argument or a map); the handler's one method runs it.
+# Command strategies of a batch API are the same shape.
+[[java.interface]]
+match = '^\w*Command\w*(Handler|Strategy)$'
+kind = "consumer"
+via = '^(processCommand|handle|execute|process)$'
+
+# In-process event listeners an event bus calls (`implements XEventListener<E> { onBusinessEvent(E e) }`); Spring's
+# own ApplicationListener is above
+[[java.interface]]
+match = '^\w*EventListener$'
+kind = "consumer"
+via = '^(on\w*Event|handle\w*)$'
+
+# JAX-RS exception mappers: the framework calls toResponse for any request that throws the mapped exception
+[[java.interface]]
+match = '^\w*ExceptionMapper$'
+kind = "http"
+via = '^toResponse$'
+method = "ANY"
 
 # Servlet API: `class X extends HttpServlet { doGet(...) }`
 [[java.interface]]
@@ -733,6 +850,10 @@ files = ['^build\.rs$', '^setup\.py$', '^noxfile\.py$', '^fabfile\.py$', '^tasks
 #   name_from   "key": the entry is named after the property or variable it is assigned to
 #   join        how a router prefix joins the name: "/" for paths (default), "." for tRPC
 #   exports_of_kwargs   the options that name a module or object: each exported function is an entry
+#   file_text   regex: the rule applies only in a file whose text matches
+#   not_awaited true: a call whose value is awaited is not a registration
+#   not_on      regex on the callee chain: receivers the rule never applies to
+#   handler     "last": the last argument
 # Options objects are read as keyword arguments: `fastify.route({ method, url, handler })`.
 # unbounded loop in a function body
 loop = '\bwhile\s*\(\s*(?:true|1|!\s*[\w.]+)\s*\)|\bfor\s*\(\s*;\s*;\s*\)'
@@ -756,7 +877,9 @@ class_prefix = ["Controller"]
 factory = ["router", "createTRPCRouter", "createRouter", "mergeRouters", "createCallerFactory"]
 
 # Express, Koa router, Fastify, Hono, Elysia, itty-router, Polka: `app.get("/path", ...handlers)`.
-# Only a call with a handler argument that is a function counts, so `axios.get("/x")` does not.
+# Only a call with a handler argument that is a function counts, so `axios.get("/x")` does not. A request made is
+# not a route registered: a call whose value is awaited (`await api.get("/x", headers())`), or made on an HTTP
+# client (`client.http.get("/x", headers())`), is left out.
 [[typescript.call]]
 names = ["get", "post", "put", "delete", "patch", "head", "options", "all", "del"]
 match = '(?:^|\.|\(\)\.)(get|post|put|delete|patch|head|options|all|del)$'
@@ -764,6 +887,53 @@ kind = "http"
 method = "$1"
 path = 0
 path_regex = '^(?:/|\*|…/|\$\{)'
+handler = -1
+not_awaited = true
+not_on = '(?i)(?:^|\.)(?:https?|axios|\w*client(?:\(\))?|got|ky|superagent|fetcher)\.\w+$'
+
+# MCP servers (`@modelcontextprotocol/sdk` McpServer): `server.tool("name", schema, handler)`,
+# `server.registerTool("name", config, handler)`; resources and prompts the same way. The handler is the last argument.
+[[typescript.call]]
+names = ["tool", "registerTool", "resource", "registerResource", "prompt", "registerPrompt"]
+match = '(?:^|\.)(?:tool|registerTool|resource|registerResource|prompt|registerPrompt)$'
+file_text = '(?i)mcp'
+kind = "http"
+method = "MCP"
+path = 0
+handler = "last"
+
+# fastmcp: `server.addTool({ name, execute })`, `addResource({ uri, load })`, `addPrompt({ name, load })`
+[[typescript.call]]
+names = ["addTool", "addResource", "addResourceTemplate", "addPrompt"]
+match = '(?:^|\.)add(?:Tool|Resource|ResourceTemplate|Prompt)$'
+file_text = '(?i)mcp'
+kind = "http"
+method = "MCP"
+path = -1
+path_kwargs = ["name", "uri", "uriTemplate"]
+handler_kwargs = ["execute", "load"]
+
+# the low-level MCP server: `server.setRequestHandler(CallToolRequestSchema, async (request) => ...)`
+[[typescript.call]]
+names = ["setRequestHandler"]
+match = '(?:^|\.)setRequestHandler$'
+kind = "http"
+method = "MCP"
+path = 0
+path_text = true
+path_regex = '^(?:CallTool|ReadResource|GetPrompt)RequestSchema$'
+handler = 1
+
+# Hono OpenAPI (`@hono/zod-openapi`): `app.openapi(createRoute({ method: "get", path: "/x" }), handler)`, the route
+# object inline or a module-level constant
+[[typescript.call]]
+names = ["openapi"]
+match = '(?:^|\.|\(\)\.)openapi$'
+kind = "http"
+route_object = ["createRoute"]
+method = "kw:method"
+path = -1
+path_kwargs = ["path"]
 handler = -1
 
 # AT Protocol XRPC (`@atproto/xrpc-server`): `server.add(com.atproto.server.getSession, { auth, handler })`.
@@ -876,6 +1046,24 @@ names = ["handler"]
 match = '(?:^|\.)createServerFn\(\)(?:\.\w+\(\))*\.handler$'
 kind = "http"
 method = "RPC"
+path = -1
+handler = 0
+name_from = "key"
+
+# TanStack Router / Start file routes `export const Route = createFileRoute("/x/$id")({ beforeLoad, loader,
+# server: { handlers: { POST } } })`: loaders run for the first request on the server, handlers are endpoints
+[[typescript.call]]
+names = ["createFileRoute"]
+match = '^createFileRoute\(\)$'
+kind = "http"
+handler_kwargs = ["beforeLoad", "loader", "server"]
+
+# next-safe-action `export const save = actionClient.schema(s).action(async ({ parsedInput }) => ...)`: a server action
+[[typescript.call]]
+names = ["action", "stateAction"]
+match = '(?:[aA]ctionClient\w*|\.(?:schema|inputSchema|bindArgsSchemas|outputSchema|metadata)\(\))(?:\.\w+\(\))*\.(?:action|stateAction)$'
+kind = "http"
+method = "ACTION"
 path = -1
 handler = 0
 name_from = "key"
@@ -1015,6 +1203,60 @@ match = '(?:^|/)app/routes/(.*)\.[jt]sx?$'
 kind = "http"
 exports = '^(loader|action)$'
 method = "$export"
+
+# SvelteKit: the server hook runs before every request; remote functions (`export const f = query(...)`,
+# `command`, `form`, `prerender`) are endpoints the client calls by name, and a `.remote` file exports nothing else
+[[typescript.file]]
+match = '(?:^|/)src/(hooks)\.server(?:/index)?\.[jt]s$'
+kind = "http"
+exports = '^handle$'
+method = "ANY"
+
+[[typescript.file]]
+match = '\.remote\.[jt]s$'
+kind = "http"
+exports = '^(?!default$).+'
+method = "RPC"
+by_export = true
+
+# Nuxt / Nitro: `server/api/**` and `server/routes/**` default-export an event handler, the verb in the file name
+# (`users/[id].get.ts`); `server/middleware/**` runs before every request; `server/tasks/**` are scheduled tasks
+[[typescript.file]]
+match = '(?:^|/)server/(api/.*?)(?:\.(get|post|put|patch|delete|head|options))?\.[cm]?[jt]s$'
+kind = "http"
+exports = '^default$'
+method = "$2"
+
+[[typescript.file]]
+match = '(?:^|/)server/routes/(.*?)(?:\.(get|post|put|patch|delete|head|options))?\.[cm]?[jt]s$'
+kind = "http"
+exports = '^default$'
+method = "$2"
+
+[[typescript.file]]
+match = '(?:^|/)server/(middleware/.*)\.[cm]?[jt]s$'
+kind = "http"
+exports = '^default$'
+method = "ANY"
+
+[[typescript.file]]
+match = '(?:^|/)server/tasks/(.*)\.[cm]?[jt]s$'
+kind = "job"
+exports = '^default$'
+
+# Astro endpoints: `src/pages/**/*.ts` exporting one function per verb; middleware `onRequest` runs before every
+# request (Next.js `middleware` too)
+[[typescript.file]]
+match = '(?:^|/)src/pages/(.*)\.[cm]?[jt]s$'
+kind = "http"
+exports = '^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL)$'
+method = "$export"
+
+[[typescript.file]]
+match = '(?:^|/)(middleware)(?:/index)?\.[cm]?[jt]s$'
+kind = "http"
+exports = '^(onRequest|middleware)$'
+method = "ANY"
 
 # a module that starts with "use server": every export is a server action
 [[typescript.directive]]

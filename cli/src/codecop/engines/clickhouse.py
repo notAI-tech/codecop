@@ -40,6 +40,9 @@ MAX_CUT_PARTITIONS = 500
 FULL_SUFFIX = "__codecop_full"      # a sample of rows with full content when unread columns hold filler (full_width_sample)
 KEYS_SUFFIX = "__codecop_keys"      # row numbers and their time, partitioned like the table (_load_time_ranged_direct)
 MERGE_WORKERS = 4
+# statements about the server itself, safe to send twice (ClickHouseSandbox._http repeats them once after a revive)
+SERVER_STATEMENT = re.compile(r"\s*(?:SELECT\b[^;]*?\bFROM\s+system\.\w+|SELECT\s+(?:toString\(now64\(\d[^)]*\)\)|version\(\))\s*(?:FORMAT\s+\w+)?\s*$"
+                              r"|SYSTEM\s+(?:FLUSH\s+LOGS|DROP\s+\w+(?:\s+\w+)?\s+CACHE|JEMALLOC\s+PURGE)\b)", re.I | re.S)
 GENERATED_FILL = re.compile(r"^\((?P<cols>[^()]*)\) (?P<body>(?:WITH .*? )?SELECT .*? FROM numbers\(\d+, \d+\))(?P<tail>(?: SETTINGS [\w ,.=]+)?)$", re.S)
 
 
@@ -158,6 +161,23 @@ def with_merge_settings(create_sql: str, wanted: dict[str, int]) -> str:
     return sql[:c.start()] + clause + sql[c.start():] if c else sql + clause
 
 
+def _partitions_guess(create_sql: str) -> float:
+    """How many partitions a generated table about spans (datagen.TIME_SPAN_MIN_DAYS of time): by month, by day or by
+    week of a time column; 1 with no PARTITION BY; 4 for a partition key of another kind. Only sizes granules."""
+    m = re.search(r"\bPARTITION\s+BY\s+(.+?)(?:\bORDER\s+BY\b|\bPRIMARY\s+KEY\b|\bSETTINGS\b|\bTTL\b|$)", create_sql or "", re.I | re.S)
+    if not m:
+        return 1.0
+    from ..datagen import TIME_SPAN_MIN_DAYS
+    key, days = m.group(1), max(float(TIME_SPAN_MIN_DAYS), 30.0)
+    if re.search(r"toYYYYMMDD|toDate\b|toStartOfDay", key, re.I):
+        return days
+    if re.search(r"toMonday|toStartOfWeek", key, re.I):
+        return days / 7 + 1
+    if re.search(r"toYYYYMM|toStartOfMonth", key, re.I):
+        return days / 30 + 1
+    return 4.0
+
+
 def scaled_granularity(create_sql: str, rows_per_mark: float, share: float, least: int = MIN_GRANULARITY) -> dict | None:
     """The index granularity that gives a sandbox table at `share` of production's rows as many granules a part as
     production has (rows per mark x share, at least `least`), and the adaptive byte limit scaled with it. None when no
@@ -242,10 +262,17 @@ class ClickHouseSandbox:
         timeout_s = int(_os.environ.get("CODECOP_SANDBOX_START_TIMEOUT_S") or timeout_s)
         image = f"{IMAGE}:{self.version}"
         self.reaped = reap_orphans(self.runtime)       # sandboxes of runs that were killed: their disk comes back first
-        cmd = [self.runtime, "run", "-d", "--name", self.name, *sandbox_run_args(self.runtime, self.name, "/var/lib/clickhouse", image),
+        from . import clickhouse_server
+        args = sandbox_run_args(self.runtime, self.name, "/var/lib/clickhouse", image)
+        # a memory cap and a server sized to it (clickhouse_server.py): the server refuses, the host does not kill it
+        cap, self.memory_cap = clickhouse_server.cap_args(args, self.runtime)
+        cmd = [self.runtime, "create", "--name", self.name, *args, *cap,
                *publish_args(8123, self.port), "-e", "CLICKHOUSE_SKIP_USER_SETUP=1",
                "--ulimit", "nofile=262144:262144", image]
         proc = start_container(cmd)          # with the caps (engines/base.limit_args); without an I/O cap the runtime refuses
+        if proc.returncode == 0:
+            self.config_note = clickhouse_server.install_config(self.runtime, self.name, self.memory_cap)
+            proc = subprocess.run([self.runtime, "start", self.name], capture_output=True, text=True)
         if proc.returncode != 0:
             self.stop()
             raise SandboxError(f"Could not start {image}: {proc.stderr.strip()[:400]}")
@@ -253,14 +280,17 @@ class ClickHouseSandbox:
             self.stop()
             raise SandboxError(f"ClickHouse {self.version} did not become ready in {timeout_s}s.")
         try:
-            total = int(float(self._http("SELECT value FROM system.asynchronous_metrics WHERE metric = 'OSMemoryTotal'").strip() or 0))
-        except (QueryError, ValueError):
+            # the host's memory, or the container's cap when it has one (clickhouse_server.py): a query gets half
+            got = [int(float(v)) for v in self._http("SELECT value FROM system.asynchronous_metrics WHERE metric IN "
+                                                     "('OSMemoryTotal', 'CGroupMemoryTotal')").split() if v.strip()]
+            total = min([v for v in got if v > 0], default=0)
+        except (QueryError, SandboxError, ValueError):
             total = 0
         self.query_limits = {"max_execution_time": self.statement_timeout_s, **({"max_memory_usage": total // 2} if total else {})}
         try:
             # the server's own default max_threads is its processors: 'auto(4)' (NumberOfCPUCores is not on 24.8)
             self.cores = int((re.search(r"\d+", self._http("SELECT value FROM system.settings WHERE name = 'max_threads'")) or [0])[0])
-        except (QueryError, ValueError, TypeError):
+        except (QueryError, SandboxError, ValueError, TypeError):
             self.cores = 0
         time.sleep(1.0)
         self.fresh_resident = self.memory_state()["resident"]     # what a server holds before any load (bound_memory)
@@ -314,6 +344,21 @@ class ClickHouseSandbox:
             raise SandboxError(f"The sandbox server stopped ({why}) and did not start again.")
         return why
 
+    def _answers(self) -> bool:
+        """A kept sandbox (bench._Kept) is reused only when it answers: one that stopped since the last pass (the host
+        killed it) is started again on its data, else the pass gets a fresh one instead of failing on its first statement."""
+        try:
+            if self._http("SELECT 1", timeout=10).strip() == "1":
+                return True
+        except (SandboxError, QueryError):
+            pass
+        try:
+            why = self.revive()
+        except SandboxError:
+            return False
+        self.revivals = getattr(self, "revivals", []) + [{"why": why or "did not answer", "statement": "kept sandbox, next pass"}]
+        return True
+
     def stop(self) -> None:
         remove_sandbox(self.runtime, self.name)     # the container, its anonymous volumes and its data volume
 
@@ -353,9 +398,26 @@ class ClickHouseSandbox:
         except urllib.error.HTTPError as e:
             raise QueryError(e.read().decode("utf-8", "replace").strip()[:1500]) from e
         except urllib.error.URLError as e:
-            raise SandboxError(f"Sandbox not reachable: {e.reason}") from e
+            lost = SandboxError(f"Sandbox not reachable: {e.reason}")
+            lost.__cause__ = e
         except (http.client.HTTPException, OSError) as e:      # the server went away in the middle of a request
-            raise SandboxError(f"Sandbox connection lost: {type(e).__name__}") from e
+            lost = SandboxError(f"Sandbox connection lost: {type(e).__name__}")
+            lost.__cause__ = e
+        # a statement about the server (its metrics, logs, settings, caches, clock) is safe to send again: the server is
+        # started again when it stopped (revive) and the statement repeated once, so a lost connection between loads
+        # (memory planning, a group's peak) does not end the pass. Loads and measured statements keep their own handling.
+        if not getattr(self, "_reviving", False) and SERVER_STATEMENT.match(sql):
+            self._reviving = True
+            try:
+                why = self.revive()
+                self.revivals = getattr(self, "revivals", []) + [{"why": why or "connection lost, server still up",
+                                                                  "error": str(lost)[:200], "statement": sql.strip()[:80]}]
+                return self._http(sql, params, settings, timeout)
+            except SandboxError:
+                pass
+            finally:
+                self._reviving = False
+        raise lost
 
     def base_url(self) -> str:
         """Where the server answers: a published port on 127.0.0.1, or the container by name on a sandbox network."""
@@ -424,6 +486,25 @@ class ClickHouseSandbox:
         wanted = {k: got[k] for k in ("index_granularity", "index_granularity_bytes") if k in got}
         self.granularity_plan[name] = got
         return {**definition, "create_sql": with_merge_settings(definition["create_sql"], wanted)}
+
+    def aim_granularity(self, definition: dict, planned_rows: float, granules_per_part: int) -> dict:
+        """With no production granularity known: the definition with granules small enough that each sandbox part holds
+        about `granules_per_part` of them (rows / (parts a partition x granules), at least min_granularity), so a key
+        or a skip index can prune at all; one granule a part reads "8 of 8" whatever the filter. `[bench]
+        target_granules_per_part`, 0 = off. Recorded in `granularity_plan` with basis `target_granules`."""
+        name = definition.get("name") or ""
+        sql = definition.get("create_sql") or ""
+        if granules_per_part <= 0 or not planned_rows or not re.search(r"MergeTree", sql, re.I):
+            return definition
+        parts = float(DEFAULT_PARTS_PER_PARTITION)      # plan_parts default; the real layout may give more or fewer
+        parts *= _partitions_guess(sql)
+        g = max(int(self.min_granularity), int(planned_rows // (parts * granules_per_part)))
+        current = int((re.search(r"\bindex_granularity\s*=\s*(\d+)", sql, re.I) or [0, 8192])[1])
+        if g >= current:
+            return definition
+        self.granularity_plan[name] = {"index_granularity": g, "basis": "target_granules", "granules_per_part": int(granules_per_part),
+                                       "planned_rows": int(planned_rows)}
+        return {**definition, "create_sql": with_merge_settings(sql, {"index_granularity": g, "index_granularity_bytes": 0})}
 
     def _granularity_of(self, table: str) -> dict | None:
         bare = table.replace("`", "").replace('"', "")
@@ -1085,6 +1166,8 @@ class ClickHouseSandbox:
         except QueryError as e:
             # a server at its limit refuses even this query ("memory limit exceeded"): that is the state to act on
             out["refused"] = "memory limit" in str(e).lower() or "241" in str(e)
+        except SandboxError:
+            pass            # not up even after a revive (_http): zeros; the next load or measure says it was lost
         except (ValueError, KeyError, IndexError):
             pass
         return out
@@ -1135,6 +1218,9 @@ class ClickHouseSandbox:
         is `wait_memory_bytes` above what the server holds. Returns {waited_s, headroom}."""
         started = time.monotonic()
         state = self.memory_state()
+        if getattr(self, "memory_cap", 0):
+            # a capped container (clickhouse_server.py): its limit is fixed, other containers' memory does not move it
+            return {"waited_s": 0.0, "headroom": state["limit"] - state["resident"]}
         while state["limit"] and state["limit"] - state["resident"] < int(self.wait_memory_bytes) and time.monotonic() - started < float(self.wait_memory_s):
             time.sleep(5)
             state = self.memory_state()
@@ -1181,7 +1267,7 @@ class ClickHouseSandbox:
         try:
             r = self.rows("SELECT value FROM system.server_settings WHERE name = 'max_server_memory_usage'")
             limit = int(float(r[0]["value"])) if r else 0
-        except (QueryError, ValueError):
+        except (QueryError, SandboxError, ValueError):
             limit = 0
         if not limit:
             limit = int((self.query_limits or {}).get("max_memory_usage") or 0) * 2

@@ -53,7 +53,8 @@
             "pr_scan",
             "db_check",
             "prove",
-            "build"
+            "build",
+            "map"
           ]
         },
         "trigger": {
@@ -177,7 +178,19 @@
             "runner_key",
             "none"
           ],
-          "description": "Whose Anthropic key pays. `runner_key`: the runner's own configured key (self-hosted runners only); `none`: free mode."
+          "description": "Whose credential pays. `runner_key`: the runner's own configured key (self-hosted runners only); `none`: free mode."
+        },
+        "agent_provider": {
+          "enum": [
+            "anthropic",
+            "bedrock",
+            "openai"
+          ],
+          "description": "Which provider's CLI runner answers agent questions. CodeCop's key is `anthropic`. Absent in a document from before providers: anthropic."
+        },
+        "agent_model": {
+          "type": "string",
+          "description": "A tier (`best`, `balanced`, `fast`) the CLI resolves to the provider's model, or a model id. Empty: the CLI's default."
         },
         "budget_usd": {
           "type": [
@@ -185,6 +198,35 @@
             "null"
           ],
           "description": "Passed as `--budget`. null in free mode."
+        },
+        "bump_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "What the run may spend past `budget_usd`, only to finish proving and reviewing issues it already found (the CLI's bump, `CODECOP_BUMP_USD`; over the repository's codecop.toml). null or 0: the budget is hard. Not required: a document without it keeps the CLI's own setting."
+        },
+        "pr_budget": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "floor_usd",
+            "cap_usd"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "floor_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "cap_usd": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "description": "A pull-request scan whose budget scales with its change (setting `triggers.pull_request.budget_scale`): no `--budget`; the CLI gets `CODECOP_PR_BUDGET_USD` (floor_usd) and `CODECOP_PR_BUDGET_CAP_USD` (cap_usd, at most `budget_usd`) and picks what reading the whole change once and one proof need, clamped to them. null or absent: `budget_usd` is passed as `--budget`."
         },
         "engine": {
           "type": "string",
@@ -241,6 +283,7 @@
             "fail_on": {
               "enum": [
                 "never",
+                "new_code",
                 "new",
                 "worse",
                 "any",
@@ -266,6 +309,13 @@
                 "null"
               ],
               "description": "Optional: the pull request's head branch name. The worker checks the head commit out under it (`git checkout -B <head_ref> <head_sha>`); absent or null: `pull/<pr_number>`."
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Optional: the pull request's title. `codecop ci compare` asks no question about a function the title names."
             }
           }
         },
@@ -318,6 +368,14 @@
                       "verify_ca",
                       "no_verify"
                     ]
+                  },
+                  "max_tables": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "The organisation's allowance: at most this many tables are used from the connection. null: no limit."
                   }
                 }
               }
@@ -354,13 +412,11 @@
             "object",
             "null"
           ],
-          "description": "`prove` only: the input bundle the CLI uploaded (stage files bench needs: SQL candidates, table definitions, data profile, settings; never repository code). Download it with `GET /api/v1/runner/jobs/{id}/artifacts/input.tar.gz`, unpack it as the out dir, run `command`, upload the result files as `output.tar.gz`.",
+          "description": "`prove` only: the input bundle the CLI uploaded (stage files bench needs: SQL candidates, table definitions, data profile, settings; never repository code). Download it with `GET /api/v1/runner/jobs/{id}/artifacts/input.tar.gz`, unpack it as the out dir, run `command`, upload the result files as `output.tar.gz`. `map`: the answers the repository's last map stored (agent_verdicts.json), unpacked into /out/map before the build; absent when there is none. Its `command` and `max_output_bytes` are prove's only.",
           "required": [
             "name",
             "bytes",
-            "sha256",
-            "command",
-            "max_output_bytes"
+            "sha256"
           ],
           "additionalProperties": false,
           "properties": {
@@ -397,6 +453,72 @@
           "items": {
             "type": "object"
           }
+        },
+        "table_sizes": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`scan` and `pr_scan`: the repository's stated table sizes (setting `database.table_sizes`: {schema_version, engine, source, updated, tables: {name: rows}}), null when none. The runner writes it to `/out/learnings/table_sizes.json`; the CLI judges a finding's worth at those rows.",
+          "properties": {
+            "tables": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "prove_leads": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "`scan`: the hunt leads a person asked to prove on demand (the console's, API's or MCP's \"Prove\"), each `{id, title}`. The runner passes them as CODECOP_PROVE_LEADS; the scan's prover proves them whatever the hunt rated them, and leaves out a lead whose title differs in that scan's hunt. null otherwise (absent in a document from an older console).",
+          "items": {
+            "type": "object"
+          }
+        },
+        "top_up": {
+          "type": "boolean",
+          "description": "`scan` and `pr_scan`: true for a top-up an admin authorized (or the organisation's auto-authorize setting did) after a scan ended short of money. The runner adds `--top-up` to `codecop scan`: the same out volume, stored answers reused, only what the last scan left for money is asked. false otherwise (absent in a document from an older console)."
+        },
+        "top_up_step": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(wins|[1-9][0-9]{0,4})$",
+          "description": "`scan` top-up of a large repository: the size plan's step it asks (cli sizeplan.py), `wins` (the measured wins' reviews) or an area's number (1 = busiest). The runner adds `--area <step>` after `--top-up`. null otherwise (absent in a document from an older console)."
+        },
+        "llm_agent": {
+          "type": "boolean",
+          "description": "`scan` and `pr_scan` in agent mode: true when the setting `agent.llm_questions` is on. The runner sets CODECOP_LLM_AGENT=1 for `codecop scan` (the same as its `--llm-agent`): the model-call kind asks the agent what static code could not settle. false otherwise (absent in a document from an older console)."
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "database",
+              "code",
+              "frontend"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "The scan's parts (cli scanparts.py): `database` (database queries, proven on the database sandbox) and `code` (code issues, proven by running code without a database) and `frontend` (the ui kind, rendered in the render sandbox), in that order. The job's own parts, else `triggers.pull_request.parts` for a `pr_scan`, else `scan.parts`. When it is not database and code, the runner adds `--parts <a,b>` to `codecop scan`. Absent in a document from an older console: database and code."
+        },
+        "frontend": {
+          "type": ["object", "null"],
+          "description": "When `parts` has `frontend`: the repository's stored product profile and render profile (hosted settings `frontend.product_profile`, `frontend.render_profile`; docs/internal/frontend-part.md Contracts), each null when none is stored. The runner writes them to /out/ui/profile.json and /out/ui/render_profile.json before the scan. Null otherwise; absent from an older console.",
+          "properties": {"product_profile": {"type": ["object", "null"]}, "render_profile": {"type": ["object", "null"]},
+            "npmrc": {"type": ["object", "null"], "description": "What the repository's stored .npmrc covers, never its content (the content is `secrets.npmrc`): `registry` (the default one or \"\"), `scopes` {\"@scope\": registry}, `hosts` (the registry and credential hosts it names: the npm network's proxy reaches only these and the public npm registry), `auth_hosts`, `env` (environment variables it reads). Null: none stored.",
+              "properties": {"registry": {"type": "string"}, "scopes": {"type": "object"}, "hosts": {"type": "array", "items": {"type": "string"}},
+                             "auth_hosts": {"type": "array", "items": {"type": "string"}}, "env": {"type": "array", "items": {"type": "string"}}}},
+            "package_sources": {"type": ["array", "null"], "description": "Packages built from their source repository (hosted setting `frontend.package_sources`): `name`, `repo` (a connected repository's full name), `subdir`, `ref`, and `unavailable` (why it cannot be cloned) or its clone credential at the same index of `secrets.git_sources`. The fetch phase clones each to /src/.codecop-pkg-<n>.",
+              "items": {"type": "object", "properties": {"name": {"type": "string"}, "repo": {"type": "string"}, "subdir": {"type": "string"},
+                                                         "ref": {"type": "string"}, "unavailable": {"type": ["string", "null"]}}}}}
         },
         "test_data": {
           "type": [
@@ -515,6 +637,66 @@
               "minimum": 1
             }
           }
+        },
+        "scope": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`scan`, `pr_scan`, `map`: the folders of the repository the job reads (a sparse checkout of `paths` and the files at the top); `parts`: the repository's named parts they came from. null: the whole repository. Submodules are never fetched.",
+          "properties": {
+            "parts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "parts",
+            "paths"
+          ]
+        },
+        "map": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`map` only: `codecop arch build` with `steps` (areas, lines, values). `mode` free: the free map; stored: the paid steps from stored answers only, nothing asked; paid: the steps with the agent and `budget_usd`. The map, its page and digest go back as `archmap.tar.gz` (at most `max_bytes`).",
+          "properties": {
+            "steps": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "areas",
+                  "lines",
+                  "values",
+                  "pages"
+                ]
+              }
+            },
+            "mode": {
+              "enum": [
+                "free",
+                "stored",
+                "paid"
+              ]
+            },
+            "max_bytes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "steps",
+            "mode",
+            "max_bytes"
+          ]
         }
       }
     },
@@ -528,6 +710,16 @@
       ],
       "additionalProperties": false,
       "properties": {
+        "npmrc": {
+          "type": ["object", "null"],
+          "description": "The repository's stored .npmrc (a frontend scan only): `text`. The gateway alone holds it: its Docker filter adds it to the Node install container (never to the scan container or a render container), whose only way out is the gateway's proxy to `job.frontend.npmrc.hosts`.",
+          "properties": {"text": {"type": "string"}}
+        },
+        "git_sources": {
+          "type": ["array", "null"],
+          "description": "Clone credentials of `job.frontend.package_sources`, by index (null where unavailable): `upstream` and `header` as `git`.",
+          "items": {"type": ["object", "null"], "properties": {"upstream": {"type": "string"}, "header": {"type": ["string", "null"]}}}
+        },
         "git": {
           "type": [
             "object",
@@ -566,11 +758,9 @@
             "object",
             "null"
           ],
-          "description": "null in free mode, for `db_check` and `prove` jobs (never an agent key), and when `billing_source` is `runner_key` (the runner uses its own key).",
+          "description": "null in free mode, for `db_check` and `prove` jobs (never an agent key), and when `billing_source` is `runner_key` (the runner uses its own key). `anthropic` and `openai`: `upstream` and `key`. `bedrock`: `aws`, no `upstream` or `key`.",
           "required": [
-            "source",
-            "upstream",
-            "key"
+            "source"
           ],
           "additionalProperties": false,
           "properties": {
@@ -579,13 +769,42 @@
                 "qopt",
                 "org"
               ],
-              "description": "`qopt`: CodeCop's key, sent to shared runners only. `org`: the organisation's own key."
+              "description": "`qopt`: CodeCop's key, sent to shared runners only. `org`: the organisation's own credential."
+            },
+            "provider": {
+              "enum": [
+                "anthropic",
+                "bedrock",
+                "openai"
+              ],
+              "description": "The server always sends it. Absent in a document a runner builds for itself: anthropic."
             },
             "upstream": {
-              "type": "string"
+              "type": "string",
+              "description": "The provider's API the gateway forwards to (anthropic, openai)."
             },
             "key": {
               "type": "string"
+            },
+            "aws": {
+              "type": "object",
+              "required": [
+                "access_key_id",
+                "secret_access_key",
+                "region"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "access_key_id": {
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "type": "string"
+                },
+                "region": {
+                  "type": "string"
+                }
+              }
             }
           }
         },

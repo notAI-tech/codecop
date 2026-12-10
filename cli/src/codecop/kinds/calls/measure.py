@@ -41,6 +41,8 @@ SETTINGS = {
     "fix_timeout_s": 3,         # the timeout the fix sets when measured
     "hang_runs": 1,
     "min_gain": 1.3,            # a time ratio below this is not a gain, even beyond the spread
+    "client_matters_ms": 10.0,  # one client built per call (not per item of a loop): a saving under this, measured without the
+                                # simulated round trip (the loopback runs), is too small to matter
     "child_timeout_s": 600,     # one harness child's hard limit
     "max_sites": 50000,
     "max_loop_hops": 3,
@@ -150,14 +152,14 @@ class Measurer:
             shape = "requests.module" if c.get("implicit") else c["shape"]
             pylib = shape.split(".")[0]
             kwargs, dropped = replay_kwargs(pylib, c.get("kwargs") or {})
-            label_lib = pylib
+            label_lib = "" if pylib == "mail" else pylib        # the standard library's imaplib / smtplib
         else:
             shape, kwargs, dropped = c["shape"], {}, []
             label_lib = shape if rt == "node" and shape in ("axios", "ioredis") else ""
         ok, version = self.rt.available(rt, label_lib)
         if not ok:
             raise Unavailable(version)
-        tls = bool(st["tls"]) and self.standin().tls_ok and shape not in REDIS_SHAPES
+        tls = bool(st["tls"]) and self.standin().tls_ok and shape not in REDIS_SHAPES and not shape.startswith("mail.")
         key = Cache.key("client", rt, shape, kwargs, c.get("verb") or "get", version, tls,
                         {k: st[k] for k in ("calls", "runs", "rtt_ms", "loopback_runs")}, self.rt.pins.get(label_lib))
         got = self.cache.get(key)
@@ -181,7 +183,8 @@ class Measurer:
                             raise RuntimeError(f"harness: {out.get('error') or 'stopped at the timeout'}"[:200])
                         sd = sides[side]
                         sd["ms"].append(float(out["ms_per_call"]))
-                        sd["conns"].append(d["redis_connections"] if shape in REDIS_SHAPES else d["connections"])
+                        sd["conns"].append(d["redis_connections"] if shape in REDIS_SHAPES else
+                                           d["mail_connections"] if shape.startswith("mail.") else d["connections"])
                         sd["tls"].append(d["tls_handshakes"])
                         sd["hash"].add(out.get("hash"))
                 res[label] = {side: {"ms": med(v["ms"]), "spread": spread(v["ms"]), "runs": len(v["ms"]), "connections": med(v["conns"]),
@@ -197,6 +200,9 @@ class Measurer:
                    "mode": "per_call" if side == "before" else "shared", "cafile": s.cafile if tls else ""}
             if shape == "redis.Redis":
                 req["redis"] = list(s.redis(rtt))
+                req["base"] = ""
+            elif shape.startswith("mail."):
+                req["mail"] = list(s.mail(shape.split(".")[1], rtt))
                 req["base"] = ""
             else:
                 req["base"] = s.http(tls=tls, rtt_ms=rtt)
@@ -217,7 +223,7 @@ class Measurer:
 
     # --- blocking in async -----------------------------------------------------------------------------------------------
     def block(self, c: dict) -> dict:
-        rt, st, call = c["runtime"], self.st, c["call"]
+        rt, st, call = c["runtime"], self.st, c.get("replay_as") or c["call"]
         lib = call.split(".")[0] if rt == "python" and call.split(".")[0] in ("requests", "httpx") else ""
         ok, version = self.rt.available(rt, lib)
         if not ok:

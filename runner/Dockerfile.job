@@ -1,5 +1,5 @@
 # The job image: what runs a job's fetch, pull and scan phases. The CodeCop CLI from cli/ (unchanged), git, a pinned
-# Claude Code CLI, the docker client (it talks only to the job gateway's filtered Docker API), strace (--audit-exec).
+# Claude Code CLI and a pinned Codex CLI, the docker client (it talks only to the job gateway's filtered Docker API), strace (--audit-exec).
 # No credentials, no shell profile. Users: codecop (10001) runs the scan; codecop-fetch (10002) owns the clone, so the scan
 # cannot change the repository it reads.
 # Build from the repository root:
@@ -35,6 +35,14 @@ RUN set -eux; \
     npm install -g --omit=dev "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; \
     npm cache clean --force; rm -rf /root/.npm; \
     claude --version
+
+# The Codex CLI (the `openai` agent provider), pinned like Claude Code. Its shell tool is never used: the CodeCop CLI
+# turns it off and gives it read-only file tools, so it needs no sandbox helper in the image.
+ARG CODEX_VERSION=0.171.0
+RUN set -eux; \
+    npm install -g --omit=dev "@openai/codex@${CODEX_VERSION}"; \
+    npm cache clean --force; rm -rf /root/.npm; \
+    codex --version
 
 COPY cli/pyproject.toml cli/README.md cli/LICENSE /opt/codecop/
 COPY cli/src /opt/codecop/src

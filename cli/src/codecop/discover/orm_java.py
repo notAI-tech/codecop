@@ -8,7 +8,7 @@ Called once by `java.extract` with every parsed file and the sites found so far.
   ...), `EntityManager.find / persist / merge / remove`, eager associations, and lazy associations read inside
   a loop (the JPA N+1),
 * counts what it does not translate (Criteria API, Specifications, JDO) with the reason,
-* and runs the jOOQ and JDBI / StringTemplate / MyBatis extractors (orm_jooq, orm_jdbi).
+* and runs the jOOQ, QueryDSL and JDBI / StringTemplate / MyBatis extractors (orm_jooq, orm_querydsl, orm_jdbi).
 
 A synthesised site has `resolution = "orm"` and an `orm` object {library, model_or_table, operation,
 confidence, notes}. Nothing is invented: when the entity, table or operation is not certain the call is counted.
@@ -1413,8 +1413,9 @@ def extend(root: Path, repo, rules, sites: list[RawSite], files: list[str] | Non
         except Exception:
             pass
     if ctx.model.by_name:
+        from . import orm_spring_calls
         for step in (lambda: translate_jpql_sites(ctx, sites), lambda: repository_methods(ctx), lambda: call_sites(ctx),
-                     lambda: lazy_in_loops(ctx)):
+                     lambda: orm_spring_calls.extend(ctx, sites, CRUD_METHODS, STATS), lambda: lazy_in_loops(ctx)):
             try:
                 step()
             except RecursionError:
@@ -1428,7 +1429,7 @@ def extend(root: Path, repo, rules, sites: list[RawSite], files: list[str] | Non
             if s.engine_hint == "jpql" and s.sql is not None and id(s) not in not_jpql:
                 STATS.seen("jpa", s.is_test)
                 STATS.miss("jpa", "no entity mapping in the repository", s.file, s.line, s.is_test)
-    for modname in ("orm_jooq", "orm_jdbi", "orm_mybatis"):
+    for modname in ("orm_jooq", "orm_querydsl", "orm_jdbi", "orm_mybatis"):
         try:
             mod = __import__(f"codecop.discover.{modname}", fromlist=["extend"])
         except ImportError:

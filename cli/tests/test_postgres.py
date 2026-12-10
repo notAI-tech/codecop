@@ -271,7 +271,7 @@ def test_multi_engine_scan_gives_each_engine_its_own_directory(tmp_path):
                           site(id="s1", sql_hash="h4", engine="sqlite")], "tables": []}
     (tmp_path / "inventory.json").write_text(json.dumps(inv))
     # auto runs every engine with sites, SQLite beside the server engines too ([scan] auto_embedded)
-    assert multi.pick("auto", inv) == (["clickhouse", "postgres", "sqlite"], {"clickhouse": 1, "postgres": 1, "sqlite": 1})
+    assert multi.pick("auto", inv) == (["clickhouse", "postgres", "sqlite"], {"clickhouse": 1, "postgres": 1, "sqlite": 1, "mongodb": 0})
     assert multi.pick("pg, clickhouse", inv)[0] == ["postgres", "clickhouse"]
     assert multi.versions("postgres=17, clickhouse=25.8", ["postgres", "clickhouse"]) == {"postgres": "17", "clickhouse": "25.8"}
     assert multi.versions("17", ["postgres"]) == {"postgres": "17"} and multi.versions("17", ["postgres", "clickhouse"]) == {}

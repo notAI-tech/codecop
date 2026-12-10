@@ -16,7 +16,7 @@ from pathlib import Path
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from .base import LangRules, RawSite, Sink, is_test_path, looks_like_sql, read_text, trim
+from .base import LangRules, RawSite, Sink, is_test_path, looks_like_sql, part_text, read_text, trim
 from .base import walk_tree
 
 LANG = Language(tree_sitter_python.language())
@@ -68,7 +68,7 @@ def _txt(node: Node) -> str:
 
 
 def _ph(node: Node) -> Res:
-    return Res("«" + trim(_txt(node), 60).replace("»", ">") + "»", dynamic=True)
+    return Res("«" + part_text(_txt(node)).replace("»", ">") + "»", dynamic=True)
 
 
 def _walk(node: Node, stop: tuple[str, ...] = ()):
@@ -84,6 +84,8 @@ class PyFile:
         self.global_consts = global_consts
         self.module_assigns: dict[str, Node] = {}
         self.imports: set[str] = set()
+        self.from_modules: list[tuple[int, str]] = []     # `from ..pkg.mod import x`: (dots, "pkg.mod")
+        self.helper_engine = ""     # the one engine of the repository's own modules it imports from (extract)
         self.funcs: dict[str, Node] = {}
         self.consumed: set[int] = set()        # string nodes already attached to a reported site
         self.used_globals: set[str] = set()    # values of constants taken from other files
@@ -123,6 +125,9 @@ class PyFile:
             if at_module_level(n):
                 for name in re.findall(r"[A-Za-z_][\w.]*", _txt(n)):
                     self.imports.add(name.split(".")[0])
+                m = FROM_IMPORT.match(_txt(n))
+                if m:
+                    self.from_modules.append((len(m.group(1)), m.group(2)))
 
     def module_constants(self) -> dict[str, str]:
         """Module- and class-level NAME = "..." values that resolve fully."""
@@ -415,7 +420,7 @@ class PyFile:
         out: list[RawSite] = []
         consumed = self.consumed
         consumed.clear()
-        file_engine = self.file_engine(rules)
+        file_engine = self.file_engine(rules) or self.helper_engine
         test = is_test_path(self.rel)
 
         def site(call: Node, arg: Node, sink_text: str, engine: str, known: bool, res: Res | None) -> None:
@@ -552,11 +557,40 @@ class PyFile:
         return (receiver_ok and (arg_ok or bool(file_engine))) or (arg_ok and bool(file_engine))
 
 
+FROM_IMPORT = re.compile(r"\s*from\s+(\.*)([\w.]*)\s+import\b")
+
+
+def _helper_engine(pf: "PyFile", engines: dict[str, str]) -> str:
+    """A module that imports no driver but takes its connection from the repository's own module (`from .store import
+    _conn`, where store.py opens `sqlite3.connect`): the engine of the modules it imports from, when they name one."""
+    if not engines or not pf.from_modules:
+        return ""
+    here = pf.rel.split("/")[:-1]
+    found = set()
+    for dots, mod in pf.from_modules:
+        parts = [p for p in mod.split(".") if p]
+        if dots:
+            base = here[: len(here) - (dots - 1)] if dots - 1 <= len(here) else None
+            if base is None or not parts:
+                continue
+            paths = ["/".join(base + parts) + ".py", "/".join(base + parts) + "/__init__.py"]
+        else:
+            if not parts:
+                continue
+            tail = "/".join(parts)
+            paths = [r for r in engines if r == tail + ".py" or r.endswith("/" + tail + ".py")]
+        for p in paths:
+            if p in engines:
+                found.add(engines[p])
+    return next(iter(found)) if len(found) == 1 else ""
+
+
 def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
     """Two passes: collect constants and wrapper functions from every file, then find call sites."""
     found_wrappers: dict[str, tuple[int, str, str]] = {}
     global_consts: dict[str, set[str]] = defaultdict(set)
     sources: dict[str, bytes] = {}
+    engines: dict[str, str] = {}
     for rel in files:
         text = read_text(root / rel)
         if text is None:
@@ -565,6 +599,8 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
         sources[rel] = src
         try:
             pf = PyFile(rel, src, {})
+            if pf.file_engine(rules):        # rel -> the one driver engine the module imports (`import sqlite3`)
+                engines[rel] = pf.file_engine(rules)
             for name, value in pf.module_constants().items():
                 if len(value) < 20_000:
                     global_consts[name].add(value)
@@ -580,6 +616,8 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
     for rel, src in sources.items():
         try:
             pf = PyFile(rel, src, global_consts)
+            if not any(m in rules.imports for m in pf.imports):     # a driver of its own (one or several) decides as before
+                pf.helper_engine = _helper_engine(pf, engines)
             out.extend(pf.sites(rules))
             used_globals |= pf.used_globals
         except RecursionError:

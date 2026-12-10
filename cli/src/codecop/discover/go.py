@@ -21,7 +21,7 @@ from pathlib import Path
 import tree_sitter_go
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from .base import LangRules, RawSite, is_test_path, looks_like_sql, read_text, trim
+from .base import LangRules, RawSite, is_test_path, looks_like_sql, part_text, read_text, trim
 from .base import walk_tree
 
 LANG = Language(tree_sitter_go.language())
@@ -142,7 +142,7 @@ def _txt(node: Node) -> str:
 
 
 def _ph_text(text: str) -> Res:
-    return Res("«" + trim(text, 60).replace("»", ">") + "»", dynamic=True)
+    return Res("«" + part_text(text).replace("»", ">") + "»", dynamic=True)
 
 
 def _ph(node: Node) -> Res:
@@ -1917,7 +1917,9 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
         for f in ctx.files.values():
             for w in guarded(lambda: f.wrappers(names), []):
                 known = ctx.wrappers[w.name]
-                if not any(k.dir == w.dir and k.index == w.index and k.method == w.method for k in known):
+                # the receiver is part of a method's identity: two repository types of one package can each have
+                # their own `query` wrapper, and a call is matched to the one of its receiver's type
+                if not any(k.dir == w.dir and k.index == w.index and k.method == w.method and k.recv == w.recv for k in known):
                     known.append(w)
                     fresh.add(w.name)
         if not fresh:

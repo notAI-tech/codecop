@@ -10,7 +10,8 @@ calling agent (MCP `learn`, always `claimed`). Read by CodeCop's rank and profil
 never `claimed` notes), by the profile step (an `expect` entry's row count, after the real catalog), and by calling
 agents. A free, rule-based upkeep pass after every scan keeps the store true and under its cap.
 
-No learning changes a verdict, a count or "Fixed": the only value code acts on is `value.rows` of an `expect` entry.
+No learning changes a verdict, a count or "Fixed". Two values are acted on: `value.rows` of an `expect` entry, and the
+owner's tenancy rule (`value.tenancy` of a `decision` entry, the answer to its check), which decides what is measured.
 How often a scan confirmed an entry lives in `<out>/learnings_state.json`, so a scan does not dirty the working tree.
 No network, no agent here.
 """
@@ -72,11 +73,21 @@ RULE_BASES = MEASURED + ("code",)       # what a scan's rule writes, and so may 
 CAP_ORDER = ("claimed", "code", "sandbox", "production")                     # first out when over the cap; never "user"
 # The numbers an `expect` entry may hold, one per entry (plus an optional `max`, the largest, >= the value): what a proof is
 # sized by (expected.py). rows: a table's rows; calls_per_day: an entry point's or symbol's rate (heat reads it).
-VALUE_KEYS = ("rows", "calls_per_day", "body_bytes", "text_chars", "file_bytes", "items", "concurrency", "workers", "load_ms")
+VALUE_KEYS = ("rows", "calls_per_day", "body_bytes", "text_chars", "file_bytes", "items", "concurrency", "workers", "load_ms",
+              "image_pixels", "model", "batch_hours", "batch_gateway")
+# batch_hours: how long a job of model calls may take (0: a person waits for it); batch_gateway: 1 when a gateway forwards
+# provider batch endpoints, 0 when not (the llm kind's batch_api rule asks both)
+FLOAT_KEYS = ("calls_per_day", "load_ms", "batch_hours")
+FLAG_KEYS = ("batch_gateway",)
+# model: the one value that is not a number: the model a request sends to (the llm kind asks it when the code does not
+# name it). A short model id only: letters, digits and . _ : / @ + -, at most 100 characters, never free text or a secret.
+TEXT_KEYS = ("model",)
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}\Z")
 VALUE_WORDS = {"rows": "rows", "calls_per_day": "calls per day", "body_bytes": "body size", "text_chars": "text length",
                "file_bytes": "file size", "items": "items per call", "concurrency": "requests in flight", "workers": "workers",
-               "load_ms": "load time"}
-SOURCE_KEYS = ("scan", "commit", "rule", "ask", "run", "from", "line", "engine")
+               "load_ms": "load time", "image_pixels": "image pixels", "model": "model", "batch_hours": "hours the job may take",
+               "batch_gateway": "gateway forwards batch endpoints (1 yes, 0 no)"}
+SOURCE_KEYS = ("scan", "commit", "rule", "ask", "run", "from", "line", "engine", "check")
 MAX_ABOUT = 3
 NAME = re.compile(r"[A-Za-z0-9_.$-]{1,128}\Z")
 PATH_PART = re.compile(r"[A-Za-z0-9_.$@+=,~-]{1,128}\Z")
@@ -100,6 +111,27 @@ SECRETS = (
     (re.compile(r"""('[^'\n]{0,200}'|"[^"\n]{0,200}")(?:\s*[,;]?\s*('[^'\n]{0,200}'|"[^"\n]{0,200}")){2,}"""),
      "row data (three or more quoted values in a row)"),
 )
+
+
+def outside(root: Path | None, out_dir: Path | None) -> bool:
+    """Whether an out dir lies outside the repository it scans (`--out` elsewhere): the store is then the out dir's, so a
+    scan writes nothing into the repository."""
+    if root is None or out_dir is None:
+        return False
+    try:
+        r, o = Path(root).resolve(), Path(out_dir).resolve()
+    except OSError:
+        return False
+    return r.is_dir() and o != r and r not in o.parents
+
+
+def asked(st: "Store") -> "Store":
+    """A store for a person's or a calling agent's own notes (`codecop learn`, MCP `learn`) with the default out dir: they
+    asked for the note, so it goes where the team keeps them (the repository's `dir`); the notes scans captured in the out
+    dir (outside the repository) are read too. A scan's own capture and upkeep never write into the repository."""
+    if st.also is not None:
+        st.dir, st.also = st.also, st.dir
+    return st
 
 
 class Refused(ValueError):
@@ -449,8 +481,7 @@ def parse_file(text: str, settings: dict, name: str = "") -> dict:
     if basis in MEASURED and not source.get("rule"):
         basis = "user"
     kind = head.get("kind") if head.get("kind") in KINDS else "caveat"
-    value = head.get("value") if isinstance(head.get("value"), dict) else None
-    value = clean_value(value) if kind == "expect" else None
+    value = value_of(kind, head.get("value") if isinstance(head.get("value"), dict) else None)
     status = head.get("status") if head.get("status") in STATUSES else "active"
     by = str(head.get("by") or "user")
     by = by if re.match(r"^(codecop|upkeep|upkeep-agent|user:[A-Za-z0-9_.$@-]+|agent:[A-Za-z0-9_.$@-]+)$", by) else "user:" + (clean_label(by) or "someone")
@@ -470,18 +501,70 @@ def clean_value(value: Any) -> dict | None:
     largest, at least the value). None when it is not that."""
     if not isinstance(value, dict):
         return None
+    if "model" in value:
+        m = value.get("model")
+        ok = isinstance(m, str) and MODEL_ID.match(m) and not refuse_reason(m) and set(value) == {"model"}
+        return {"model": m} if ok else None
     keys = [k for k in VALUE_KEYS if k in value and _nonneg(value.get(k))]
     if len(keys) != 1:
         return None
     k = keys[0]
-    v = float(value[k]) if k in ("calls_per_day", "load_ms") else int(value[k])
+    v = float(value[k]) if k in FLOAT_KEYS else int(value[k])
+    if k in FLAG_KEYS and (v not in (0, 1) or value.get("max") is not None):
+        return None
     out: dict = {k: v}
     m = value.get("max")
     if m is not None:
         if not _nonneg(m) or m < v:
             return None
-        out["max"] = float(m) if k in ("calls_per_day", "load_ms") else int(m)
+        out["max"] = float(m) if k in FLOAT_KEYS else int(m)
     return out
+
+
+def clean_rule(value: Any) -> dict | None:
+    """A decision entry's value: the owner's tenancy rule (shapes/tenancy.py), {"tenancy": {column, must, tables, optional,
+    aside}}: names only, every list cut. None when it is not that."""
+    r = value.get("tenancy") if isinstance(value, dict) else None
+    if not isinstance(r, dict) or not isinstance(r.get("column"), str) or not NAME.match(r["column"]) or not isinstance(r.get("must"), bool):
+        return None
+    names = lambda xs, n, rx: [str(x)[:300] for x in (xs if isinstance(xs, list) else []) if isinstance(x, str) and rx.match(x)][:n]
+    path = re.compile(r"[A-Za-z0-9_./@+=,~$#\[\]() -]{1,300}\Z")
+    return {"tenancy": {"column": r["column"], "must": r["must"], "tables": names(r.get("tables"), 500, NAME),
+                        "optional": names(r.get("optional"), 20, NAME), "aside": names(r.get("aside"), 500, path)}}
+
+
+def clean_definition(value: Any) -> dict | None:
+    """A decision entry's value: the definition of a value of the architecture map (archmap/define.py), {"definition":
+    {value, name, clauses, hash, code, shape, at, commit}}: the value's normalised clauses and their hash. A clause holding
+    a credential is dropped (code text: quoted lists are kept). None when it is not that."""
+    d = value.get("definition") if isinstance(value, dict) else None
+    if not isinstance(d, dict) or not isinstance(d.get("value"), str) or not re.match(r"value:[^\s]{1,400}\Z", d["value"]):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{16}", str(d.get("hash") or "")):
+        return None
+    secret = lambda s: any(rx.search(s) for rx, why in SECRETS if not why.startswith("row data"))     # noqa: E731
+    clauses = [str(c)[:300] for c in d.get("clauses") or [] if isinstance(c, str) and c.strip() and not secret(str(c))][:80]
+    if not clauses:
+        return None
+    code = {str(k)[:300]: str(v)[:16] for k, v in (d.get("code") or {}).items() if str(k)[:300] in clauses and re.fullmatch(r"[0-9a-f]{6,16}", str(v))} \
+        if isinstance(d.get("code"), dict) else {}
+    name = re.sub(r"[\x00-\x1f`<>{}|]+", " ", str(d.get("name") or "")).strip()[:80]
+    return {"definition": {"value": d["value"], "name": name if not refuse_reason(name) else "", "clauses": clauses,
+                           "hash": d["hash"], "code": code, "shape": str(d.get("shape") or "")[:300],
+                           "form": int(d["form"]) if isinstance(d.get("form"), int) and not isinstance(d.get("form"), bool) else 1,
+                           "at": str(d.get("at") or "")[:300], "commit": re.sub(r"[^0-9a-f]", "", str(d.get("commit") or ""))[:40]}}
+
+
+def value_of(kind: str, value: Any) -> dict | None:
+    """The value an entry of this kind may hold: an expect's number, a decision's tenancy rule or value definition."""
+    return clean_value(value) if kind == "expect" else (clean_rule(value) or clean_definition(value)) if kind == "decision" else None
+
+
+def tenancy_rules(entries: list[dict]) -> list[dict]:
+    """The owner's tenancy rules: the active decision entries holding one, newest first (the second value code acts on)."""
+    got = [e for e in entries if e.get("status") == "active" and e.get("kind") == "decision" and clean_rule(e.get("value"))]
+    got.sort(key=lambda e: e.get("updated") or "", reverse=True)
+    return [{**clean_rule(e["value"])["tenancy"], "id": e["id"]} for e in got]
 
 
 def value_key(value: Any) -> str:
@@ -566,6 +649,7 @@ class Store:
         self.root = Path(root) if root else None
         self.out = Path(out_dir) if out_dir else None
         self.settings = settings or config_settings(self.root)
+        self.also: Path | None = None       # read before `dir`, never written (the repository's notes, out dir elsewhere)
         env = os.environ.get(ENV_DIR, "").strip()
         if directory is not None:
             self.dir = Path(directory)
@@ -573,6 +657,10 @@ class Store:
             self.dir = Path(env)
         elif os.environ.get("CODECOP_HOSTED") and out_dir is not None:
             self.dir = Path(out_dir) / "learnings"      # a hosted scan never reads the checkout's notes
+        elif outside(self.root, self.out):
+            # an out dir outside the repository: nothing is written into the repository; its committed notes are read
+            self.dir = Path(out_dir) / "learnings"
+            self.also = self.root / self.settings["dir"]
         else:
             self.dir = (self.root or Path(".")) / self.settings["dir"]
         self._entries: dict[str, dict] | None = None
@@ -585,19 +673,20 @@ class Store:
         self._entries, self._files, self.unreadable = {}, {}, []
         if self.dir.is_dir():
             self._import_seed()
-            for p in sorted(self.dir.glob("*.md")):
-                try:
-                    e = parse_file(p.read_text(errors="replace"), self.settings, p.name)
-                except Unreadable as ex:
-                    self.unreadable.append((p.name, str(ex)))
-                    continue
-                except OSError as ex:
-                    self.unreadable.append((p.name, f"line 0: {ex.strerror}"))
-                    continue
-                old = self._entries.get(e["id"])
-                if old is None or e["updated"] >= old["updated"]:
-                    self._entries[e["id"]] = e
-                    self._files[e["id"]] = p
+        for p in [*(sorted(self.also.glob("*.md")) if self.also is not None and self.also.is_dir() else []),
+                  *(sorted(self.dir.glob("*.md")) if self.dir.is_dir() else [])]:
+            try:
+                e = parse_file(p.read_text(errors="replace"), self.settings, p.name)
+            except Unreadable as ex:
+                self.unreadable.append((p.name, str(ex)))
+                continue
+            except OSError as ex:
+                self.unreadable.append((p.name, f"line 0: {ex.strerror}"))
+                continue
+            old = self._entries.get(e["id"])
+            if old is None or e["updated"] >= old["updated"]:
+                self._entries[e["id"]] = e
+                self._files[e["id"]] = self.dir / p.name       # a note read from `also` is written to `dir`, same name
         return list(self._entries.values())
 
     def entries(self) -> list[dict]:
@@ -672,10 +761,10 @@ class Store:
         if kind == "expect":
             value = clean_value(value)
             if value is None:
-                raise Refused("not saved: an expect entry needs one number, a key of " + ", ".join(VALUE_KEYS)
-                              + " (0 or more), and optionally max (the largest, at least that number)")
+                raise Refused("not saved: an expect entry needs one number, a key of " + ", ".join(k for k in VALUE_KEYS if k not in TEXT_KEYS)
+                              + " (0 or more), and optionally max (the largest, at least that number); or model, a short model id")
         else:
-            value = None
+            value = value_of(kind, value)
         text, notes = (clean_text(text, int(self.settings["max_text_chars"])) if checked else checked_text(text, self.settings))
         scope = scope_of(about, scope)
         title = clean_title(title, self.settings)
@@ -718,14 +807,14 @@ class Store:
         if "kind" in changes and changes["kind"] is not None and changes["kind"] not in KINDS:
             raise Refused(f"not saved: kind is one of {', '.join(KINDS)}")
         if "value" in changes and changes["value"] is not None:
-            changes["value"] = clean_value(changes["value"])
+            changes["value"] = value_of(changes.get("kind") or e["kind"], changes["value"])
         if "status" in changes and changes["status"] not in STATUSES:
             raise Refused("not saved: status is active, stale or retired")
         before = content_hash(e)
         for k, v in changes.items():
             if v is not None:
                 e[k] = v
-        if e["kind"] != "expect":
+        if e["kind"] not in ("expect", "decision"):
             e["value"] = None
         if e["status"] != "stale":
             e["stale_why"] = ""
@@ -837,7 +926,7 @@ def entry_from_doc(raw: Any, settings: dict) -> dict | None:
     src = raw.get("source") if isinstance(raw.get("source"), dict) else {}
     return {"id": raw["id"], "kind": kind, "scope": scope_of(about, raw.get("scope")), "title": clean_title(raw.get("title"), settings),
             "about": about, "text": text,
-            "value": clean_value(raw.get("value")) if kind == "expect" else None,
+            "value": value_of(kind, raw.get("value")),
             "basis": raw.get("basis") if raw.get("basis") in BASES else "claimed",
             "status": raw.get("status") if raw.get("status") in STATUSES else "active",
             "stale_why": clean_label(raw.get("stale_why"))[:64], "superseded_by": str(raw.get("superseded_by") or "")[:10],
@@ -916,7 +1005,7 @@ def index_line(e: dict, settings: dict, state: dict | None = None) -> str:
         text = text[:cut - 1].rstrip() + "…"
     bits = [f"{e['id']} {e['kind']:9} [{e['basis']}] {e['updated']} {about_text(e)}: {text}"]
     if e.get("value"):
-        bits.append(", ".join(f"{k} {v:,}" for k, v in e["value"].items()))
+        bits.append(", ".join(f"{k} {fmt_value(v)}" for k, v in e["value"].items()))
     if st.get("seen"):
         bits.append(f"seen {st['seen']} scan{'s' if st['seen'] != 1 else ''}")
     if e["status"] == "stale":
@@ -1018,8 +1107,13 @@ def entry_text(e: dict, state: dict | None = None) -> str:
     return "\n".join(out)
 
 
+def fmt_value(v: Any) -> str:
+    """A value's figure as shown: a number with thousands separators, a model id as it is."""
+    return f"{v:,}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)[:100] if isinstance(v, str) else "…"
+
+
 def note_line(e: dict) -> str:
-    val = f" [{', '.join(f'{k} {v:,}' for k, v in e['value'].items())}]" if e.get("value") else ""
+    val = f" [{', '.join(f'{k} {fmt_value(v)}' for k, v in e['value'].items())}]" if e.get("value") else ""
     head = f"{e['title']}: " if e.get("title") and not e["text"].startswith(e["title"]) else ""
     return f"- [{e['basis']}] {about_text(e)}: {head}{e['text']}{val} ({e['id']}, {e['updated']})"
 
@@ -1073,8 +1167,10 @@ def expected(entries: list[dict], key: str, about_chain: Iterable[str], bases: I
     a symbol, a file, the repository ''), a person's first, then production; then the next about of the chain. None."""
     chain = [str(a) for a in about_chain]
     bases = tuple(bases)
+    # a size given as the answer to a check (checks.py) is taken at once, claimed or not: the scan that measures at it is
+    # what accepts it
     live = [e for e in entries if e["status"] == "active" and e["kind"] == "expect" and key in (e.get("value") or {})
-            and e["basis"] in bases]
+            and (e["basis"] in bases or (e.get("source") or {}).get("check"))]
     for a in chain:
         hit = [e for e in live if (a in (e.get("about") or [])) or (a == "" and not e.get("about"))]
         if hit:
@@ -1107,7 +1203,7 @@ def reader(root: Path | None, out_dir: Path | None) -> Store | None:
             if scope_of(Path(out_dir)) is not None:
                 return None
         st = Store(root, out_dir, settings)
-        return st if st.dir.is_dir() else None
+        return st if st.dir.is_dir() or (st.also is not None and st.also.is_dir()) else None
     except Exception:       # noqa: BLE001 -- notes are never worth a failed prompt
         return None
 
@@ -1330,7 +1426,14 @@ def one_scan(fdoc: dict, engine: str) -> list[dict]:
             continue
         o = f.get("outcome") or {}
         kind = str(f.get("kind") or "query")
-        if o.get("reason") == "sandbox_could_not_run" and kind in KIND_ENGINE:
+        if kind == "dbconn" and (o.get("evidence") or {}).get("pool_guard"):
+            file = str((f.get("site") or {}).get("file") or "")
+            try:
+                path = _path(file, file)
+            except Refused:
+                continue
+            pools.setdefault(path, o["evidence"]["pool_guard"])
+        elif o.get("reason") == "sandbox_could_not_run" and kind in KIND_ENGINE:
             code = _not_run_code(o.get("evidence") or {})
             if code:
                 not_run.setdefault(kind, {}).setdefault(code, 0)
@@ -1340,13 +1443,6 @@ def one_scan(fdoc: dict, engine: str) -> list[dict]:
                 short = clean_name(_canon(t, engine))
                 if short and not SYSTEM_TABLE.match(short):
                     no_rows[short] = no_rows.get(short, 0) + 1
-        elif o.get("reason") == "dbconn.pool_breaks_task":
-            file = str((f.get("site") or {}).get("file") or "")
-            try:
-                path = _path(file, file)
-            except Refused:
-                continue
-            pools.setdefault(path, (o.get("evidence") or {}).get("pool_guard") or {})
     for kind, codes in sorted(not_run.items()):
         code, n = max(sorted(codes.items()), key=lambda kv: kv[1])
         eng = KIND_ENGINE[kind]
@@ -1825,11 +1921,12 @@ UPLOAD_HISTORY_LINES = 5
 
 def bundle_section(root: Path | None, out_dir: Path) -> dict | None:
     """The bundle's `learnings` key: active and stale entries, history cut to the last lines. None when [push] learnings is
-    false, learnings are off, or there are none. `root`: the repository (default: the out dir's parent for <repo>/.codecop)."""
+    false, learnings are off, or there are none. `root`: the repository (default: the one a default out dir is of, statedir.root_of)."""
     try:
         out_dir = Path(out_dir)
-        if root is None and not os.environ.get(ENV_DIR) and out_dir.name == ".codecop":
-            root = out_dir.parent
+        if root is None and not os.environ.get(ENV_DIR):
+            from . import statedir
+            root = statedir.root_of(out_dir)
         if root is None and not os.environ.get(ENV_DIR):
             return None
         from .assist import config_of

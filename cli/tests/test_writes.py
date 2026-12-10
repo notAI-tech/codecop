@@ -100,3 +100,16 @@ def test_outcome_of_a_write_whose_where_matched_nothing_and_of_a_differing_state
     # the outcome is reached through blockers for any caller
     assert blockers.candidate_outcome("postgres", cand, rec, [], [], {}, {}, {})["reason"] == "no_variant_proposed"
     json.dumps(o)
+
+
+def test_write_names_kept_across_passes():
+    """A later pass that builds fewer writes keeps each statement's name, so the bench's records meet it in the report."""
+    from codecop import writes
+    prev = {"candidates": [{"finding": "W-001", "id": "a", "baseline_sql": "DELETE FROM t WHERE x = $1"},
+                           {"finding": "W-002", "id": "b", "baseline_sql": "UPDATE t SET y = 1 WHERE x = $1"}]}
+    now = [{"finding": "W-001", "id": "b", "baseline_sql": "UPDATE t  SET y = 1 WHERE x = $1"},
+           {"finding": "W-002", "id": "c", "baseline_sql": "INSERT INTO t(x) VALUES ($1)"}]
+    doc = {"sites": [{"site_id": "b", "finding": "W-001"}, {"site_id": "c", "finding": "W-002", "shape_findings": ["W-001"]}]}
+    writes.keep_names(now, doc, prev)
+    assert [c["finding"] for c in now] == ["W-002", "W-003"]
+    assert doc["sites"][0]["finding"] == "W-002" and doc["sites"][1] == {"site_id": "c", "finding": "W-003", "shape_findings": ["W-002"]}

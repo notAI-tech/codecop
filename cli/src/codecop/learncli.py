@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 from pathlib import Path
 from typing import Optional
 
@@ -31,12 +32,14 @@ console = Console()
 err = Console(stderr=True)
 
 PATH_OPT = typer.Option(Path("."), "--path", "-C", help="The repository (default: here).")
-OUT_OPT = typer.Option(None, "--out", help="The out dir of its scans (the confirmation state). Default: <path>/.codecop")
+OUT_OPT = typer.Option(None, "--out", help="The out dir of its scans (the confirmation state). Default: its out dir in CodeCop's state dir, outside the repository")
 
 
 def _store(path: Path, out: Optional[Path]) -> L.Store:
     root = path.resolve()
-    st = L.Store(root, (out or root / ".codecop"))
+    st = L.Store(root, (out or statedir.default_out(root)))
+    if out is None:
+        st = L.asked(st)
     if not st.settings["enabled"]:
         err.print("[yellow]Learnings are switched off for this repository ([learnings] enabled = false).[/yellow]")
         raise typer.Exit(1)
@@ -185,6 +188,12 @@ def _value_of(given: dict, mx) -> dict:
     if len(keys) != 1:
         raise L.Refused("not saved: give exactly one of " + ", ".join("--" + k.replace("_", "-") for k in L.VALUE_KEYS))
     (k, v), = keys.items()
+    if k in L.TEXT_KEYS:
+        if mx not in (None, ""):
+            raise L.Refused("not saved: --max goes with a number, not with --model")
+        if L.clean_value({k: str(v).strip()}) is None:
+            raise L.Refused("not saved: --model is a model id (letters, digits and . _ : / @ + -, at most 100 characters)")
+        return L.clean_value({k: str(v).strip()})
     value = {k: parse_size(v)}
     if mx not in (None, ""):
         value["max"] = parse_size(mx)
@@ -206,6 +215,13 @@ def expect(table: Optional[str] = typer.Argument(None, help="The table (the --ro
            concurrency: Optional[str] = typer.Option(None, "--concurrency", help="Requests in flight at once."),
            workers: Optional[str] = typer.Option(None, "--workers", help="Worker processes per host."),
            load_ms: Optional[str] = typer.Option(None, "--load-ms", help="Measured load time of a model, ms."),
+           image_pixels: Optional[str] = typer.Option(None, "--image-pixels", help="Pixels of an image a handler decodes, typical (12m)."),
+           model: Optional[str] = typer.Option(None, "--model", help="The model a request sends to, when the code does not name it "
+                                               "(gpt-5, claude-sonnet-5, openrouter/moonshotai/kimi-k2.6)."),
+           batch_hours: Optional[str] = typer.Option(None, "--batch-hours", help="How many hours a job of model calls may take "
+                                                     "(0: a person waits for it); the batch API is suggested only above an hour."),
+           batch_gateway: Optional[str] = typer.Option(None, "--batch-gateway", help="1 when the gateway forwards provider batch "
+                                                       "endpoints (/v1/batches), 0 when not."),
            max_: Optional[str] = typer.Option(None, "--max", help="The largest (10m); a proof is judged at the largest."),
            ask: str = typer.Option("", "--ask", help="The open question this answers (Q- and 4 hex), from `codecop learn questions`."),
            why: str = typer.Option("", "--why", help="Where the figure comes from."), path: Path = PATH_OPT, out: Optional[Path] = OUT_OPT) -> None:
@@ -216,18 +232,20 @@ def expect(table: Optional[str] = typer.Argument(None, help="The table (the --ro
     try:
         if table and about:
             raise L.Refused("not saved: give the table or --about, not both")
-        if ask and not __import__("re").fullmatch(r"Q-[0-9a-f]{4}", ask):
-            raise L.Refused("not saved: --ask is an open question's id (Q- and 4 hex)")
+        if ask and not __import__("re").fullmatch(r"(?:ASK|Q)-[0-9a-f]{4}", ask):
+            raise L.Refused("not saved: --ask is an open question's id (ASK- and 4 hex)")
         if table:
             name = table.split(":", 1)[1] if table.startswith("table:") else table
             about_list = L.parse_about([f"table:{name}"])
         else:
             about_list = L.parse_about([about]) if about else []
         value = _value_of({"rows": rows, "calls_per_day": calls_per_day, "body_bytes": body_bytes, "text_chars": text_chars,
-                           "file_bytes": file_bytes, "items": items, "concurrency": concurrency, "workers": workers, "load_ms": load_ms}, max_)
+                           "file_bytes": file_bytes, "items": items, "concurrency": concurrency, "workers": workers, "load_ms": load_ms,
+                           "image_pixels": image_pixels, "model": model, "batch_hours": batch_hours, "batch_gateway": batch_gateway}, max_)
         key = L.value_key(value)
         largest = f", largest {value['max']:,}" if "max" in value else ""
-        text = (f"{value[key]:,} {L.VALUE_WORDS[key]} in production{largest}" if key in ("rows", "calls_per_day") else
+        text = (f"Model: {value[key]}" if key in L.TEXT_KEYS else
+                f"{value[key]:,} {L.VALUE_WORDS[key]} in production{largest}" if key in ("rows", "calls_per_day") else
                 f"{L.VALUE_WORDS[key].capitalize()}: typical {value[key]:,}{largest}") + (f": {why}" if why else ".")
         same = [e for e in st.entries() if e["kind"] == "expect" and e["status"] != "retired" and e["about"] == about_list
                 and L.value_key(e.get("value")) == key]
@@ -247,7 +265,7 @@ def questions(path: Path = PATH_OPT, out: Optional[Path] = OUT_OPT, as_json: boo
     """The open questions of the last scan: a size the loop or setup kind had to assume (a stated default), the findings that
     depend on it, and the command that answers it. A scan never waits for an answer; the next one measures at it."""
     from . import expected
-    out_dir = (out or path.resolve() / ".codecop")
+    out_dir = (out or statedir.default_out(path.resolve()))
     qs = expected.load_questions(out_dir)
     if as_json:
         print(json.dumps({"questions": [{**q, "command": expected.answer_command(q)} for q in qs]}, indent=1))
@@ -357,3 +375,50 @@ def pull(project: str = typer.Option(..., "--project", help="The project in the 
             pass
     _say(f"From the console: {rep['written']} new, {rep['updated']} updated, {rep['same']} the same, {rep['kept']} newer here "
          f"(sent by the next `codecop push`). Files: {st.dir}")
+
+
+@learn_app.command("sizes")
+def sizes(source: Optional[str] = typer.Argument(None, help="The query's output (a file, or - for stdin); omit to show the stored sizes."),
+          query: Optional[str] = typer.Option(None, "--query", help="Print the read-only catalog query for this engine "
+                                              "(postgres, clickhouse) and how to run it; nothing is saved."),
+          replace: bool = typer.Option(False, "--replace", help="Drop the stored sizes first (default: merge, a table named again takes the new count)."),
+          as_json: bool = typer.Option(False, "--json"), path: Path = PATH_OPT, out: Optional[Path] = OUT_OPT) -> None:
+    """Real table sizes, so a finding's worth is judged at real rows instead of a guess. CodeCop connects to no database:
+    run the query `--query postgres` (or clickhouse) prints yourself, read-only (catalog statistics, no table data), and
+    give its output here. A hand list `name rows` per line works too; `[sizes]` in codecop.toml and `learn expect <table>
+    --rows N` state single tables. Stored per repository; later scans and `codecop report` use them."""
+    import sys
+    from . import statedsizes as SZ
+    if query is not None:
+        if query not in SZ.QUERIES:
+            _fail(L.Refused(f"--query is one of {', '.join(SZ.QUERIES)}"))
+        _say(f"-- save as table_sizes.sql, run read-only:  {SZ.RUN[query]}\n-- then:  codecop learn sizes table_sizes.json\n{SZ.QUERIES[query]}")
+        return
+    st = _store(path, out)
+    if source is None:
+        doc = SZ.stored(st.dir)
+        if as_json:
+            print(json.dumps(doc or {}, indent=1))
+            return
+        if not doc:
+            _say("No table sizes stored. Print the query with `codecop learn sizes --query postgres` (or clickhouse).")
+            return
+        top = sorted(doc["tables"].items(), key=lambda kv: -kv[1])
+        _say(f"{len(top)} table sizes ({doc.get('source') or 'a listing'}, {doc.get('updated')}), in {st.dir / SZ.FILE}; largest:")
+        for name, n in top[:15]:
+            _say(f"  {name}: {n:,} rows")
+        return
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text(errors="replace")
+    except OSError as e:
+        _fail(e)
+    got = SZ.parse(text)
+    if not got["tables"]:
+        _fail(L.Refused(f"not saved: no table with a row count found ({got['refused']} lines not read, {len(got['unknown'])} without a count)"))
+    where, doc = SZ.save(st.dir, got, replace)
+    if as_json:
+        print(json.dumps({"saved": len(got["tables"]), "unknown": got["unknown"], "refused": got["refused"], "stored": len(doc["tables"]), "file": str(where)}))
+        return
+    _say(f"Saved {len(got['tables'])} table sizes ({len(doc['tables'])} stored) in {where}"
+         + (f"; {len(got['unknown'])} never counted by the catalog (left out, not read as empty)" if got["unknown"] else "")
+         + (f"; {got['refused']} lines not read" if got["refused"] else "") + ". The next `codecop report` or scan judges worth with them.")

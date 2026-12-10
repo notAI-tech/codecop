@@ -4,7 +4,7 @@ the repository is imported or run.
 
 ops:
   version                          the interpreter and the libraries this interpreter has
-  client  {lib, kwargs, verb, base, calls, mode: per_call|shared, cafile}
+  client  {lib, kwargs, verb, base, calls, mode: per_call|shared, cafile}   (lib mail.imap / mail.smtp: {mail: [host, port]})
                                    `calls` calls, the client built on every call (as written) or once (the fix)
   block   {call, call_ms, handlers, heartbeat_ms, mode: before|after, base, sleep_s}
                                    `handlers` concurrent asyncio handlers doing the blocking call on the event loop
@@ -183,6 +183,54 @@ def client(req):
                 h.update(v or b"")
                 per.append(time.perf_counter() - t)
             c.close()
+    elif lib == "mail.imap":
+        # the standard library's client, no TLS: log in, select, fetch one message per item; a connection per item or one
+        import imaplib
+        host, port = req["mail"]
+
+        def opened():
+            c = imaplib.IMAP4(host, port)
+            c.login("codecop", "codecop")
+            c.select("INBOX")
+            return c
+
+        def one(c, i):
+            _, data = c.uid("fetch", str(i + 1), "(RFC822)")
+            h.update(data[0][1])
+        c = None if mode == "per_call" else opened()
+        for i in range(n):
+            t = time.perf_counter()
+            if mode == "per_call":
+                c = opened()
+            one(c, i)
+            if mode == "per_call":
+                c.logout()
+            per.append(time.perf_counter() - t)
+        if mode != "per_call":
+            c.logout()
+    elif lib == "mail.smtp":
+        import smtplib
+        host, port = req["mail"]
+
+        def one(c, i):
+            c.mail("a@stand-in.invalid")
+            c.rcpt("b@stand-in.invalid")
+            h.update(c.data(f"Subject: {i}\r\n\r\nmessage {i}\r\n")[1])
+        c = None
+        if mode != "per_call":
+            c = smtplib.SMTP(host, port)
+            c.ehlo()
+        for i in range(n):
+            t = time.perf_counter()
+            if mode == "per_call":
+                c = smtplib.SMTP(host, port)
+                c.ehlo()
+            one(c, i)
+            if mode == "per_call":
+                c.quit()
+            per.append(time.perf_counter() - t)
+        if mode != "per_call":
+            c.quit()
     else:
         out({"error": f"no replay for {lib}"})
         return

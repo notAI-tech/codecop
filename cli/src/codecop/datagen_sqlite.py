@@ -33,7 +33,7 @@ import math
 import re
 
 from . import sizes
-from .datagen import FIXTURE_SLOTS, REALISM, ProfileError
+from .datagen import FIXTURE_SLOTS, REALISM, ProfileError, constrained
 
 
 def affinity(declared: str) -> str:
@@ -148,6 +148,7 @@ def required_expr(declared: str, info: dict, clock: int) -> str:
 
 
 def column_expr(col: dict, declared: str, seeds: _Seeds, clock: int, realism: tuple = REALISM, scale: str = "") -> str:
+    col = constrained(col, declared)
     kind = col.get("kind", "")
     name = col.get("name", "?")
     if kind == "unique":

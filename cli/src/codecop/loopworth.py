@@ -14,8 +14,12 @@ the loop does, nor how many items the loop really sees (its item count is a sett
                        when measured) times the items the loop sees is under `negligible_saved_ms`. The items, only from
                        what the code or the data gives (`loop_items`): the rows its driver statement returned at the
                        largest scale when the loop goes over a query CodeCop measured; else the driver statement's literal
-                       LIMIT (a page size); else an active learnings `expect` entry about the loop's file with a row count.
+                       LIMIT (a page size); else an active learnings `expect` entry about the loop's file with a row count;
+                       else a framework list action's page size, or every row at the assumed count when nothing pages it
+                       (pagesize.py).
                        State nothing_to_gain, reason `negligible_gain`.
+  small at a plausible count  none of those, and the saving at `loop_plausible_items` items is under
+                       `negligible_saved_ms`: set aside at that count (nothing_to_gain, negligible_gain), no owner question.
   sized by assumption  none of those: how many items the loop sees is not known, and no count is invented. The batch is
                        verified; the gain is shown per item and at 10, 100 and 1,000 items (`SIZES_SHOWN`), and the member
                        is neither Fixed nor negligible: state not_judged, reason `loop_sized_by_assumption`, with the
@@ -33,6 +37,7 @@ from pathlib import Path
 REASON = "loop_body_does_more"
 NEGLIGIBLE = "negligible_gain"
 ASSUMED = "loop_sized_by_assumption"
+PARAM_EQ = re.compile(r"\b(\w+)\s*=\s*(?:\$\d+|\?|%s|:\w+|@\w+)")
 SIZES_SHOWN = (10, 100, 1000)     # the item counts a loop with no known count is shown at (shown, never judged on)
 LIMIT_RX = re.compile(r"\bLIMIT\s+(\d+)\s*(?:OFFSET\b[^;]*)?;?\s*$", re.I)
 FAN_OUT = re.compile(r"(?m)^\s*go\s+(?:func\b|[\w.]+\()|\berrgroup\.|\.Go\(\s*func\b|\bsync\.WaitGroup\b|\bPromise\.(?:all|allSettled|any|race)\s*\(|"
@@ -138,9 +143,12 @@ def _verified_again(o: dict) -> dict:
     """A member this module took out of Fixed on an earlier pass (negligible, or sized by assumption) as the loop benchmark
     left it, so the report's recompute judges it again by the rules now in force; any other outcome as it is."""
     ev = o.get("evidence") or {}
+    if isinstance(ev.get("gate_was"), dict):       # moved by the gate (loopgate.py): judged again from what was measured
+        o = ev["gate_was"]
+        ev = o.get("evidence") or {}
     if o.get("reason") in (NEGLIGIBLE, ASSUMED) and ev.get("verified") and ev.get("worth"):
-        was = "write_batch_verified" if ev.get("write_batch") else "batch_verified"
-        return {"state": "fixed", "reason": was, "next_step": "batch_the_loop",
+        was = ev["write_batch"] if isinstance(ev.get("write_batch"), str) else "write_batch_verified" if ev.get("write_batch") else "batch_verified"
+        return {"state": "fixed", "reason": was, "next_step": "wrap_the_loop_in_one_transaction" if was == "write_commit_verified" else "batch_the_loop",
                 "evidence": {k: v for k, v in ev.items() if k not in ("worth", "verified", "words", "write_batch")}}
     from .loopwrites import rejudge     # a write batch called costlier on noise (loopwrites.costs_more)
     return rejudge(o)
@@ -194,6 +202,13 @@ def loop_items(p: dict, out_dir, inventory: dict | None = None, root=None) -> tu
     got = _expected_items(p, root, out_dir)
     if got:
         return got[0], f"a learnings expect entry ({got[1]})"
+    from . import ctxgate, expected     # what the code states (context.py): a page size, no pagination, a cap
+    page = ctxgate.loop_cap(root, out_dir, (p.get("loops") or [None])[0])
+    if page and page[0]:
+        return page[0], f"the code's bound ({page[1]})"
+    if page:        # nothing pages the list: every row, sized at the assumed count ([expect.defaults] items)
+        n = int(expected.DEFAULTS["items"])
+        return n, f"{page[1]}; sized at the assumed {n:,} items"
     return None, ""
 
 
@@ -215,6 +230,38 @@ def _matters_from(worth: dict, cfg: dict, known: bool) -> None:
         worth["matters_from"] = mf
 
 
+def refills_scope(p: dict, inventory: dict | None) -> bool:
+    """A write loop that puts back a whole scope of a table: earlier in the member's function, outside the loop, a DELETE
+    of that table (or of a table named at run time) fixes only columns the member writes too (`WHERE tenant_id=$1`, then
+    one INSERT per item with tenant_id). The items are then every row of that scope, so a plausible small count is not
+    assumed."""
+    from . import patterns as P
+    loop = (p.get("loops") or [None])[0] or {}
+    if p.get("kind") != "per_item_write" or not loop.get("file"):
+        return False
+    sites = (inventory or {}).get("call_sites") or []
+    by_id = {str(s.get("id")): s for s in sites}
+    for m in p.get("members") or []:
+        if int(m.get("hop") or 0) != 0 or m.get("statement") not in ("insert", "upsert"):
+            continue
+        sql = str((by_id.get(str(m.get("site_id"))) or {}).get("sql") or "").lower()
+        tables = {P._bare_table(t) for t in m.get("tables") or []}
+        for s in sites:
+            if s.get("statement") != "delete" or s.get("file") != m.get("file") or s.get("symbol") != m.get("symbol") \
+                    or not int(loop.get("line") or 0) > int(s.get("line") or 0):
+                continue
+            named = {P._bare_table(t) for t in s.get("tables") or []}
+            if not (named & tables or any("«" in t for t in named)):
+                continue
+            eq = P._write_shape(s).get("eq") or []
+            if not eq:      # a table named at run time does not parse: the columns its WHERE sets to a parameter
+                where = re.split(r"\bWHERE\b", str(s.get("sql") or ""), maxsplit=1, flags=re.I)
+                eq = [c.lower() for c in PARAM_EQ.findall(where[1])] if len(where) == 2 else []
+            if eq and all(re.search(r"\b%s\b" % re.escape(c), sql) for c in eq):
+                return True
+    return False
+
+
 def _member_sql(m: dict, inventory: dict | None) -> list[str]:
     by_id = {str(s.get("id")): s for s in (inventory or {}).get("call_sites") or []}
     s = by_id.get(str(m.get("site_id")))
@@ -233,15 +280,16 @@ def apply(loops_doc: dict, patterns_doc: dict | None, root=None, out_dir=None, i
         p = by_fp.get(e.get("fingerprint")) or {}
         body = loop_body(root, (p.get("loops") or [None])[0]) if root else ""
         items, basis = loop_items(p, out_dir, inventory, root)
+        refills = refills_scope(p, inventory)       # the loop writes back a whole scope it emptied: no plausible small count
         changed = False
         for m in e.get("members") or []:
             o = _verified_again(m.get("outcome") or {})
             if o is not m.get("outcome"):
                 m["outcome"] = o
                 changed = True
-            if o.get("state") != "fixed" or o.get("reason") not in ("batch_verified", "write_batch_verified"):
+            if o.get("state") != "fixed" or o.get("reason") not in ("batch_verified", "write_batch_verified", "write_commit_verified"):
                 continue
-            write = o.get("reason") == "write_batch_verified"
+            write = o.get("reason") != "batch_verified"
             more = [] if write else does_more(body, _member_sql(m, inventory))     # write batches: loopwrites.tradeoffs said it
             if more:
                 m["outcome"] = {"state": "blocked", "reason": REASON, "next_step": "read_the_loop_by_hand",
@@ -253,7 +301,19 @@ def apply(loops_doc: dict, patterns_doc: dict | None, root=None, out_dir=None, i
             s = write_saving(o) if write else member_saving(m)
             if s is None:
                 continue
-            tag = {"write_batch": True} if write else {}
+            tag = {"write_batch": o["reason"] if o["reason"] != "write_batch_verified" else True} if write else {}
+            plausible = int(cfg.get("loop_plausible_items") or 0)
+            if not items and plausible and not refills and s["saved_per_item_ms"] * plausible < float(cfg["negligible_saved_ms"]):
+                # small even at a plausible count: set aside at that count, not a question for the owner
+                worth = {**s, "items": plausible, "items_basis": f"assumed: a plausible {plausible} items (loop_plausible_items)",
+                         "saved_ms": round(s["saved_per_item_ms"] * plausible, 3), "sized_by_assumption": True,
+                         "thresholds": {"negligible_saved_ms": cfg["negligible_saved_ms"], "loop_plausible_items": plausible}}
+                _matters_from(worth, cfg, False)
+                m["outcome"] = {"state": "nothing_to_gain", "reason": NEGLIGIBLE, "next_step": "none",
+                                "evidence": {**(o.get("evidence") or {}), "worth": worth, "verified": True, **tag}}
+                counts[NEGLIGIBLE] += 1
+                changed = True
+                continue
             if not items:
                 # nothing says how many items the loop sees: the gain per item and at a few sizes, judged on none of them
                 worth = {**s, "items": None, "items_basis": "not known", "sized_by_assumption": True,
@@ -280,6 +340,9 @@ def apply(loops_doc: dict, patterns_doc: dict | None, root=None, out_dir=None, i
                 counts["kept"] += 1
         if changed or e.get("outcome", {}).get("state") == "fixed":
             e["outcome"] = _pattern_outcome(e, p, cfg)
+        from . import loopcount     # a problem on a loop the code bounds small, or in a script run by hand: low value
+        if loopcount.set_aside(e, p, root, out_dir, inventory, settings):
+            counts[e["outcome"]["reason"]] = counts.get(e["outcome"]["reason"], 0) + 1
     loops_doc["outcomes"] = loopbench.summarize(loops_doc.get("patterns") or [])
     loops_doc["worth"] = counts
     return counts

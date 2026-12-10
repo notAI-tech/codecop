@@ -8,8 +8,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import QUERY, STATES, Context, ContractError, all_kinds, finding, get, handoff_text, outcome, site_id
-from .. import crashlog
+from . import QUERY, STATES, Context, ContractError, all_kinds, family_of, finding, get, handoff_text, is_bug, is_scale, outcome, site_id
+from .. import crashlog, sharedkinds
+from ..fixgroups import plural
 
 DIR = "kinds"
 # the fields discovery adds to a kind's site from the shared trace (origins.annotate): entry points, request path, loops
@@ -124,7 +125,8 @@ def candidates(k, ctx: Context) -> list[dict]:
             if f not in c and f in s:
                 c[f] = s[f]
         out.append(c)
-    return out
+    from .. import hunt         # the hunt's leads a verifier of this kind can measure (hunt.py): tagged or built, measured first
+    return hunt.candidates(k, ctx, out)
 
 
 def queue_items(root: Path, out_dir: Path, inventory: dict | None, names: list[str], settings: dict | None = None, verdicts=None,
@@ -164,6 +166,7 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
                 ctx.say(f"kind {k.name}: the agent step stopped ({type(e).__name__}: {e})")
     found = []
     sites = {s.get("id"): s for s in ctx.sites()}
+    leads = {c["id"]: c["hunt"] for c in cands if c.get("hunt")}
     try:
         verified = list(k.verify(ctx, cands) or [])
     except Exception as e:      # noqa: BLE001 -- one candidate must not lose the kind: each is verified alone
@@ -180,13 +183,26 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
             site = sites.get(f["id"])
             if site is not None and (f.get("origin") or {}).get("kind") in (None, "unknown"):
                 f["origin"] = origin_of(site)
+            if f["id"] in leads:
+                f["hunt"] = leads[f["id"]]      # the hunt's lead it measured (the finding's state is the verifier's)
         except Exception as e:      # noqa: BLE001
             f = internal_error_finding(k.name, f, crashlog.fault(f"kind {k.name} {f.get('id') if isinstance(f, dict) else f}", e, ctx.out_dir))
         found.append(f)
     found = with_heat(found, ctx)
-    doc = {"schema_version": 1, "kind": k.name, "generated_at": now(), "sites": len(ctx.sites()),
+    found = with_worth(k, found, ctx)
+    n_sites = len(cands) if getattr(k, "scoped_sites", False) else len(ctx.sites())     # the scope, the same as its coverage
+    if callable(getattr(k, "counted_sites", None)):     # a kind that counts only what it judges (its coverage says the rest)
+        n_sites = k.counted_sites(ctx, ctx.sites())
+    doc = {"schema_version": 1, "kind": k.name, "generated_at": now(), "sites": n_sites, "unit": getattr(k, "unit", "call site"),
            "candidates": [{kk: v for kk, v in c.items() if kk not in ("origins",)} for c in cands], "asked": asked,
-           "findings": found, "summary": summary(found, len(ctx.sites()))}
+           "findings": found, "summary": {**summary(found, n_sites), "unit": doc_unit(k)}}
+    try:        # what the kind did not look at (Kind.coverage): never the kind's findings
+        cov = k.coverage(ctx, ctx.sites())
+    except Exception as e:      # noqa: BLE001
+        ctx.say(f"kind {k.name}: coverage stopped ({type(e).__name__}: {e})")
+        cov = None
+    if isinstance(cov, dict) and cov.get("line"):
+        doc["coverage"] = cov
     save(ctx.out_dir, k.name, doc)
     if k.name == "regex":
         from .. import testdata
@@ -216,6 +232,20 @@ def with_heat(found: list[dict], ctx: Context) -> list[dict]:
         return found
 
 
+def with_worth(k, found: list[dict], ctx: Context) -> list[dict]:
+    """A kind that rates worth (`Kind.worth`, docs/kinds.md "Worth") sets each finding's `worth` once heat is known; the
+    findings are ranked again, a lower-value one after the others. A kind without it, or an error: unchanged (all high)."""
+    if not callable(getattr(k, "worth", None)):
+        return found
+    try:
+        k.worth(ctx, found)
+        from .. import heat
+        return sorted(found, key=heat.rank_key)
+    except Exception as e:      # noqa: BLE001 -- worth only orders findings
+        ctx.say(f"kind {k.name}: worth not worked out ({type(e).__name__}: {e})")
+        return found
+
+
 def origin_of(site: dict) -> dict:
     """A finding's `origin` (the query findings' shape) from its call site's shared trace: role, the nearest entry point's
     kind, the entry points, whether the path was traced without a guess, and whether it runs in a loop."""
@@ -240,13 +270,33 @@ def check(f: dict, kind: str) -> None:
         raise ContractError(f"{kind} finding: id (the call site's stable id) is required")
 
 
+def doc_unit(k) -> str:
+    return getattr(k, "unit", "") or "call site"
+
+
 def summary(found: list[dict], sites: int) -> dict:
     states = Counter((f.get("outcome") or {}).get("state") for f in found)
+    from .. import precision
     return {"sites": sites, "findings": len(found), "states": {s: states.get(s, 0) for s in STATES},
+            # measured with the same results at a size nobody stated: shown as "Possible fix", counted in not_judged above
+            "possible": sum(1 for f in found if precision.is_possible(f.get("outcome"))),
+            # a blocking call in async code at an assumed duration: "Good practice", counted in not_judged above
+            "good_practice": sum(1 for f in found if precision.is_good_practice(f.get("outcome"))),
+            # rated lower value by the kind (`worth.level` low): still findings, counted in states above, listed last
+            "lower_value": sum(1 for f in found if (f.get("worth") or {}).get("level") == "low"),
             # a correctness harm counts only for a finding that shows it (fixed, or needs another fix); one never judged
             # or with nothing to gain is "unconfirmed", so "N wrong results" never counts findings nobody judged
             "harm": dict(Counter((f.get("harm") or "speed") if (f.get("harm") or "speed") == "speed"
-                                 or (f.get("outcome") or {}).get("state") in ("fixed", "blocked") else "unconfirmed" for f in found)),
+                                 or (f.get("outcome") or {}).get("state") in ("fixed", "blocked")
+                                 or ((f.get("outcome") or {}).get("evidence") or {}).get("guard")      # a wait the harness watched: a flag that shows it
+                                 else "unconfirmed" for f in found)),
+            # shown correctness harms by label (rule first, then kind): a wrong result, or an error past a size
+            "bugs": sum(1 for f in found if is_bug(f)), "scale": sum(1 for f in found if is_scale(f)),
+            # the shown correctness harms not counted as failing at scale, by what they are (kinds.family_of): a kind's own
+            # (a transaction's race) or another family it files (a logic bug)
+            "wrong_by": dict(Counter(family_of(f) for f in found if f.get("harm") in ("correctness", "both") and not is_scale(f)
+                                     and ((f.get("outcome") or {}).get("state") in ("fixed", "blocked")
+                                          or ((f.get("outcome") or {}).get("evidence") or {}).get("guard")))),
             "reasons": [{"state": s, "reason": r, "findings": n} for (s, r), n in
                         Counter(((f.get("outcome") or {}).get("state"), (f.get("outcome") or {}).get("reason")) for f in found).most_common()]}
 
@@ -268,15 +318,59 @@ def merge(data: dict, out_dir: Path, names: list[str] | None = None, heat_facts=
         if doc is None:
             continue
         found = []
-        for i, f in enumerate(doc.get("findings") or [], 1):
+        from .. import scanparts    # a stage that holds both parts' findings (transaction): only the parts shown
+        items = scanparts.keep(out_dir, k.name, doc.get("findings") or [])
+        if k.name == "loop":        # an older stage file: its event-loop flags one per file, as a scan writes them now
+            from .loop import measure as loop_measure, wide
+            fresh = [f for f in items if isinstance(f, dict) and (f.get("outcome") or {}).get("reason") == wide.FLAG
+                     and "by_file" not in (f.get("loop") or {})]
+            if fresh:
+                items = crashlog.guard("report: loop flags by file", lambda: wide.by_file(items, loop_measure.LOOP_SETTINGS["flag_sites_max"]), items, out_dir)
+        for i, f in enumerate(items, 1):
             try:
                 check(f, k.name)
                 summary([f], 0)
             except Exception as e:      # noqa: BLE001 -- a malformed finding is that finding's internal error, not the report's
                 f = internal_error_finding(k.name, f, crashlog.fault(f"report: {k.name} finding {i}", e, out_dir))
             found.append({**f, "finding": f.get("finding") or f"{k.prefix}-{i:03d}", "kind": k.name})
+        elsewhere = {}
+        shared = doc.get(sharedkinds.SHARED)
+        if isinstance(shared, dict) and shared.get("engines"):
+            # run once for every engine of the scan (sharedkinds.py): listed, reviewed and counted by its home engine only;
+            # the others are dropped after heat numbers them, so a finding keeps its id in every engine's report
+            me = sharedkinds.engine_of(data, out_dir)
+            if me in shared["engines"]:
+                for f in found:
+                    where = sharedkinds.home(f, shared)
+                    if where != me:
+                        elsewhere[where] = elsewhere.get(where, 0) + 1
+                        f[_AWAY] = where
+        _win_rules(found, out_dir)
+        for f in found:     # a stage file written before kinds.outcome refused it: a claim is never "Problem found, no fix yet"
+            o = f.get("outcome") or {}
+            if o.get("state") == "blocked" and o.get("from") == "claimed":
+                f["outcome"] = {**o, "state": "not_judged"}
+        from .. import precision
+        for f in found:         # a possible fix says its measured threshold and the size question in one line
+            words = precision.possible_words(f)
+            if words:
+                f["possible"] = words
+            words = precision.good_practice_words(f)
+            if words:
+                f["good_practice"] = words
         out["findings"] = [f for f in out["findings"] if (f.get("kind") or QUERY) != k.name] + found
-        section[k.name] = {"label": k.label, **summary(found, int(doc.get("sites") or 0))}
+        section[k.name] = {"label": k.label, **summary([f for f in found if _AWAY not in f], int(doc.get("sites") or 0)),
+                           "unit": doc.get("unit") or doc_unit(k),
+                           **({"elsewhere": elsewhere} if elsewhere else {}),
+                           **({"not_looked_at": doc["coverage"]["line"]} if (doc.get("coverage") or {}).get("line") else {})}
+    if "rls" in section:
+        from .. import precision
+        try:        # a policy's index a proven statement finding proposes too is one fix
+            if precision.same_index(out["findings"]):
+                rl = [f for f in out["findings"] if f.get("kind") == "rls" and _AWAY not in f]
+                section["rls"] = {**section["rls"], **summary(rl, int(section["rls"].get("sites") or 0))}
+        except Exception as e:      # noqa: BLE001 -- never the report
+            crashlog.record(out_dir, "report: same index", e)
     if section:
         out["kinds"] = section
     if heat_facts is not None:
@@ -285,13 +379,48 @@ def merge(data: dict, out_dir: Path, names: list[str] | None = None, heat_facts=
             out = heat.apply_to_report(out, heat_facts)
         except Exception:       # noqa: BLE001 -- heat must never lose the report
             pass
+    if any(_AWAY in f for f in out["findings"]):
+        out["findings"] = [f for f in out["findings"] if _AWAY not in f]      # another engine's report lists them
+        by_kind = (out.get("heat") or {}).get("by_kind")
+        if isinstance(by_kind, dict):
+            from .. import heat
+            for name in [n for n in by_kind if section.get(n, {}).get("elsewhere")]:
+                by_kind[name] = heat.summary([f for f in out["findings"] if f.get("kind") == name])
+    from .. import scanparts
+    parts = scanparts.block(out_dir, out, (out.get("agent_budget") or {}).get("spent_by_step"))
+    if parts:
+        out["parts"] = parts        # which parts ran, came from an earlier scan or were not run (scanparts.py)
     return out
+
+
+_AWAY = "_reported_by"      # merge's own mark: a shared kind's finding another engine's report lists (sharedkinds.home)
+
+
+def _win_rules(found: list[dict], out_dir: Path) -> None:
+    """The rules every Fixed finding must pass (winrules.py), on stage files written before a kind applied them itself."""
+    from .. import precision
+    if not any((f.get("outcome") or {}).get("state") == "fixed" or precision.good_practice_outcome(f) for f in found if isinstance(f, dict)):
+        return
+    from .. import winrules, writecost
+    from .calls import measure as calls_measure
+    inv = None
+    if any(f.get("kind") == "dbshape" for f in found):
+        try:
+            inv = json.loads((Path(out_dir) / "inventory.json").read_text())
+        except (OSError, ValueError):
+            inv = None
+    try:
+        winrules.apply_kinds(found, {"loop_max_rise": calls_measure.settings_of(None)["loop_max_rise"],
+                                     "insert_cost_max_time_ratio": writecost.settings_of(None)["insert_cost_max_time_ratio"]}, inv)
+    except Exception as e:      # noqa: BLE001 -- the rules must never lose the report
+        crashlog.record(out_dir, "report: win rules", e)
 
 
 def report_html(out_dir: Path, data: dict, root: Path | None = None) -> str:
     """report.html's sections of the other kinds: each kind's own `report_html`, else a generic table. A section that
     fails is left out (an internal error in errors.log), never the report."""
-    parts = []
+    from .. import scanparts
+    parts = [scanparts.html(data.get("parts"))]
     for name, meta in (data.get("kinds") or {}).items():
         parts.append(crashlog.guard(f"report: {name} section", lambda n=name, m=meta: _kind_html(out_dir, data, root, n, m), "", out_dir))
     return "".join(parts)
@@ -302,6 +431,16 @@ def _kind_html(out_dir: Path, data: dict, root: Path | None, name: str, meta: di
     parts = []
     k = get(name)
     found = [f for f in data.get("findings") or [] if f.get("kind") == name]
+    # measured, the review did not reach it: not a finding (showgate.py); one count line, the items on demand
+    pending = [f for f in found if (f.get("outcome") or {}).get("reason") == "measured_not_reviewed"]
+    found = [f for f in found if f not in pending]
+    later = []
+    if pending:
+        later.append(f"<details><summary>{e(meta.get('label') or name)}: {len(pending)} measured, not reviewed yet: the review "
+                     "did not reach them; not findings, not counted</summary><table><tr><th>finding</th><th>where</th><th>what</th></tr>"
+                     + "".join(f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:"
+                               f"{e((f.get('site') or {}).get('line'))}</td><td>{e(f.get('title'))}</td></tr>" for f in pending)
+                     + "</table></details>")
     custom = ""
     if k is not None:
         try:
@@ -310,7 +449,7 @@ def _kind_html(out_dir: Path, data: dict, root: Path | None, name: str, meta: di
             custom = ""
     if custom:
         parts.append(custom)
-        heated = [f for f in found if (f.get("heat") or {}).get("words")]
+        heated = [f for f in found if (f.get("heat") or {}).get("words")] if not getattr(k, "report_has_heat", False) else []
         if heated:      # the kind's own section is kept; how often each finding runs is listed under it, in rank order
             parts.append(f"<h3>{e(meta.get('label') or name)}: how often each runs</h3><table><tr><th>finding</th><th>where</th>"
                          "<th>state</th><th>heat</th><th>basis</th></tr>" + "".join(
@@ -318,12 +457,14 @@ def _kind_html(out_dir: Path, data: dict, root: Path | None, name: str, meta: di
                              f"<td>{e((f.get('outcome') or {}).get('state'))}</td><td>{e(f['heat'].get('level'))} "
                              f"({e(f['heat'].get('source'))}, {e(f['heat'].get('confidence'))})</td><td>{e(f['heat']['words'])}</td></tr>"
                              for f in heated) + "</table>")
-        return "".join(parts)
+        return "".join(parts + later)
     rows = "".join(f"<tr><td>{e(f.get('finding'))}</td><td>{e((f.get('site') or {}).get('file'))}:{e((f.get('site') or {}).get('line'))}</td>"
                    f"<td>{e(f.get('title'))}</td><td>{e((f.get('outcome') or {}).get('state'))}</td>"
-                   f"<td>{e(((f.get('heat') or {}).get('words')) or '')}</td><td><pre>{e(handoff_text(f))}</pre></td></tr>"
+                   f"<td>{e(((f.get('heat') or {}).get('words')) or '')}</td><td><pre>{e(k.handoff(f) if k is not None else handoff_text(f))}</pre></td></tr>"
                    for f in found)
-    parts.append(f"<h2>{e(meta.get('label') or name)}</h2><p class=muted>{meta.get('sites', 0)} call sites, {meta.get('findings', 0)} findings</p>"
+    parts.append(f"<h2>{e(meta.get('label') or name)}</h2><p class=muted>{plural(meta.get('sites', 0), meta.get('unit') or 'call site')}, {plural(meta.get('findings', 0), 'finding')}"
+                 + "".join(f"; {n} more in the {e(w)} engine's report" for w, n in (meta.get("elsewhere") or {}).items())
+                 + (f"; {e(meta['not_looked_at'])}" if meta.get("not_looked_at") else "") + "</p>"
                  f"<table><tr><th>finding</th><th>where</th><th>what</th><th>state</th><th>how often it runs</th><th>proof and hand-off</th></tr>"
                  f"{rows}</table>")
-    return "".join(parts)
+    return "".join(parts + later)

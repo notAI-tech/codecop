@@ -26,6 +26,8 @@
   "pr_number": 7,
   "agent_mode": "agent",
   "billing_source": "qopt",
+  "agent_provider": "anthropic",
+  "agent_model": "",
   "budget_usd": 15.0,
   "engine": "auto",
   "limits": {
@@ -59,6 +61,7 @@
   },
   "agent": {
    "source": "qopt",
+   "provider": "anthropic",
    "upstream": "https://api.anthropic.com",
    "key": "sk-ant-FIXTURE-not-a-real-key-0000000000"
   },

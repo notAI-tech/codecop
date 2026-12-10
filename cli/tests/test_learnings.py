@@ -361,3 +361,12 @@ def test_trade_off_capture_and_laptop_answers(tmp_path):
     rows = learnanswers.local(L.Store(root, root / ".codecop", dict(S)))
     assert [r["store"] for r in rows] == ["codecop.toml [heat.entries]", "console finding status"]
     assert "20,000 calls a day" in learnanswers.line(rows[0])
+
+
+def test_table_sizes_parse_shared_with_server():
+    """schemas/fixtures/table_sizes_parse.json: a pasted listing reads the same here and on the server (tablesizes.py)."""
+    from codecop import statedsizes
+    fx = json.loads((Path(__file__).resolve().parents[2] / "schemas" / "fixtures" / "table_sizes_parse.json").read_text())
+    for case in fx["cases"]:
+        got = statedsizes.parse(case["input"])
+        assert {k: got[k] for k in ("tables", "unknown", "refused", "engine")} == {k: case[k] for k in ("tables", "unknown", "refused", "engine")}, case["input"]

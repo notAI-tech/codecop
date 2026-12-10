@@ -73,6 +73,13 @@ DEFAULTS = {
     # seconds the bench spends building and measuring suggestions, at most (0: no limit); the rest are listed, marked
     # `advisor_time_budget`. The baseline pass sets it from `[baseline] advisor_seconds` so it never waits on the advisor
     "max_bench_seconds": 0,
+    # a verified index whose best saving per run is under `growth_below_ms` at the advisor's size is measured again on the
+    # table grown to `growth_factor` x its rows (at most `growth_max_rows`), before it is called low value
+    # (advisor_growth.py); at most `growth_checks` suggestions per run (0: none)
+    "growth_checks": 50,
+    "growth_factor": 10,
+    "growth_max_rows": 500_000,
+    "growth_below_ms": 1.0,
 }
 BOOL_DEFAULTS = {"covering": True, "expressions": True, "join_keys": True, "partial_from_literals": True, "bind_code_statements": True,
                  "group_only_reads": True,
@@ -97,7 +104,8 @@ STATES = ("fixed", "blocked", "not_judged", "nothing_to_gain")
 STATE_WORDS = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
 REASONS = {
     "fixed": ("verified",),
-    "blocked": ("no_variant_reads_less", "fix_results_differ", "fix_costs_inserts", "insert_cost_near_limit", "fix_slows_other_statements"),
+    "blocked": ("no_variant_reads_less", "fix_results_differ", "fix_costs_inserts", "insert_cost_near_limit", "fix_slows_other_statements",
+                "needs_partial_index_on_states"),
     "not_judged": ("bench_not_run", "statements_not_runnable", "sandbox_table_not_loaded", "sandbox_could_not_run", "sameness_not_shown",
                    "insert_cost_not_measured", "parameters_match_no_rows"),
     "nothing_to_gain": ("already_cheap_measured",
@@ -109,6 +117,9 @@ KINDS = ("index", "partial_index", "covering_index", "expression_index")
 WIDE_TYPE = re.compile(r"\b(?:json|jsonb|bytea|tsvector|xml)\b|\[\]", re.I)
 FRAGMENT = re.compile(r"«[^»]*»|…|\{\{.*?\}\}|\{%.*?%\}", re.S)
 CODECOP_PARAM = re.compile(r"\{(\w+)(?::([^{}]+))?\}")
+# the scope of the relation a class method is called on (discover/ruby.py marks it at the method's own queries): no value an
+# agent can fill in, so a runnable form of the statement would read another set of rows
+RUNTIME_CONDITION = re.compile(r"«scope of the relation [^»]*»")
 
 
 def settings_of(config: dict | None) -> dict:
@@ -969,7 +980,10 @@ def advise(inventory: dict | None, rank: dict | None = None, facts=None, root: s
         if FRAGMENT.search(st["text"] or ""):
             if st.get("measured_text"):
                 text, st["text_from"] = st["measured_text"], "query_log"
-            elif any(x in runnable for x in st.get("site_ids") or []):
+            elif any(x in runnable for x in st.get("site_ids") or []) and not RUNTIME_CONDITION.search(st["text"] or ""):
+                # (the caller's scope of a class method, `WHERE «scope of the relation x is called on» AND key = «key»`,
+                # has no value an agent can fill in: a runnable form without it reads another set of rows; the code's
+                # text stays, and the statement is scored, never measured)
                 text, st["text_from"] = next(runnable[x] for x in st["site_ids"] if x in runnable), "rank"
         tree, runtime = parse(text)
         if tree is None:
@@ -1123,18 +1137,24 @@ def _advise_table(t: str, d: TableDef, rows: list[tuple[dict, Read]], cfg: dict,
         return total_gain, per
 
     refinements: dict[tuple, dict] = {}
-    small = d.rows is not None and int(d.rows) < cfg["min_table_rows"]
+    cut: list[str] = []
+    small =d.rows is not None and int(d.rows) < cfg["min_table_rows"]
     while len(chosen) < cfg["max_indexes_per_table"] and pool and not small:
         scored = []
         for ident, (k, kind) in pool.items():
             narrow = kind == "covering_index" and not k.include       # read whole: a wider index with it as prefix does not serve
             same = (lambda a, b: a.ident() == b.ident() or (a.names == b.names and a.where == b.where)) if narrow else prefix_of
-            if any(same(k, ek) for _, ek in existing) or any(same(k, c["key"]) for c in chosen):
+            # an existing index that leads with its columns is already there (a wider one read whole costs more bytes, never
+            # a problem to fix); among the new ones the narrow form stays apart
+            if any(prefix_of(k, ek) for _, ek in existing) or any(same(k, c["key"]) for c in chosen):
                 continue
             if d.is_view or (cfg["skip_boolean_keys"] and _bool_only(k, d)):
                 continue            # no index on a view; a key of booleans alone is left to a partial index's predicate
             gsum, per = gain_of(k)
-            if gsum > 0 and not cfg["propose_eq_refinements"] and per and all(
+            # a key led by a filter column no existing index leads with is not a refinement: it is the only index that
+            # can seek on that column (an equality an existing index pins, `status = 'x'`, may hold for most rows)
+            new_lead = bool(k.names) and not any(ek.names and ek.names[0] == k.names[0] for _, ek in existing)
+            if gsum > 0 and not cfg["propose_eq_refinements"] and not new_lead and per and all(
                     initial[i] > 0 and not reads[i][1].sort and not reads[i][1].range and not reads[i][2] for i in per):
                 # every statement it improves already has an existing index pinning an equality column, and it adds only
                 # equality columns: whether that pays depends on selectivity the static pass does not have
@@ -1145,8 +1165,10 @@ def _advise_table(t: str, d: TableDef, rows: list[tuple[dict, Read]], cfg: dict,
                 scored.append((gsum, len(k.where), -len(k.cols), ident, k, kind, per))
         if not scored:
             break
-        # equal gain: fewer leading boolean columns, then a partial predicate, then fewer columns
-        scored.sort(key=lambda x: (-x[0], _lead_bools(x[4], d), -x[1], -x[2], x[3]))
+        # first a slot per filter column no existing or chosen index leads with, hottest first; then by gain. Equal gain:
+        # fewer leading boolean columns, then a partial predicate, then fewer columns
+        led = {ek.names[0] for _, ek in existing if ek.names} | {c["key"].names[0] for c in chosen if c["key"].names}
+        scored.sort(key=lambda x: (bool(x[4].names) and x[4].names[0] in led, -x[0], _lead_bools(x[4], d), -x[1], -x[2], x[3]))
         gsum, _, _, ident, k, kind, per = scored[0]
         if gsum <= cfg["min_gain_share"] * total:
             break
@@ -1159,6 +1181,10 @@ def _advise_table(t: str, d: TableDef, rows: list[tuple[dict, Read]], cfg: dict,
         pool.pop(ident, None)
         for a in alts:
             pool.pop(a[3], None)
+        if len(chosen) >= cfg["max_indexes_per_table"]:
+            # the cap stopped it: the leading columns of the candidates left, said in the table's entry
+            led = {c["key"].names[0] for c in chosen if c["key"].names}
+            cut = sorted({x[4].names[0] for x in scored[1:] if x[4].names and x[4].names[0] not in led and x not in alts})
     out = []
     table_weight = total
     for c in chosen:
@@ -1185,6 +1211,8 @@ def _advise_table(t: str, d: TableDef, rows: list[tuple[dict, Read]], cfg: dict,
         "already_served": sorted({st["ref"] for i, (st, r, g) in enumerate(reads) if served_by[i] and initial[i] >= 1.0}),
         # equality-only refinements of an existing index, not proposed (`propose_eq_refinements`): evidence for the reader
         "refinements": list(refinements.values())[:10],
+        # leading columns of candidates left out by `max_indexes_per_table` (a setting): raise it to measure them too
+        **({"cut_by_cap": {"setting": "max_indexes_per_table", "limit": cfg["max_indexes_per_table"], "leading_columns": cut}} if cut else {}),
         "unserved_after": sorted({st["ref"] for i, (st, r, g) in enumerate(reads) if best[i] < 1.0 and (r.has_filter or r.joins or r.sort)}),
     }
     return {"table": table, "suggestions": out, "handoffs": handoffs}
@@ -1338,6 +1366,82 @@ def slower_in_time(rows: list[dict], settings: dict | None = None) -> list[dict]
     return out
 
 
+def _work_filters(sql: str, table: str) -> list[tuple[str, list[str], str]]:
+    """The conjuncts of a statement's filter on `table` that pick the rows still needing work, whose share generated data
+    cannot know: a status-like column compared with values (`status IN ('queued', 'running')`), and a column compared
+    with another column of the same row (`synced_rev IS NULL OR synced_rev <> rev`, `a IS DISTINCT FROM b`: a "needs
+    work" flag; independent generated columns make it true for nearly every row, while production's pending rows are
+    few). [(kind 'state' | 'flag', its columns, the conjunct as SQL with its literals)]; [] when not understood."""
+    from .knownvalues import status_like
+    from .partialidx import _where_of
+    if not sql:
+        return []
+    try:
+        tree = sqlglot.parse_one(CODECOP_PARAM.sub("NULL", re.sub(r"(?m)^\s*--.*$", "", sql)), read="postgres")
+    except Exception:       # noqa: BLE001 -- not understood: no claim either way
+        return []
+    out = []
+    for c in _where_of(tree, str(table).replace('"', "").split(".")[-1].lower()):
+        cols = sorted({x.name.lower() for x in c.find_all(exp.Column)})
+        if any(isinstance(n, (exp.NEQ, exp.NullSafeNEQ)) and isinstance(n.this, exp.Column) and isinstance(n.expression, exp.Column)
+               for n in c.find_all(exp.NEQ, exp.NullSafeNEQ)):
+            out.append(("flag", cols, f"({c.sql(dialect='postgres')})" if isinstance(c, exp.Or) else c.sql(dialect="postgres")))
+        elif len(cols) == 1 and status_like(cols[0]) and isinstance(c, (exp.EQ, exp.In)) and not c.find(exp.Null):
+            out.append(("state", cols, c.sql(dialect="postgres")))
+    return out
+
+
+def _state_share_only(s: dict, x: dict) -> list[str]:
+    """The columns picking the rows still needing work (status-like columns a statement filters by value, and the columns
+    of a "needs work" flag, _work_filters) of a won statement the index serves by its order alone: the index neither keys
+    nor predicates them and leads with no column the statement fixes by equality, so it finds those rows by walking an
+    order (the statement sorts and stops early) and the gain depends on the share and age of the rows in those states.
+    [] when the index keys the state or narrows by an equality first."""
+    from .knownvalues import status_like
+    serve = next((y for y in s.get("serves") or [] if y.get("statement") == x.get("statement")), None)
+    wanted = (serve or {}).get("wanted") or {}
+    if not wanted.get("sort"):
+        return []
+    key = s.get("key") or {}
+    cols = [str(c.get("column") or "").lower() for c in key.get("columns") or []]
+    where = str(key.get("where") or "").lower()
+    if cols and cols[0] in [c.lower() for c in wanted.get("eq") or []]:
+        return []
+    sort = {str(c.get("column") or "").lower() for c in wanted["sort"] if isinstance(c, dict)}
+
+    def held(c: str) -> bool:
+        return c.lower() in cols or bool(re.search(r"\b" + re.escape(c.lower()) + r"\b", where))
+    states = [c for c in list(wanted.get("eq") or []) + list(wanted.get("in") or []) if status_like(c)]
+    if any(held(c) for c in states):
+        return []
+    # a flag's own columns may include the sort column (`rev <> updated_at ORDER BY updated_at`): the others decide
+    flags = sorted({c for k, cs, _ in _work_filters(x.get("run_sql") or "", s.get("table") or "") if k == "flag"
+                    for c in cs if c not in sort})
+    if flags and any(held(c) for c in flags):
+        return []
+    return sorted(set(states) | set(flags))
+
+
+def _partial_on_states(s: dict, xs: list[dict]) -> dict:
+    """The partial index a statement that walks an order to find its in-flight rows wants instead: its equality columns
+    and its order, kept only for the rows its state / flag filters pick (`CREATE INDEX ON jobs (created_at) WHERE status
+    IN ('queued', 'running')`). Not measured: a suggestion with the problem, never a fix. {} when no filter is literal."""
+    for x in xs:
+        serve = next((y for y in s.get("serves") or [] if y.get("statement") == x.get("statement")), None)
+        wanted = (serve or {}).get("wanted") or {}
+        conds = [sql for _, _, sql in _work_filters(x.get("run_sql") or "", s.get("table") or "")]
+        if not conds or not wanted.get("sort"):
+            continue
+        from .knownvalues import status_like
+        lead = [c for c in wanted.get("eq") or [] if not status_like(c)]
+        order = [f"{c['column']}{' DESC' if c.get('desc') else ''}" for c in wanted["sort"] if isinstance(c, dict) and c.get("column")]
+        keyed = list(dict.fromkeys(lead + order))
+        if keyed:
+            return {"partial_index": f"CREATE INDEX ON {s.get('table')} ({', '.join(keyed)}) WHERE {' AND '.join(conds)}",
+                    "partial_index_measured": False}
+    return {}
+
+
 def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = None, bench_ran: bool = False,
                settings: dict | None = None, write_class: dict | None = None, blocker_settings: dict | None = None) -> dict:
     """One of the four states for one suggestion, from what advisor_bench measured (`measured`: its record). `settings`:
@@ -1367,12 +1471,25 @@ def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = No
     regress = [x["statement"] for x in others if x.get("verdict") == "slower"]
     # a statement the index is meant to serve that got slower with it: never Fixed while one does
     regress += [x["statement"] for x, h in zip(ran, honest) if h == "slower" or x.get("verdict") == "slower"]
-    slow = slower_in_time([x for x in measured.get("statements") or [] if x.get("verdict") not in ("failed", "untested")], settings)
+    slow = slower_in_time([x for x in measured.get("statements") or [] if x.get("verdict") not in ("failed", "untested")], settings) \
+        if s.get("engine") != "mongodb" else []      # MongoDB: whole milliseconds, never deciding alone (examined counts decide)
     regress += [x["statement"] for x in slow if x["statement"] not in regress]
     wins = [x for x, h in zip(ran, honest) if h == "win"]
     ev = {"statements_measured": len(ran), "statements_won": len(wins), "claimed_not_measured": len(s.get("serves") or []) - len(ran)}
     if slow:
         ev["slower_in_time"] = slow
+    bs = blockers.settings_of(blocker_settings)
+    min_ms = float(bs["negligible_saved_ms"])
+    floor = float(bs["read_per_returned_floor"])
+    if wins and all(_state_share_only(s, x) for x in wins):
+        # the index finds the rows in a few states by walking an order (`ORDER BY updated_at LIMIT n`), the state filter
+        # outside its key: how far it walks is where those rows sit in the order, which generated data does not know. Never
+        # a win; but the statement's own read (it reads far more than it returns) is still a problem, whose fix is a
+        # partial index on the in-flight states: "Problem found, no fix yet", with that index named.
+        states = sorted({c for x in wins for c in _state_share_only(s, x)})
+        if any(not already_served(x.get("before") or {}, min_ms, floor) for x in wins):
+            return done("blocked", "needs_partial_index_on_states", **ev, states=states, **_partial_on_states(s, wins))
+        return done("not_judged", "depends_on_state_share", **ev, states=states)
     if wins:
         ic = s.get("write_cost")
         if ic and ic.get("measured"):
@@ -1398,9 +1515,36 @@ def verdict_of(s: dict, measured: dict | None, insert_settings: dict | None = No
         return done("fixed", "verified", **ev)
     if any(h == "mixed" for h in honest):
         return done("not_judged", "sameness_not_shown", **ev)
-    if all(x.get("reason", "").startswith("the baseline already reads little") for x in ran):
+    if all(x.get("reason", "").startswith(("the baseline already reads little", "the baseline already examines little")) for x in ran):
         return done("nothing_to_gain", "already_cheap_measured", **ev)
-    return done("blocked", "no_variant_reads_less", **ev)
+    # nothing read less, and nothing shows a problem to fix: every statement already reads only the rows it returns, or
+    # already finds its rows through an index and takes under negligible_saved_ms. "Needs another fix" would claim a
+    # problem the measurement does not show.
+    served = [already_served(x.get("before") or {}, min_ms, floor) for x in ran]
+    if all(served):
+        return done("nothing_to_gain", "already_cheap_measured", **ev, already_served=served)
+    walk = [x for x in ran if _state_share_only(s, x)]
+    return done("blocked", "no_variant_reads_less", **ev, **_partial_on_states(s, walk))
+
+
+FULL_SCAN_NODES = ("seq scan", "parallel seq scan", "collscan", "scan ")
+
+
+def already_served(before: dict, min_ms: float, floor: float = 1.0) -> str:
+    """Why a statement no index idea read less for has nothing to fix ("reads_what_it_returns", "index_and_fast"), or "".
+    `floor`: blockers' read_per_returned_floor: a read of at most that many rows per row it returns (8,000 read for 4,000
+    returned, a whole table read for most of its rows) is at its floor, no index returns those rows reading fewer. Its
+    slack rows are not added: a sandbox table of a few dozen rows says nothing about one that grows."""
+    if not before.get("ok"):
+        return ""
+    rows, returned = int(before.get("read_rows") or 0), int(before.get("result_rows") or 0)
+    if rows <= max(returned, 1) or (returned > 0 and rows <= returned * max(float(floor), 1.0)):
+        return "reads_what_it_returns"
+    nodes = [str(n).lower() for n in before.get("node_types") or []]
+    ms = before.get("duration_ms")
+    if nodes and not any(n.startswith(FULL_SCAN_NODES) for n in nodes) and isinstance(ms, (int, float)) and ms < min_ms:
+        return "index_and_fast"
+    return ""
 
 
 def summarize(doc: dict) -> dict:
@@ -1429,7 +1573,7 @@ VERDICT_OF = {"verified": "verified", "no_variant_reads_less": "no_change", "fix
               "bench_not_run": "claimed", "claimed_not_measured": "claimed", "sandbox_table_not_loaded": "failed",
               "sandbox_could_not_run": "failed", "sameness_not_shown": "evidence_only", "insert_cost_not_measured": "not_measured",
               "parameters_match_no_rows": "not_measured", "already_cheap_measured": "no_change", "same_as_another": "superseded",
-              "negligible_gain": "no_change"}
+              "negligible_gain": "no_change", "needs_production_fact": "evidence_only", "needs_partial_index_on_states": "no_change"}
 WRITE_COST_KEYS = ("measured", "reason", "rows", "blocks", "rounds", "insert_time_ratio", "insert_time_ratios", "insert_time_ratio_range",
                    "written_bytes_ratio", "wal_bytes_ratio", "storage_ratio", "parts_ratio", "within", "near_limit", "thresholds",
                    "index_bytes", "wal_from")
@@ -1512,6 +1656,11 @@ def shared(s: dict, clean=lambda t: t) -> dict:
     if isinstance(s.get("visibility"), dict):
         ed["visibility"] = _plain(s["visibility"])
     ev = {k: x for k, x in (v.get("evidence") or {}).items() if _scalar(x) or (isinstance(x, list) and all(_scalar(y) for y in x))}
+    if isinstance((v.get("evidence") or {}).get("index_suggestion"), dict):     # an index to add's numbers (indexadd.facts)
+        ix = v["evidence"]["index_suggestion"]
+        # the existing index it nearly repeats by its counts only: its name and columns may come from a real catalog
+        ev["index_suggestion"] = {**_plain(ix), **({"near_index": _plain(ix["near_index"], ("shared", "of", "covers_key"))}
+                                                   if isinstance(ix.get("near_index"), dict) else {})}
     slow = {x.get("statement"): x for x in (v.get("evidence") or {}).get("slower_in_time") or [] if isinstance(x, dict)}
     words = ""
     if v.get("reason") == "fix_slows_other_statements" and slow:
@@ -1522,12 +1671,26 @@ def shared(s: dict, clean=lambda t: t) -> dict:
         ev["slower_in_time_max_ratio"] = top
     elif v.get("reason") == "same_as_another" and (v.get("evidence") or {}).get("same_fix_of") == "statement_finding":
         words = f"verified, the same index as statement finding {(v.get('evidence') or {}).get('same_fix_as')} (a permutation, a covering twin or a prefix): counted there once"
+    elif (v.get("evidence") or {}).get("partial_index"):
+        words = (("measured on generated data only: it finds the rows in a few states by walking an order; "
+                  if v.get("reason") == "needs_partial_index_on_states" else "")
+                 + f"the statement walks an order to find its in-flight rows; the fix to try is a partial index on those states: "
+                   f"{v['evidence']['partial_index']} (not measured)")
+    grows = (v.get("evidence") or {}).get("grows")
+    possible = (v.get("evidence") or {}).get("possible")
+    if not words and isinstance(possible, dict) and possible.get("words"):
+        words = str(possible["words"])          # a possible fix (advisor_sqlite.judge): its numbers and the size question
+    if not words and isinstance(grows, dict) and grows.get("words"):
+        # measured again on a larger table (advisor_growth.py, advisor_worth.grown)
+        words = str(grows["words"])
+        if (grows.get("matters_from") or {}).get("rows"):
+            ev["matters_from_rows"] = int(grows["matters_from"]["rows"])
     wc = s.get("write_cost")
     size = s.get("size") or {}
     shares = [x["weight_share"] for x in measured if x.get("weight_share") is not None]
     return {
         "id": s["id"], "fingerprint": s.get("fingerprint") or hashlib.sha1("|".join([ENGINE, s["kind"], s["table"], *s["ddl"]]).encode()).hexdigest()[:12],
-        "engine": ENGINE, "kind": s["kind"], "table": s["table"], "name": s.get("name"), "ddl": [clean(x) for x in s.get("ddl") or []],
+        "engine": s.get("engine") or ENGINE, "kind": s["kind"], "table": s["table"], "name": s.get("name"), "ddl": [clean(x) for x in s.get("ddl") or []],
         "serves": serves,
         "read_gain": {"basis": "measured" if measured else "claimed", "load_share": s.get("read_load_share"),
                       "load_share_basis": basis.get("weights") or "static", "statements": len(serves),

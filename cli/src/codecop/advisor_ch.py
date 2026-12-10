@@ -1723,7 +1723,7 @@ WORDS = {
 }
 # How the four states take these: a skip index whose read side was counted on production
 # (measured_on_production) and whose insert side the sandbox measured within the limits is judged, but never fixed:
-# "blocked" (shown as "Needs another fix") with its own reason, until `codecop apply --trial` evidence or a sandbox proof
+# "blocked" (shown as "Problem found, no fix yet") with its own reason, until `codecop apply --trial` evidence or a sandbox proof
 # on faithful data. Its insert side over a limit is the usual trade-off; not measured, insert_cost_not_measured.
 STATE_OF = {"measured_on_production": "blocked", "production_floor": "nothing_to_gain", "production_counts_disagree": "not_judged",
             "table_too_small": "nothing_to_gain",
@@ -1968,6 +1968,8 @@ def outcomes(doc: dict, bench: dict | None, bench_settings: dict | None = None) 
     for s in doc["table_suggestions"]:
         rec = recs.get(s["fingerprint"])
         s["outcome"] = judge(s, rec, cfg, insert_cfg)
+        from . import indexadd      # a skip index or projection verified in the sandbox: an index to add, whatever it costs inserts
+        s["outcome"] = indexadd.ch_outcome(s, s["outcome"], rec)
         s["verdict"] = VERDICT_OF[s["outcome"]["reason"]]
         pe = (s["outcome"].get("evidence") or {}).get("production")
         if pe and pe.get("ratio") is not None:

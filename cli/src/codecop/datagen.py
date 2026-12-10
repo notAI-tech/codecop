@@ -95,6 +95,49 @@ FRAGMENTS = fragments()
 FRAG_LEN = sum(len(f) for f in FRAGMENTS) / len(FRAGMENTS)
 
 
+# Text columns whose values the database or the code parses (`AT TIME ZONE tz`, a locale, a currency or country code):
+# random text fails every statement that uses them. By column name, a few valid values each.
+CONSTRAINED_TEXT = (
+    (re.compile(r"(?:^|_)(?:time_?zone|tz)(?:_?(?:name|id))?$", re.I),
+     ("UTC", "Europe/London", "America/New_York", "Europe/Berlin", "Asia/Tokyo", "America/Sao_Paulo", "Australia/Sydney"), None),
+    (re.compile(r"(?:^|_)locale(?:_?code)?$", re.I), ("en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "pt-BR", "ja-JP"),
+     ("en", "de", "fr", "es", "pt", "ja")),
+    (re.compile(r"(?:^|_)(?:lang|language)(?:_?code)?$", re.I), ("en", "de", "fr", "es", "pt", "ja"), None),
+    (re.compile(r"(?:^|_)(?:currency|ccy)(?:_?code)?$", re.I), ("USD", "EUR", "GBP", "JPY", "BRL", "CAD", "AUD"), None),
+    (re.compile(r"(?:^|_)country(?:_?(?:code|iso\d?))?$", re.I), ("US", "GB", "DE", "FR", "ES", "BR", "JP"),
+     ("USA", "GBR", "DEU", "FRA", "ESP", "BRA", "JPN")),
+)
+TEXT_TYPE = re.compile(r"^(?:text|character varying|varchar|character|char|bpchar|citext|nvarchar|nchar|string|clob)\b"
+                       r"|^(?:Nullable\()?(?:LowCardinality\()?(?:Nullable\()?String\b", re.I)
+
+
+def constrained_values(name: str, declared: str) -> list[str] | None:
+    """Valid values for a text column named like a time zone, locale, language, currency or country code; None otherwise.
+    A declared length of exactly 3 takes the three-letter country codes, a length under 5 the language part of a locale."""
+    if not TEXT_TYPE.match((declared or "").strip()):
+        return None
+    m = re.search(r"\((\d+)\)", declared or "")
+    limit = int(m.group(1)) if m else None
+    for rx, values, short in CONSTRAINED_TEXT:
+        if rx.search(str(name or "").split(".")[-1]):
+            if short and limit is not None and (limit < min(len(v) for v in values) or limit == len(short[0]) > len(values[0])):
+                values = short
+            fit = [v for v in values if limit is None or len(v) <= limit]
+            return fit or None
+    return None
+
+
+def constrained(col: dict, declared: str) -> dict:
+    """`col` as a categorical of valid values when it is free text in a constrained column (constrained_values)."""
+    if col.get("kind") not in ("text", "key"):
+        return col
+    values = constrained_values(col.get("name", ""), declared)
+    if not values:
+        return col
+    keep = {k: v for k, v in col.items() if k in ("name", "null_fraction", "pinned")}
+    return {**keep, "kind": "categorical", "values": [{"value": v, "weight": 1} for v in values]}
+
+
 class ProfileError(ValueError):
     pass
 
@@ -393,6 +436,7 @@ def column_expr(col: dict, ch_type: str, seeds: _Seeds, realism: tuple = REALISM
                 filler: bool = False) -> str:
     """`scale`: an expression that multiplies a text column's length per row (a fixture's heavier rows).
     `used`: gets "vocabulary" appended when the expression reads the phrase vocabulary."""
+    col = constrained(col, ch_type)
     kind = col.get("kind", "")
     bt = base_type(ch_type)
     name = col.get("name", "?")
@@ -465,6 +509,11 @@ def column_expr(col: dict, ch_type: str, seeds: _Seeds, realism: tuple = REALISM
         pick = _index(col, seeds, spread) if kind == "key" else f"({_h(seeds.next())} % {len(labels)})"
         expr = f"arrayElement([{', '.join(quote(x) for x in labels)}], toUInt64({pick}) + 1)"
         kind = "enum"
+    if kind not in ("expr", "constant", "categorical", "int", "float", "enum") and base_type(et) in ("Bool", "Boolean"):
+        # an identifier `name_2`, a text or a time cast to Bool fails the whole load ("Cannot parse boolean value")
+        pick = _index(col, seeds, 2) if kind == "key" else f"({_h(seeds.next())} % 2)"
+        expr = f"toBool(toUInt64({pick}) % 2)"
+        kind = "bool"
     if kind not in ("expr", "constant", "categorical"):
         expr = into_type(expr, ch_type)          # a scalar for an Array, Map or JSON column becomes one element of it
     expr = fit_value(expr, ch_type, kind)
@@ -569,7 +618,36 @@ def _parse_container(text: str):
     return None
 
 
-def place_fixtures(tables: list[dict]) -> dict[str, dict]:
+# Test data that can show pruning: at most this share of a table's rows carries the statements' fixtures (every fixture
+# of a group together), so at least the rest lies outside every observed equality filter (`[bench] fixtures_max_share`).
+# It was 0.9: forty statements on ten tables then left a tenant's rows nine tenths of every table.
+FIXTURES_MAX_SHARE = 0.5
+# a generated time column spans at least this many days (`[bench] time_span_min_days`), so a statement's time window
+# (a day, a week, a month) holds part of the table and an index or a partition on the time can read less; 0 = as profiled
+TIME_SPAN_MIN_DAYS = 120.0
+
+
+def widen_times(profile: dict, min_days: float | None = None) -> tuple[dict, list[str]]:
+    """The profile with every generated `timestamp` column (an even or skewed spread, not a real age layout `by_age`)
+    spanning at least `min_days`: rows then lie before each statement's window as well as inside it. A copy; notes say
+    what moved. The fixtures' shares (target_shares) are worked out after this, on the wider span."""
+    days = TIME_SPAN_MIN_DAYS if min_days is None else float(min_days)
+    if days <= 0:
+        return profile, []
+    import copy as _copy
+    out, notes = _copy.deepcopy(profile), []
+    for t in out.get("tables") or []:
+        for c in t.get("columns") or []:
+            if c.get("kind") != "timestamp" or (c.get("by_age") or {}).get("shares"):
+                continue
+            was = float(c.get("days_back", 30) or 30)
+            if was < days:
+                c["days_back"] = days
+                notes.append(f"{t.get('name')}.{c.get('name')}: spread over {days:g} days (was {was:g}), so rows lie outside a statement's window")
+    return out, notes
+
+
+def place_fixtures(tables: list[dict], cap: float | None = None) -> dict[str, dict]:
     """Give every fixture id the same slice of row numbers in every table.
 
     Returns id -> {start, width, offset, min_rows}: rows whose hash falls in [start, start + share)
@@ -578,12 +656,13 @@ def place_fixtures(tables: list[dict]) -> dict[str, dict]:
     are the same row numbers as in another, and keys derived from `number` join."""
     width: dict[str, float] = {}
     least: dict[str, int] = {}
+    top = min(max(float(FIXTURES_MAX_SHARE if cap is None else cap), 0.01), 0.99)
     for t in tables:
         for f in t.get("fixtures") or []:
             fid = str(f.get("id") or "")
             if not fid:
                 continue
-            width[fid] = max(width.get(fid, 0.0), min(max(float(f.get("share") or 0), 0.0), 0.5))
+            width[fid] = max(width.get(fid, 0.0), min(max(float(f.get("share") or 0), 0.0), 0.5, top))
             least[fid] = max(least.get(fid, 0), min(max(int(f.get("min_rows") or 1), 1), 10_000))
     # Fixtures that share no table (directly or through another fixture) never meet on a row: each such group has the
     # row numbers to itself. One space for all of them made forty statements on ten tables share 0.9 of every table.
@@ -613,12 +692,12 @@ def place_fixtures(tables: list[dict]) -> dict[str, dict]:
         heavy = {f for f in members if f.endswith("~heavy")}
         typical = sum(width[f] for f in members if f not in heavy)
         rest = sum(width[f] for f in members if f in heavy)
-        if typical + rest <= 0.9:
+        if typical + rest <= top:
             scales = (1.0, 1.0)
-        elif typical <= 0.9:
-            scales = (1.0, (0.9 - typical) / rest if rest else 1.0)
+        elif typical <= top:
+            scales = (1.0, (top - typical) / rest if rest else 1.0)
         else:
-            scales = (0.9 / typical, 0.0)
+            scales = (top / typical, 0.0)
         start, offset = 0.0, 0
         for fid in members:
             w = width[fid] * scales[fid in heavy]

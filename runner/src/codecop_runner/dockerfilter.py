@@ -6,13 +6,16 @@ daemon; this filter lets it do exactly that and nothing else:
 - reads: /_ping, /version, /info, /images/{name}/json, and container and volume list/inspect/logs/stats, the lists
   narrowed to objects labelled codecop.job=<this job>, single objects refused unless they carry that label;
 - POST /images/create: only images in the job's sandbox_allow list and the isolated images (the exec container's stock
-  python image);
+  python, node and golang images);
 - POST /containers/create: the body is rewritten, not trusted (labels, network, no ports, no privilege, no host
   paths, the job's CPU, memory and pids limits (a smaller memory limit the caller asked for is kept: the transaction and
   connection sandboxes ask for 512 MB and 256 MB), the runner's sandbox runtime); an isolated container (label
   codecop.isolated=1: the exec container, the families' builders) gets no network, a read-only root, no capabilities and
   a non-root user; an install container (label codecop.install=1) runs only CodeCop's pip program (wheels only, one
-  requirement) on the job's install network with only its cache volume;
+  requirement) or its Node install program on the job's install network with only its cache volume; a Node install of a
+  job with a private registry's .npmrc gets the file here (CODECOP_NPMRC, never from the caller) and the job's npm
+  network instead, whose only way out is the gateway's proxy to the registry hosts the file names; such a container
+  (label codecop.npmrc=1) is never inspected with its environment and never exec'd into;
 - start/stop/restart/kill/wait/exec/delete of this job's containers (not attach: a throwaway `docker run` is run
   detached, then wait and logs), exec start/resize/inspect of their execs (the hijacked stream is passed through),
   volume create (labels forced, local driver, no driver options) and delete of this job's volumes;
@@ -59,8 +62,12 @@ class FilterContext:
                                             # connection sandbox and a throwaway `docker run` (saved test data)
     # images an isolated builder run (codecop families: pure slice, agent-written driver) may use; forced to no network
     isolated_allow: list[str] = field(default_factory=lambda: ["codecop-isolated-go", "codecop-isolated-rust", "codecop-isolated-python",
-                                                                "python"])
+                                                                "python", "node", "golang",   # the exec container's stock images
+                                                                "codecop-ui-render"])        # the frontend part's render image
     install_network: str = ""               # qj-<id>-pip: the exec container's install step (pip, wheels only); "" : no install
+    npmrc: str = ""                         # a private registry's .npmrc (the job's secret): added to a Node install only
+    npm_network: str = ""                   # qj-<id>-npm: internal; that install's only way out is npm_proxy
+    npm_proxy: str = ""                     # http://<gateway ip>:<port>: CONNECT to the .npmrc's registry hosts only
     io_device: str = ""
     io_write_bps: int = 0
     io_read_bps: int = 0
@@ -185,18 +192,62 @@ INSTALL_SCRIPT = (
     "  if not os.path.islink(p):os.chmod(p,0o755 if os.path.isdir(p) or os.stat(p).st_mode&0o111 else 0o644)\n"
     "os.path.isdir(t) and os.chmod(t,0o755)\n"
     "sys.exit(rc)\n")
+# The Node install program of the frontend part (cli: codecop/exec.py NODE_INSTALL_SCRIPT, the same text: a test holds them
+# equal): the repository's lockfile frozen, --ignore-scripts, in the render image. Arguments: a cache directory, the
+# package manager, an https registry.
+NODE_INSTALL_SCRIPT = (
+    "const cp=require('child_process'),fs=require('fs');\n"
+    "const [t,m,r]=process.argv.slice(1);\n"
+    "process.chdir(t);\n"
+    "for(const f of ['.npmrc','.yarnrc','.yarnrc.yml','.pnpmfile.cjs','.pnpmfile.mjs'])fs.rmSync(f,{force:true});\n"
+    "const H=[new URL(r).host],S=[],R=process.env.CODECOP_NPMRC||'',U=R?require('os').homedir()+'/.npmrc':'';delete process.env.CODECOP_NPMRC;\n"
+    "if(R){const x=Buffer.from(R,'base64').toString('utf8');fs.writeFileSync(U,x,{mode:0o600});"
+    "for(const l of x.split(/\\r?\\n/)){const k=/^\\s*([^#;\\s=][^=]*?)\\s*=\\s*(.*?)\\s*$/.exec(l);if(!k)continue;"
+    "if(/(^|:)(_authToken|_auth|_password|password)$/.test(k[1])&&k[2].length>3){S.push(k[2]);const d=Buffer.from(k[2],'base64').toString('utf8');"
+    "if(/^[\\x20-\\x7e]{4,}$/.test(d))S.push(d,...d.split(':').slice(1).filter(v=>v.length>3))}"
+    "if(/(^|:)registry$/.test(k[1]))try{H.push(new URL(k[2]).host)}catch(e){}}}\n"
+    "const pj=JSON.parse(fs.readFileSync('package.json','utf8'));\n"
+    "if(!/^(npm|pnpm|yarn)@\\d+\\.\\d+\\.\\d+([-+][A-Za-z0-9.]+)*$/.test(String(pj.packageManager||''))||!String(pj.packageManager).startsWith(m+'@')){"
+    "delete pj.packageManager;fs.writeFileSync('package.json',JSON.stringify(pj,null,2))}\n"
+    "if(m==='npm')for(const f of ['package-lock.json','npm-shrinkwrap.json']){if(!fs.existsSync(f))continue;"
+    "const l=JSON.parse(fs.readFileSync(f,'utf8'));let n=0;"
+    "for(const v of Object.values(l.packages||{}))if(v&&v.integrity&&/^https?:\\/\\//.test(v.resolved||'')&&!H.includes(new URL(v.resolved).host)){delete v.resolved;n++}"
+    "if(n)fs.writeFileSync(f,JSON.stringify(l,null,2))}\n"
+    "const berry=m==='yarn'&&/__metadata:/.test(fs.readFileSync('yarn.lock','utf8').slice(0,4000));\n"
+    "const c=t+'/.codecop-cache/';\n"
+    "const env={...process.env,COREPACK_HOME:c+'corepack',COREPACK_ENABLE_DOWNLOAD_PROMPT:'0',COREPACK_ENABLE_AUTO_PIN:'0',"
+    "...(U?{npm_config_userconfig:U,npm_config_logs_dir:U+'-logs'}:{}),npm_config_cache:c+'npm',npm_config_registry:r,npm_config_ignore_scripts:'true',npm_config_update_notifier:'false',"
+    "YARN_NPM_REGISTRY_SERVER:r.replace(/\\/$/,''),YARN_NODE_LINKER:'node-modules',YARN_ENABLE_SCRIPTS:'0',"
+    "YARN_ENABLE_GLOBAL_CACHE:'0',YARN_CACHE_FOLDER:c+'yarn',YARN_ENABLE_TELEMETRY:'0',NEXT_TELEMETRY_DISABLED:'1'};\n"
+    "const a={npm:['npm','ci','--ignore-scripts','--no-audit','--no-fund','--registry',r],"
+    "pnpm:['corepack','pnpm','install','--frozen-lockfile','--ignore-scripts','--ignore-pnpmfile','--config.confirmModulesPurge=false',"
+    "'--store-dir',c+'pnpm-store','--registry',r],"
+    "yarn:berry?['corepack','yarn','install','--immutable','--mode=skip-build']"
+    ":['corepack','yarn','install','--frozen-lockfile','--ignore-scripts','--non-interactive','--registry',r]}[m];\n"
+    "const p=cp.spawnSync(a[0],a.slice(1),{stdio:['ignore','pipe','pipe'],env,maxBuffer:1<<28});\n"
+    "let o=Buffer.concat([p.stdout||Buffer.alloc(0),p.stderr||Buffer.alloc(0)]).toString('utf8');for(const v of S)o=o.split(v).join('[redacted]');\n"
+    "process.stdout.write(o);if(U)for(const f of [U,U+'-logs','yarn-error.log'])fs.rmSync(f,{force:true,recursive:true});\n"
+    "const rc=p.status===null?1:p.status;\n"
+    "fs.writeFileSync('.codecop-install.json',JSON.stringify({manager:m,berry,rc}));\n"
+    "process.exit(rc);\n")
+NODE_MANAGERS = ("npm", "pnpm", "yarn")
 INSTALL_TARGET = re.compile(r"^/cache/[A-Za-z0-9._=@+-]{1,160}$")
 INSTALL_SPEC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(==[0-9][A-Za-z0-9.+!-]{0,39})?$")
 INSTALL_INDEX = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._/-]*$")
 INSTALL_ENV = ("HOME=", "PIP_NO_CACHE_DIR=", "PYTHONDONTWRITEBYTECODE=")
+NPMRC_LABEL = "codecop.npmrc"
 
 
 def install_cmd_ok(cmd) -> bool:
-    """The install container's command is exactly CodeCop's install program with a cache target, an https index and one
-    requirement (a name and an optional exact version: no URL, path, VCS or option)."""
-    return isinstance(cmd, list) and len(cmd) == 6 and cmd[:3] == ["python", "-c", INSTALL_SCRIPT] \
-        and all(isinstance(x, str) for x in cmd) and bool(INSTALL_TARGET.match(cmd[3])) and ".." not in cmd[3] \
-        and bool(INSTALL_INDEX.match(cmd[4])) and bool(INSTALL_SPEC.match(cmd[5]))
+    """The install container's command is exactly CodeCop's pip program with a cache target, an https index and one
+    requirement (a name and an optional exact version: no URL, path, VCS or option), or its Node program with a cache
+    target, a package manager and an https registry."""
+    if not (isinstance(cmd, list) and len(cmd) == 6 and all(isinstance(x, str) for x in cmd)
+            and bool(INSTALL_TARGET.match(cmd[3])) and ".." not in cmd[3]):
+        return False
+    if cmd[:3] == ["node", "-e", NODE_INSTALL_SCRIPT]:       # the Node program: a package manager, an https registry
+        return cmd[4] in NODE_MANAGERS and bool(INSTALL_INDEX.match(cmd[5]))
+    return cmd[:3] == ["python", "-c", INSTALL_SCRIPT] and bool(INSTALL_INDEX.match(cmd[4])) and bool(INSTALL_SPEC.match(cmd[5]))
 
 
 def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
@@ -267,7 +318,9 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         if (body.get("Labels") or {}).get("codecop.exec") == "1":
             out["User"] = "65534:65534"
     if install:
-        if not ctx.install_network:
+        node = isinstance(body.get("Cmd"), list) and body["Cmd"][:3] == ["node", "-e", NODE_INSTALL_SCRIPT]
+        npmrc = bool(node and ctx.npmrc and ctx.npm_network and ctx.npm_proxy)
+        if not ctx.install_network and not npmrc:
             raise Denied("this job has no install step")
         if not image_allowed(image, ctx.isolated_allow):
             raise Denied(f"image {image_repo(image) or '?'} is not allowed for an install")
@@ -276,9 +329,16 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
         if len(volumes) != 1 or mounts or not all(str(b).split(":")[1:2] == ["/cache"] for b in host.get("Binds") or []):
             raise Denied("an install mounts only its cache volume at /cache")
         out["Env"] = [e for e in body.get("Env") or [] if isinstance(e, str) and e.startswith(INSTALL_ENV)]
-        host.update({"NetworkMode": ctx.install_network, "ReadonlyRootfs": True, "CapDrop": ["ALL"]})
-        out["NetworkingConfig"] = {"EndpointsConfig": {ctx.install_network: {}}}
-        out["Labels"] = {**out["Labels"], "codecop.install": "1"}
+        net = ctx.npm_network if npmrc else ctx.install_network
+        host.update({"NetworkMode": net, "ReadonlyRootfs": True, "CapDrop": ["ALL"]})
+        out["NetworkingConfig"] = {"EndpointsConfig": {net: {}}}
+        out["Labels"] = {**{k: v for k, v in out["Labels"].items() if k != NPMRC_LABEL}, "codecop.install": "1"}
+        if npmrc:
+            import base64
+            out["Env"] += [f"CODECOP_NPMRC={base64.b64encode(ctx.npmrc.encode()).decode()}",
+                           *(f"{k}={ctx.npm_proxy}" for k in ("HTTPS_PROXY", "https_proxy", "npm_config_https_proxy",
+                                                             "HTTP_PROXY", "http_proxy", "npm_config_proxy"))]
+            out["Labels"][NPMRC_LABEL] = "1"
     out.pop("Volumes", None) if out.get("Volumes") is None else None
     return out, volumes
 
@@ -430,6 +490,21 @@ def respond(status: int, message: str) -> bytes:
             f"Connection: close\r\n\r\n").encode() + body
 
 
+def inspect_answer(status: int, raw: bytes) -> bytes:
+    """A container inspect answer; an install that got a registry's .npmrc (label codecop.npmrc=1) without its
+    environment."""
+    try:
+        doc = json.loads(raw or b"{}")
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict) and ((doc.get("Config") or {}).get("Labels") or {}).get(NPMRC_LABEL) == "1":
+        doc["Config"]["Env"] = [e for e in doc["Config"].get("Env") or [] if not str(e).startswith(("CODECOP_NPMRC=",))]
+        raw = json.dumps(doc).encode()
+    reason = {200: "OK", 404: "Not Found"}.get(status, "Error")
+    return (f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
+            f"Connection: close\r\n\r\n").encode() + raw
+
+
 class DockerFilter:
     def __init__(self, ctx: FilterContext, socket_path: str = "/var/run/docker.sock", on_deny=None):
         self.ctx = ctx
@@ -525,6 +600,8 @@ class DockerFilter:
         elif r.kind in ("container", "exec_create"):
             if not await self.owns("containers", r.obj):
                 raise Denied(f"No such container: {r.obj}", 404)
+            if r.kind == "exec_create" and (await self._labels("containers", r.obj) or {}).get(NPMRC_LABEL) == "1":
+                raise Denied("an install with a registry's .npmrc is not exec'd into")
             if req.method == "POST" and path.endswith(("/start", "/restart")) and \
                     await self.job_container_count(besides=r.obj) >= self.ctx.max_containers:
                 raise Denied(f"a job may run at most {self.ctx.max_containers} sandbox containers at once", 409)
@@ -555,6 +632,11 @@ class DockerFilter:
                     self.denied += 1
                     self.on_deny(req.method, urllib.parse.urlsplit(req.target).path, str(d))
                 writer.write(respond(d.status, str(d)))
+                await writer.drain()
+                return
+            if req.method == "GET" and re.fullmatch(r"(/v[\d.]+)?/containers/[^/]+/json", urllib.parse.urlsplit(target).path):
+                status, raw = await self.upstream("GET", target)       # an inspect: never the .npmrc of an install
+                writer.write(inspect_answer(status, raw))
                 await writer.drain()
                 return
             headers = [(k, v) for k, v in req.headers if k.lower() in ("content-type", "x-registry-auth", "accept")]

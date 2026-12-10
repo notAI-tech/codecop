@@ -128,6 +128,7 @@ def prisma_tables(files: dict[str, str]) -> list[TsTable]:
             continue
         table = TsTable(name=name, defined_at=[f"{rel}:{line}"])
         colmap: dict[str, str] = {}
+        fks: list[tuple[list[str], str, list[str]]] = []
         attrs: list[str] = []
         pk: list[str] = []
         for raw in body.split("\n"):
@@ -143,6 +144,10 @@ def prisma_tables(files: dict[str, str]) -> list[TsTable]:
             fname, ftype, is_list, optional, rest = m.groups()
             base = ftype.split("(")[0]
             if base not in PRISMA_SCALARS and base not in enums and base != "Unsupported" and base not in composites:
+                rel_m = re.search(r"@relation\([^)]*\bfields\s*:\s*\[([^\]]*)\][^)]*\breferences\s*:\s*\[([^\]]*)\]", rest)
+                if rel_m and not is_list:
+                    fks.append(([x.strip() for x in rel_m.group(1).split(",") if x.strip()],
+                                base, [x.strip() for x in rel_m.group(2).split(",") if x.strip()]))
                 continue        # a relation field: no column of its own
             mapped = re.search(r"@map\(\s*\"([^\"]+)\"", rest)
             column = mapped.group(1) if mapped else fname
@@ -174,13 +179,31 @@ def prisma_tables(files: dict[str, str]) -> list[TsTable]:
         table.primary_key = ", ".join(pk)
         if schema and schema != "public":
             table.name = f"{schema}.{table.name}"
+        table.defined_name = name
         if table.columns:
+            table.columns_fk = fks          # resolved once every model's table and column names are known
+            table.colmap = colmap
             out.append(table)
+    by_model = {t.defined_name: t for t in out if getattr(t, "defined_name", "")}
+    for tbl in out:
+        for fields, model, refs in getattr(tbl, "columns_fk", []):
+            parent = by_model.get(model)
+            if parent is None or len(fields) != len(refs) or len(fields) != 1:
+                continue
+            col = tbl.colmap.get(fields[0])
+            pcol = parent.colmap.get(refs[0])
+            for c in tbl.columns:
+                if col and pcol and c["name"] == col:
+                    c["references"] = {"table": parent.name, "column": pcol}
+    for tbl in out:
+        for k in ("columns_fk", "colmap", "defined_name"):
+            tbl.__dict__.pop(k, None)
     return out
 
 
 # --------------------------------------------------------------------------------------- Drizzle
 
+_TS_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|//[^\n]*|/\*.*?\*/""", re.S)
 _DRIZZLE_TABLE = re.compile(
     r"\b(?:pgTable|mysqlTable|sqliteTable|singlestoreTable|\w+[sS]chema\.table|table)\s*\(\s*(['\"`])([\w.$-]+)\1\s*,\s*(?=\{)")
 _DRIZZLE_COLUMN = re.compile(r"^\s*(?:['\"]?)([\w$]+)(?:['\"]?)\s*:\s*([\w.$]+)\s*(?:<[^>]*>)?\(\s*(?:(['\"`])([^'\"`]*)\3)?")
@@ -188,27 +211,64 @@ _DRIZZLE_INDEX = re.compile(
     r"\b(uniqueIndex|index|unique|primaryKey)\s*\(\s*(?:(['\"`])([^'\"`]*)\2)?[^)]*\)\s*(?:\.using\([^)]*\)\s*)?\.on\s*\(")
 
 
-def drizzle_tables(rel: str, text: str) -> list[TsTable]:
+_DRIZZLE_HELPER = re.compile(
+    r"\b(?:const|let)\s+([\w$]+)\s*=\s*\([^()]*\)\s*(?::\s*[^=]+?)?=>\s*\(?\s*(?=[\w.$]+\s*(?:<[^>]*>)?\()"
+    r"|\bfunction\s+([\w$]+)\s*\([^()]*\)\s*(?::\s*[^{]+)?\{\s*return\s+(?=[\w.$]+\s*(?:<[^>]*>)?\()")
+# what the database or the ORM fills when an insert leaves the column out
+_DRIZZLE_DEFAULT = re.compile(r"\.(?:default\w*|\$default\w*|generated\w*Identity)\s*\(|^\s*(?:big|small)?serial$")
+
+
+def drizzle_helpers(text: str) -> dict[str, str]:
+    """Column helpers a schema shares (`export const id = () => uuid('id').primaryKey().defaultRandom()`): name -> the
+    builder chain it returns, so `id: id()` in a table reads as that column."""
+    out: dict[str, str] = {}
+    for m in _DRIZZLE_HELPER.finditer(text):
+        start = m.end()
+        open_ = text.find("(", start)
+        end = _balanced(text, open_, "(", ")") if open_ >= 0 else -1
+        while end > 0:      # the chain: .primaryKey().defaultRandom()...
+            cm = re.match(r"\s*\.\s*[\w$]+\s*(?:<[^>]*>)?\(", text[end:])
+            if not cm:
+                break
+            end = _balanced(text, end + cm.end() - 1, "(", ")")
+        if end > 0:
+            out.setdefault(m.group(1) or m.group(2), text[start:end])
+    return out
+
+
+def drizzle_tables(rel: str, text: str, helpers: dict[str, str] | None = None) -> list[TsTable]:
     """`pgTable("name", { col: type("db_name") ... }, (t) => [index("i").on(t.col)])`."""
     out: list[TsTable] = []
     if "Table(" not in text and ".table(" not in text:
         return out
+    helpers = {**(helpers or {}), **drizzle_helpers(text)}
+    made: dict[str, tuple] = {}         # the variable a table is assigned to -> (table, key -> column, its references)
     for m in _DRIZZLE_TABLE.finditer(text):
         end = _balanced(text, m.end(), "{", "}")
         if end < 0:
             continue
         table = TsTable(name=m.group(2), defined_at=[f"{rel}:{_line(text, m.start())}"])
+        refs: list[tuple[str, str, str]] = []
+        var = re.search(r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:[\w$]+\.)?$", text[max(0, m.start() - 200): m.start()])
         keymap: dict[str, str] = {}
         pk: list[str] = []
-        for part in _split_top(text[m.end() + 1: end - 1]):
-            part = re.sub(r"^(?:\s*(?://[^\n]*|/\*.*?\*/))+", "", part, flags=re.S)
+        # comments out first: one may hold a comma or an apostrophe (`.notNull(), // fixed: a, rolling: b`)
+        for part in _split_top(_TS_COMMENT.sub(lambda c: c.group(1) or " ", text[m.end() + 1: end - 1])):
             cm = _DRIZZLE_COLUMN.match(part)
             if not cm:
                 continue
             key, ctype, _, db_name = cm.groups()
+            if ctype in helpers:        # `id: id()`: the helper's chain, its column name unless the call gives one
+                hm = _DRIZZLE_COLUMN.match(f"{key}: {helpers[ctype]}")
+                if hm:
+                    ctype, db_name, part = hm.group(2), db_name or hm.group(4), helpers[ctype] + part
             column = db_name if db_name and re.fullmatch(r"[\w$]+", db_name) else key
             keymap[key] = column
-            table.columns.append({"name": column, "type": ctype.split(".")[-1]})
+            table.columns.append({"name": column, "type": ctype.split(".")[-1]}
+                                 | ({"default": True} if _DRIZZLE_DEFAULT.search(part) or _DRIZZLE_DEFAULT.search(ctype.split(".")[-1]) else {}))
+            ref = re.search(r"\.references\(\s*\(\s*\)\s*(?::\s*[\w.<>\[\]]+\s*)?=>\s*([\w$]+)\.([\w$]+)", part)
+            if ref:
+                refs.append((column, ref.group(1), ref.group(2)))
             if ".primaryKey(" in part:
                 pk.append(column)
             if re.search(r"\.unique\(", part):
@@ -228,12 +288,29 @@ def drizzle_tables(rel: str, text: str) -> list[TsTable]:
             if im.group(1) == "primaryKey":
                 pk = cols
             else:
-                table.indexes.append({"name": im.group(3) or "", "columns": cols, "unique": im.group(1) in ("uniqueIndex", "unique")})
+                ix = {"name": im.group(3) or "", "columns": cols, "unique": im.group(1) in ("uniqueIndex", "unique")}
+                wm = re.match(r"\s*\.\s*where\s*\(", tail[close:])
+                if wm:      # a partial index: its predicate when it is a plain `sql` text over the table's columns
+                    wend = _balanced(tail, close + wm.end() - 1, "(", ")")
+                    body = tail[close + wm.end(): wend - 1].strip() if wend > 0 else ""
+                    tm = re.fullmatch(r"sql\s*`([^`]*)`", body)
+                    pred = re.sub(r"\$\{\s*\w+\.([\w$]+)\s*\}", lambda x: '"' + keymap.get(x.group(1), x.group(1)) + '"', tm.group(1)) if tm else ""
+                    ix.update({"partial": True, **({"where": pred.strip()} if pred.strip() and "${" not in pred else {})})
+                table.indexes.append(ix)
         pkm = re.search(r"\bprimaryKey\s*\(\s*\{[^}]*columns\s*:\s*\[([^\]]*)\]", tail)
         if pkm:
             pk = [keymap.get(c, c) for c in re.findall(r"\b\w+\.([\w$]+)", pkm.group(1))]
         table.primary_key = ", ".join(pk)
         out.append(table)
+        made[var.group(1) if var else table.name] = (table, keymap, refs)
+    for table, _keys, refs in made.values():
+        for column, parent_var, parent_key in refs:
+            parent = made.get(parent_var)
+            if parent is None:
+                continue
+            for c in table.columns:
+                if c["name"] == column:
+                    c["references"] = {"table": parent[0].name, "column": parent[1].get(parent_key, parent_key)}
     return out
 
 
@@ -248,8 +325,9 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
 
 
-def typeorm_tables(rel: str, text: str) -> list[TsTable]:
-    """`@Entity("name") class X { @Column({ name: "db_name" }) prop: string }` with @Index and @Unique."""
+def typeorm_tables(rel: str, text: str, snake: bool = False) -> list[TsTable]:
+    """`@Entity("name") class X { @Column({ name: "db_name" }) prop: string }` with @Index and @Unique. `snake`: the
+    DataSource's naming strategy writes property names snake_case (orm_ts_typeorm.Naming)."""
     if "@Entity(" not in text:
         return []
     from tree_sitter import Parser
@@ -324,7 +402,7 @@ def typeorm_tables(rel: str, text: str) -> list[TsTable]:
                 name, dargs, dkw = dec_parts(d)
                 if name in _COLUMN_DECORATORS:
                     is_column = True
-                    column = text_of(dkw.get("name")) or column
+                    column = text_of(dkw.get("name")) or (_snake(prop) if snake else column)
                     ctype = text_of(dkw.get("type")) or (text_of(dargs[0]) if dargs and dargs[0] is not None else "") or ctype
                     if name in _PRIMARY_DECORATORS or _txt(dkw.get("primary")) == "true":
                         pk.append(prop)
@@ -383,6 +461,11 @@ def find_tables(root: Path, files: list[str]) -> list[TsTable]:
     from . import orm_ts_knex, orm_ts_sequelize
     sequelize = orm_ts_sequelize.Library(None, root, files, None)     # Sequelize models: classes, init(), define()
     knex = orm_ts_knex.KnexSchema()                                     # knex.schema.createTable(...) migrations
+    helpers: dict[str, str] = {}
+    drizzle_files: list[tuple[str, str]] = []
+    typeorm_files: list[tuple[str, str]] = []
+    from .orm_ts_typeorm import Naming
+    naming = Naming()
     for f in files:
         if not f.endswith(SOURCE_EXTS) or f.endswith(".d.ts"):
             continue
@@ -406,15 +489,26 @@ def find_tables(root: Path, files: list[str]) -> list[TsTable]:
                 knex.add(f, head)
             except Exception:
                 pass
+        naming.add(head)
+        if b"drizzle-orm" in head and not drizzle:      # a module of column helpers the tables call
+            helpers.update({k: v for k, v in drizzle_helpers(head.decode("utf-8", "replace")).items() if k not in helpers})
         if not drizzle and not typeorm:
             continue
         text = head.decode("utf-8", "replace")
+        if drizzle:
+            drizzle_files.append((f, text))
+        if typeorm:
+            typeorm_files.append((f, text))
+    for f, text in typeorm_files:       # after every file: the naming strategy may be set anywhere
         try:
-            if drizzle:
-                out.extend(drizzle_tables(f, text))
-            if typeorm:
-                out.extend(typeorm_tables(f, text))
+            out.extend(typeorm_tables(f, text, naming.snake))
+        except Exception:
+            continue
+    for f, text in drizzle_files:
+        try:
+            out.extend(drizzle_tables(f, text, helpers))
         except Exception:
             continue
     sequelize.prepare({})
-    return out + kysely.tables() + sequelize.tables() + knex.tables()
+    from .schema_mongoose import find_tables as mongoose_tables      # Mongoose schemas and models: collections
+    return out + kysely.tables() + sequelize.tables() + knex.tables() + mongoose_tables(root, files, read_bytes)

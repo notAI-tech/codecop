@@ -29,19 +29,32 @@ STATES = ("fixed", "blocked", "not_judged", "nothing_to_gain")
 REASONS = {
     "fixed": ("verified",),
     "blocked": ("no_variant_reads_less", "fix_changes_results", "fix_results_differ", "no_variant_proposed", "heavy_by_count",
-                "fix_costs_inserts", "insert_cost_near_limit", "fix_costs_memory", "fix_costs_cpu", "resource_cost_near_limit"),
+                # measured, and the agent was never asked for its fix: the plan left it out for budget, or a free pass (fixasked.py)
+                "fix_not_asked",
+                "fix_costs_inserts", "insert_cost_near_limit", "fix_costs_memory", "fix_costs_cpu", "resource_cost_near_limit",
+                # the review (sceptic.py): a branch or fragment was not measured, or the fix removes what the code states it needs
+                "review_fix_not_proven"),
     "not_judged": ("assembled_needs_pull", "assembled_not_seen", "assembled_shape_rejected", "sql_from_outside_code",
                    "sql_too_long_for_agent", "variants_not_asked", "other_engine", "agent_no_answer", "agent_failed", "budget_reached", "bench_not_run",
-                   "sandbox_table_not_loaded", "sandbox_could_not_run", "sandbox_lost", "internal_error", "parameters_match_no_rows", "sameness_not_shown",
+                   "sandbox_table_not_loaded", "sandbox_out_of_resources", "sandbox_could_not_run", "sandbox_lost", "internal_error", "parameters_match_no_rows", "sameness_not_shown",
                    "sandbox_unlike_production", "insert_cost_not_measured", "evidence_only", "not_a_candidate", "join_not_asked",
-                   "engine_not_benchmarkable", "definition_incomplete", "baseline_timed_out", "time_budget",
+                   "engine_not_benchmarkable", "definition_incomplete", "table_definition_inferred", "read_inside_its_window", "baseline_timed_out", "time_budget",
                    # reads less with an index of range columns only, while the statement's own narrowing filter is on another
                    # (joined) table: the gain depends on how many tenants share the range (worth.py), doubtful, never Fixed
-                   "index_ignores_other_filters"),
+                   "index_ignores_other_filters",
+                   # measured, and the review that must pass before it is called proven did not run or did not finish
+                   "measured_not_reviewed", "needs_production_fact"),
     "nothing_to_gain": ("small_table", "already_cheap", "same_as_another", "one_off", "cached", "already_cheap_measured", "rejected_other",
+                        "no_cheaper_form",      # a flagged statement the agent says has no cheaper same-output form (askflags.py)
                         # verified in the sandbox, and not a fix worth doing (worth.py): negligible at the size the table
                         # plausibly reaches, or an index the repository already has
-                        "negligible_gain", "already_indexed"),
+                        "negligible_gain", "already_indexed",
+                        # ... or a small saving on rare paths only (startup, migrations, CLI, admin, cleanup jobs: rarepath.py)
+                        "rare_path",
+                        # no form returns the same rows reading less: the key serves every filter, or the review found none
+                        "no_cheaper_same_output",
+                        # measured, and set aside by the review: not a problem here (sceptic.py)
+                        "review_not_a_finding"),
 }
 BLOCKERS = ("key_not_usable", "join_side_unfiltered", "dedup_read_required", "full_partition_range_read", "heavy_by_count", "no_fix_found")
 # what removes each kind of blocker, for grouping; never a suggestion of a specific change
@@ -99,7 +112,13 @@ DEFAULTS = {
     # per run at the size its largest table plausibly reaches (the real catalog's rows, else the profile's estimate; the
     # saving at the largest scale carried there along the baseline's measured growth): sub-millisecond by default. The
     # same number for every source of a verified win (statements, the index advisor, loops, write batches, shapes) ...
-    "negligible_saved_ms": 0.2,
+    "negligible_saved_ms": 1.0,
+    # a verified loop batch whose item count nothing states is judged at this plausible count (a per-call collection:
+    # an order's lines, a page): under negligible_saved_ms there it is set aside, never put to the owner (loopworth.py)
+    "loop_plausible_items": 10,
+    # a loop whose item count the code bounds (a literal or constant list, a LIMIT, every loop around it bounded too) at
+    # most this many is small: its "needs another fix" is low value, set aside with what the code shows (loopcount.py)
+    "loop_small_items": 100,
     # ... and above that floor it is worth doing only when it saves at least this share of the estimated database time of
     # an endpoint that runs it, or that endpoint is among the repository's slowest (this share of the endpoints, by that
     # time); estimated from the sandbox without production data ("est."), production's time per run when pulled
@@ -109,8 +128,20 @@ DEFAULTS = {
     # ... or when the variant still reads more than this share of the baseline's rows and takes more than this share
     # of its time (a constant-factor gain)
     "negligible_kept_share": 0.6,
-    # a saving is never carried further than this many times the largest measured table's rows
-    "projection_max_factor": 1000,
+    # a saving (and an endpoint's estimated time) is never carried further than this many times the largest measured
+    # table's rows, whatever the table's real or estimated size: the size it is carried to is said with it
+    "projection_max_factor": 100,
+    # a verified saving on rare paths only (rarepath.py: command-line programs, startup, migrations, admin-only routes,
+    # cleanup and data-erasure jobs) under this many milliseconds per run is "Low value fix: rare path" (reason
+    # rare_path), never counted as a fix
+    "rare_path_saved_ms": 100.0,
+    # generated data that gives one key (one user, one parent row) more rows than this carries the saving on an assumption:
+    # not proven, said with from how many rows per key it matters (precision.py). 0: no limit, the assumption is only said
+    "plausible_rows_per_key": 0,
+    "rare_path_kinds": ("cli", "main", "migration", "test", "script", "startup"),
+    "rare_path_roles": ("migration", "script", "tooling", "test"),
+    "rare_path_words": ("admin", "migrat", "preflight", "startup", "bootstrap", "seed", "backfill", "cleanup", "purge", "erase",
+                        "gdpr", "data_subject", "datasubject", "retention", "maintenance", "housekeeping", "vacuum"),
     # a statement that only runs on a schedule (the agent's frequency: every N seconds) is negligible when its saving
     # adds up to less than this many seconds a day
     "negligible_scheduled_s_per_day": 10,
@@ -124,6 +155,9 @@ DEFAULTS = {
     # defaults to no tightening
     "insert_cost_hot_factor": 1.0,
     "insert_cost_rare_factor": 2.0,
+    # an index to add (indexadd.py) whose measured insert time is over this many times the table's without it carries a
+    # warning; the insert side never moves it out of "Indexes to add"
+    "index_insert_warn_ratio": 3.0,
     "insert_busy_rows": 5_000_000,
     "insert_quiet_rows": 1_000_000,
 }
@@ -139,16 +173,28 @@ BUILD_CLASSES = (("no data profile", "no_data_profile"), ("the load produced no 
 
 
 def settings_of(config: dict | None) -> dict:
-    """The `[blockers]` table of codecop.toml over the defaults. Values that are not numbers are ignored."""
+    """The `[blockers]` table of codecop.toml over the defaults. Values that are not numbers (or, for a list setting, a
+    list of words) are ignored."""
     out = dict(DEFAULTS)
     for k, v in (config or {}).items():
         if k in DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool):
             out[k] = float(v)
+        elif k in DEFAULTS and isinstance(DEFAULTS[k], tuple) and isinstance(v, (list, tuple)):
+            out[k] = tuple(str(x) for x in v)
     return out
 
 
 def short(name: str) -> str:
     return str(name or "").replace('"', "").replace("`", "").split(".")[-1].lower()
+
+
+OUT_OF_RESOURCES = re.compile(r"NOT_ENOUGH_SPACE|No space left on device|DiskFull|could not extend file|MEMORY_LIMIT_EXCEEDED|"
+                              r"out of memory|Cannot allocate memory|OOMKilled", re.I)
+
+
+def out_of_resources(text) -> bool:
+    """Whether a sandbox error says its machine ran out of disk or memory (the environment, not the statement or table)."""
+    return bool(OUT_OF_RESOURCES.search(str(text or "")))
 
 
 def error_class(text: str, engine: str = "") -> str:
@@ -285,6 +331,8 @@ def _read_share(engine: str, table: str, baseline: dict, table_rows: dict[str, i
                    "share": round(r["granules"][0] / r["granules"][1], 4)}
             if r.get("partition_parts"):
                 out["partition_parts_read"], out["partition_parts_total"] = r["partition_parts"]
+            if r.get("parts") and r["parts"][1]:
+                out["parts_total"] = r["parts"][1]      # granules per part: whether a key could have pruned at all here
             return out
         rows = table_rows.get(short(table))
         if single and rows:         # one table: everything the query read came from it
@@ -314,7 +362,7 @@ def _wanted_prefix(filters: list[dict]) -> list[str]:
 
 
 def table_blockers(engine: str, cand: dict, access: list[dict], baseline: dict, table_rows: dict[str, int],
-                   variants: list[dict], definitions: dict[str, dict], settings: dict) -> list[dict]:
+                   variants: list[dict], definitions: dict[str, dict], settings: dict, bounded: list | None = None) -> list[dict]:
     """The table-level evidence for a blocked query. Each entry: {code, table, columns?, ..., read{...}, from, definition}.
 
     Only what the stored output proves: the access analysis (computed from the definition and the SQL) says the key or
@@ -326,8 +374,10 @@ def table_blockers(engine: str, cand: dict, access: list[dict], baseline: dict, 
     for a in access:
         name = a.get("table") or ""
         d = definitions.get(short(name)) or {}
-        source = "real catalog" if d.get("source") == "real catalog" else "inferred_from_statements" if d.get("inferred_from") \
-            else "assembled" if d.get("inferred") else "repository"
+        # a repository definition completed with columns its statements read keeps the repository's key, engine and
+        # partition: only one assembled from the statements alone (from_usage) is "inferred"
+        source = "real catalog" if d.get("source") == "real catalog" else "inferred_from_statements" if d.get("from_usage") \
+            else "repository" if d.get("inferred_from") else "assembled" if d.get("inferred") else "repository"
         read = _read_share(engine, name, baseline, table_rows, len(tables) == 1)
         if read is None:
             continue
@@ -345,6 +395,16 @@ def table_blockers(engine: str, cand: dict, access: list[dict], baseline: dict, 
         elif not filters and whole and len(tables) > 1:
             out.append({"code": "join_side_unfiltered", **base})
         if engine == "clickhouse":
+            # the statement bounds the table's partition (a time window): every partition read is the span of the
+            # sandbox's generated rows, all inside the window, not the statement's; FINAL there reads the bounded part
+            part_cols = {w.lower() for w in re.findall(r"[A-Za-z_]\w*", a.get("partition_by") or "")}
+            in_window = any(f.get("key") == "partition" or (f.get("key") == "used" and str(f.get("column") or "").lower() in part_cols)
+                            for f in filters)
+            # read once: a table read twice (two CTEs, a self join) may bound one read and not the other
+            once = len(re.findall(rf"(?<![\w.]){re.escape(short(name))}(?!\w)", cand.get("baseline_sql") or "", re.I)) <= 1
+            if in_window and once and whole and bounded is not None and not any(b["table"] == name for b in out):
+                bounded.append(name)
+                continue
             if whole and DEDUPLICATING.search(a.get("engine") or "") and _final_on(cand.get("baseline_sql") or "", name):
                 # confirmed when a variant that reads the table without FINAL returned other rows
                 confirmed = any(v.get("results_match") is False and v.get("sql") and not _final_on(v["sql"], name) for v in variants)
@@ -357,6 +417,41 @@ def table_blockers(engine: str, cand: dict, access: list[dict], baseline: dict, 
     return out
 
 
+DEFINITION_INFERRED = "table_definition_inferred"
+WINDOW_SPAN = "read_inside_its_window"
+NO_FIX_YET = ("no_variant_proposed", "no_variant_reads_less")
+# nothing_to_gain: no form of the statement returns the same rows reading less (its key already serves every filter,
+# or the review of the code found none: sceptic.py)
+NO_CHEAPER = "no_cheaper_same_output"
+
+
+def _read_by_its_key(access: list[dict]) -> list[dict]:
+    """[{table, columns}] when every table the statement reads has filters and each of them is served by the table's
+    key or an index (access.py's `used`): a time range served only by the partition, a key column after a gap, or a
+    filter no key serves leaves rows a key could skip, so [] then."""
+    out = []
+    for a in access or []:
+        filters = [f for f in a.get("filters") or [] if f.get("op") != "join"]
+        if not filters or any(f.get("key") != "used" for f in filters):
+            return []
+        out.append({"table": a.get("table"), "columns": [f.get("column") for f in filters]})
+    return out
+# blockers that hold whatever the table's key, engine or partition is (read off the statement and the run)
+DEFINITION_FREE = ("join_side_unfiltered",)
+
+
+def inferred_only(cand: dict, access: list[dict], blockers: list[dict], definitions: dict[str, dict]) -> list[str]:
+    """The tables whose inferred definitions are all a "no fix yet" problem rests on: every table the statement reads has a
+    definition inferred from statements, and no blocker that holds without the definition was found. [] otherwise."""
+    names = [a.get("table") or "" for a in access if a.get("table")] or [t for t in cand.get("tables") or [] if t]
+    if not names:
+        return []
+    inferred = [n for n in names if (definitions.get(short(n)) or {}).get("from_usage")]
+    if len(inferred) < len(names) or any(b.get("code") in DEFINITION_FREE for b in blockers or []):
+        return []
+    return inferred
+
+
 # ---- one candidate --------------------------------------------------------------------------------------------------
 
 def candidate_outcome(engine: str, cand: dict, record: dict | None, variants: list[dict], access: list[dict],
@@ -367,7 +462,7 @@ def candidate_outcome(engine: str, cand: dict, record: dict | None, variants: li
         out = outcome("not_judged", "baseline_timed_out", "sandbox", {"timed_out": record["timed_out"]})
     elif isinstance(cand.get("write"), dict):
         from . import writes      # a write statement: its own floor and the same-final-state rule (writes.outcome)
-        out = writes.outcome(engine, cand, record, variants, settings, floors, benched)
+        out = writes.outcome(engine, cand, record, variants, settings, floors, benched, definitions)
     else:
         out = _candidate_outcome(engine, cand, record, variants, access, table_rows, definitions, settings, floors, load, benched)
         if record is not None and record.get("timed_out"):
@@ -401,6 +496,10 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
         return outcome("not_judged", RUNTIME_TEXT, "run", {"detail": nb.get("detail", "")[:400]})
     if nb and nb.get("reason") == "definition_incomplete":
         return outcome("not_judged", "definition_incomplete", "run", {"detail": nb.get("detail", "")[:400]})
+    if nb and any(out_of_resources(t.get("error")) for t in nb.get("tables") or []):
+        # the sandbox's machine ran out of disk or memory: an environment failure, not the table's definition or profile
+        return outcome("not_judged", "sandbox_out_of_resources", "sandbox",
+                       {"tables": [{"table": t.get("table"), "error_class": error_class(t.get("error"), engine)} for t in nb.get("tables") or []]})
     if nb:
         return outcome("not_judged", "sandbox_table_not_loaded", "sandbox",
                        {"tables": [{"table": t.get("table"), "error_class": error_class(t.get("error"), engine)} for t in nb.get("tables") or []]})
@@ -412,6 +511,8 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
                        {"stage": "baseline", "error_class": "server_stopped" if record.get("sandbox_restarted") else error_class(base.get("error"), engine)})
     measured = {"read_rows": int(base.get("read_rows") or 0), "read_bytes": int(base.get("read_bytes") or 0),
                 "result_rows": int(base.get("result_rows") or 0), "memory_bytes": _mem(base)}
+    if base.get("keys_examined") is not None:
+        measured["keys_examined"] = int(base.get("keys_examined") or 0)     # MongoDB: documents and keys examined both count
     fid = record.get("fidelity") or {}
     if fid.get("grade"):
         measured["fidelity"] = fid["grade"]
@@ -419,12 +520,22 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     # PostgreSQL an index probe that finds nothing still touches a page or two, so neither the bytes nor the rows
     # returned say otherwise: a count whose values matched no generated row was "already cheap" before
     # SQLite counts no rows read, only pages (they decide there): a statement that read pages read something
-    read_nothing = measured["read_rows"] == 0 and not (engine == "sqlite" and int(base.get("pages") or 0) > 0)
+    # A run made to match nothing (nomatch.py) that walked an index end to end fetched no row and paid in pages: it read
+    read_nothing = measured["read_rows"] == 0 and not measured.get("keys_examined") and not (engine == "sqlite" and int(base.get("pages") or 0) > 0) \
+        and not (record.get("no_match_run") and measured["read_bytes"] > 0)
+    matched = record.get("matched_run") or {}
+    if read_nothing and int(matched.get("result_rows") or 0) > 0 and matched.get("read_rows") is not None:
+        # the drawn values met on no row, values from one row the statement returns did (matchrow): judged on that run
+        measured = {**measured, "read_rows": int(matched["read_rows"]), "read_bytes": int(matched.get("read_bytes") or 0),
+                    "result_rows": int(matched["result_rows"]), "measured_on": "matched_run"}
+        base = {**base, **{k: measured[k] for k in ("read_rows", "read_bytes", "result_rows")}}
+        read_nothing = measured["read_rows"] == 0
     if read_nothing and not [t for t in cand.get("tables") or [] if t]:
         # reads no table of the application (pg_advisory_lock(...), system.tables): it ran, and there is no data to read
         return outcome("nothing_to_gain", "already_cheap_measured", "sandbox", {**measured, "reads_no_table": True})
     if read_nothing:
-        return outcome("not_judged", "parameters_match_no_rows", "sandbox", measured)
+        return outcome("not_judged", "parameters_match_no_rows", "sandbox",
+                       {**measured, **({"no_row_satisfies": record["no_row_satisfies"]} if record.get("no_row_satisfies") else {})})
     if record.get("parameters_match_no_rows"):
         # rows were read, none matched, and production's typical run returns rows: no verdict on the query can come from it
         return outcome("not_judged", "parameters_match_no_rows", "sandbox", {**measured, **record["parameters_match_no_rows"]})
@@ -467,11 +578,15 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     if floor_bytes and measured["read_bytes"] * grow <= floor_bytes and measured["read_rows"] * grow <= floor_rows:
         cheap = {**measured, "floor_bytes": floor_bytes, "floor_rows": floor_rows,
                  **({"projected_to_uncapped": round(grow, 3)} if grow > 1.0 else {})}
-    elif engine != "sqlite" and measured["result_rows"] > 0 and 0 < measured["read_rows"] <= measured["result_rows"] * float(
+    elif engine != "sqlite" and measured["result_rows"] > 0 and 0 < max(measured["read_rows"], measured.get("keys_examined", 0)) <= measured["result_rows"] * float(
             (settings or {}).get("read_per_returned_floor", DEFAULTS["read_per_returned_floor"])) + float(
             (settings or {}).get("read_floor_slack_rows", DEFAULTS["read_floor_slack_rows"])):
         # reads about what it returns (151 read for 151 returned): no index or key returns those rows reading fewer
         cheap = {**measured, "reads_what_it_returns": True}
+    elif _counts_what_it_reads(engine, cand, base):
+        # a count whose scans kept every row they fetched (a page's total): the rows read are the rows counted, so
+        # neither an index nor a rewrite returns the same number reading fewer; how often it runs still decides (heavy)
+        cheap = {**measured, "counts_what_it_reads": True}
     elif engine == "clickhouse" and 0 < marks <= max(len(cand.get("tables") or []), 1):
         # ClickHouse reads whole granules: one granule of each table is the least any query can read of it
         # (SelectedMarks of the run, from the server's query log)
@@ -483,6 +598,9 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
                            [{"code": "heavy_by_count", "table": None, "read": heavy, "from": "measured", "removed_by": REMOVED_BY["heavy_by_count"]}])
         if fid.get("grade") == "off":
             return outcome("not_judged", "sandbox_unlike_production", "sandbox", {**cheap, "ratios": fid.get("ratios") or {}})
+        if cand.get("client_cap") and measured["result_rows"] >= int(cand["client_cap"]):
+            # the client cut the read at its row cap (shapes/capped.py): it reads what it returns because it returns part
+            return outcome("not_judged", "needs_production_fact", "sandbox", {**cheap, "client_cap": int(cand["client_cap"])})
         return outcome("nothing_to_gain", "already_cheap_measured", "sandbox", cheap)
     tally = dict(Counter(v["verdict"] for v in variants))
     evidence = {**measured, "variants": len(variants), "verdicts": tally}
@@ -500,13 +618,43 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
         return outcome("not_judged", "sandbox_could_not_run", "sandbox",
                        {**evidence, "stage": stage, "error_classes": sorted({error_class(_variant_error(v), engine) for v in failed})})
     blockers = None
+    excess = _no_variant_excess(engine, cand, base, measured, table_rows, settings, floor_rows)
+    floor = _variant_at_floor(measured_variants, measured, settings)
 
     def blocked(reason: str, more: dict) -> dict:
         nonlocal blockers
+        if excess is None or (floor and reason == "no_variant_reads_less"):
+            # "Problem found" needs the run to show one: no read past what it returns or of most of a table, or a
+            # variant that read only the rows returned was no faster (the read is not the cost)
+            return outcome("nothing_to_gain", "already_cheap_measured", "sandbox",
+                           {**evidence, **more, **({"variant_reads_what_it_returns": floor} if floor else {"no_excess": True})})
+        in_window: list = []
         if blockers is None:
-            blockers = table_blockers(engine, cand, access, base, table_rows, variants, definitions, settings) or [
+            blockers = table_blockers(engine, cand, access, base, table_rows, variants, definitions, settings, in_window) or [
                 {"code": "no_fix_found", "table": None, "read": {k: measured[k] for k in ("read_rows", "result_rows")}, "from": "computed",
                  "removed_by": REMOVED_BY["no_fix_found"]}]
+        if reason in NO_FIX_YET and in_window and all(b.get("code") == "no_fix_found" for b in blockers):
+            # every table it reads whole is read inside the statement's own partition window: the whole read is the
+            # sandbox's data span, not the statement's. No problem is claimed; production's sizes or values decide
+            return outcome("not_judged", WINDOW_SPAN, "sandbox", {**evidence, **more, "window_tables": in_window,
+                                                                   "next_step": "pull_value_distributions"})
+        guessed = inferred_only(cand, access, blockers, definitions) if reason in NO_FIX_YET else []
+        if guessed:
+            # "Problem found" needs a real table definition: a key, engine or partition the scanner inferred from the
+            # statements is no evidence of a problem. Not judged, with the next step
+            return outcome("not_judged", DEFINITION_INFERRED, "sandbox",
+                           {**evidence, **more, "inferred_tables": guessed, "next_step": "add_the_table_definition",
+                            "was_blockers": [b.get("code") for b in blockers]})
+        # (after the window and the inferred definition: a key the scanner guessed serves nothing)
+        keyed = _read_by_its_key(access) if reason in NO_FIX_YET and all(b.get("code") == "no_fix_found" for b in blockers) \
+            and not any((definitions.get(short(a.get("table") or "")) or {}).get("from_usage") for a in access) else []
+        if keyed:
+            # every filter of every table is served by the table's key or index: the rows read are the rows the filters
+            # select (up to a granule or page), so the whole read is the sandbox's rows all carrying the statement's key
+            # values, and what is read past what is returned is folded by the statement itself. No form returns the same
+            # rows reading less: nothing to gain, with the key that serves it
+            return outcome("nothing_to_gain", NO_CHEAPER, "sandbox", {**evidence, **more, "why": "read_by_its_key",
+                                                                     "keyed_tables": keyed})
         return outcome("blocked", reason, "sandbox", {**evidence, **more}, blockers)
 
     by_design = [v for v in variants if v["verdict"] == "mixed" and not v.get("same_results", True) and _reads_less(engine, v, measured)]
@@ -534,9 +682,61 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
         # production's statement, measured as it ran: no agent has been asked for a variant of it (that step is paid)
         return outcome("not_judged", "variants_not_asked", "run", {**measured, "next_step": VARIANTS_NEXT_STEP})
     if not variants:
-        return blocked("no_variant_proposed", {})
+        if excess is None:
+            # nothing proposed and the run shows nothing to fix: no read past what it returns, or no read of most of a table
+            return outcome("nothing_to_gain", "already_cheap_measured", "sandbox", {**measured, "no_variant": True})
+        # the run's own time: worth.py weighs it at the plausible size (a whole run under the negligible saving is no problem)
+        return blocked("no_variant_proposed", {**excess, **({"duration_ms": base["duration_ms"]} if isinstance(base.get("duration_ms"), (int, float)) else {})})
     best = _best(measured_variants, measured)
     return blocked("no_variant_reads_less", {"kind": best["kind"], **_ratios(best, measured), **_thresholds()})
+
+
+def _counts_what_it_reads(engine: str, cand: dict, base: dict) -> bool:
+    """A count-only statement (no GROUP BY, realdb.ratios.classify) whose PostgreSQL scan nodes removed no row they
+    fetched: every row read was counted. Its one returned row is not the measure of waste (a filter that throws rows
+    away, or min/max, which an index answers from one row, is)."""
+    if engine != "postgres":
+        return False
+    scans = [n for n in base.get("scans") or [] if n.get("loops")]
+    if not scans or len({n.get("relation") for n in scans}) != 1 or any(int(n.get("removed") or 0) > 0 for n in scans):
+        return False        # one table read (a join can drop the rows it read), and no fetched row thrown away
+    from .realdb.ratios import classify
+    return classify(cand.get("baseline_sql") or "").get("aggregate_kind") == "count"
+
+
+def _variant_at_floor(variants: list[dict], measured: dict, settings: dict) -> dict | None:
+    """A measured variant with the same rows that read no more rows than the statement returns (and a few over), when no
+    variant won: {rows_read, result_rows}, else None."""
+    slack = float({**DEFAULTS, **(settings or {})}["read_floor_slack_rows"])
+    for v in variants:
+        var = v.get("var") or {}
+        rows = var.get("read_rows")
+        if var.get("ok") and v.get("results_match") is not False and isinstance(rows, (int, float)) and measured["result_rows"] > 0 \
+                and rows <= measured["result_rows"] + slack:
+            return {"rows_read": int(rows), "result_rows": measured["result_rows"]}
+    return None
+
+
+def _no_variant_excess(engine: str, cand: dict, base: dict, measured: dict, table_rows: dict[str, int], settings: dict,
+                       floor_rows: int) -> dict | None:
+    """The measured problem of a read nobody proposed a fix for, or None: "Problem found" needs the run itself to show
+    one. It reads more rows than the floor, more than it returns (read_per_returned_floor), and at least
+    full_read_share of a table (the engine's count per table, else all rows read against the largest table's rows; a
+    run whose tables' sizes are not known keeps the read alone)."""
+    s = {**DEFAULTS, **(settings or {})}
+    read = max(measured["read_rows"], measured.get("keys_examined", 0))
+    if read <= floor_rows or read <= measured["result_rows"] * float(s["read_per_returned_floor"]) + float(s["read_floor_slack_rows"]):
+        return None
+    tables = [t for t in cand.get("tables") or [] if t]
+    shares = [x for t in tables for x in [_read_share(engine, t, base, table_rows, len(tables) == 1)] if x]
+    if shares:
+        top = max(shares, key=lambda x: x["share"])
+        return {"read_share": top} if top["share"] >= float(s["full_read_share"]) else None
+    sizes = [table_rows.get(short(t)) for t in tables if table_rows.get(short(t))]
+    if sizes:
+        share = round(read / max(sizes), 4)
+        return {"read_share": {"rows_read": read, "table_rows": max(sizes), "share": share}} if share >= float(s["full_read_share"]) else None
+    return {}
 
 
 TABLE_LEVEL = ("skip_index", "projection", "ordering_key", "index", "partitioning")
@@ -796,6 +996,10 @@ def rejection_outcome(r: dict, load: dict | None, settings: dict, disputed: bool
     code = r.get("code") or "other"
     state, reason = REJECTION.get(code, ("nothing_to_gain", "rejected_other"))
     evidence: dict = {"agent_code": code}
+    from .askflags import NONE_EXISTS
+    if code == "other" and str(r.get("detail") or "").strip().lower().startswith(NONE_EXISTS):
+        reason = "no_cheaper_form"      # "none exists" is an answer, with its reason in the detail
+        evidence["why"] = str(r.get("detail") or "").strip()[len(NONE_EXISTS):].strip()
     if code == "unresolved_sql":
         reason, more = assembled or ("assembled_needs_pull", {})
         evidence.update({"next_step": NEXT_STEP[reason], **more})      # a more precise next step of the evidence wins
@@ -835,12 +1039,15 @@ def table_rows_of(scale: dict | None) -> dict[str, int]:
 
 def variants_from_bench(record: dict, proposed: list[dict]) -> list[dict]:
     """The normalized variants of one bench record at the largest scale, with what each claimed (rank.json)."""
+    from .winrules import two_run_check
     out = []
     for i, rec in enumerate((record or {}).get("variants") or []):
         v = proposed[i] if i < len(proposed) else {}
-        out.append({"kind": rec.get("kind") or v.get("kind"), "verdict": rec.get("verdict") or "untested", "same_results": v.get("same_results", True),
+        # a bench.json written before the two-run rule (winrules.two_run_check): judged by today's
+        verdict, reason = two_run_check(rec) or (rec.get("verdict") or "untested", rec.get("reason") or "")
+        out.append({"kind": rec.get("kind") or v.get("kind"), "verdict": verdict, "same_results": v.get("same_results", True),
                     "results_match": rec.get("results_match"), "compared": rec.get("compared") or "", "sql": v.get("sql") or "",
-                    "reason": rec.get("reason") or "", "var": rec.get("measurement"),
+                    "reason": reason, "var": rec.get("measurement"),
                     **({"insert_cost": rec["insert_cost"]} if rec.get("insert_cost") else {}),
                     **({"resources": rec["resources"]} if isinstance(rec.get("resources"), dict) else {}),
                     **({"heavy": {k: rec["heavy"].get(k) for k in ("verdict", "reason", "results_match")}} if isinstance(rec.get("heavy"), dict) else {})})
@@ -952,7 +1159,9 @@ def rollup(queries: list[dict], settings: dict, window_hours=None) -> dict:
         row["sites"] += q.get("sites") or 1
         for b in o.get("blockers") or []:
             codes[b["code"]] += 1
-        for name in sorted({b["table"] for b in o.get("blockers") or [] if b.get("table")}):
+        # the tables list is "Problem found, no fix yet, by table": a blocked query's tables only (a measurement the review
+        # did not reach, or a query not judged, keeps its blockers but is no problem found)
+        for name in sorted({b["table"] for b in o.get("blockers") or [] if b.get("table")} if state == "blocked" else ()):
             t = tables.setdefault(name, {"table": name, "queries": 0, "sites": 0, "codes": Counter(), "findings": [],
                                          "measured_queries": 0, "measured_read_bytes": 0, "sandbox_read_bytes": 0, "definition": ""})
             t["queries"] += 1
@@ -981,6 +1190,9 @@ def rollup(queries: list[dict], settings: dict, window_hours=None) -> dict:
         "fixed_not_seen_in_production": sum(1 for q in fixed if q.get("sql_from") in ASSEMBLED_SQL),
         # fixed, but measured on data that reads unlike production (fidelity off): counted apart (unlike_production)
         "fixed_on_unlike_data": sum(1 for q in fixed if ((q.get("outcome") or {}).get("evidence") or {}).get("data_unlike_production")),
+        # fixed by an added index (indexadd.py): shown as "Indexes to add", never as fixed; `states` keeps them under fixed
+        "fixed_index_suggestions": sum(1 for q in fixed if ((q.get("outcome") or {}).get("evidence") or {}).get("index_suggestion")),
+        "fixed_index_sites": sum(q.get("sites") or 1 for q in fixed if ((q.get("outcome") or {}).get("evidence") or {}).get("index_suggestion")),
         # nothing to gain, by what it stands on: measured (the sandbox at the engine's floor, or the real load by rule),
         # the real catalog's row counts, or the agent's word alone (catalog_basis)
         "nothing_to_gain_basis": _ntg_basis(queries),

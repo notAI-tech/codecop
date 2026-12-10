@@ -25,7 +25,7 @@ import re
 
 from tree_sitter import Node
 
-from .base import RawSite, trim
+from .base import RawSite, part_text, trim
 from .orm_jpa import OrmTable
 
 LIB = "sea-orm"
@@ -42,7 +42,7 @@ def _txt(n: Node | None) -> str:
 
 
 def _ph(text: str) -> str:
-    return "«" + trim(" ".join(text.split()), 80).replace("»", ">").replace("«", "<") + "»"
+    return "«" + part_text(text).replace("»", ">").replace("«", "<") + "»"
 
 
 def snake(name: str) -> str:

@@ -104,6 +104,16 @@ def test_only_a_fix_that_changes_results_or_returned_others_blocks():
     assert (d["reason"], d["evidence"]["kind"], d["evidence"]["variant_result_rows"], d["evidence"]["compared"]) == ("fix_results_differ", "index", 7, "rows")
 
 
+def test_a_count_that_counts_every_row_it_reads_is_no_problem():
+    """A page's total reads every row it counts: no fix returns the number reading fewer. One that throws rows away does not."""
+    cand = {**CAND, "baseline_sql": "SELECT count(t.id) FROM t WHERE TRUE"}
+    scan = {"node": "Index Only Scan", "relation": "t", "rows": 9_900, "removed": 0, "loops": 1}
+    rec = {"baseline": base(read_rows=9_900, result_rows=1, scans=[scan])}
+    assert judge(rec, [], engine="postgres", cand=cand, rows={"t": 9_900})["state"] == "nothing_to_gain"
+    rec = {"baseline": base(read_rows=9_900, result_rows=1, scans=[{**scan, "node": "Seq Scan", "removed": 9_800}])}
+    assert judge(rec, [], engine="postgres", cand=cand, rows={"t": 9_900})["state"] == "blocked"
+
+
 def test_cheap_per_run_heavy_in_total_is_blocked():
     """Queries the agent sets aside as cheap can carry a measured share of all bytes read."""
     load = {"match": "exact", "share_of_read_bytes": 0.042, "read_bytes": 4_200_000_000, "executions": 90_000}
@@ -113,6 +123,8 @@ def test_cheap_per_run_heavy_in_total_is_blocked():
                                                                                 "executions": 90_000, "threshold": 0.01},
                               "from": "measured", "removed_by": ["application"]}]
     assert blockers.rejection_outcome({"id": "x", "code": "duplicate"}, load, S)["reason"] == "same_as_another", "only a cheap claim turns"
+    none = blockers.rejection_outcome({"id": "x", "code": "other", "detail": "No cheaper form: returns every row it reads"}, load, S)
+    assert (none["state"], none["reason"]) == ("nothing_to_gain", "no_cheaper_form"), "'none exists' is an answer, not a problem"
     assert blockers.rejection_outcome({"id": "x", "code": "small_table"}, {**load, "match": "likely"}, S)["reason"] == "small_table", "a likely match is no load"
     light = blockers.rejection_outcome({"id": "x", "code": "small_table"}, {**load, "share_of_read_bytes": 0.002}, S)
     assert light["reason"] == "small_table"
@@ -185,7 +197,8 @@ def test_clickhouse_blockers_come_from_the_key_the_explain_and_final():
                        ("join_side_unfiltered", "users")}
     key = by[("key_not_usable", "events")]
     assert key["columns"] == ["status", "created_at"] and key["wanted_key_prefix"] == ["status", "created_at"] and key["key"] == ["tenant_id", "created_at"]
-    assert key["read"] == {"granules_read": 230, "granules_total": 240, "share": 0.9583, "partition_parts_read": 24, "partition_parts_total": 24}
+    assert key["read"] == {"granules_read": 230, "granules_total": 240, "share": 0.9583, "partition_parts_read": 24, "partition_parts_total": 24,
+                           "parts_total": 24}
     assert key["definition"] == "real catalog" and key["removed_by"] == ["table_key", "projection", "index"]
     assert by[("dedup_read_required", "events")]["confirmed"] is True, "a variant without FINAL returned other rows"
     assert by[("join_side_unfiltered", "users")]["definition"] == "assembled"
@@ -195,7 +208,8 @@ def test_clickhouse_blockers_come_from_the_key_the_explain_and_final():
     assert ("key_not_usable", "events") not in {(b["code"], b["table"]) for b in o2["blockers"]}
     strict = blockers.candidate_outcome("clickhouse", cand, {"baseline": base(explain=EXPLAIN)}, [var("no_change")], [events, users], {}, defs,
                                         blockers.settings_of({"full_read_share": 0.99}))
-    assert {b["code"] for b in strict["blockers"]} == {"full_partition_range_read"}, "full_read_share is a setting"
+    # full_read_share is a setting: a read under it is not a whole read, so no problem was measured (never "no fix yet")
+    assert (strict["state"], strict["reason"]) == ("nothing_to_gain", "already_cheap_measured") and strict["evidence"]["no_excess"]
 
 
 def test_postgres_blockers_come_from_the_plans_scan_nodes():

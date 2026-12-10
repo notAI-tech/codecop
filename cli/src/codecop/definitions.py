@@ -39,8 +39,9 @@ PG_TYPES = {"datetime": "timestamp", "datetime64": "timestamp", "tinyint": "smal
 DEFAULT_SETTINGS = {
     # add the secondary indexes the repository's schema has to the agent's definitions (PostgreSQL)
     "add_schema_indexes": True,
-    # a unique index added from the schema is built as a plain index: the generated rows are not made unique on its columns
-    "schema_unique_as_plain": True,
+    # a unique index added from the schema is built as a plain index (true), or kept unique (false, the default: an
+    # upsert's ON CONFLICT needs it, and the load drops generated rows that repeat its columns)
+    "schema_unique_as_plain": False,
 }
 
 
@@ -218,15 +219,29 @@ def _def_columns(d: dict, engine: str) -> tuple[int, dict[str, str]] | None:
     return _columns(d.get("create_sql") or "", d["name"])
 
 
+DEFAULT_SCHEMAS = ("public", "dbo", "main")
+
+
+def _in_default_schema(name: str) -> bool:
+    """`orders` or `public.orders`: the table an unqualified `orders` in a statement names (not `archive.orders`)."""
+    parts = (name or "").replace('"', "").replace("`", "").split(".")
+    return len(parts) < 2 or parts[-2].lower() in DEFAULT_SCHEMAS
+
+
 def _schema_tables(inventory: dict | None) -> dict[str, dict]:
+    """One table per bare name: a table outside tests before one in tests, then one in the default schema before a
+    same-named one in another schema (a view's `archive.orders` does not stand for `orders`), then the
+    one with more columns."""
     out: dict[str, dict] = {}
+
+    def rank(t: dict) -> tuple:
+        return (not t.get("test_only"), _in_default_schema(t.get("name") or ""), len(t.get("columns") or []))
     for t in (inventory or {}).get("tables") or []:
         name = _bare(t.get("name") or "")
         if not name or name.startswith("?"):
             continue
         seen = out.get(name)
-        if seen is None or (seen.get("test_only") and not t.get("test_only")) or \
-                (bool(seen.get("test_only")) == bool(t.get("test_only")) and len(t.get("columns") or []) > len(seen.get("columns") or [])):
+        if seen is None or rank(t) > rank(seen):
             out[name] = t
     return out
 
@@ -274,6 +289,10 @@ def _index_statements(d: dict, schema: dict, cfg: dict) -> tuple[list[str], list
     for ix in schema.get("indexes") or []:
         icols = [c for c in ix.get("columns") or []]
         if not icols or not all(c.lower() in cols for c in icols):
+            continue
+        if ix.get("partial") and not ix.get("where"):
+            notes.append(f"{ix.get('name') or ', '.join(icols)} is partial on a condition CodeCop cannot write as SQL; "
+                         "left out (treated as serving no read)")
             continue
         if (ix.get("name") or "").lower() in names or (tuple(c.lower() for c in icols), (ix.get("where") or "").lower()) in shapes:
             continue

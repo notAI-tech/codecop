@@ -50,6 +50,7 @@ def proof_of(e: dict) -> dict:
     r = e.get("result") or {}
     return {"id": e.get("id"), "rule": (e.get("variant") or {}).get("rule"), "k": e.get("k"),
             "callers_testing": int(e.get("callers_testing") or 0), "callers_using_value": int(e.get("callers_using_value") or 0),
+            "callers_other": int(e.get("callers_other") or 0),
             "with_rows": r.get("with_rows"), "empty_tables": r.get("empty_tables"),
             "before": {k: (r.get("before") or {}).get(k) for k in ("read_rows", "read_bytes", "duration_ms")},
             "after": {k: (r.get("after") or {}).get(k) for k in ("read_rows", "read_bytes", "duration_ms")},
@@ -166,8 +167,9 @@ def promote(engine: str, cand: dict, variants: list[dict]) -> int:
     read less, are verified (the answer was compared with rows and on empty tables by the yes/no proof). In place on
     findings.json's variants; returns how many."""
     proof = cand.get("yes_no_proof")
-    if not proof:
-        return 0
+    from .winrules import yes_no_shown
+    if not proof or not yes_no_shown(proof):
+        return 0        # a caller uses the rows or the count: the yes/no form is not every caller's answer
     n = 0
     for v in variants:
         if v.get("yes_no") or v.get("verdict") != "mixed" or v.get("results_match") is True:

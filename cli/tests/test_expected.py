@@ -27,6 +27,9 @@ def test_value_keys_max_and_basis_code(tmp_path):
     assert L.clean_value({"body_bytes": 10, "max": 5}) is None, "the largest is at least the value"
     assert L.clean_value({"body_bytes": 10, "text_chars": 5}) is None, "one number per note"
     assert L.clean_value({"body_bytes": -1}) is None and L.clean_value({"colour": 1}) is None
+    assert L.clean_value({"model": "openrouter/anthropic/claude-sonnet-5"}) == {"model": "openrouter/anthropic/claude-sonnet-5"} and \
+        [L.clean_value({"model": m}) for m in ("sk-" + "a" * 30, "use gpt-5 please", "x" * 101, 5)] == [None] * 4 and \
+        L.clean_value({"model": "gpt-5", "max": 1}) is None, "a model value is a short id: no free text, nothing secret"
     st = store(tmp_path)
     with pytest.raises(L.Refused, match="body_bytes"):
         st.add(kind="expect", about="entry:POST /documents", text="x", value={"size": 1}, basis="user", by="user:dev")
@@ -57,7 +60,7 @@ def test_resolver_note_then_code_then_default_with_one_question(tmp_path):
     r = expected.Resolver(st.root, tmp_path / "out", {"expect": {"defaults": {"body_bytes": 500_000}}})
     d = r.resolve("body_bytes", ["entry:POST /a", "symbol:app/a.py#a", ""])
     assert d == {"key": "body_bytes", "typical": 500_000, "max": 500_000, "source": "default", "ref": "", "question": d["question"],
-                 "about": "entry:POST /a"} and d["question"].startswith("Q-")
+                 "about": "entry:POST /a"} and d["question"].startswith("ASK-")
     c = r.resolve("body_bytes", ["entry:POST /b", ""], [{"key": "body_bytes", "value": 2_000_000, "ref": "app/b.py:9"}])
     assert c["source"] == "code" and c["max"] == 2_000_000 and c["typical"] == 500_000 and c["ref"] == "app/b.py:9"
     r.depends(d, "site1")

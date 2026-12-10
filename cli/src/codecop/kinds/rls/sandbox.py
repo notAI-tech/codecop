@@ -21,6 +21,8 @@ import json
 import re
 import statistics
 import time
+import dataclasses
+from collections import Counter
 
 from ...discover.supabase_sql import norm
 
@@ -56,6 +58,10 @@ class BuildError(Exception):
     pass
 
 
+class OverTime(Exception):
+    """The kind's sandbox time (`max_seconds`) ran out before the next run: what is not measured is not judged."""
+
+
 def q(name: str) -> str:
     return ".".join('"' + p.replace('"', "") + '"' for p in name.split("."))
 
@@ -70,6 +76,125 @@ def family(t: str) -> str:
         if re.search(pat, t):
             return fam
     return "text"
+
+
+REF = re.compile(r"\b(?:from|join)\s+((?:\"?\w+\"?\.)?\"?\w+\"?)", re.I)
+BODY = re.compile(r"\$(\w*)\$(.*?)\$\1\$", re.S)
+USER_CMP = r"(?:\(\s*select\s+)?auth\.uid\(\)"
+
+
+def with_inferred(project, inventory: dict | None = None):
+    """A copy of the project with a definition for each table its policies, the functions they call or the application's
+    Supabase reads name that no SQL file creates (made in the dashboard, or by another service): the columns those texts
+    name (sqlglot scopes), typed from a foreign key that references it, a comparison with `auth.uid()` (uuid), what the
+    column is compared with, else its name (`id` and `*_id`: uuid, Supabase's key type; the rest text). `inferred` maps
+    each such table to how many texts named it. The loaded project is shared (cached): it is not changed."""
+    import copy
+    from ... import usageschema as U
+    from ...engines.pg_ddl import Index, IndexColumn, PgTable
+    texts: list[tuple[str, set]] = []          # (statement, names local to it: a function's arguments and variables)
+    for (t, _n), pol in project.policies.items():
+        for expr in (pol.using, pol.check):
+            if expr:
+                texts.append((f"SELECT 1 FROM {q(t)} WHERE {expr}", set()))
+    for f in project.functions.values():
+        local = {a.lower() for a, _t in f.args} | {"new", "old"}
+        for m in BODY.finditer(f.sql):
+            local |= {v.lower() for v in re.findall(r"^\s*(\w+)\s+[\w.]+(?:\[\])?\s*(?::=[^;]*)?;", m.group(2), re.M)}
+            for part in m.group(2).split(";"):
+                st = re.search(r"\b(select|update|delete\s+from)\b.*", part, re.I | re.S)
+                if st:
+                    texts.append((re.sub(r"\binto\s+(?:strict\s+)?\w+(?:\s*,\s*\w+)*\s+(?=from\b)", "", st.group(0), flags=re.I), local))
+    for s in (inventory or {}).get("call_sites") or []:
+        if (s.get("orm") or {}).get("library") in ("supabase", "supabase_py") and s.get("sql") and not s.get("is_test"):
+            # PostgREST names columns schema.table.column: sqlglot scopes read table.column
+            texts.append((re.sub(r'"\w+"\.("\w+"\."\w+")', r"\1", re.sub(r"«[^»]*»", "NULL", s["sql"])), set()))
+    # the tables a sandbox builds: those with policies, those policies read, those the functions they call read
+    wanted = {t for (t, _n) in project.policies}
+    fns, work = set(), [f"{p.using} {p.check}" for p in project.policies.values()]
+    while work:
+        text = work.pop()
+        wanted |= {norm(m.group(1)) for m in REF.finditer(text)}
+        for m in re.finditer(r"(?<![\w])(?:\w+\.)?(\w+)\s*\(", text):
+            f = m.group(1).lower()
+            if f in project.functions and f not in fns:
+                fns.add(f)
+                work.append(project.functions[f].sql)
+    missing: dict[str, dict] = {t: {"cols": {}, "texts": 0} for t in sorted(wanted)
+                                if project.table(t) is None and not t.startswith(("auth.", "storage.", "pg_", "information_schema."))}
+    by_bare = {k.split(".")[-1]: k for k in missing}
+    lacking: dict[str, dict[str, str]] = {}      # a defined table -> columns a policy or statement reads that it lacks
+    hints: dict[str, list] = {}
+    for text, local in texts:
+        used = U.columns_used(text, "postgres") or {}
+        hit = False
+        for bare, cols in used.items():
+            key = by_bare.get(bare.lower())
+            tab = project.table(bare) if not key and not local else None
+            if tab is not None:
+                have = {c.lower() for c in tab.columns}
+                for c in cols:
+                    if re.fullmatch(r"\w+", c) and c.lower() not in have and c.lower() not in ("public", "auth", "storage"):
+                        lacking.setdefault(norm(tab.name if "." in tab.name else bare), {}).setdefault(c, "")
+                        hit = True
+            if key:
+                hit = True
+                for c in cols:
+                    if re.fullmatch(r"\w+", c) and c.lower() not in local | {"public", "auth", "storage", "extensions"}:
+                        missing[key]["cols"].setdefault(c, "")
+        if hit:
+            for c, h in U.hints_of(text).items():
+                hints.setdefault(c, []).extend(h)
+            for key in [*missing.values(), *({"cols": v} for v in lacking.values())]:
+                for c in key["cols"]:
+                    if re.search(rf"\b{c}\s*=\s*{USER_CMP}|auth\.uid\(\)\s*\)?\s*=\s*(?:\w+\.)?\"?{c}\b", text, re.I):
+                        key["cols"][c] = "uuid"
+        for key, e in missing.items():
+            if re.search(rf"\b{re.escape(key.split('.')[-1])}\b", text, re.I):
+                e["texts"] += 1
+    for fk in project.fks:
+        key = norm(fk["parent"])
+        if key in missing:
+            child = project.table(fk["table"])
+            for pc, cc in zip(fk.get("parent_columns") or ["id"], fk["columns"]):
+                typ = (child.columns.get(cc) if child is not None else "") or ""
+                missing[key]["cols"][pc] = re.split(r"\s+(?:NOT|NULL|DEFAULT|REFERENCES|PRIMARY|UNIQUE)\b", typ, flags=re.I)[0].strip() or \
+                    missing[key]["cols"].get(pc, "")
+    if not missing and not lacking:
+        return project, {}
+    out = copy.copy(project)
+    out.tables = dict(project.tables)
+    inferred = {}
+
+    def typed(named: dict) -> dict:
+        cols = {}
+        for c, typ in named.items():
+            if not typ:
+                h = hints.get(c.lower())
+                typ = U.pg_type(U._type_of(c, Counter(h))) if h else (
+                    "uuid" if re.fullmatch(r"id|\w+_id", c, re.I) else U.pg_type(U._type_of(c, None)))
+            cols[c] = typ
+        return cols
+
+    out.completed = {}
+    for key, named in lacking.items():
+        tab = project.table(key)
+        k = next((x for x, t in project.tables.items() if t is tab), key)
+        out.tables[k] = dataclasses.replace(tab, columns={**tab.columns, **typed(named)})
+        out.completed[k] = sorted(named)
+    for key, e in missing.items():
+        cols = typed(e["cols"])
+        if not cols:
+            continue
+        name = key if key.split(".")[0] != "public" else key.split(".")[-1]
+        tab = PgTable(name=name, columns=cols)
+        if "id" in cols:
+            tab.indexes.append(Index(name=f"{key.split('.')[-1]}_pkey", table=name, unique=True, primary=True,
+                                     columns=[IndexColumn(text="id", column="id")]))
+        out.tables[key] = tab
+        inferred[key] = e["texts"]
+    out.inferred = inferred
+    return out, inferred
 
 
 class Plan:
@@ -176,6 +301,12 @@ class Plan:
             if len(pk) == 1 and (pk[0] in self.owner_cols.get(t, set()) or self._fk_parent(t, pk[0]) == "auth.users"):
                 self.user_tables.add(t)
 
+    def sql_name(self, t: str) -> str:
+        """The table as the repository's SQL spells it (`"public"."ActionEvent"`): its policies are created on that name."""
+        tab = self.p.table(t)
+        name = tab.name.replace('"', "") if tab is not None else t
+        return q(name if "." in name else f"{norm(t).split('.')[0]}.{name}")
+
     def _cols(self, t: str) -> dict:
         tab = self.p.table(t)
         return {k.lower(): v for k, v in tab.columns.items()} if tab is not None else {}
@@ -211,7 +342,7 @@ def _create_table_sql(plan: Plan, t: str) -> tuple[str, dict[str, str]]:
     body = ", ".join(f'"{c}" {ty}' for c, ty in cols.items())
     if pk:
         body += ", PRIMARY KEY (" + ", ".join(f'"{c}"' for c in pk) + ")"
-    return f"CREATE TABLE {q(t)} ({body})", cols
+    return f"CREATE TABLE {plan.sql_name(t)} ({body})", cols
 
 
 def _value(plan: Plan, t: str, col: str, typ: str, rows_of) -> str:
@@ -220,7 +351,11 @@ def _value(plan: Plan, t: str, col: str, typ: str, rows_of) -> str:
     fam = family(typ)
     users = int(plan.st["users"])
     pk = [c.lower() for c in plan.pk(t)]
-    enum = plan.p.enums.get(typ.split(".")[-1].strip('"').lower()) if fam == "text" else None
+    # the type's own name: `"Store" NOT NULL` is the enum "Store" (enums are keyed as written; compared case-blind)
+    base = re.sub(r"\s+(?:NOT\s+NULL|NULL|PRIMARY|UNIQUE|REFERENCES|CHECK|CONSTRAINT)\b.*$", "", typ, flags=re.I | re.S).strip()
+    enums = {k.lower(): v for k, v in plan.p.enums.items()}
+    enum = enums.get(base.split(".")[-1].strip('"').lower()) if fam == "text" else None
+    typ = base if enum else typ
     parent = plan._fk_parent(t, col)
     user_ref = parent == "auth.users" or low in plan.owner_cols.get(t, set()) or (parent and parent in plan.user_tables)
     if low in pk and len(pk) == 1:
@@ -257,17 +392,25 @@ def _value(plan: Plan, t: str, col: str, typ: str, rows_of) -> str:
 class Env:
     """One database built for one guarded table at one size."""
 
-    def __init__(self, sb, plan: Plan, size: int, log=None):
+    def __init__(self, sb, plan: Plan, size: int, log=None, deadline: float | None = None, timeout_s: float = 0):
         self.sb, self.plan, self.size, self.log = sb, plan, size, log or (lambda s: None)
         self.db = None
         self.notes: list[str] = []
+        self.left_out: dict[str, str] = {}      # policy of the guarded table -> why it was not created
         self.uid = ""
+        self.deadline = deadline                # time.monotonic() past which no statement is started (OverTime)
+        self.timeout_ms = int(float(timeout_s or 0) * 1000)     # statement_timeout of each statement run as the user
+
+    def check_time(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise OverTime("the rls kind's sandbox time (setting max_seconds) was reached")
 
     def _admin(self):
         return self.db.admin()
 
     def build(self) -> None:
         plan = self.plan
+        self.check_time()
         self.db = self.sb.database()
         c = self._admin()
         try:
@@ -299,6 +442,8 @@ class Env:
             c.run(f"INSERT INTO auth.users (id, email) SELECT md5('u' || i)::uuid, 'u' || i || '@example.test' FROM generate_series(1, {users}) i")
             rows_of = {t: plan.rows(t, self.size) for t in plan.tables}
             rows_of["auth.users"] = users
+            self.notes += [f"{t}: no CREATE TABLE in the repository; built from the columns its policies, functions and "
+                           f"statements name" for t in plan.tables if t in getattr(plan.p, "inferred", {})]
             for t in plan.tables:
                 if "." in t:
                     c.run(f'CREATE SCHEMA IF NOT EXISTS "{t.split(".")[0]}"')
@@ -311,12 +456,12 @@ class Env:
                             for k, v in cols.items()}
                     pk = plan.pk(t)
                     body = ", ".join(f'"{k}" {v}' for k, v in cols.items()) + (", PRIMARY KEY (" + ", ".join(f'"{x}"' for x in pk) + ")" if pk else "")
-                    c.run(f"CREATE TABLE {q(t)} ({body})")
+                    c.run(f"CREATE TABLE {plan.sql_name(t)} ({body})")
                     self.notes.append(f"{t}: a column type not in the repository's SQL built as text")
                 names = list(cols)
                 exprs = [_value(plan, t, k, v, rows_of) for k, v in cols.items()]
                 try:
-                    c.run(f"INSERT INTO {q(t)} ({', '.join(chr(34) + k + chr(34) for k in names)}) SELECT {', '.join(exprs)} "
+                    c.run(f"INSERT INTO {plan.sql_name(t)} ({', '.join(chr(34) + k + chr(34) for k in names)}) SELECT {', '.join(exprs)} "
                           f"FROM generate_series(1, {rows_of[t]}) i ON CONFLICT DO NOTHING")
                 except Exception as e:      # noqa: BLE001
                     raise BuildError(f"rows of {t}: {str(e)[:200]}") from None
@@ -324,7 +469,7 @@ class Env:
                     if ix.primary:
                         continue
                     cols_sql = ", ".join(x.text if not x.column else f'"{x.column}"' for x in ix.columns)
-                    stmt = f"CREATE {'UNIQUE ' if ix.unique else ''}INDEX ON {q(t)} USING {ix.method} ({cols_sql})"
+                    stmt = f"CREATE {'UNIQUE ' if ix.unique else ''}INDEX ON {plan.sql_name(t)} USING {ix.method} ({cols_sql})"
                     if ix.include:
                         stmt += " INCLUDE (" + ", ".join(f'"{x}"' for x in ix.include) + ")"
                     if ix.where:
@@ -340,14 +485,17 @@ class Env:
                     self.notes.append(f"function {f} not created: {str(e)[:80]}")
             for t in plan.tables:
                 if t in plan.p.rls or t == plan.guarded:
-                    c.run(f"ALTER TABLE {q(t)} ENABLE ROW LEVEL SECURITY")
+                    c.run(f"ALTER TABLE {plan.sql_name(t)} ENABLE ROW LEVEL SECURITY")
                 for pol in plan.policies(t):
                     try:
                         c.run(pol.sql)
-                    except Exception as e:      # noqa: BLE001
+                    except Exception as e:      # noqa: BLE001 -- left out and said: the other policies are still measured
+                        msg = str(e)
+                        why = re.search(r"'M': '([^']*)'", msg)
+                        why = why.group(1) if why else msg[:120]
                         if t == plan.guarded:
-                            raise BuildError(f"policy {pol.name}: {str(e)[:200]}") from None
-                        self.notes.append(f"a policy of {t} not created")
+                            self.left_out[pol.name] = why
+                        self.notes.append(f"policy {pol.name} of {t} left out: {why}"[:160])
             schemas = sorted({t.split(".")[0] for t in plan.tables} | {"public", "auth", "extensions"} | ({"storage"} if plan.storage else set()))
             for s in schemas:
                 c.run(f'GRANT USAGE ON SCHEMA "{s}" TO anon, authenticated, service_role')
@@ -365,6 +513,8 @@ class Env:
     # -- running as the user ---------------------------------------------------------------------------------------
     def _as_user(self, c) -> None:
         c.run("BEGIN")
+        if self.timeout_ms:
+            c.run(f"SET LOCAL statement_timeout = {self.timeout_ms}")
         c.run("SET LOCAL ROLE authenticated")
         c.run("SELECT set_config('request.jwt.claims', :claims, true)", claims=json.dumps({"sub": self.uid, "role": "authenticated"}))
 
@@ -375,6 +525,7 @@ class Env:
         try:
             ms, pages, read = [], 0, 0
             for _ in range(runs + 1):           # the first run warms the cache, not counted
+                self.check_time()
                 self._as_user(c)
                 try:
                     out = c.run("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql)
@@ -390,6 +541,7 @@ class Env:
                 walk_plan(node, scans, {})
                 read = sum(s["rows"] for s in scans)
             ms = ms[1:]
+            self.check_time()
             self._as_user(c)
             try:
                 cmp = compare or sql
@@ -417,9 +569,9 @@ class Env:
         try:
             owner = sorted(self.plan.owner_cols.get(norm(table), set()))
             where = f" WHERE \"{owner[0]}\" = '{self.uid}'" if owner else ""
-            got = c.run(f'SELECT "{col}"::text FROM {q(norm(table))}{where} LIMIT 1')
+            got = c.run(f'SELECT "{col}"::text FROM {self.plan.sql_name(norm(table))}{where} LIMIT 1')
             if not got and where:
-                got = c.run(f'SELECT "{col}"::text FROM {q(norm(table))} LIMIT 1')
+                got = c.run(f'SELECT "{col}"::text FROM {self.plan.sql_name(norm(table))} LIMIT 1')
             return got[0][0] if got and got[0][0] is not None else None
         except Exception:       # noqa: BLE001
             return None

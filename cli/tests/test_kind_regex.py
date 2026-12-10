@@ -452,11 +452,15 @@ def test_the_agent_may_answer_with_a_function_and_it_is_measured_like_any_fix(tm
     root, out = _shapes_repo(tmp_path / "r", restart_skip=False), tmp_path / "out"
     agent = CodeAgent(AGENT_CODE)
     monkeypatch.setattr(cli, "KIND_RUNNER", lambda name: agent)
+    with (root / "codecop.toml").open("a") as fh:       # what the kind measures; the review has its own tests (--only regex: no hunt)
+        fh.write("\n[review]\nenabled = false\n")
     got = _scan(root, out, "--budget", "5")
     assert got.exit_code == 0, got.output
     assert len(agent.prompts) == 1 and "def fixed(text):" in agent.prompts[0] and "Tried by rule:" in agent.prompts[0]
     strip = {f["site"]["symbol"]: f for f in json.loads((out / "findings.json").read_text())["findings"]}["strip"]
-    assert strip["outcome"]["state"] == "fixed" and strip["fix"]["change"] == "agent_code", strip["outcome"]
+    # measured and verified; the text's length is nobody's statement here, so it waits on that question
+    assert strip["outcome"]["reason"] == "needs_production_fact" and strip["outcome"]["evidence"]["verified"] is True, strip["outcome"]
+    assert strip["fix"]["change"] == "agent_code"
     assert strip["regex"]["fix_kind"] == "helper function" and strip["proof"]["sameness"]["held"] is True
     # a function that drops matches is never a fix
     out2 = tmp_path / "out2"

@@ -13,6 +13,17 @@
     "finished_at"
   ],
   "properties": {
+    "artifacts": {
+      "type": "object",
+      "description": "Optional. The evidence files findings name in `evidence.artifacts`, keyed by their SHA-256: {kind, content_type, bytes, data_b64}. `codecop push` adds them (`[push] artifacts`, `[push] max_artifact_bytes`); the console keeps them per run and serves them at /api/v1/orgs/{org}/runs/{run}/artifacts/{sha256}.",
+      "propertyNames": {"pattern": "^[0-9a-f]{64}$"},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["kind", "content_type", "bytes", "data_b64"],
+        "properties": {"kind": {"enum": ["screenshot", "probe"]}, "content_type": {"enum": ["image/png", "image/jpeg", "image/webp", "application/json"]},
+                       "bytes": {"type": "integer", "minimum": 0}, "data_b64": {"type": "string"}}
+      }
+    },
     "schema_version": {
       "const": 1
     },
@@ -470,6 +481,13 @@
                 "concurrency_after": {"type": "integer"}
               }
             },
+            "bump": {
+              "type": "object",
+              "description": "The bump ([agent] bump_usd): what the run may spend past its budget only to finish proving and reviewing issues it already found (the proof of a lead rated worth doing, the review of measured findings), what it did (used_usd, est.), and for which leads and findings. Never pays for a hunt, rank or table-size question. Absent with no budget.",
+              "properties": {
+                "allowed_usd": {"type": "number"}, "used_usd": {"type": "number"}, "for": {"type": "array", "items": {"type": "string"}}
+              }
+            },
             "cost_per_verified_fix_basis": {
               "type": "string",
               "enum": [
@@ -850,10 +868,24 @@
         },
         "kinds": {
           "type": "object",
-          "description": "Optional. Per other kind of finding (not `query`): {label, sites, findings, states {fixed, blocked, not_judged, nothing_to_gain}, harm {speed, correctness, both}, reasons [{state, reason, findings}]}. The query roll-up stays `outcomes`.",
+          "description": "Optional. Per other kind of finding (not `query`): {label, sites, findings, states {fixed, blocked, not_judged, nothing_to_gain}, harm {speed, correctness, both, cost}, reasons [{state, reason, findings}]}. The query roll-up stays `outcomes`.",
           "additionalProperties": {
             "type": "object"
           }
+        },
+        "parts": {
+          "type": "object",
+          "description": "Optional. The parts of a scan (`codecop scan --parts`, cli scanparts.py): `database` (database queries: proven on the database sandbox), `code` (code issues: proven without a database) and `frontend` (the `ui` kind: interactive elements rendered in the render sandbox). {schema_version, asked: [part], shared_spent_usd (the review of measured fixes, both parts; null before the scan's spend is known), rows: [{part, label, state: ran | earlier (results of an earlier scan of the same out dir, kept: `earlier` {scan_id, at}) | not_run (nothing looked for: never 'nothing found'), kinds: [kind], findings (null when not_run), states {state: count}, spent_usd (est.), covers {read, of} (only when most source files are in a language with no reader: the part ran on `read` of `of` source files)}], not_read {languages [{language, files}], files, source_files_read, source_files, share, majority, in_change (null outside a change scan), line}: server files in a language with no reader, the count `codecop coverage` gives (absent when there are none)}. Absent: an older CLI, both parts.",
+          "properties": {
+            "asked": {"type": "array", "items": {"enum": ["database", "code", "frontend"]}},
+            "rows": {"type": "array", "items": {"type": "object", "properties": {
+              "part": {"enum": ["database", "code", "frontend"]}, "state": {"enum": ["ran", "earlier", "not_run"]}}}}
+          }
+        },
+        "ui": {
+          "type": "object",
+          "description": "Optional. The frontend part's profiles (docs/internal/frontend-part.md Contracts): `profile` (the product profile: schema_version, fields {mobile, dark_mode, languages, rtl, keyboard_heavy, primary_widths: {value, source inferred|user, confidence 0..1, signals [{signal, path, count, detail}]}}) and `render_profile` (how each route or component is rendered; opaque to the server). A hosted scan's console keeps both as repository settings: inferred fields replace inferred ones, a person's answers stay.",
+          "properties": {"profile": {"type": "object"}, "render_profile": {"type": "object"}}
         }
       }
     },
@@ -1155,6 +1187,61 @@
         }
       ],
       "description": "Optional. The advisors' summaries per engine; see $defs.table_advice."
+    },
+    "checks": {
+      "type": "object",
+      "description": "Optional. What the scan could not settle, written for the repository's coding agent (docs/learnings.md, Checks). Each is inserted or refreshed by its key; an answer and its thread stay on the server. Absent from an older CLI: the server then decides nothing about its checks.",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "source",
+              "question"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^ck[0-9a-f]{10}$",
+                "description": "Stable: the finding's id and the kind of question."
+              },
+              "label": {"type": "string"},
+              "finding": {"type": "string", "description": "The finding's id (its fingerprint on the server)."},
+              "kind": {"type": "string"},
+              "source": {"enum": ["possible_fix", "review", "no_fix_yet", "flag", "refactor", "noticed"]},
+              "qkind": {"type": "string"},
+              "question": {"type": "string"},
+              "file": {"type": "string"},
+              "lines": {"type": "array", "items": {"type": "integer"}},
+              "symbol": {"type": "string"},
+              "snippet": {"type": "array", "maxItems": 12, "items": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]}},
+              "measured": {"type": "string"},
+              "unknown": {"type": "string"},
+              "accepts": {"type": "array", "items": {"type": "string"}},
+              "after": {"type": "string"},
+              "ask": {"type": "string", "description": "The open question (questions.items[].id) a size check wraps."},
+              "value_key": {"type": "string"},
+              "about": {"type": "string"},
+              "unit": {"type": "string"},
+              "rank": {"type": "integer"},
+              "proposal": {
+                "type": "object",
+                "description": "A scope check's tenancy rule (qkind scope): column, kind, tables, optional, aside {why: [file#function]}, reads, with, breaks. A yes keeps it as a decision learning (value.tenancy); a no as must false."
+              },
+              "answer_check": {
+                "type": "object",
+                "description": "The line an answer named, read by this scan: found or not_found, with the line's text.",
+                "properties": {"ref": {"type": "string"}, "result": {"enum": ["found", "not_found"]}, "text": {"type": "string"}}
+              }
+            }
+          }
+        }
+      }
     },
     "questions": {
       "type": "object",
@@ -2195,8 +2282,24 @@
         },
         "evidence": {
           "type": "object",
-          "description": "What this finding's numbers stand on, for labels. `table_rows`: `real catalog` | `agent estimate` | `none` (where `access[].rows_estimate` comes from: never call an `agent estimate` a production figure). `data`: `plain` (generated by the plain generator, `--realism none`) | `realistic` | `none`. `database_connected`: whether a real database was read at all. `label`: one sentence to print as it is.",
+          "description": "What this finding's numbers stand on, for labels. `table_rows`: `real catalog` | `agent estimate` | `none` (where `access[].rows_estimate` comes from: never call an `agent estimate` a production figure). `data`: `plain` (generated by the plain generator, `--realism none`) | `realistic` | `none`. `database_connected`: whether a real database was read at all. `label`: one sentence to print as it is. `artifacts`: files that show the problem (the ui kind: a screenshot and a JSON probe), carried in the bundle's top-level `artifacts` by their SHA-256.",
           "properties": {
+            "artifacts": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "required": ["kind", "path", "sha256", "bytes"],
+                "properties": {
+                  "kind": {"enum": ["screenshot", "probe"]},
+                  "path": {"type": "string", "maxLength": 500, "description": "Relative to the out dir: ui/artifacts/<finding id>/<name>."},
+                  "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "bytes": {"type": "integer", "minimum": 0},
+                  "content_type": {"enum": ["image/png", "image/jpeg", "image/webp", "application/json"]},
+                  "label": {"type": "string", "maxLength": 120, "description": "Optional: what it shows, such as `1054 px, dark`."}
+                }
+              }
+            },
             "table_rows": {
               "type": "string"
             },
@@ -2408,9 +2511,10 @@
           "enum": [
             "speed",
             "correctness",
-            "both"
+            "both",
+            "cost"
           ],
-          "description": "What goes wrong: `speed` (the default when absent), `correctness` (a wrong result under concurrency: lost updates, duplicates, deadlocks, busy errors), or `both`. Correctness is its own cause and severity, never mixed into a speed-up."
+          "description": "What goes wrong: `speed` (the default when absent), `correctness` (a wrong result under concurrency: lost updates, duplicates, deadlocks, busy errors), `both`, or `cost` (tokens a provider cache could reuse, paid for again on every call; an estimate). Correctness is its own cause and severity, never mixed into a speed-up."
         },
         "proof": {
           "$ref": "#/$defs/proof"
@@ -2418,16 +2522,29 @@
         "heat": {
           "$ref": "#/$defs/heat"
         },
+        "worth": {
+          "type": "object",
+          "description": "Optional, other kinds: whether the kind rates the finding worth doing first (docs/kinds.md, Worth). `low`: real, likely not worth doing first, with `why` in plain words and the `signal` that matched; listed after the others, still counted. Absent or any other value: high.",
+          "properties": {
+            "level": {"enum": ["high", "low"]},
+            "why": {"type": "string", "maxLength": 600},
+            "signal": {"type": "string", "maxLength": 40}
+          }
+        },
         "authored_by": {
           "$ref": "#/$defs/authored_by"
         },
         "fix": {
           "type": "object",
-          "description": "Optional, other kinds: the best fix as short texts `{change, before, after}` (a pattern, a statement order), shown as a diff. Never SQL of a query (its variants carry that).",
+          "description": "Optional, other kinds: the best fix as short texts `{change, before, after, words}` (a pattern, a statement order), shown as a diff; `words` the fix in plain words, shown above it (alone when no idiom is known). Never SQL of a query (its variants carry that).",
           "properties": {
             "change": {
               "type": "string",
               "maxLength": 80
+            },
+            "words": {
+              "type": "string",
+              "maxLength": 4000
             },
             "before": {
               "type": "string",
@@ -2436,6 +2553,26 @@
             "after": {
               "type": "string",
               "maxLength": 4000
+            },
+            "options": {
+              "type": "array",
+              "maxItems": 6,
+              "description": "Optional: ranked alternatives (a model call's output-limit remedies: raise the cap, continue the reply, split the work, lower the effort...). `fix` itself is the recommended one, so a reader of `{change, before, after, words}` alone still shows the best fix. Shown numbered; each is handed to a coding agent on its own (\"Apply option N\").",
+              "items": {
+                "type": "object",
+                "required": ["id", "title", "recommended"],
+                "properties": {
+                  "id": {"type": "string", "maxLength": 80, "description": "raise_cap, continue, split, structured_output, shorter, lower_effort, thinking_budget, ..."},
+                  "title": {"type": "string", "maxLength": 4000},
+                  "why": {"type": "string", "maxLength": 4000, "description": "One line: why this remedy fits the site."},
+                  "tradeoffs": {"type": "string", "maxLength": 4000, "description": "Extra cost or latency, the size of the change, whether it still fails above the model's max output."},
+                  "fits_when": {"type": "string", "maxLength": 4000},
+                  "words": {"type": "string", "maxLength": 4000, "description": "The option in plain words (alone when no idiom is known for the site's language and API)."},
+                  "before": {"type": "string", "maxLength": 4000},
+                  "after": {"type": "string", "maxLength": 4000},
+                  "recommended": {"type": "boolean", "description": "Exactly one option is recommended, chosen from the site's facts."}
+                }
+              }
             }
           }
         }
@@ -2644,7 +2781,7 @@
     },
     "repository_coverage": {
       "type": "object",
-      "description": "The judged share of every query and write call site of the whole repository (cli coverage.repository). D = every non-test call site that sends a query or a write in any engine, sites with no SQL text, and the sites the library probes found that discovery missed; migration DDL and session statements are in left_out. Shares are percent of D, one decimal. Counts only: no site rows, no SQL text.",
+      "description": "The judged share of every query and write call site of the whole repository (cli coverage.repository). D = every non-test call site that sends a query or a write in any engine, sites with no SQL text, and the sites the library probes found that discovery missed; migration DDL and session statements are in left_out. Shares are percent of D, one decimal. Counts only, no site rows and no SQL text; `checked` alone names files and entry points.",
       "required": ["schema_version", "sites", "judged", "judged_share", "funnel", "not_judged"],
       "properties": {
         "schema_version": {"type": "integer"}, "scope": {"const": "repository"}, "repo": {"type": "object"},
@@ -2661,7 +2798,50 @@
         "by_mechanism": {"type": "array", "items": {"type": "object"}}, "by_engine": {"type": "object"}, "left_out": {"type": "object"},
         "missed_by_discovery": {"type": "object"}, "production": {"type": ["object", "null"]}, "reasons": {"type": "array", "items": {"type": "object"}},
         "engines_index": {"type": "array", "items": {"type": "object"}},
-        "reads": {"$ref": "#/$defs/kind_coverage"}, "writes": {"$ref": "#/$defs/kind_coverage"}
+        "failures": {"type": "array", "description": "What failed in the scan (cli coverage_parts.failures): a stage that could not finish (the sandbox crashed or did not start, a stage raised or stopped), an engine's process that died, agent calls that failed, the run budget reached. Empty when every stage finished.",
+          "items": {"type": "object", "properties": {"engine": {"type": "string"}, "engine_label": {"type": "string"},
+            "what": {"type": "string", "enum": ["sandbox", "stage", "engine", "agent", "budget"]}, "stage": {"type": "string"},
+            "reason": {"type": "string"}, "detail": {"type": "string"}, "restarts": {"type": "integer"},
+            "affected": {"type": ["object", "null"], "properties": {"count": {"type": "integer"}, "unit": {"type": "string"},
+              "also": {"type": "array", "items": {"type": "object"}}, "by_engine": {"type": "object"}}},
+            "next_step": {"type": "string"}, "severity": {"type": "string", "enum": ["failed", "budget"]}}}},
+        "engine_parts": {"type": "array", "description": "Coverage per engine and per part scanned on it (cli coverage_parts.engines): reads, writes, index suggestions, loops and the kinds that depend on the engine; then the sites of unknown engine; then the kinds judged once per scan (engine 'code').",
+          "items": {"type": "object", "properties": {"engine": {"type": "string"}, "label": {"type": "string"}, "scanned": {"type": "boolean"},
+            "status": {"type": "string"}, "parts": {"type": "array", "items": {"type": "object", "properties": {
+              "kind": {"type": "string"}, "label": {"type": "string"}, "unit": {"type": "string"}, "found": {"type": "integer"},
+              "judged": {"type": "integer"}, "measured": {"type": ["integer", "null"]}, "looked_at": {"type": "integer"},
+              "not_judged": {"type": "array", "items": {"type": "object", "properties": {"reason": {"type": "string"},
+                "label": {"type": "string"}, "count": {"type": "integer"}}}}}}}}}},
+        "reads": {"$ref": "#/$defs/kind_coverage"}, "writes": {"$ref": "#/$defs/kind_coverage"},
+        "checked": {"oneOf": [{"$ref": "#/$defs/coverage_checked"}, {"type": "null"}]}
+      }
+    },
+    "coverage_checked": {
+      "type": "object",
+      "description": "What was looked at, beside what was judged (cli coverage_checked.py). top: entry_points {checked, total, hunt_ran, all, some, none, no_statements, read} (all/some/none: entry points whose statements were all, some or none judged; checked: all judged and read by a hunt), statements {measured, judged, total}, code {read, total, counted}, not_looked_at [{what, count, unit, code, label, next_step}]. entry_points: counts (db_all, db_some, db_none, db_no_statements, read, checked) and rows [{kind, name, file, line, statements, judged, measured, unseen, db, read, checked, why}] cut to [coverage] list_rows and to the upload's size (rows_cut). code: counted (false when the repository was not on the machine), server_files, read, with_sites, set_apart, languages [{language, files, read, reader, with_sites}], unread_libraries, missed_by_library, data_files_no_site, http_files_no_site, no_site [{file, library, kind, read}], not_read [{file, with_sites}], scope. passes: [{key: hunt|general|checklist|correctness|likely|proofs, label, unit, ran, covered, of, reasons [{code, label, next_step, count}]}]. reasons: the vocabulary. File paths and entry-point names only; no source text.",
+      "required": ["schema_version", "top"],
+      "properties": {
+        "schema_version": {"type": "integer"}, "top": {"type": "object"}, "entry_points": {"type": "object"}, "code": {"type": "object"},
+        "passes": {"type": "array", "items": {"type": "object"}}, "scope": {"type": ["object", "null"]},
+        "reasons": {"type": "array", "items": {"type": "object"}},
+        "plan": {"oneOf": [{"$ref": "#/$defs/size_plan"}, {"type": "null"}]},
+        "ledger": {"type": ["object", "null"], "description": "Cumulative over the scans of this repository (cli ledger.py): statements {total, judged, this_scan, carried}, code {total, read, this_scan, carried} (carried: judged or read by an earlier scan in files whose text is unchanged since), changed (files read again because their text changed), areas_left, areas, leads {carried, listed [{pass, id, at, title, state, commit}]} (leads of earlier scans in unchanged files: not asked, proved or reviewed again). Null or absent: the ledger is off, the repository was not on the machine, or a pull request's scope."}
+      }
+    },
+    "size_plan": {
+      "type": "object",
+      "description": "The size plan (cli sizeplan.py, sizeplan.for_bundle): the repository's size class and, for a large one, its steps in order. size: small (the whole plan's upper estimate within [scan] whole_repo_usd: the scan covers the whole repository as before) or large (the budget is spent in step order: the measured wins' reviews, then one area at a time, busiest first). steps [{key: wins | area-<n>, n, label (an area's module path), area, covers {wins | entry_points, statements, files, plan_files, questions, problems, hunt_passes}, est_low_usd, est_high_usd, state: done | partly | not_started, figures {entry_points, all, some, none, no_statements, read, checked}, left, heat}] cut to [scan] plan_areas_listed; more {steps, est_low_usd, est_high_usd}: the areas not listed; rest: the repository outside every area; budget {usd, steps, areas, partly, text}: what the budget covers; next {key, arg, est_low_usd, est_high_usd, command}: the next step not done (`codecop scan --area <arg>`); pull_requests {est_low_usd, est_high_usd, basis, command}. Every cost is an estimate (cost_is_estimate). Paths only; no source text.",
+      "required": ["schema_version", "size", "steps"],
+      "properties": {
+        "schema_version": {"type": "integer"}, "size": {"enum": ["small", "large"]},
+        "whole_repo_usd": {"type": "number"}, "est_low_usd": {"type": "number"}, "est_high_usd": {"type": "number"},
+        "cost_is_estimate": {"type": "boolean"}, "areas": {"type": "integer"}, "entry_points": {"type": "integer"},
+        "statements": {"type": "integer"},
+        "steps": {"type": "array", "items": {"type": "object", "required": ["key", "est_low_usd", "est_high_usd"],
+                                             "properties": {"key": {"type": "string"}, "n": {"type": ["integer", "null"]},
+                                                            "state": {"enum": ["done", "partly", "not_started", null]}}}},
+        "budget": {"type": ["object", "null"]}, "rest": {"type": ["object", "null"]}, "more": {"type": ["object", "null"]},
+        "next": {"type": ["object", "null"]}, "pull_requests": {"type": ["object", "null"]}, "done": {"type": ["array", "null"]}
       }
     },
     "kind_coverage": {
@@ -3671,7 +3851,7 @@
         },
         "reason": {
           "type": "string",
-          "description": "One code per state: verified | no_variant_reads_less | fix_changes_results | fix_results_differ | no_variant_proposed | heavy_by_count | assembled_needs_pull | assembled_not_seen | assembled_shape_rejected | sql_from_outside_code | sql_too_long_for_agent (these five replace sql_assembled_at_run_time, which older bundles carry; evidence.next_step names what to do next) | variants_not_asked (a statement production ran, measured as it ran; no agent was asked for a variant: next_step ask_agent_for_variants) | join_not_asked (a join statement CodeCop flagged with no variant it could prove; no agent asked about the join: next_step ask_agent_for_join_variants, evidence.signals) | other_engine | agent_no_answer | agent_failed | budget_reached | bench_not_run | index_ignores_other_filters (doubtful: an index of one table's range columns while the narrowing filter is on a joined table; never fixed) | sandbox_table_not_loaded | sandbox_could_not_run | parameters_match_no_rows | sameness_not_shown | sandbox_unlike_production | small_table | already_cheap | same_as_another | one_off | cached | already_cheap_measured | rejected_other | fix_costs_inserts (a table-level variant read less and its measured insert side is over a threshold: a trade-off, never fixed) | insert_cost_near_limit (a trade-off: the insert-time limit lies inside the measured spread of repeated rounds) | fix_costs_memory (a trade-off: a read-side win whose variant holds more memory per run than [bench] memory_trade_off_ratio AND at least memory_trade_off_min_bytes more, on the typical or the heavy run; never fixed) | fix_costs_cpu (the same for CPU: cpu_trade_off_ratio and cpu_trade_off_min_ms; never judged beside other containers) | resource_cost_near_limit (a trade-off: a memory or CPU limit lies inside the range of the repeated runs) | insert_cost_not_measured | evidence_only (a scenario whose change is outside one statement) | not_a_candidate (a scenario with no runnable statement) | engine_not_benchmarkable (its statements run on an engine CodeCop has no sandbox for, SQLite inside the process) | definition_incomplete (found before the sandbox was built: the baseline reads a column no table definition and no schema of the repository has; evidence.detail names it) | baseline_timed_out (the baseline hit the statement time limit at every scale; evidence.timed_out says the scale and rows) | internal_error (CodeCop failed on this item; evidence.error_id in errors.log) | sandbox_lost (the sandbox was lost before the candidate was measured; the run kept what it had) | time_budget (not measured yet: the scan's time budget was reached before it; evidence.next_step says how to continue) | negligible_gain (nothing_to_gain: verified in the sandbox, but it saves less than [blockers] negligible_saved_ms per run at the size the table plausibly reaches, or keeps most of the baseline's rows and time, or runs on a schedule and saves under negligible_scheduled_s_per_day; evidence.worth has the numbers: saved_ms, rows_read, growth between the scales, plausible_rows, projected_saved_ms. Shown as Verified, negligible at this size) | already_indexed (nothing_to_gain: the proposed index's key columns lead an index the repository's migrations or schema already define; evidence.existing_index). An unknown code is shown as its own text."
+          "description": "One code per state: verified | no_variant_reads_less | fix_changes_results | fix_results_differ | no_variant_proposed | fix_not_asked (blocked: measured, and the agent was never asked for its fix: the plan left the statement out for budget, or a free pass; evidence.not_asked, evidence.next_step) | heavy_by_count | assembled_needs_pull | assembled_not_seen | assembled_shape_rejected | sql_from_outside_code | sql_too_long_for_agent (these five replace sql_assembled_at_run_time, which older bundles carry; evidence.next_step names what to do next) | variants_not_asked (a statement production ran, measured as it ran; no agent was asked for a variant: next_step ask_agent_for_variants) | join_not_asked (a join statement CodeCop flagged with no variant it could prove; no agent asked about the join: next_step ask_agent_for_join_variants, evidence.signals) | other_engine | agent_no_answer | agent_failed | budget_reached | bench_not_run | index_ignores_other_filters (doubtful: an index of one table's range columns while the narrowing filter is on a joined table; never fixed) | sandbox_table_not_loaded | sandbox_out_of_resources | sandbox_could_not_run | parameters_match_no_rows | sameness_not_shown | sandbox_unlike_production | small_table | already_cheap | same_as_another | one_off | cached | already_cheap_measured | rejected_other | no_cheaper_form (the agent answered that no cheaper same-output form exists, with why) | fix_costs_inserts (a table-level variant read less and its measured insert side is over a threshold: a trade-off, never fixed) | insert_cost_near_limit (a trade-off: the insert-time limit lies inside the measured spread of repeated rounds) | fix_costs_memory (a trade-off: a read-side win whose variant holds more memory per run than [bench] memory_trade_off_ratio AND at least memory_trade_off_min_bytes more, on the typical or the heavy run; never fixed) | fix_costs_cpu (the same for CPU: cpu_trade_off_ratio and cpu_trade_off_min_ms; never judged beside other containers) | resource_cost_near_limit (a trade-off: a memory or CPU limit lies inside the range of the repeated runs) | insert_cost_not_measured | evidence_only (a scenario whose change is outside one statement) | not_a_candidate (a scenario with no runnable statement) | engine_not_benchmarkable (its statements run on an engine CodeCop has no sandbox for, SQLite inside the process) | definition_incomplete (found before the sandbox was built: the baseline reads a column no table definition and no schema of the repository has; evidence.detail names it) | read_inside_its_window (a problem with no fix whose every whole-table read is inside the statement's own partition window: the sandbox's rows all fall in it, so no problem is claimed; evidence.window_tables) | table_definition_inferred (a problem with no fix rested only on a table definition CodeCop inferred from the statements: no problem is claimed on a guessed key, engine or partition; evidence.inferred_tables, evidence.next_step add_the_table_definition) | baseline_timed_out (the baseline hit the statement time limit at every scale; evidence.timed_out says the scale and rows) | internal_error (CodeCop failed on this item; evidence.error_id in errors.log) | sandbox_lost (the sandbox was lost before the candidate was measured; the run kept what it had) | time_budget (not measured yet: the scan's time budget was reached before it; evidence.next_step says how to continue) | negligible_gain (nothing_to_gain: verified in the sandbox, but it saves less than [blockers] negligible_saved_ms per run at the size the table plausibly reaches, or keeps most of the baseline's rows and time, or runs on a schedule and saves under negligible_scheduled_s_per_day; evidence.worth has the numbers: saved_ms, rows_read, growth between the scales, plausible_rows, projected_saved_ms. Shown as Verified, negligible at this size) | rare_path (nothing_to_gain: Low value fix, a small saving on rare paths only: CLI, startup, migrations, admin routes, cleanup or erasure jobs) | already_indexed (nothing_to_gain: the proposed index's key columns lead an index the repository's migrations or schema already define; evidence.existing_index) | review_fix_not_proven (blocked: measured faster with the same output, and the review of the code found a branch or fragment that was not measured, or that the fix removes something the code states it does on purpose; evidence.review) | review_not_a_finding (nothing_to_gain: measured, and set aside by the review of the code: the fix changes what the code does, is already there, the measured input cannot occur, or the code is not the server's; evidence.review) | measured_not_reviewed (not_judged: measured, and not called fixed because the review of the code did not run or left an answer without a line of code; evidence.why) | needs_production_fact (not_judged: the saving depends on a size nobody stated; evidence.question) | no_cheaper_same_output (nothing_to_gain: a measured problem with no form that returns the same rows reading less: every filter is served by the table key or an index, evidence.why read_by_its_key and keyed_tables; or the review of the code found none, evidence.why review_found_none and evidence.review). An unknown code is shown as its own text."
         },
         "from": {
           "type": "string",
@@ -3679,7 +3859,7 @@
         },
         "evidence": {
           "type": "object",
-          "description": "Numbers and codes behind the reason. Measured (sandbox, largest scale): read_rows, read_bytes, result_rows, memory_bytes; rows_ratio, bytes_ratio, memory_ratio (variant / baseline, null without a finite ratio); kind (variant kind); variants (count); verdicts {verdict: count}; win_ratio, worse_ratio; fidelity (grade). Failures: stage (baseline | variant | variant_setup), error_class, error_classes[], tables[{table, error_class}]. sameness_not_shown: why (by_design | baseline_not_repeatable | plan_dependent | order_differs | baseline_returned_nothing | not_compared). already_cheap_measured: floor_bytes, floor_rows, or selected_marks, total_marks, tables_read. Agent: agent_code, disputed. heavy_by_count: share_of_read_bytes, read_bytes, executions, threshold. An error_class carries no names or values: `clickhouse:<code>[:<NAME>]`, `postgres:<message with names replaced>`, server_stopped, timeout, no_data_profile, load_produced_no_rows, unique_key_kept_few_rows, not_built, unknown. Resources: cpu_ratio (variant / baseline CPU, the median ratio of the resource runs, CPU time only), memory_ratio; on fix_costs_memory, fix_costs_cpu and resource_cost_near_limit also resource_cost {memory, cpu (state), memory_range, cpu_range ([low, high] of the runs)}, thresholds {memory_trade_off_ratio, memory_trade_off_min_bytes, cpu_trade_off_ratio, cpu_trade_off_min_ms} and trade_off: true."
+          "description": "Numbers and codes behind the reason. Measured (sandbox, largest scale): read_rows, read_bytes, result_rows, memory_bytes; rows_ratio, bytes_ratio, memory_ratio (variant / baseline, null without a finite ratio); kind (variant kind); variants (count); verdicts {verdict: count}; win_ratio, worse_ratio; fidelity (grade). Failures: stage (baseline | variant | variant_setup), error_class, error_classes[], tables[{table, error_class}]. sameness_not_shown: why (by_design | baseline_not_repeatable | plan_dependent | order_differs | baseline_returned_nothing | not_compared). already_cheap_measured: floor_bytes, floor_rows, or selected_marks, total_marks, tables_read. Agent: agent_code, disputed. heavy_by_count: share_of_read_bytes, read_bytes, executions, threshold. An error_class carries no names or values: `clickhouse:<code>[:<NAME>]`, `postgres:<message with names replaced>`, server_stopped, timeout, no_data_profile, load_produced_no_rows, unique_key_kept_few_rows, not_built, unknown. Resources: cpu_ratio (variant / baseline CPU, the median ratio of the resource runs, CPU time only), memory_ratio; on fix_costs_memory, fix_costs_cpu and resource_cost_near_limit also resource_cost {memory, cpu (state), memory_range, cpu_range ([low, high] of the runs)}, thresholds {memory_trade_off_ratio, memory_trade_off_min_bytes, cpu_trade_off_ratio, cpu_trade_off_min_ms} and trade_off: true. evidence.index_suggestion (an index to add, CLI indexadd.py; state fixed, reason verified, never counted as a fix or a win: the same rows read faster, paid for in write time and storage): {before_ms, after_ms, speedup, time_measured, at_rows, insert_time_ratio, insert_measured, storage_ratio, index_bytes, warn (insert_time_ratio over [blockers] index_insert_warn_ratio), warn_ratio, near_index {name, columns, shared, of, covers_key} (the existing index that leads with the most of its key columns; on a table suggestion its counts only)}; evidence.was keeps fix_costs_inserts or insert_cost_near_limit when the insert side alone had blocked it (older bundles: those stay trade-offs)."
         },
         "blockers": {
           "type": "array",
@@ -3985,7 +4165,7 @@
             },
             "set_aside": {
               "type": "object",
-              "description": "reason -> {loops, sites}: already_batches, retry, leaves_when_done, long_running, small_fixed_list, time_steps_only, unknown_loop, loop_writes, loaded_once_per_instance, guarded_by_loop_variable, loop_variable_may_reach, runs_once_then_leaves, one_off_code."
+              "description": "reason -> {loops, sites}: already_batches, retry, leaves_when_done, long_running, small_fixed_list, time_steps_only, unknown_loop, loop_writes, loaded_once_per_instance, guarded_by_loop_variable, loop_variable_may_reach, runs_once_then_leaves, one_off_code, runs_a_pipeline."
             }
           }
         },
@@ -5923,7 +6103,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "Its place in this run: TS-001 (ClickHouse), IX-001 (PostgreSQL)."
+          "description": "Its place in this run: TS-001 (ClickHouse), IX-001 (PostgreSQL, SQLite)."
         },
         "fingerprint": {
           "type": "string",
@@ -5932,12 +6112,14 @@
         "engine": {
           "enum": [
             "clickhouse",
-            "postgres"
+            "postgres",
+            "sqlite",
+            "mongodb"
           ]
         },
         "kind": {
           "type": "string",
-          "description": "ClickHouse: skip_index, projection, aggregating_projection, ordering_key, dedup_on_read. PostgreSQL: index, partial_index, covering_index, expression_index."
+          "description": "ClickHouse: skip_index, projection, aggregating_projection, ordering_key, dedup_on_read. PostgreSQL: index, partial_index, covering_index, expression_index. SQLite: index (advisor_sqlite.py: one per lookup the baseline measured as a full scan; a Fixed one on a table of no measured size is not_judged / needs_production_fact, a possible fix). MongoDB: index (advisor_mongo.py: one per read whose filter and sort no declared index serves; ddl is the createIndexes command; counts are documents and index keys examined)."
         },
         "table": {
           "type": "string",
@@ -6444,7 +6626,7 @@
             "object",
             "null"
           ],
-          "description": "One of the four states (fixed, blocked shown as Needs another fix, not_judged, nothing_to_gain) and its reason: verified, fix_costs_inserts (trade-off), insert_cost_near_limit (trade-off), fix_results_differ, regresses_other_statements, no_variant_reads_less, engine_did_not_use_it, skip_index_locality_unknown, claimed_not_measured, insert_cost_not_measured, sandbox_could_not_run, sandbox_table_not_loaded, bench_not_run, a_projection_serves_it, already_cheap_measured, not_usable_as_written, parameters_match_no_rows, sameness_not_shown, measured_on_production (state blocked: \"Read side measured on production (simulated), insert side verified\"; never fixed until a trial on one production partition or a sandbox proof on faithful data), production_floor (nothing_to_gain: counted on production, the statements already read only granules that hold their rows), production_counts_disagree (not_judged: a re-key or projection whose sandbox marks and production's row counts differ more than [advisor] locality_disagree_factor; evidence.sandbox_ratio and evidence.production_ratio). evidence.basis says what decided the read side: production_simulation, production_trial, sandbox_marks_and_production_counts. `words` (ClickHouse) is the CLI's text, never shown by the server; `evidence` numbers and codes.",
+          "description": "One of the four states (fixed, blocked shown as Needs another fix, not_judged, nothing_to_gain) and its reason: verified, fix_costs_inserts (trade-off), insert_cost_near_limit (trade-off), fix_results_differ, regresses_other_statements, no_variant_reads_less, engine_did_not_use_it, skip_index_locality_unknown, claimed_not_measured, insert_cost_not_measured, sandbox_could_not_run, sandbox_table_not_loaded, bench_not_run, a_projection_serves_it, already_cheap_measured, not_usable_as_written, parameters_match_no_rows, sameness_not_shown, measured_on_production (state blocked: \"Read side measured on production (simulated), insert side verified\"; never fixed until a trial on one production partition or a sandbox proof on faithful data), production_floor (nothing_to_gain: counted on production, the statements already read only granules that hold their rows), production_counts_disagree (not_judged: a re-key or projection whose sandbox marks and production's row counts differ more than [advisor] locality_disagree_factor; evidence.sandbox_ratio and evidence.production_ratio). evidence.basis says what decided the read side: production_simulation, production_trial, sandbox_marks_and_production_counts. `words` (ClickHouse) is the CLI's text, never shown by the server; `evidence` numbers and codes. evidence.index_suggestion (an index to add, CLI indexadd.py; state fixed, reason verified, never counted as a fix or a win: the same rows read faster, paid for in write time and storage): {before_ms, after_ms, speedup, time_measured, at_rows, insert_time_ratio, insert_measured, storage_ratio, index_bytes, warn (insert_time_ratio over [blockers] index_insert_warn_ratio), warn_ratio, near_index {name, columns, shared, of, covers_key} (the existing index that leads with the most of its key columns; on a table suggestion its counts only)}; evidence.was keeps fix_costs_inserts or insert_cost_near_limit when the insert side alone had blocked it (older bundles: those stay trade-offs).",
           "properties": {
             "state": {
               "enum": [

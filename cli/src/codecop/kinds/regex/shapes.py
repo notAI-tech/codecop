@@ -297,6 +297,12 @@ class _Words(ast.NodeVisitor):
                 else:
                     if len(n.args) < 2:
                         continue
+                    # one alternation answers only "does any word match": the search must be an `if` test and nothing else
+                    # may read the word or the match (a group kept per word is not a yes or no)
+                    in_pattern = {id(x) for x in ast.walk(n.args[0])}
+                    if not (isinstance(st, ast.If) and any(x is n for x in ast.walk(st.test))) or any(
+                            isinstance(x, ast.Name) and x.id == wvar and id(x) not in in_pattern for b in node.body for x in ast.walk(b)):
+                        continue
                     pairs = [[w, None] for w, _ in words]
                     kind = "bool"
                     arg = ast.unparse(n.args[1])

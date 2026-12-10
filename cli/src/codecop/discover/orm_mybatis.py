@@ -25,7 +25,7 @@ import re
 from tree_sitter import Node
 
 from . import xml_mapper
-from .base import RawSite, trim
+from .base import RawSite, part_text, trim
 
 SQL_ANNOS = ("Select", "Insert", "Update", "Delete")
 PROVIDER_ANNOS = ("SelectProvider", "InsertProvider", "UpdateProvider", "DeleteProvider")
@@ -51,7 +51,7 @@ def _snake(name: str) -> str:
 
 
 def _mark(text: str) -> str:
-    return "«" + trim(" ".join(text.split()), 80).replace("»", ">").replace("«", "<") + "»"
+    return "«" + part_text(text).replace("»", ">").replace("«", "<") + "»"
 
 
 def _string(node: Node | None) -> str | None:

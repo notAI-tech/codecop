@@ -407,9 +407,12 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
                     tries += 1
                     if program.on_error != "retry" or tries > program.max_retries or failing >= STUCK_AFTER:
                         break
-                except Exception:       # noqa: BLE001 -- the connection went away under a session the run had stopped
+                except Exception as e:      # noqa: BLE001 -- the connection went away under a session the run had stopped
                     if not stop.is_set():
-                        raise
+                        # not the database's answer: CodeCop's own error (a placeholder left unbound, a driver that
+                        # refused the call). The session stops and the run says so: never read as "nothing collided"
+                        errs["internal"] = errs.get("internal", 0) + 1
+                        errs.setdefault("internal_error", f"{type(e).__name__}: {str(e)[:200]}")
                     more = False
                     break
             if more is False or failing >= STUCK_AFTER:
@@ -418,8 +421,8 @@ def run_once(db, program: Program, *, sessions: int, operations: int, seed: int 
         with lock:
             done[0] += mine
             for c, n in errs.items():
-                if c == "first_error":
-                    errors.setdefault("first_error", n)
+                if c in ("first_error", "internal_error"):
+                    errors.setdefault(c, n)
                 else:
                     errors[c] = errors.get(c, 0) + n
 

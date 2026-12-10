@@ -184,7 +184,9 @@ def test_read_against_returned_is_carried_per_shape_and_per_site():
     assert f["scan"]["rows_read_per_row_returned"] == 200.0 and f["scan"]["bytes_read_per_row_read"] == 8.0, "sandbox baseline: 1,000 read, 5 returned"
     after = f["variants"][0]["scales"][-1]
     assert after["baseline"]["rows_read_per_row_returned"] == 200.0 and after["variant"]["rows_read_per_row_returned"] == 20.0
-    assert f["read_shape"] == {"aggregate": False, "aggregate_kind": ""} and f["severity"] == "high", "the ratio explains; it does not set severity"
+    from codecop import fixgroups      # (a minor fix is low severity, by its proof state, not by the ratio)
+    assert f["read_shape"] == {"aggregate": False, "aggregate_kind": ""} and \
+        f["severity"] == ("low" if fixgroups.proof_state(f) in fixgroups.MINOR else "high"), "the ratio explains; it does not set severity"
     page = report.render_html(data)
     block = page.split("Read against returned", 1)[1].split("</section>", 1)[0]
     for text in ("rows read per row returned", "bytes read per row read", "production", "sandbox before", "sandbox after",
@@ -198,7 +200,8 @@ def test_read_against_returned_is_carried_per_shape_and_per_site():
     data = report.build_findings(rank_data, None, bench_data, inventory, facts)
     page = report.render_html(data)
     assert "aggregate: GROUP BY" in page and "few rows out of many is expected" in page
-    assert next(x for x in data["findings"] if x["id"] == "a1")["severity"] == "high"
+    f = next(x for x in data["findings"] if x["id"] == "a1")
+    assert f["severity"] == ("low" if fixgroups.proof_state(f) in fixgroups.MINOR else "high")
     # Without a real workload the sandbox pair is still drawn.
     plain = report.build_findings(rank_data, None, bench_data, inventory)
     assert "sandbox before" in report.render_html(plain) and "production" not in report.render_html(plain).split("Read against returned", 1)[1].split("</section>", 1)[0]

@@ -3,6 +3,10 @@
 request.body()` / `.json()` / `.read()` / `.form()`, a field or an item of one, or a value assigned from those; per item
 when the call is inside a loop over such a value (`in_loop`).
 
+Bytes that came from elsewhere count too (`source`): what an awaited download hands back (the awaited call, or the function
+it hands to a thread runner, is named for a download, an attachment, a blob, media or a file's content) and a file read
+(`.read_bytes()` / `.read_text()`). Their size is not a request's: it is the cap the code states (`bound`), else unknown.
+
 Set aside here (counted by the rules): a call inside a lambda or nested function (run elsewhere: `to_thread`,
 `run_in_executor`, `run_in_threadpool`; "already offloaded"), a start-up function. A length check of the same value before
 the call (`if len(data) > MAX: raise ...`) is kept as the site's `bound` with its line.
@@ -30,8 +34,24 @@ SMALL_MARKS = {"Header", "Cookie", "Path", "int", "float", "bool", "UUID", "date
 # work in a helper the loop kind follows from a handler: a codec, a key-derivation or password hash, a loop over the argument
 HELPER_CALLS = {"hashlib.pbkdf2_hmac", "hashlib.scrypt", "bcrypt.hashpw", "bcrypt.checkpw", "bcrypt.kdf", "argon2.PasswordHasher.hash"}
 PW_OBJECTS = ("CryptContext", "PasswordHash", "PasswordHasher", "BcryptHasher", "Argon2Hasher")
+DOWNLOAD = re.compile(r"(?i)download|attachment|blob|media|read_file|file_content|file_bytes|content_bytes|get_object|get_file")
+RUNNER = re.compile(r"(?i)(to_thread|run_in_executor|run_in_threadpool|run_sync|^run_\w+|_call)$")
+FILE_READS = {"read_bytes", "read_text"}
 OFFLOAD = re.compile(r"(^|\.)(to_thread|run_in_executor|run_in_threadpool|run_sync|submit|map|defer_to_thread|sync_to_async)$")
 SKIP_PARAMS = {"self", "cls"}
+
+
+def upstream(e) -> str:
+    """'downloaded bytes' | 'a file read' | '' : what a call hands back, by its own name or the function it hands to a runner."""
+    if not isinstance(e, ast.Call):
+        return ""
+    last = _func_name(e)
+    if last in FILE_READS:
+        return "a file read"
+    refs = [last]
+    if RUNNER.search(last):
+        refs += [a.attr if isinstance(a, ast.Attribute) else a.id for a in e.args[:2] if isinstance(a, (ast.Attribute, ast.Name))]
+    return "downloaded bytes" if any(DOWNLOAD.search(r) for r in refs) else ""
 
 
 def _func_name(n) -> str:
@@ -119,7 +139,7 @@ def _file(rel: str, src: str, tree, hx=None) -> list[dict]:
     out: list[dict] = []
     for fn in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)):
         out.extend(_function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters, ctx_rounds, imports_pydantic,
-                             helper_of if hx is not None else None))
+                             helper_of if hx is not None else None, (lambda name: hx.constant(rel, name)) if hx is not None else None))
     return out
 
 
@@ -179,13 +199,24 @@ def param_kinds(fn) -> dict[str, str]:
     return out
 
 
-def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters, ctx_rounds, imports_pydantic, helpers=None) -> list[dict]:
+def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters, ctx_rounds, imports_pydantic, helpers=None,
+              imported=None) -> list[dict]:
     kinds_ = param_kinds(fn)
     params = {p for p, k in kinds_.items() if k in ("request", "request_object")}
     typed = {p for p, k in kinds_.items() if k == "request_object" and fn.args}
     flows: dict[str, str] = {p: f"parameter {p}" for p, k in kinds_.items() if k == "request"}
     from_param: dict[str, tuple[str, bool]] = {p: (p, False) for p in flows}
     in_loop: set[str] = set()
+    srcs: dict[str, str] = {}       # names holding bytes from elsewhere: "download" | "file"
+
+    def src_of(e) -> str:
+        for c in ast.walk(e):
+            if isinstance(c, ast.Name) and c.id in srcs:
+                return srcs[c.id]
+            up = upstream(c)
+            if up:
+                return "download" if up == "downloaded bytes" else "file"
+        return ""
 
     def origin(e) -> str:
         """What request-held value an expression is ('' when none)."""
@@ -195,7 +226,8 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
                 base = e.func.value
                 if isinstance(base, ast.Name) and (base.id in params or base.id in flows):
                     return f"await {ast.unparse(e)[:60]}"
-            return ""
+            up = upstream(e)
+            return f"{up} ({ast.unparse(e)[:50]})" if up else ""
         if isinstance(e, ast.Name):
             return flows.get(e.id, "")
         if isinstance(e, (ast.Attribute, ast.Subscript)):
@@ -203,6 +235,10 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in ("encode", "decode", "strip", "get",
                                                                                              "model_dump", "dict", "model_dump_json", "json"):
             return origin(e.func.value) and f"{ast.unparse(e)[:60]}"
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "pop" and src_of(e.func.value):
+            return origin(e.func.value) and f"{ast.unparse(e)[:60]}"
+        if isinstance(e, ast.Call) and _func_name(e) in FILE_READS:
+            return f"a file read ({ast.unparse(e)[:50]})"
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ("bytes", "str") and e.args:
             return origin(e.args[0])
         if isinstance(e, ast.Call):
@@ -224,6 +260,8 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
                     if isinstance(t, ast.Name):
                         flows[t.id] = o
                         from_param[t.id] = _param_of(n.value, from_param, params, typed)
+                        if src_of(n.value):
+                            srcs[t.id], from_param[t.id] = src_of(n.value), ("", False)
         elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
             o = origin(n.iter)
             if o:
@@ -231,6 +269,8 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
                     if isinstance(t, ast.Name):
                         flows[t.id] = f"each item of {o}"[:80]
                         from_param[t.id] = _param_of(n.iter, from_param, params, typed)
+                        if src_of(n.iter):
+                            srcs[t.id], from_param[t.id] = src_of(n.iter), ("", False)
                         in_loop.add(t.id)
     out = []
     sym = None
@@ -248,7 +288,10 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
         o = origin(arg)
         if not o:
             continue
-        pfrom = _param_of(arg, from_param, params, typed)
+        src_kind = src_of(arg)
+        if src_kind and (helper or CODECS[call]["input"] == "object"):
+            continue        # what a download call hands back is only taken as bytes where a codec reads bytes or text
+        pfrom = ("", False) if src_kind else _param_of(arg, from_param, params, typed)
         sym = sym or _symbol(fn, parents)
         aside = ""
         if nested:
@@ -257,12 +300,17 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
             aside = f"in a start-up function ({fn.name})"
         base = _base_name(arg)
         looped = base in in_loop or _inside_loop(n, fn, parents, flows)
-        bound = _bound(fn, n, base, consts)
+        bound = _bound(fn, n, base, consts, imported)
+        if not bound and src_kind and isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Slice) and arg.slice.lower is None \
+                and isinstance(arg.slice.upper, ast.Constant) and isinstance(arg.slice.upper.value, int) and arg.slice.upper.value > 0:
+            bound = (arg.slice.upper.value, n.lineno)       # `data[:N]`: the code cuts it
         rounds = None
         if call.startswith(("bcrypt.", "passlib.")):
             rounds = _rounds(n, al, fn, ctx_rounds)
         ln = n.lineno
         key = size_key(call) if not helper else helper_size_key(o, helper)
+        if src_kind and key == "body_bytes":
+            key = "file_bytes"
         code_limits = ([{"key": key, "value": bound[0], "ref": f"{rel}:{bound[1]}", "name": "length check"}] if bound and key else []) \
             + [x for x in limits if x["key"] == key]
         out.append({"file": rel, "line": ln, "end_line": getattr(n, "end_lineno", ln) or ln, "language": "python", "runtime": "python",
@@ -271,7 +319,7 @@ def _function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters
                     "light": CODECS[call]["light"] if not helper else False, "helper": {k: v for k, v in (helper or {}).items() if k != "arg"} or None,
                     "param": pfrom[0], "typed_request": pfrom[1], "size_key": key, "text": f"loop:{call}:{(lines[ln - 1].strip() if 0 < ln <= len(lines) else '')[:160]}",
                     "code": (lines[ln - 1].strip() if 0 < ln <= len(lines) else "")[:160], "in_async": True, "in_function": True,
-                    "arg": o[:80], "in_loop": bool(looped), "bound": bound[0] if bound else None,
+                    "arg": o[:80], "source": src_kind, "in_loop": bool(looped), "bound": bound[0] if bound else None,
                     "bound_line": f"{rel}:{bound[1]}" if bound else "", "rounds": rounds, "aside": aside, "code_limits": code_limits[:4]})
     return out
 
@@ -329,6 +377,19 @@ class Helpers:
             out = None
         self.memo[key] = out
         return out
+
+    def constant(self, rel: str, name: str) -> int | None:
+        """The whole-number value of a constant `rel` imports by name from another module of the repository."""
+        try:
+            got = self.lf.mod(rel).imports.get(name)
+            if not got or not got[1]:
+                return None
+            mod_, attr, lvl = got
+            f = self.lf.repo_file(mod_, lvl, rel) if (lvl or self.lf.is_repo_top((mod_ or "").split(".")[0], rel)) else None
+            v = expected.module_constants(self.lf.mod(f).tree).get(attr) if f else None
+            return v[0] if v else None
+        except Exception:       # noqa: BLE001 -- a module that does not parse: no constant
+            return None
 
     def work(self, f: str, fn) -> str:
         """What CPU work the helper's body does on its first parameter ('' when none)."""
@@ -423,15 +484,16 @@ def _inside_loop(n, fn, parents, flows) -> bool:
     return False
 
 
-def _bound(fn, call, base: str, consts: dict) -> tuple[int, int] | None:
-    """A length check of the same value before the call that stops the request: `if len(x) > N: raise|return`,
-    `if x.size > N`, `if len(x) >= MAX`. (N, line) with N a literal or a module constant."""
+def _bound(fn, call, base: str, consts: dict, imported=None) -> tuple[int, int] | None:
+    """A length check of the same value before the call that stops the request (or skips the item): `if len(x) > N:
+    raise|return|continue`, `if x.size > N`, `if len(x) >= MAX`. (N, line) with N a literal, a module constant, or a
+    constant imported by name from another module of the repository (`imported`: name -> value)."""
     if not base:
         return None
     for st in ast.walk(fn):
         if not isinstance(st, ast.If) or st.lineno >= call.lineno:
             continue
-        if not any(isinstance(b, (ast.Raise, ast.Return)) for b in ast.walk(ast.Module(body=st.body, type_ignores=[]))):
+        if not any(isinstance(b, (ast.Raise, ast.Return, ast.Continue)) for b in ast.walk(ast.Module(body=st.body, type_ignores=[]))):
             continue
         t = st.test
         if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], (ast.Gt, ast.GtE)):
@@ -445,6 +507,8 @@ def _bound(fn, call, base: str, consts: dict) -> tuple[int, int] | None:
                 v = consts[right.id][0]
             if v is None and isinstance(right, ast.Attribute) and right.attr in consts:
                 v = consts[right.attr][0]
+            if v is None and isinstance(right, ast.Name) and imported is not None:
+                v = imported(right.id)
             if v is not None and v > 0:
                 return v, st.lineno
     return None

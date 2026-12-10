@@ -47,16 +47,19 @@ DEFAULTS = {
     "max_statements": 0,      # 0: every statement; else at most this many, hottest first (a setting, never a silent cap)
     "limit_value": 100,       # the value a LIMIT placeholder is run with
     "offset_value": 0,        # ... and an OFFSET placeholder
+    "in_list_size": 10,       # the values a list parameter (`IN ?`, `IN (:ids)`, `= ANY($1)`, an ORM's IN list) is run with
     "include_tooling": True,  # scripts and tooling are in the denominator: measured too
     "family_variants": 3,
     "advisor_measured_per_suggestion": 10,     # ... and the statements measured with each of them (served first)
     "advisor_seconds": 600,   # the PostgreSQL advisor's bench time in the pass, at most ([advisor] max_bench_seconds wins)
-    "advisor_indexes_per_table": 2,   # the PostgreSQL advisor's indexes per table in the pass (each is built and measured
-                                      # with its insert side); [advisor] max_indexes_per_table, when set, wins     # variants of a statement family (families.json) baselined per run-time-built site, best first
+    "advisor_indexes_per_table": 8,   # the PostgreSQL advisor's indexes per table in the pass (each is built and measured
+                                      # with its insert side; a slot per filter column no index leads with comes first);
+                                      # [advisor] max_indexes_per_table, when set, wins     # variants of a statement family (families.json) baselined per run-time-built site, best first
     "time_low": "2000-01-01 00:00:00",     # a lower time bound: every generated row is after it
     "time_high": "2099-01-01 00:00:00",    # an upper time bound: every generated row is before it
     "usage_definitions": True,             # a table the repository never defines, assembled from the statements that use it
     "usage_engines": "clickhouse,postgres",   # ... for these engines (comma-separated): usageschema.py
+    "plan_repair_rounds": 24,  # repairs of the assembled schema or a stand-in per statement that does not plan (planrepair.py; 0 = off)
 }
 # The reasons a statement of the engine is not measured by the pass, in the report's wording (the shared list in
 # blockers.py has the outcome codes; these say which stage stopped it). One per statement.
@@ -77,6 +80,15 @@ def settings_of(config: dict | None) -> dict:
         elif want is str and isinstance(v, (str, int, float)) and not isinstance(v, bool):
             out[k] = str(v)
     return out
+
+
+def statement_title(sql: str, tables: list[str], site: dict) -> str:
+    """What the statement is, for a candidate no agent named: "Read of inbox in findRelated" (never "Baseline of file:line")."""
+    verb = {"select": "Read", "with": "Read", "insert": "Insert into", "update": "Update of", "delete": "Delete from"}.get(
+        (sql.split(None, 1) or [""])[0].lower(), "Statement on")
+    names = ", ".join(str(t).split(".")[-1].strip('"') for t in tables[:3]) or "a table"
+    where = str(site.get("symbol") or "").split(".")[-1] or f"{str(site.get('file', '')).split('/')[-1]}:{site.get('line', 0)}"
+    return f"{verb}{' of' if verb == 'Read' else ''} {names} in {where}"[:200]
 
 
 def label(sql_hash: str) -> str:
@@ -129,7 +141,8 @@ def family_sites(inventory: dict, families: dict | None, engine: str, cfg: dict)
             n += 1
             out.append({**site, "sql": sql, "resolution": "literal", "parse_ok": bool(info.parse_ok) or True, "statement": "select",
                         "engine": engine, "tables": list(info.tables or site.get("tables") or []),
-                        "sql_hash": "f" + str(v.get("id") or info.sql_hash), "family_variant": v.get("id")})
+                        "sql_hash": "f" + str(v.get("id") or info.sql_hash), "family_variant": v.get("id"),
+                        **({"orm_lists": True} if site.get("resolution") == "orm" else {})})
     return out
 
 
@@ -220,7 +233,7 @@ def text_of(site: dict, engine: str, cfg: dict) -> tuple[str | None, list[str], 
     s = dict(site)
     if s.get("resolution") in ("file", "unresolved", None, "") and (s.get("sql") or "").strip():
         s["resolution"] = "literal"
-    sql, notes, why = member_text(s, engine, int(cfg["limit_value"]))
+    sql, notes, why = member_text(s, engine, int(cfg["limit_value"]), lists=True)
     if sql is None:
         return None, notes, why
     if re.search(r"\{\{|\{%|\$\{", sql):
@@ -324,14 +337,22 @@ def _value(engine: str, typ: str, column: str, op: str, cfg: dict, n: int):
     return f"{column}_{n}"
 
 
-def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, str]], engine: str, cfg: dict) -> tuple[str | None, dict, str]:
+def _pg_array_item(v) -> str:
+    """One item of a PostgreSQL array literal: quoted when it holds a character the literal gives a meaning to."""
+    t = str(v)
+    return '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"' if re.search(r'[{},"\\\s]', t) or t == "" or t.upper() == "NULL" else t
+
+
+def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, str]], engine: str, cfg: dict,
+              known=None) -> tuple[str | None, dict, str]:
     """The statement with every placeholder written `{pN:type}` and what each stands for:
     (sql, {pN: {type, column, table, op, value}}, why_not). The typing is typedparams.bind's (one typing path for the
     schema check, the plan gate and the pass): the column a value is compared with, a cast, a function the value goes
     through (`toUUID(?)`, `fromUnixTimestamp64Milli(?)`), LIMIT / OFFSET, an INSERT's column; more spellings (`:name`,
     `%(name)s`, `@name`). The values are the pass's: an equality's is one the fixture puts on rows, a range spans every
     generated row. A placeholder nothing types is a stand-in of text; the plan gate tells whether the statement plans
-    with it (`stand_in_type` when not) and tries other types."""
+    with it (`stand_in_type` when not) and tries other types. `known(table, column)`: the values the repository names for
+    a text column (knownvalues.for_parameter): an equality or IN list on it takes those, never a made-up `column_1`."""
     from . import typedparams as TP
     if engine == "sqlite":
         return _typed_sql_sqlite(sql, tables, types_by_table, cfg)
@@ -354,6 +375,7 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
         tok = re.search(r"\{" + re.escape(name) + r"\s*:", b.sql)
         left = b.sql[:tok.start()] if tok else ""
         numeric = bool(NUM_TYPE.match(re.sub(r"^(?:Nullable|LowCardinality)\((.*)\)$", r"\1", scalar_t.strip())))
+        named: list = []
         if op == "limit":
             value = int(cfg["limit_value"])
         elif op == "offset":
@@ -381,25 +403,40 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
                 scalar_t = "UUID"           # toString(uuid_col) = ?: text that is one of the column's values
             value = _value(engine, scalar_t, column or name,
                            op if op not in ("in", "not in", "set", "value") else ("!=" if op == "not in" else "="), cfg, 1)
+            named = known(table, column) if known and column and op in ("=", "==", "in") and isinstance(value, str) \
+                and value == f"{column}_1" else []
+            if named:
+                value = named[0]
         else:
             value = raw             # typedparams' neutral value of the type
             if isinstance(value, bool):
                 value = 1 if engine == "clickhouse" else "true"
             elif isinstance(value, list):
                 value = value[0] if value else None
+            elif listed and isinstance(value, str) and value.startswith("{") and value.endswith("}"):
+                value = value[1:-1].split(",")[0].strip('"') or None     # PostgreSQL's array text: its first item
         if value is None:
             if op == "stand_in" or not table:
                 # "qopt": a neutral text value, kept from before the rename (formerly qopt) so the data stays the same
                 value = "qopt"
             else:
                 return None, {}, f"parameter_not_typed: no value of type {ptype} for parameter {name}"
+        values = [value]
         if listed:
+            # a list of `in_list_size` values (the first is the one the fixture puts on rows; the others get rows of their
+            # own), as the code sends a list; a NOT IN list keeps its one value no row holds
+            if op == "in" and table and column:
+                more = [_value(engine, scalar_t, column, "=", cfg, i) for i in range(2, max(1, int(cfg["in_list_size"])) + 1)]
+                if named:       # the repository's own values first, then made-up ones up to the list's size
+                    more = named[1:] + more[: max(int(cfg["in_list_size"]) - len(named), 0)]
+                values += [v for v in more if v is not None and v != value]
             if engine == "clickhouse":
-                value = "[" + (repr(value) if isinstance(value, str) else str(value)).replace('"', "'") + "]"
+                value = "[" + ", ".join((repr(v) if isinstance(v, str) else str(v)).replace('"', "'") for v in values) + "]"
             else:
-                value = "{" + str(value) + "}"
+                value = "{" + ",".join(_pg_array_item(v) for v in values) + "}"
         final_type[name] = ptype
-        params[name] = {"type": ptype, "column": column, "table": table, "op": op, "value": value}
+        params[name] = {"type": ptype, "column": column, "table": table, "op": op, "value": value,
+                        **({"values": values} if listed else {})}
     text = PARAM_TOKEN.sub(lambda m: "{" + f"{m.group(1)}:{final_type[m.group(1)]}" + "}" if m.group(1) in final_type else m.group(0), b.sql)
     if engine == "postgres":
         # `INTERVAL $1`: a parameter is no interval literal (`INTERVAL CAST(...)` is a syntax error); written as a cast
@@ -644,10 +681,13 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
     """rank and profile with a candidate for every SELECT of `engine` the run does not already measure (copies; the files
     on disk are not changed), and the pass's document: {statements, skipped, gate, by_reason}. `gate`: finding -> the plan
     gate's earlier result (plangate.py); a statement that did not plan is left out of the candidates and keeps its reason."""
-    from . import catalog_profile, loopschema
+    from . import catalog_profile, knownvalues, loopschema
     cfg = settings_of(settings)
     doc = {"schema_version": SCHEMA_VERSION, "engine": engine, "settings": cfg, "statements": [], "skipped": {},
            "by_reason": {}, "tables": {"catalog": 0, "repository": 0, "sibling": 0, "agent": 0}}
+    if cfg["enabled"] and engine == "mongodb":
+        from . import baseline_mongo        # a command as JSON, not SQL text: the same pass on the command
+        return baseline_mongo.extend(rank, profile, inventory, cfg)
     if not cfg["enabled"] or engine not in ("postgres", "clickhouse", "sqlite"):
         return rank, profile, doc
     groups, skipped = statements(inventory, engine, cfg, families)
@@ -738,7 +778,9 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         for t, d in defs.items():
             if t not in types_cache:
                 types_cache[t] = column_types(d, engine, facts)
+        site, all_notes = optionals.all_value_form(site, inventory)
         sql, notes, why = text_of(orm_parts(site, tables, types_cache), engine, cfg)
+        notes = list(notes) + all_notes
         if sql is not None and engine == "postgres":
             sql = quote_reserved(sql, tables)
         if sql is None:
@@ -747,11 +789,16 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             entry["detail"] = why[:300]
             doc["statements"].append(entry)
             continue
-        sql_t, params, why = typed_sql(sql, tables, types_cache, engine, cfg)
+        sql_t, params, why = typed_sql(sql, tables, types_cache, engine, cfg,
+                                       known=lambda t, c: knownvalues.for_parameter(inventory, engine, t, c))
         if sql_t is None:
             entry.update(state="not_measured", reason="parameter_not_typed", detail=why[:300])
             doc["statements"].append(entry)
             continue
+        listed = [k for k, v in params.items() if len(v.get("values") or []) > 1]
+        if listed:
+            notes.append(f"list parameter{'s' if len(listed) > 1 else ''} {', '.join(listed)} run with "
+                         f"{max(len(params[k]['values']) for k in listed)} values each (setting [baseline] in_list_size)")
         f = label(h)
         prior = gate.get(f)
         if prior and prior.get("fingerprint") == _fingerprint(sql_t, defs) and not prior.get("ok"):
@@ -762,7 +809,7 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         for t, d in defs.items():
             if t not in loaded and t not in added:
                 added[t] = d
-        cand = {"finding": f, "id": str(site.get("id")), "title": f"Baseline of {str(site.get('file', '')).split('/')[-1]}:{site.get('line', 0)}",
+        cand = {"finding": f, "id": str(site.get("id")), "title": statement_title(sql_t, [defs[t]["name"] for t in tables if t in defs], site),
                 "severity": "low", "confidence": "high", "baseline_sql": sql_t, "original_sql": site.get("sql") or "",
                 "params": {k: v["value"] for k, v in params.items()},
                 "param_ops": {k: ("stand_in" if v["op"] == "stand_in" or (not v["column"] and v["op"] not in ("limit", "offset", "interval"))
@@ -808,6 +855,15 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             doc["tables"]["agent"] += 1
         else:
             doc["tables"]["catalog"] += 1
+    for d in rank.get("table_definitions") or []:
+        t = _bare(d.get("name") or "")
+        if t and t not in by_table and t not in added:
+            # a table the agent's candidates read that no profile describes: the schema-only profile bench.load_tables would
+            # write, but with the repository's own values for its state columns (it has no inventory there)
+            prof_t = loopschema.schema_profile(d, inventory, engine, {**lcfg, "schema_rows": int(d.get("rows") or 0) or lcfg["schema_rows"]})
+            if prof_t.get("columns"):
+                profile.setdefault("tables", []).append(prof_t)
+                by_table[t] = prof_t
     for cand in out:
         _fixtures(cand, by_table, lcfg)
         cand.pop("baseline_params", None)
@@ -817,7 +873,8 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
 
 
 def _fingerprint(sql: str, defs: dict[str, dict]) -> str:
-    text = json.dumps([sql, sorted((k, (d.get("create_sql") or "")) for k, d in defs.items())])
+    # the gate's repair rules are part of what a failure was judged with: a statement refused before them is planned again
+    text = json.dumps([sql, sorted((k, (d.get("create_sql") or "")) for k, d in defs.items()), "plan_repair_2"])
     return hashlib.sha1(text.encode()).hexdigest()[:16]
 
 
@@ -971,7 +1028,9 @@ def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
             continue
         spec = next((c for c in t.get("columns") or [] if c.get("name", "").lower() == p["column"].lower()), None)
         value = cand["params"].get(name)
-        if isinstance(value, str) and value.startswith(("{", "[")):
+        if p.get("values"):
+            value = p["values"][0]
+        elif isinstance(value, str) and value.startswith(("{", "[")):
             inner = value[1:-1].strip().strip("'")
             value = int(inner) if re.fullmatch(r"-?\d+", inner) else inner
         if (spec or {}).get("kind") == "unique" and str(p.get("type", "")).lower() in ("uuid",):
@@ -1020,10 +1079,21 @@ def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
                                                        "min_rows": int(lcfg["fixture_min_rows"]),
                                                        "basis": "baseline pass: the statement's parameter values on a few rows"})
     # `status IN ('queued', 'running', 'suspended')`: the second and third values too, each on rows of their own with the
-    # statement's other values, so the list selects more than one value's rows
-    for t, col, more in literal_in_extras(cand.get("baseline_sql") or "", by_table, [_bare(x) for x in cand.get("tables") or []]):
+    # statement's other values, so the list selects more than one value's rows; a list parameter's other values likewise
+    extras = [(t, col, more[:IN_EXTRA_VALUES]) for t, col, more in
+              literal_in_extras(cand.get("baseline_sql") or "", by_table, [_bare(x) for x in cand.get("tables") or []])]
+    for p in (cand.get("baseline_params") or {}).values():
+        t = _bare(p.get("table") or "")
+        if p.get("op") == "in" and len(p.get("values") or []) > 1 and t in by_table:
+            # a unique column too: the generator's numbering need not hold these values (measured: a uuid key held only
+            # the first); the load keeps one row per value (ON CONFLICT DO NOTHING)
+            spec = next((c for c in by_table[t].get("columns") or [] if c.get("name", "").lower() == p["column"].lower()), None)
+            extras.append((t, (spec or {}).get("name") or p["column"], p["values"][1:]))
+    i = 1
+    for t, col, more in extras:
         base_values = per.get(t) or []
-        for i, v in enumerate(more[:IN_EXTRA_VALUES], start=2):
+        for v in more:
+            i += 1
             if not fits(v, ((cand.get("_column_types") or {}).get(t) or {}).get(col.lower(), "")):
                 continue
             vals = [x for x in base_values if x["column"].lower() != col.lower()] + [{"column": col, "value": v}]
@@ -1085,6 +1155,8 @@ def plan_marks(doc: dict | None) -> dict[str, dict]:
             mark = {"ok": False, "reason": "parameter_not_typed", "class": "stand_in_type"}
         elif e.get("state") == "candidate" and (gate.get(e.get("finding")) or {}).get("ok"):
             mark = {"ok": True}
+            if (gate.get(e.get("finding")) or {}).get("repairs"):
+                mark["repaired"] = True     # planned once the gate repaired its assembled schema or a stand-in (planrepair.py)
         if mark is not None:
             mark["finding"] = e.get("finding")
             for sid in e.get("site_ids") or []:

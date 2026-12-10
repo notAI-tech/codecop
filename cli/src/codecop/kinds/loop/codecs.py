@@ -3,12 +3,13 @@ hash, compress), or that are slow by design (password hashing).
 
 name -> {family: body | text | file (the expect key it is sized by), input: the payload family (payloads.py), lib: the
 import a harness needs ('' for the standard library), light: replayed by CodeCop's own child process at level a (heavy
-ones wait for the exec image), releases_gil: True | False | None (not known: measured)}.
+ones wait for the exec image; heavy.RUNNABLE ones run in the exec container), releases_gil: True | False | None (not
+known: measured)}. A `pixels` row is sized by the image's pixel count (image_pixels).
 """
 
 from __future__ import annotations
 
-SIZE_KEY = {"body": "body_bytes", "text": "text_chars", "file": "file_bytes", "fixed": ""}
+SIZE_KEY = {"body": "body_bytes", "text": "text_chars", "file": "file_bytes", "pixels": "image_pixels", "fixed": ""}
 
 
 def _row(family, inp, lib="", light=True, gil=None, out=""):
@@ -49,8 +50,8 @@ CODECS: dict[str, dict] = {
     "bcrypt.hashpw": _row("fixed", "password", lib="bcrypt", gil=True), "bcrypt.checkpw": _row("fixed", "password", lib="bcrypt", gil=True),
     "passlib.bcrypt.hash": _row("fixed", "password", lib="bcrypt", gil=True),
     "passlib.bcrypt.verify": _row("fixed", "password", lib="bcrypt", gil=True),
-    # heavy: listed for discovery, measured in a later slice (the exec image's libraries)
-    "PIL.Image.open": _row("file", "image", lib="PIL", light=False), "pypdf.PdfReader": _row("file", "pdf", lib="pypdf", light=False),
+    # heavy: listed for discovery; PIL.Image.open is measured in the exec container (heavy.py), the rest in a later slice
+    "PIL.Image.open": _row("pixels", "image", lib="PIL", light=False), "pypdf.PdfReader": _row("file", "pdf", lib="pypdf", light=False),
     "bs4.BeautifulSoup": _row("text", "html", lib="bs4", light=False), "pandas.read_csv": _row("file", "csv", lib="pandas", light=False),
     "tiktoken.Encoding.encode": _row("text", "text", lib="tiktoken", light=False),
     "openpyxl.load_workbook": _row("file", "xlsx", lib="openpyxl", light=False),

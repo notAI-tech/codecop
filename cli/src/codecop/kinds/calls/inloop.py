@@ -28,20 +28,6 @@ SDK_METHODS = {("embeddings", "create"): "embeddings", ("chat", "completions", "
 SDK_NAME = re.compile(r"(?i)(openai|anthropic|llm_client|ai_client)")
 
 
-def _value_canon(v, al) -> str:
-    """The client constructor a value is built with (`httpx.AsyncClient(...)`, `client or httpx.AsyncClient()`)."""
-    if isinstance(v, ast.Await):
-        v = v.value
-    if isinstance(v, ast.Call):
-        c = _canon(al.resolve(v.func))
-        return c if c in HTTP_CLIENTS or c in SDK_CLIENTS else ""
-    if isinstance(v, ast.BoolOp):
-        return next((c for c in (_value_canon(x, al) for x in v.values) if c), "")
-    if isinstance(v, ast.IfExp):
-        return _value_canon(v.body, al) or _value_canon(v.orelse, al)
-    return ""
-
-
 def _names(node) -> set[str]:
     out = set()
     for x in ast.walk(node):
@@ -80,59 +66,9 @@ def py_loop_sites(rel: str, src: str, tree) -> list[dict]:
         return []
     al = _Aliases(tree)
     lines = src.splitlines()
-    parents: dict = {}
-    for p in ast.walk(tree):
-        for c in ast.iter_child_nodes(p):
-            parents[c] = p
-
-    def chain(n):
-        p = parents.get(n)
-        while p is not None:
-            yield p
-            p = parents.get(p)
-
-    module_names: dict[str, str] = {}
-    for st in tree.body:
-        if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
-            c = _value_canon(st.value, al)
-            for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
-                if c and isinstance(t, ast.Name):
-                    module_names[t.id] = c
-    class_attrs: dict = {}
-    for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
-        got = {}
-        for a in ast.walk(cls):
-            if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None:
-                c = _value_canon(a.value, al)
-                for t in (a.targets if isinstance(a, ast.Assign) else [a.target]):
-                    if c and isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-                        got[t.attr] = c
-        class_attrs[cls] = got
-    fn_names: dict = {}
-
-    def locals_of(fn) -> dict:
-        if fn not in fn_names:
-            got = {}
-            for a in ast.walk(fn):
-                if isinstance(a, ast.Assign):
-                    c = _value_canon(a.value, al)
-                    for t in a.targets:
-                        if c and isinstance(t, ast.Name):
-                            got[t.id] = c
-                elif isinstance(a, ast.withitem) and isinstance(a.optional_vars, ast.Name):
-                    c = _value_canon(a.context_expr, al)
-                    if c:
-                        got[a.optional_vars.id] = c
-            fn_names[fn] = got
-        return fn_names[fn]
-
-    def resolve(recv, fn) -> str:
-        if isinstance(recv, ast.Name):
-            return locals_of(fn).get(recv.id) or module_names.get(recv.id, "")
-        if isinstance(recv, ast.Attribute) and isinstance(recv.value, ast.Name) and recv.value.id == "self":
-            cls = next((a for a in chain(fn) if isinstance(a, ast.ClassDef)), None)
-            return class_attrs.get(cls, {}).get(recv.attr, "") if cls is not None else ""
-        return ""
+    from .pyclients import Clients
+    cl = Clients(tree, al, set(HTTP_CLIENTS) | set(SDK_CLIENTS), _canon)       # where a client is built, typed or wrapped
+    parents, chain, resolve = cl.parents, cl.chain, cl.resolve
 
     out: list[dict] = []
     seen: set = set()
@@ -263,6 +199,7 @@ def ts_loop_sites(rel: str, src: str, tree, imports: dict, browser: bool) -> lis
     lines = src.splitlines()
     out: list[dict] = []
     seen: set = set()
+    env: dict = {}
     for n in _walk(tree.root_node):
         if n.type != "await_expression":
             continue
@@ -289,8 +226,15 @@ def ts_loop_sites(rel: str, src: str, tree, imports: dict, browser: bool) -> lis
                 if tuple(parts[-len(k):]) == k and len(parts) > len(k) and SDK_NAME.search(".".join(parts[:-len(k)]) or ""):
                     name, verb, sdk = f"openai.{'.'.join(k)}", "post", v
                     break
+        more = None
         if not name:
-            continue
+            # other HTTP libraries, HTTP instances and SDK clients, read through the client object (inloop_node.py)
+            from .inloop_node import classify
+            more = classify(call, imports, tree, env)
+            if not more:
+                continue
+            name, verb, call = more["name"], more["verb"], more["node"]
+            args = call.child_by_field_name("arguments")
         fn, loop = None, None
         for anc in _ancestors(n):
             if anc.type in TS_FN:
@@ -327,6 +271,7 @@ def ts_loop_sites(rel: str, src: str, tree, imports: dict, browser: bool) -> lis
                 hit = sorted(used & carried)
                 if hit:
                     why = f"each call uses a value the turn before set ({', '.join(hit)[:60]})"
+            why = why or (more or {}).get("why", "")
         ln = _line(call)
         code = lines[ln - 1].strip()[:160] if 0 < ln <= len(lines) else ""
         fname = ""
@@ -338,8 +283,8 @@ def ts_loop_sites(rel: str, src: str, tree, imports: dict, browser: bool) -> lis
         out.append({"file": rel, "line": ln, "end_line": call.end_point[0] + 1, "language": "typescript", "runtime": "node",
                     "symbol": fname, "scenario": "calls_in_loop", "call": name, "text": f"calls_in_loop:{name}:{code}", "code": code,
                     "in_async": True, "function": fname or "an inline handler", "in_function": True, "browser": browser,
-                    "lib": "fetch" if name in ("fetch", "axios") else "openai", "verb": verb, "sdk": sdk, "mode": "await",
+                    "lib": more["lib"] if more else "fetch" if name in ("fetch", "axios") else "openai", "verb": verb, "sdk": sdk, "mode": "await",
                     "batch": False, "independent": not why, "dependent_why": why,
                     "items_code": None, "loop_line": loop.start_point[0] + 1, "loop": "each" if not aside else "retry", "aside": aside,
-                    "replay": name in ("fetch", "axios"), "kwargs": {}, "dynamic": []})
+                    "replay": name in ("fetch", "axios") or bool(more and more["lib"] == "fetch"), "kwargs": {}, "dynamic": []})
     return out

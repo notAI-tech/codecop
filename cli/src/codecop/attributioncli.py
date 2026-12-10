@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 from pathlib import Path
 from typing import Optional
 
@@ -16,12 +17,12 @@ console = Console()
 
 
 def attribution_cmd(path: Path = typer.Argument(Path("."), help="Repository root."),
-                    out: Optional[Path] = typer.Option(None, "--out", help="Out dir (default PATH/.codecop)."),
+                    out: Optional[Path] = typer.Option(None, "--out", help="Out dir (default: its out dir in CodeCop's state dir)."),
                     agent: str = typer.Option("", "--agent", help="List the findings of one agent (Claude, Codex, none, unknown)."),
                     as_json: bool = typer.Option(False, "--json")) -> None:
     """Best effort, from git history: which coding agent wrote each call site and finding (co-author trailers, bot
     accounts, commit messages, branch names). Counts per agent, and proven wins per agent."""
-    out_dir = out or path.resolve() / ".codecop"
+    out_dir = out or statedir.default_out(path.resolve())
 
     def read(name: str) -> dict:
         try:

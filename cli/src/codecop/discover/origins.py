@@ -38,6 +38,8 @@ class Settings:
     max_origins: int = 5            # origins listed per site (`origin_count` always has the full number)
     max_implementations: int = 40   # Go: implementations of an interface followed from one call through it
     max_overrides: int = 12         # Java: definitions of a method followed in a class, its ancestors and descendants
+    max_abstract_overrides: int = 4  # Python: implementations followed from `self.m()` where m is abstract in the class;
+    #                                  the calls kind takes an entry point as reaching a site through that few (one such hop)
 
     @classmethod
     def of(cls, value: "Settings | dict | None") -> "Settings":
@@ -54,6 +56,8 @@ SETTINGS = Settings()
 DEBUG = bool(os.environ.get("CODECOP_ORIGINS_DEBUG"))     # re-raise instead of counting an internal error
 RECORD_PATHS = bool(os.environ.get("CODECOP_ORIGINS_PATHS"))   # debugging: each origin lists the functions on its path
 KEEP_CALLS = False      # debugging: keep each function's raw call list after linking
+KEEP_GRAPH = False      # the architecture map: keep the last annotate's call graph in GRAPH (archmap/tie.py traces with it)
+GRAPH = None
 TEST_KINDS = {"test"}
 JOB_KINDS = {"workflow", "activity", "job", "consumer"}
 KIND_ORDER = {"http": 0, "workflow": 1, "activity": 2, "consumer": 3, "job": 4, "main": 5, "cli": 6, "test": 7}
@@ -142,6 +146,8 @@ class Consts:
         self.importers: dict[str, object] = {}     # language -> (file, name) -> (file, name) through an import alias
 
     def scan(self, lang: str, rel: str, src: bytes) -> None:
+        if lang not in self.PATTERNS:
+            return
         for m in self.PATTERNS[lang].finditer(src):
             expr = m.group(2)
             if b'"' not in expr and b"'" not in expr and b"`" not in expr:
@@ -384,6 +390,7 @@ class Index:
         self.errors = 0
         self.fanout: dict[tuple[int, str], int] = {}     # (caller, method) -> implementations, where one was preferred
         self.guessed: dict[tuple[int, int], int] = {}    # (callee, caller) -> implementations, for edges that are guesses
+        self.named_only: dict[tuple[int, int], int] = {}    # (callee, caller) -> line: the caller only names the function
         self.framework_edges: dict[tuple[int, int], str] = {}   # (callee, caller) -> why: a call the framework makes, not in the source
         self.by_name = False            # set by a resolution that matched a method by name alone
 
@@ -461,7 +468,8 @@ def apply_rule(lang: Lang, rel: str, rule: dict, m: re.Match, pos: list[Node], k
                                                              "string_literal", "concatenated_string"):
                 return None
             if rule.get("path_text"):       # the argument is a dotted name that is the route (`com.atproto.server.getSession`)
-                path = re.sub(r"\s+", "", _t(a)) if a.type in ("member_expression", "attribute", "selector_expression", "scoped_identifier") else None
+                path = re.sub(r"\s+", "", _t(a)) if a.type in ("member_expression", "attribute", "selector_expression", "scoped_identifier",
+                                                               "identifier") else None
             elif a.type in ("identifier", "field_identifier") and (_t(a) in unknown or lang.ix.consts.lookup(lang.name, rel, _t(a)) is None):
                 path = None if rule.get("path_regex") else "…"
             else:
@@ -524,7 +532,9 @@ def apply_rule(lang: Lang, rel: str, rule: dict, m: re.Match, pos: list[Node], k
     h = rule.get("handler")
     handlers: list[Node] = []
     if h is not None:
-        if h == -1:
+        if h == "last":
+            handlers = pos[-1:] if len(pos) - 1 not in used else []
+        elif h == -1:
             handlers = [a for i, a in enumerate(pos) if i not in used]
         elif h < len(pos):
             handlers = [pos[h]]
@@ -544,6 +554,63 @@ _PY_NOT_A_CLASS = {"Any", "Optional", "Union", "Callable", "Awaitable", "Corouti
                    "Final", "ClassVar", "Self", "T", "None"}
 _PY_WRAPPED = re.compile(r"^(?:Optional|Annotated)\[\s*([\w.]+).*$")
 _PY_DOTTED = re.compile(r"[A-Za-z_][\w.]*")
+_PY_RETURN = re.compile(rb"(?m)^[ \t]+return[ \t]+(?:await[ \t]+)?([A-Za-z_][\w.]*)[ \t]*(?:(\()|(?=[ \t]*(?:#[^\n]*)?\r?$))")
+_MAIN_FIRST = re.compile(rb"(?m)^[ \t]+(?!#)(\S[^\n]*?)[ \t]*\r?$")       # the first statement of a `__main__` block
+# `main()`, `raise SystemExit(main())`, `sys.exit(cli())`, `asyncio.run(_main())`, `app.run(...)`: a program's start
+_MAIN_CALL = re.compile(rb"(?:(?:raise\s+SystemExit|sys\.exit|exit)\(\s*)?(?:asyncio\.run\(\s*)?[A-Za-z_][\w.]*\([^'\"]*\)\s*\)*")
+_PY_GLOBAL = re.compile(rb"(?m)^[ \t]+global[ \t]+([\w \t,]+)")
+
+
+def _globals(body: bytes) -> set[str]:
+    """Names a function body declares `global`."""
+    return {n.strip() for m in _PY_GLOBAL.finditer(body) for n in m.group(1).decode().split(",") if n.strip()}
+
+
+_DISPATCH_NAME = r"[\w.:/-]+"
+
+
+def _py_built_from(src: bytes, var: str, pattern: str) -> bool:
+    """`var = FastMCP("x")` at the start of a line of this file: the variable is built from a class that matches."""
+    m = re.search(rb"(?m)^" + re.escape(var).encode() + rb"[ \t]*(?::[^=\n]+)?=[ \t]*([\w.]+)\(", src)
+    return bool(m and re.search(pattern, m.group(1).decode()))
+
+
+def _py_dispatch(rel: str, node: Node, fn: Fn, method: str, src: bytes) -> list[Entry]:
+    """The entry points of a function that hands each request on by its first parameter: one per name it compares the
+    parameter with (the first function called in that branch), or per key of a module-level mapping it indexes."""
+    text = _t(node)
+    pm = re.search(r"def\s+\w+\s*\(\s*(?:self\s*,\s*)?(\w+)", text)
+    if not pm:
+        return []
+    p, line0 = re.escape(pm.group(1)), node.start_point[0] + 1
+    out: list[Entry] = []
+
+    def entry(name: str, callee: str, line: int) -> None:
+        qual, _, last = callee.rpartition(".")
+        out.append(Entry("http", f"{method} {name}", rel, line, pending=[(fn, ("r", last, qual, line, -1))], method=method))
+
+    branches = list(re.finditer(rf"(?m)^([ \t]+)(?:(?:el)?if\s+{p}\s*==|case)\s*([\"'])({_DISPATCH_NAME})\2\s*:", text))
+    for i, b in enumerate(branches):
+        block = text[b.end(): branches[i + 1].start() if i + 1 < len(branches) else len(text)].split("\n")
+        kept = block[:1]
+        for ln in block[1:]:
+            if ln.strip() and len(ln) - len(ln.lstrip()) <= len(b.group(1)):
+                break
+            kept.append(ln)
+        call = re.search(r"(?:\bawait\s+|\breturn\s+|=\s*)(?:await\s+)?((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\s*\(", "\n".join(kept))
+        if call:
+            entry(b.group(3), call.group(1), line0 + text.count("\n", 0, b.start() + 1))
+    if out:
+        return out
+    mm = re.search(rf"\b([A-Za-z_]\w*)\s*(?:\[\s*{p}\s*\]|\.get\(\s*{p}\s*[,)])", text)
+    table = re.search(rb"(?m)^" + mm.group(1).encode() + rb"[ \t]*(?::[^=\n]+)?=[ \t]*\{", src) if mm else None
+    if table:
+        body = src[table.end(): table.end() + 20000].decode("utf-8", "replace")
+        body = body[: body.find("\n}") if "\n}" in body else len(body)]
+        at = src.count(b"\n", 0, table.start()) + 1
+        for kv in re.finditer(rf"([\"'])({_DISPATCH_NAME})\1\s*:\s*((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\s*(?=,|$)", body, re.M):
+            entry(kv.group(2), kv.group(3), at + body.count("\n", 0, kv.start()))
+    return out
 
 
 class Python(Lang):
@@ -566,6 +633,8 @@ class Python(Lang):
             (assignment left: (identifier) right: (identifier) @ref)
         """)
         self.dec_rules = self._compile("decorator")
+        self.dep_aliases: set[str] = set()
+        self.super_kw: dict[tuple[str, str], dict[str, str]] = {}
         self.dec_pre = re.compile("|".join(f"(?:{r['match']})" for r in rules.get("decorator", [])) or r"\b\B")
         # class rules: methods of a class are entry points by their name (and the names of the class's bases)
         self.class_rules = [(re.compile(r["methods"]), re.compile(r["bases"]) if r.get("bases") else None, r)
@@ -592,6 +661,9 @@ class Python(Lang):
         self.call_rules = self._compile("call")
         self.call_pre = re.compile("|".join(f"(?:{r['match']})" for r in rules.get("call", [])) or r"\b\B")
         self.service_main = re.compile(rules.get("service_main", r"\b\B").encode())
+        # settings that list functions by dotted path (`"context_processors": [...]`): the key, its list, the rule
+        self.settings_lists = [(r["key"].encode(), re.compile(rb"[\"']" + re.escape(r["key"].encode()) + rb"[\"']\s*[:=]\s*[\[(]([^\])]*)[\])]"), r)
+                               for r in rules.get("setting", [])]
         tests = rules.get("tests", {})
         self.test_fn = re.compile(tests.get("function", "^test"))
         self.test_cls = re.compile(tests.get("class", "^Test"))
@@ -602,12 +674,16 @@ class Python(Lang):
         self.classes: dict[str, dict[str, dict]] = defaultdict(dict)   # file -> class -> {"methods": {}, "bases": []}
         self.modfn: dict[str, Fn] = {}
         self.main_files: dict[str, tuple[int, bool]] = {}
+        self.main_inline: set[str] = set()     # files whose `__main__` block is not a single call of a function
         self.imported_files: set[str] = set()
         self._mod_cache: dict[tuple[str, str, int], str | None] = {}
         self.prefixes: dict[tuple[str, str], str] = {}             # (file, router variable) -> path prefix
+        self.mounts: list[tuple[str, str, str, str]] = []           # (file, parent variable, child reference, prefix)
+        self.routed: list[tuple[Entry, str, str]] = []              # decorator routes: (entry, file, router variable)
         self.instances: dict[str, dict[str, str]] = defaultdict(dict)          # file -> module variable -> class or "call:f"
         self.attrs: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)  # (file, class) -> self attribute -> same
         self.subclasses: dict[str, list[tuple[str, str]]] = defaultdict(list)  # base class name -> (file, class)
+        self._class_homes: dict | None = None      # class name -> [(file, class info)], built when first asked
         self._nesting = 0
         index.consts.importers["python"] = self._const_source
 
@@ -617,11 +693,35 @@ class Python(Lang):
                            rb"(?:await[ \t]+)?([A-Za-z_][\w.]*)\(")
     SELF_PARAM_RE = re.compile(rb"(?m)^[ \t]+self\.([A-Za-z_]\w*)[ \t]*(?::[ \t]*\"?([A-Za-z_][\w.]*)\"?[ \t]*)?=[ \t]*([A-Za-z_]\w*)[ \t]*(?:#[^\n]*)?\r?$")
     MAIN_RE = re.compile(rb"(?m)^if[ \t]+__name__[ \t]*==[ \t]*[\"']__main__[\"'][ \t]*:")
+    # FastAPI: `CurrentUser = Annotated[User, Depends(get_current_user)]`, the dependency a parameter type stands for
+    DEP_ALIAS_RE = re.compile(rb"(?m)^(\w+)[ \t]*(?::[^=\n]+)?=[ \t]*Annotated\[(?:[^\n]|\n[ \t\])])*?\b(?:Depends|Security)\(")
+    # `super().__init__(crud_model=UserRepository, model=User)`: the classes a subclass hands its generic base
+    SUPER_KW_RE = re.compile(rb"super\(\)\.__init__\(((?:[^()]|\([^()]*\))*)\)")
     PREFIX_RE = re.compile(rb"(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(?:\w+\.)?(?:APIRouter|Blueprint|Router|RouteTableDef)\(([^)]*)\)")
+    # FastAPI `api.include_router(users.router, prefix="/users")`, Flask `app.register_blueprint(bp, url_prefix="/x")`
+    MOUNT_RE = re.compile(rb"(?m)^[ \t]*(\w+)\.(?:include_router|register_blueprint)\([ \t]*([\w.]+)([^)]*)\)")
+
+    def _settings_entries(self, rel: str, src: bytes, mod: Fn) -> None:
+        """`"context_processors": ["app.module.fn", ...]` in a settings file: the framework calls each function it names
+        ([[python.setting]] rules). Resolved after parsing, like a handler named by reference."""
+        for key, rx, rule in self.settings_lists:
+            if key not in src:
+                continue
+            for m in rx.finditer(src):
+                line = src.count(b"\n", 0, m.start()) + 1
+                for sm in re.finditer(rb"[\"']([A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)+)[\"']", m.group(1)):
+                    dotted = sm.group(1).decode()
+                    at = line + m.group(1).count(b"\n", 0, sm.start())
+                    name = f"{rule.get('method', '')} {'.'.join(dotted.split('.')[-2:])}".strip()
+                    self.ix.entries.append(Entry(rule["kind"], name, rel, at, decl=mod, method=rule.get("method", ""),
+                                                 pending=[(mod, ("d", dotted, "", at, -1))]))
 
     def prescan(self, rel, src):
         for m in self.DEF_RE.finditer(src):
             self.fn_names.add(m.group(1).decode())
+        if b"Annotated[" in src:
+            for m in self.DEP_ALIAS_RE.finditer(src):
+                self.dep_aliases.add(m.group(1).decode())
         parts = rel[:-3].split("/")
         if parts[-1] == "__init__":
             parts = parts[:-1]
@@ -644,6 +744,12 @@ class Python(Lang):
             pm = re.search(rb"(?:url_)?prefix\s*=\s*([\"'][^\"']*[\"'])", m.group(2))
             if pm:
                 self.prefixes[(rel, m.group(1).decode())] = _unquote(pm.group(1).decode())
+        if not is_test_file:
+            for m in self.MOUNT_RE.finditer(src):
+                pm = re.search(rb"(?:url_)?prefix\s*=\s*([\"'][^\"']*[\"'])", m.group(3))
+                self.mounts.append((rel, m.group(1).decode(), m.group(2).decode(), _unquote(pm.group(1).decode()) if pm else ""))
+        if self.settings_lists and not is_test_file:
+            self._settings_entries(rel, src, mod)
         class_rules: dict[int, tuple[dict, str]] = {}
         for node in caps.get("class", []):
             name = _t(node.child_by_field_name("name"))
@@ -671,6 +777,12 @@ class Python(Lang):
                     tt = _PY_WRAPPED.sub(r"\1", _t(typ).strip("\"' ")).split("|")[0].strip()
                     if _PY_DOTTED.fullmatch(tt) and tt[:1].isupper() and tt.split(".")[-1] not in _PY_NOT_A_CLASS:
                         self.attrs[(rel, name)].setdefault(_t(left), tt)
+                if right is not None and right.type == "list" and _t(left) == "functions" and name.endswith("Settings"):
+                    # arq `class WorkerSettings: functions = [send_email, ...]`: each is a job the worker runs
+                    for item in right.named_children:
+                        if item.type == "identifier":
+                            self.ix.entries.append(Entry("job", _t(item), rel, item.start_point[0] + 1, decl=mod,
+                                                         pending=[(mod, ("r", _t(item), "", item.start_point[0] + 1, -1))]))
                 if right is not None and _t(left) in self.helper_attrs and right.type in ("identifier", "attribute"):
                     self.class_helpers[(rel, name)].append((_t(left), _t(right)))
                 if right is not None and right.end_byte - right.start_byte < 4000:      # `PATH = "/x"`, `PATTERNS = patterns("/x")`
@@ -719,11 +831,20 @@ class Python(Lang):
                         pn = prm.child_by_field_name("name") or (prm.named_children[0] if prm.named_children else None)
                         tt = _PY_WRAPPED.sub(r"\1", _t(typ).strip("\"' "))
                         tt = tt.split("|")[0].strip()
+                        if tt in self.dep_aliases:      # the parameter is filled by the dependency the alias names
+                            fn.calls.append(("r", tt, "", prm.start_point[0] + 1, -1))
                         if pn is not None and _PY_DOTTED.fullmatch(tt) and tt[:1].isupper():
                             vars_[_t(pn)] = tt
             ret = node.child_by_field_name("return_type")
             rt = _PY_WRAPPED.sub(r"\1", _t(ret).strip("\"' ")) if ret is not None else ""
             fn.extra = {"vars": vars_, "ret": rt if _PY_DOTTED.fullmatch(rt) and rt[:1].isupper() else ""}
+            body = node.child_by_field_name("body")
+            if not fn.extra["ret"] and body is not None and b"return" in src[body.start_byte:body.end_byte]:
+                # no annotation: what the body returns, `return Cls(...)` or a name (`return _client`, a module global
+                # a getter fills once, or a local); _holds reads it when a caller needs the class
+                start = src.rfind(b"\n", 0, body.start_byte) + 1
+                fn.extra["rets"] = sorted({m.group(1).decode() + ("()" if m.group(2) else "")
+                                           for m in _PY_RETURN.finditer(src, start, body.end_byte)})
             if container:
                 self.classes[rel][container]["methods"].setdefault(name, fn)
                 if name in self.helper_methods:     # `def get_serializer_class(self): return A if ... else B`
@@ -733,8 +854,13 @@ class Python(Lang):
                 self.top[rel].setdefault(name, fn)
             line = node.start_point[0] + 1
             decs = self._decorators(node)
+            body = node.child_by_field_name("body")
+            if container and body is not None and body.end_byte - body.start_byte < 400 and b"NotImplementedError" in src[body.start_byte:body.end_byte]:
+                fn.abstract = True      # a base method that only raises: its subclasses hold the code
             for dec in decs:
                 dotted, pos, kw = self._dec_parts(dec)
+                if container and dotted.split(".")[-1] == "abstractmethod":
+                    fn.abstract = True
                 if container and self.view_action_decorator.search(dotted):
                     self.action_fns.add(fn.id)
                 if cls_node is not None and cls_node.id in class_rules:
@@ -753,9 +879,16 @@ class Python(Lang):
                         continue
                     if rule["kind"] in ("job", "cli", "consumer") and "." not in dotted and dotted not in rule.get("bare", ()):
                         continue        # a bare @command / @subscribe is too loose to trust
+                    if rule.get("built_from") and not _py_built_from(src, dotted.split(".")[0], rule["built_from"]):
+                        continue
                     hit = apply_rule(self, rel, rule, m, pos, kw, default_name=symbol)
                     if hit is None:
                         continue
+                    if rule.get("dispatch"):
+                        per_name = _py_dispatch(rel, node, fn, hit.method, src)
+                        if per_name:
+                            self.ix.entries.extend(per_name)
+                            break
                     ename = hit.name
                     if hit.kind == "http":
                         prefix = self.prefixes.get((rel, dotted.split(".")[0]), "")
@@ -766,10 +899,20 @@ class Python(Lang):
                     elif hit.kind == "main":
                         ename = ("shutdown: " if re.search(r"stop|shutdown", dotted) else "startup: ") + symbol
                     self.ix.entries.append(Entry(hit.kind, ename, rel, line, targets=[fn], path=hit.path, method=hit.method))
+                    if hit.kind == "http" and hit.path is not None:
+                        self.routed.append((self.ix.entries[-1], rel, dotted.split(".")[0]))
                     break
             if is_test and (self.test_fn.search(name) and (not container or self.test_cls.search(container))):
                 pending_entries.append(Entry("test", f"{rel}::{symbol}", rel, line, targets=[fn]))
         self.ix.entries.extend(pending_entries)
+        if self.dep_aliases and b"Annotated[" in src:
+            for m in self.DEP_ALIAS_RE.finditer(src):       # the alias stands in as a function that calls its dependency
+                node = tree.root_node.descendant_for_byte_range(m.start(1), m.start(1))
+                while node is not None and node.parent is not None and node.parent.type != "module":
+                    node = node.parent
+                if node is not None and m.group(1).decode() not in self.top[rel]:
+                    self.top[rel][m.group(1).decode()] = self.add_fn(Fn(rel, "python", m.group(1).decode(), m.group(1).decode(), "", node,
+                                                                        test=is_test_file))
         self.link(rel, src)
         for m in self.ASSIGN_RE.finditer(src):
             callee = m.group(5).decode()
@@ -792,6 +935,14 @@ class Python(Lang):
                     self.instances[rel].setdefault(var, what)
             elif owner.extra is not None:
                 owner.extra["vars"].setdefault(var, what)
+                if b"global" in src[owner.sb:owner.eb] and var in _globals(src[owner.sb:owner.eb]):
+                    self.instances[rel].setdefault(var, what)       # `global _db; _db = Db()`: a module global set once
+        for m in self.SUPER_KW_RE.finditer(src) if b"super().__init__(" in src else ():
+            owner = self.ix.at_byte(rel, m.start())
+            if owner is not None and owner.container:
+                kws = dict(re.findall(r"(\w+)\s*=\s*([A-Z][\w.]*)\s*(?:,|$)", m.group(1).decode()))
+                if kws:
+                    self.super_kw.setdefault((rel, owner.container), kws)
         for m in self.SELF_PARAM_RE.finditer(src):      # `self.stores = stores` / `self.repo: Repo = repo`
             owner = self.ix.at_byte(rel, m.start(1))
             if owner is None or not owner.container or owner.extra is None:
@@ -802,6 +953,9 @@ class Python(Lang):
         m = self.MAIN_RE.search(src)
         if m:
             self.main_files[rel] = (src.count(b"\n", 0, m.start()) + 1, bool(self.service_main.search(src)))
+            first = _MAIN_FIRST.search(src, m.end())
+            if first is None or not _MAIN_CALL.fullmatch(first.group(1)):
+                self.main_inline.add(rel)       # the block runs code of its own (sample data, prints), not one call
         local = set(self.top[rel]) | set(imports) | {n for c in self.classes[rel].values() for n in c["methods"]}
         # a bare name can only mean a function defined in this file (top level or inside another) or an import
         nested = {f.name for f in self.ix.by_file[rel] if not f.module and not f.container and f.lex is not None
@@ -862,7 +1016,8 @@ class Python(Lang):
                             continue
                     if a.type == "identifier":
                         nm = _t(a)
-                        if (nm in local or nm in nested) and not is_local(owner, nm):
+                        # `Depends(get_db)` in a parameter list names the dependency, not a parameter
+                        if (nm in local or nm in nested) and (name in ("Depends", "Security") or not is_local(owner, nm)):
                             owner.calls.append(("r", nm, "", line, -1))
                     elif a.type == "attribute":
                         o = a.child_by_field_name("object")
@@ -932,6 +1087,8 @@ class Python(Lang):
             hit = apply_rule(self, rel, rule, m, pos, kw, chain_text=_t(node)[:200])
             if hit is None or not hit.handlers:
                 continue
+            if rule.get("rooted") and hit.kind == "http" and hit.path is not None and not hit.path.startswith(("/", "…", "^")):
+                hit.path = "/" + hit.path        # Django `path("x/")`: relative to the site root, or to its include()
             refs: list[tuple] = []
             targets = []
             each = ""
@@ -1255,10 +1412,16 @@ class Python(Lang):
             finally:
                 self._nesting -= 1
             rets = {(t.file, t.extra["ret"]) for t in targets if t.extra and t.extra["ret"]}
-            if len(rets) != 1:
+            if len(rets) == 1:
+                f, r = next(iter(rets))
+                return self._holds(f, None, r, depth + 1)
+            if rets or len(targets) != 1 or not (targets[0].extra or {}).get("rets"):
                 return None
-            f, r = next(iter(rets))
-            return self._holds(f, None, r, depth + 1)
+            self._nesting += 1          # returns that call each other end here too
+            try:
+                return self._returned(targets[0])
+            finally:
+                self._nesting -= 1
         got = self._lookup(rel, what.split(".")[0], depth + 1)
         for part in what.split(".")[1:]:
             if got is None or got[0] != "module":
@@ -1266,21 +1429,52 @@ class Python(Lang):
             got = self._lookup(got[1], part, depth + 1)
         return got[1] if got is not None and got[0] == "class" else None
 
-    def _attr_class(self, cls: tuple[str, str], attr: str, depth: int = 0) -> tuple[str, str] | None:
+    def _returned(self, t: Fn) -> tuple[str, str] | None:
+        """(file, class) a function with no return annotation returns, when every return its body names agrees:
+        `return Cls(...)`, `return x` with `x = Cls()` local, or a module global (`_client = Cls()` at the top, or set
+        under `global _client` by a getter). Name lookups start a fresh depth (an import chain of its own); calls
+        followed are bounded by `_nesting`."""
+        got = set()
+        for r in t.extra["rets"]:
+            if r.endswith("()"):
+                r = r[:-2]
+                if r.split(".")[-1][:1].isupper():
+                    cls = self._holds(t.file, None, r)
+                elif r != t.name:       # `return get_client()`: what that one returns
+                    cls = self._holds(t.file, t, "call:" + r)
+                else:
+                    continue
+            else:
+                what = t.extra["vars"].get(r) or self.instances.get(t.file, {}).get(r)
+                if what is None or what == f"call:{t.name}":
+                    continue
+                cls = self._holds(t.file, t, what)
+            if cls is not None:
+                got.add(cls)
+        return next(iter(got)) if len(got) == 1 else None
+
+    def _attr_class(self, cls: tuple[str, str], attr: str, depth: int = 0, origin: tuple[str, str] | None = None) -> tuple[str, str] | None:
         """(file, class) held by attribute `attr` of a class, from its annotation or `self.attr = Cls(...)`,
         looked up through the class's bases."""
         if depth > 6:
             return None
         what = self.attrs.get(cls, {}).get(attr)
         if what is not None:
-            return self._holds(cls[0], self.attr_fn.get((cls[0], cls[1], attr)), what, depth + 1)
+            got = self._holds(cls[0], self.attr_fn.get((cls[0], cls[1], attr)), what, depth + 1)
+            if got is None and origin is not None and what.startswith("call:") and "." not in what and "#" not in what:
+                # `self.crud = crud_model(model)` in a generic base: the class the subclass names in super().__init__()
+                for sub in self._mro(origin):
+                    name = self.super_kw.get(sub, {}).get(what[5:])
+                    if name:
+                        return self._holds(sub[0], None, name, depth + 1)
+            return got
         info = self.classes.get(cls[0], {}).get(cls[1])
         for base in (info["bases"] if info else ()):
             got = self._lookup(cls[0], base.split(".")[0])
             if got is not None and got[0] == "module" and "." in base:
                 got = self._lookup(got[1], base.split(".")[-1])
             if got is not None and got[0] == "class":
-                found = self._attr_class(got[1], attr, depth + 1)
+                found = self._attr_class(got[1], attr, depth + 1, origin or cls)
                 if found is not None:
                     return found
         return None
@@ -1343,7 +1537,7 @@ class Python(Lang):
                 return found
         return None
 
-    def _with_overrides(self, cls: tuple[str, str], name: str, found: Fn) -> list[Fn]:
+    def _with_overrides(self, cls: tuple[str, str], name: str, found: Fn, limit: int = 0) -> list[Fn]:
         """A method called on a value typed as `cls` may run in a subclass that redefines it: the method found,
         and the redefinitions in the classes derived from `cls` (by name, three levels; none when too many)."""
         out, seen, todo = [found], {cls}, [(cls, 0)]
@@ -1359,7 +1553,7 @@ class Python(Lang):
                 m = self.classes.get(sub[0], {}).get(sub[1], {}).get("methods", {}).get(name)
                 if m is not None and m not in out and not (m.test and not found.test):
                     out.append(m)
-        return out if len(out) <= self.ix.settings.max_overrides else [found]
+        return out if len(out) <= (limit or self.ix.settings.max_overrides) else [found]
 
     def _as_fn(self, got, kind: str) -> list[Fn]:
         if got is None:
@@ -1376,6 +1570,10 @@ class Python(Lang):
         rel = fn.file
         if depth > 3:
             return []
+        if kind == "d":         # "package.module.function", named in a settings file
+            module, _, attr = name.rpartition(".")
+            f = self.module_file(rel, module) if module else None
+            return self._as_fn(self._lookup(f, attr), "r") if f else []
         if kind in ("v", "w", "V"):
             cls = self._class_ref(fn, name, qual)
             if cls is None:
@@ -1406,6 +1604,9 @@ class Python(Lang):
                 return []
             m = self._class_method(rel, fn.container, name)
             if m is not None:
+                if m.abstract and qual == "self":
+                    # the base's method is a declaration: the call runs a subclass's (when they are few)
+                    return self._with_overrides((rel, fn.container), name, m, 1 + self.ix.settings.max_abstract_overrides)
                 return [m]
             # a mixin calling a method that another mixin of the same concrete class provides
             subs = self.subclasses.get(fn.container, [])
@@ -1505,19 +1706,104 @@ class Python(Lang):
                         else:
                             label = next((self.class_strs[(rel, cname)][a] for a in rule.get("name_attrs", [])
                                           if a in self.class_strs.get((rel, cname), {})), None)
+                            if not label and rule.get("name_file"):
+                                label = rule["name_file"].format(stem=rel.rsplit("/", 1)[-1].rsplit(".", 1)[0])
                             self.ix.entries.append(Entry(kind, label or fn.symbol, rel, fn.start, targets=[fn]))
                         break
+                self._inherited_entry(rel, cname, info, ancestors)
+
+    def _inherited_entry(self, rel: str, cname: str, info: dict, ancestors) -> None:
+        """A class a rule with `inherit = true` serves that defines none of the rule's methods: the method comes from one
+        of its bases in the repository (a GraphQL mutation that overrides only `save` / `clean_input` and inherits
+        `perform_mutation`). The class is the entry point when nothing in the repository subclasses it (a base meant
+        for others is not one); its targets are the inherited method and the class's own methods, which the inherited
+        one calls back."""
+        if self.subclasses.get(cname):
+            return
+        for mrx, brx, rule in self.class_rules:
+            if not rule.get("inherit") or any(mrx.search(m) for m in info["methods"]):
+                continue
+            if brx is not None and not any(brx.search(b) for b in ancestors(cname)):
+                continue
+            todo, seen, got = [b.split(".")[-1] for b in info["bases"]], set(), None
+            while todo and got is None and len(seen) < 64:
+                b = todo.pop(0)
+                if b in seen:
+                    continue
+                seen.add(b)
+                if self._class_homes is None:
+                    self._class_homes = defaultdict(list)
+                    for r, c in self.classes.items():
+                        for n, i in c.items():
+                            self._class_homes[n].append((r, i))
+                homes = self._class_homes.get(b, [])
+                if len(homes) != 1:
+                    continue
+                for mname, fn in homes[0][1]["methods"].items():
+                    if mrx.search(mname) and not fn.test:
+                        got = fn
+                        break
+                todo.extend(x.split(".")[-1] for x in homes[0][1]["bases"])
+            if got is None:
+                continue
+            own = [fn for fn in info["methods"].values() if not fn.test and not fn.name.startswith("__")]
+            self.ix.entries.append(Entry("http", f"{rule.get('method') or 'ANY'} {cname}", rel, info["line"], targets=[got] + own,
+                                         method=rule.get("method", "")))
+            return
+
+    def _mount_prefixes(self) -> None:
+        """A router mounted into another (`include_router`, `register_blueprint`): its routes get the parent's prefixes.
+        A router mounted twice keeps its own name."""
+        parents: dict[tuple[str, str], list] = defaultdict(list)
+        for rel, parent, ref, prefix in self.mounts:
+            head, _, var = ref.rpartition(".")
+            imports = self.imports.get(rel, {})
+            if not head and ref not in imports:
+                child = (rel, ref)
+            else:
+                imp = imports.get(head or ref)
+                if imp is None:
+                    continue
+                module, attr, level = imp
+                if head:
+                    child = (self.module_file(rel, ".".join(p for p in (module, attr) if p), level), var)
+                else:
+                    child = (self.module_file(rel, module, level), attr or "")
+            if child[0] and child[1]:
+                parents[child].append(((rel, parent), prefix))
+
+        def mount(key: tuple, depth: int = 0) -> str | None:
+            ps = parents.get(key)
+            if not ps:
+                return ""
+            if len(ps) > 1 or depth > 6:
+                return None
+            up = mount(ps[0][0], depth + 1)
+            return None if up is None else _join_path(_join_path(up, self.prefixes.get(ps[0][0], "")), ps[0][1])
+
+        for e, rel, var in self.routed:
+            pre = mount((rel, var))
+            if pre:
+                e.name = _http_name(e.method, _join_path(pre, _join_path(self.prefixes.get((rel, var), ""), e.path)))
 
     def finish(self):
+        self._mount_prefixes()
         self._class_entries()
         self._framework_edges()
+        by_product = set()      # files the product's own code imports (not tests)
         for rel in self.imports:
-            self.imported_files |= self._imported_files(rel)
+            got = self._imported_files(rel)
+            self.imported_files |= got
+            if not is_test_path(rel):
+                by_product |= got - {rel}
         for rel, (line, service) in self.main_files.items():
             mod = self.modfn[rel]
             if is_test_path(rel):
                 continue
-            self.ix.entries.append(Entry("main" if service else "cli", f"python {rel}", rel, line, targets=[mod]))
+            e = Entry("main" if service else "cli", f"python {rel}", rel, line, targets=[mod])
+            if not service and rel in by_product and rel in self.main_inline:
+                e.tag = "imported"      # the inline `__main__` block of a module the product imports: a demo or self-test
+            self.ix.entries.append(e)
 
 
 # --------------------------------------------------------------------------- Rust
@@ -1666,6 +1952,8 @@ class Rust(Lang):
 
     FN_RE = re.compile(rb"\bfn\s+(\w+)")
     INLINE_MOD_RE = re.compile(rb"\bmod\s+(\w+)\s*\{")
+    # clap: `#[derive(Subcommand)] enum Command { Add(AddArgs), Tx { #[command(subcommand)] command: TxCommand } }`
+    CLI_ENUM_RE = re.compile(rb"#\[derive\([^)]*\bSubcommand\b[^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?enum\s+(\w+)\s*\{")
     ALIAS_RE = re.compile(rb"\w\s+as\s+([a-z_]\w*)\s*[,;}]")
     MACRO_STR = re.compile(r'r#*"[\s\S]*?"#*|"(?:[^"\\]|\\.)*"')
     MACRO_CALL = re.compile(r"(?<![\w!.:])((?:[A-Za-z_]\w*\s*::\s*)*[a-z_]\w*)\s*\(")
@@ -1713,6 +2001,8 @@ class Rust(Lang):
         self.fn_bounds: dict[str, set[str]] = defaultdict(set)                    # generic free function -> names in its bounds
         self.http_attr: dict[int, Entry] = {}
         self.inline_mods: dict[str, set[str]] = {}
+        self.cli_enums: dict[str, str] = {}         # clap Subcommand enum -> its body
+        self.cli_prefix: dict[str, list[str]] | None = None
 
     def prescan(self, rel, src):
         for m in self.FN_RE.finditer(src):
@@ -1722,6 +2012,12 @@ class Rust(Lang):
         inline = {m.group(1).decode() for m in self.INLINE_MOD_RE.finditer(src)}
         if inline:
             self.inline_mods[rel] = inline
+        for m in self.CLI_ENUM_RE.finditer(src):
+            depth, j = 1, m.end()
+            while j < len(src) and depth:
+                depth += (src[j:j + 1] == b"{") - (src[j:j + 1] == b"}")
+                j += 1
+            self.cli_enums[m.group(1).decode()] = src[m.end():j].decode("utf-8", "replace")
         parts = rel.split("/")
         if "src" in parts:
             i = len(parts) - 1 - parts[::-1].index("src")
@@ -1739,6 +2035,10 @@ class Rust(Lang):
                 m = re.search(r'(?m)^\[package\][\s\S]*?^name\s*=\s*"([^"]+)"', cargo)
                 if m:
                     name = m.group(1)
+                # `[lib] name = "app_lib"`: the binary calls the library by this name (`app_lib::run()`)
+                lib = re.search(r'(?m)^\[lib\][^\[]*?^name\s*=\s*"([^"]+)"', cargo)
+                if lib:
+                    self.crate_names.setdefault(lib.group(1).replace("-", "_"), root)
             except OSError:
                 pass
             self.crate_names.setdefault(name.replace("-", "_"), root)
@@ -1748,7 +2048,7 @@ class Rust(Lang):
         if TREE_HOOK is not None:
             TREE_HOOK(self.name, self.language, rel, src, tree)
         caps = QueryCursor(self.q).captures(tree.root_node)
-        file_test = is_test_path(rel) or bool(re.search(r"(^|/)(tests?|[^/]*_tests?|test_[^/]*|testing|test_support|test_helpers|bench[^/]*)\.rs$|(^|/)benches/", rel))
+        file_test = is_test_path(rel) or bool(re.search(r"(^|/)(tests?|[^/]*_tests?|tests?_[^/]*|testing|test_support|test_helpers|bench[^/]*)\.rs$|(^|/)benches/", rel))
         uses = self.uses.setdefault(rel, {})
         for node in caps.get("use", []):
             for path, alias in self._expand_use(_t(node)):
@@ -1845,7 +2145,8 @@ class Rust(Lang):
                 elif kind == "main":
                     self.ix.entries.append(Entry("main", f"main {self._main_name(rel)}", rel, line, targets=[fn]))
                 elif kind == "http":
-                    method, path = self._attr_route(rel, rule, m, abody)
+                    # `name = "fn"`: called by name, not by path (a Tauri command, an MCP tool)
+                    method, path = (rule.get("method", ""), name) if rule.get("name") == "fn" else self._attr_route(rel, rule, m, abody)
                     if path is None:
                         continue
                     e = Entry("http", _http_name(method, path), rel, line, targets=[fn], path=path, method=method)
@@ -1872,6 +2173,11 @@ class Rust(Lang):
                     text = _t(f).replace(" ", "")
                     if self.call_pre.search(text):
                         self._spawn(rel, node, text, at(rel, node.start_byte))
+            if len(self.ix.by_file[rel]) != before:
+                self.link(rel, src)
+        if self.cli_enums and b"=>" in src and any(n.encode() + b"::" in src for n in self.cli_enums):
+            before = len(self.ix.by_file[rel])
+            self._cli_arms(rel, tree.root_node)
             if len(self.ix.by_file[rel]) != before:
                 self.link(rel, src)
         for node in caps.get("let", []):
@@ -1969,6 +2275,41 @@ class Rust(Lang):
             for m in self.MACRO_METHOD.finditer(text):
                 if m.group(1) in names:
                     owner.calls.append(("c", m.group(1), ".", line, -1))
+
+    def _cli_arms(self, rel: str, root: Node) -> None:
+        """A match arm on a clap subcommand (`Command::Add(args) => add(db, args)`) is where that command starts: a
+        command-line entry point named by the subcommand, under the commands that hold it (`cli tx add`)."""
+        if self.cli_prefix is None:
+            kebab = lambda v: re.sub(r"(?<=[a-z0-9])([A-Z])", r"-\1", v).lower()
+            parent: dict[str, tuple[str, str]] = {}
+            for name, body in self.cli_enums.items():
+                for m in re.finditer(r"\b([A-Z]\w*)\s*(\{[^{}]*\}|\([^()]*\))", body):
+                    for child in re.findall(r"\b[A-Z]\w*\b", m.group(2)):
+                        if child in self.cli_enums and child != name:
+                            parent.setdefault(child, (name, kebab(m.group(1))))
+            self.cli_prefix = {}
+            for name in self.cli_enums:
+                words, cur = [], name
+                while cur in parent and len(words) < 6:
+                    cur, word = parent[cur]
+                    words.insert(0, word)
+                self.cli_prefix[name] = words
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children)
+            if node.type != "match_arm":
+                continue
+            pat, value = node.child_by_field_name("pattern"), node.child_by_field_name("value")
+            m = re.search(r"\b(\w+)\s*::\s*([A-Z]\w*)", _t(pat)) if pat is not None and value is not None else None
+            if m is None or m.group(1) not in self.cli_enums or b"(" not in value.text:
+                continue            # an arm that calls nothing (a name, a flag) starts no work
+            owner = self.ix.at_byte(rel, node.start_byte)
+            if owner is None or owner.test:
+                continue
+            words = self.cli_prefix[m.group(1)] + [re.sub(r"(?<=[a-z0-9])([A-Z])", r"-\1", m.group(2)).lower()]
+            fn = self.add_fn(Fn(rel, "rust", "<command>", owner.symbol, owner.container, value, inline=True))
+            self.ix.entries.append(Entry("cli", "cli " + " ".join(words), rel, node.start_point[0] + 1, targets=[fn]))
 
     def _main_name(self, rel: str) -> str:
         root = self.crate_of[rel][0]
@@ -2599,6 +2940,7 @@ class Go(Lang):
         self.returns: dict[int, str] = {}                          # fn id -> first result type
         self.pkg_name: dict[str, str] = {}
         self.pkg_vars: dict[tuple[str, str], str] = {}             # (dir, package-level var) -> type text
+        self.pkg_var_file: dict[tuple[str, str], str] = {}         # (dir, package-level var made by a call or a literal) -> file
         self.dir_alias: dict[tuple[str, str], str] = {}            # (dir, import alias) -> package dir, first file wins
         self.test_support: set[str] = set()                        # files that import "testing"
         self.iface_embeds: dict[tuple[str, str], list[str]] = defaultdict(list)   # (dir, interface) -> embedded type texts
@@ -2633,6 +2975,38 @@ class Go(Lang):
             self.modules.sort(key=lambda t: -len(t[0]))
             if not self.modules:
                 self.modules.append(("\0", ""))
+
+    def _pkg_singleton(self, d: str, rel: str, node: Node) -> None:
+        """`var Users = newUserService()` / `var Users = &userService{}` at package level: the variable's type is what the
+        constructor of its own package returns, or the literal's type."""
+        names = [c for c in node.named_children if c.type == "identifier"]
+        value = node.child_by_field_name("value")
+        if len(names) != 1 or value is None or value.named_child_count != 1:
+            return
+        rhs = value.named_children[0]
+        if rhs.type == "unary_expression" and rhs.named_children:
+            rhs = rhs.named_children[-1]
+        if rhs.type == "composite_literal":
+            self.pkg_vars[(d, _t(names[0]))] = _go_type(_t(rhs.child_by_field_name("type")))
+        elif rhs.type == "call_expression":
+            cf = rhs.child_by_field_name("function")
+            if cf is not None and cf.type == "identifier":
+                self.pkg_vars[(d, _t(names[0]))] = "call:" + _t(cf)
+        self.pkg_var_file[(d, _t(names[0]))] = rel
+
+    def _pkg_var_type(self, d: str, name: str):
+        """Type of package `d`'s variable `name`, read from outside the package (`services.Users.Get(id)`)."""
+        t = self.pkg_vars.get((d, name))
+        if not t or t.startswith(("chain:", "sel:")) or t == "func":
+            return None
+        rel = self.pkg_var_file.get((d, name), "")
+        if t.startswith("call:"):
+            made = [c for c in self.funcs[d].get(t[5:], []) if not c.test]
+            rts = {self.returns.get(c.id, "") for c in made}
+            if len(rts) != 1:
+                return None
+            t, rel = next(iter(rts)), made[0].file
+        return self._named(d, rel, t) if t and rel else None
 
     def _import_dir(self, path: str) -> str | None:
         for mod, d in self.modules:
@@ -2710,6 +3084,10 @@ class Go(Lang):
                     for n in node.named_children:
                         if n.type == "identifier":
                             self.pkg_vars[(d, _t(n))] = _go_type(_t(typ))
+                else:
+                    decl = node.parent if node.parent.type == "var_declaration" else node.parent.parent
+                    if decl is not None and decl.parent is not None and decl.parent.type == "source_file":
+                        self._pkg_singleton(d, rel, node)
         for node in sorted(caps.get("func", []), key=lambda n: n.start_byte):
             name = _t(node.child_by_field_name("name"))
             recv = node.child_by_field_name("receiver")
@@ -2774,6 +3152,8 @@ class Go(Lang):
             if f is None:
                 continue
             text = _t(f) if f.end_byte - f.start_byte < 120 else ""
+            if not text and f.type == "selector_expression" and f.child_by_field_name("operand").type == "call_expression":
+                text = "x." + _t(f.child_by_field_name("field"))    # chi `r.With(mw(\n...\n)).Get("/x", h)`: the method decides
             if text and (self.call_pre.search(text) or text.rpartition(".")[2] in self.group_names):
                 regs.append((node, text, True))
             elif self.combo_names and self._combo(f) is not None:      # `m.Combo("/x").Get(a).<newline>Post(b)`
@@ -2786,6 +3166,8 @@ class Go(Lang):
                             a0.text[1:8].split(b" ")[0] in (b"GET", b"POST", b"PUT", b"PATCH", b"DELETE", b"HEAD", b"OPTIONS"):
                         regs.append((node, text, False))
         self.link(rel, src)
+        if b"Method" in src:
+            self._route_rows(rel, tree.root_node, is_test)
         pend = []
         for node, text, named in regs:
             pend.append(self._registration(rel, node, text, named))
@@ -2908,6 +3290,59 @@ class Go(Lang):
             args = node.child_by_field_name("arguments")
             owner.calls.append(("c", name, qual, node.start_point[0] + 1, args.named_child_count if args is not None else -1))
 
+    _ROW_METHOD = re.compile(r"^(?:http\.Method(\w+)|\"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\")$")
+    _ROW_KEYS = {"method": "method", "verb": "method", "httpmethod": "method",
+                 "path": "path", "pattern": "path", "endpoint": "path", "route": "path", "url": "path", "uri": "path",
+                 "handler": "handler", "handlerfunc": "handler", "handle": "handler", "func": "handler", "fn": "handler",
+                 "action": "handler"}
+
+    def _route_rows(self, rel: str, root: Node, is_test: bool) -> None:
+        """A route declared as a row of a table, mounted by a loop elsewhere (`{Method: http.MethodGet, Pattern:
+        "/x", Handler: h.list}` in a slice of structs a router ranges over): one http entry point per row. The prefix
+        the table is mounted under is not followed (`…/x`)."""
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            stack.extend(n.named_children)
+            if n.type != "literal_value":
+                continue
+            row: dict[str, Node] = {}
+            for kv in n.named_children:
+                if kv.type != "keyed_element" or kv.named_child_count < 2:
+                    continue
+                key = _t(kv.named_children[0]).lower()
+                val = kv.named_children[1]
+                val = val.named_children[0] if val.type == "literal_element" and val.named_children else val
+                role = self._ROW_KEYS.get(key)
+                if role:
+                    row[role] = val
+            m = self._ROW_METHOD.match(_t(row["method"])) if "method" in row else None
+            h = row.get("handler")
+            if m is None or h is None:
+                continue
+            method = (m.group(1) or m.group(2)).upper()
+            path = ""
+            if "path" in row:
+                path, _ok = self.ix.consts.eval("go", rel, _t(row["path"]))
+            line = n.start_point[0] + 1
+            owner = self.ix.at_byte(rel, n.start_byte)
+            if h.type == "func_literal":
+                targets = [self.add_fn(Fn(rel, "go", "<func>", owner.symbol if owner else "", owner.container if owner else "",
+                                          h, inline=True, test=is_test))]
+                pending = []
+            elif h.type == "identifier":
+                targets, pending = [], [(owner, ("r", _t(h), "", line, -1))]
+            elif h.type == "selector_expression":
+                op = h.child_by_field_name("operand")
+                targets, pending = [], [(owner, ("r", _t(h.child_by_field_name("field")), _t(op), line, -1))]
+            else:
+                continue
+            if owner is None and pending:
+                continue
+            full = _join_path("…", path) if path else "…"
+            self.ix.entries.append(Entry("http", _http_name(method, full), rel, line, targets=targets, pending=pending,
+                                         decl=owner, path=full, method=method))
+
     def _handler(self, rel: str, node: Node, owner: Fn | None, refs: list, targets: list, seen: set) -> None:
         line = node.start_point[0] + 1
         t = node.type
@@ -3022,6 +3457,9 @@ class Go(Lang):
         field = f.child_by_field_name("field") if f is not None and f.type == "selector_expression" else None
         line = (field or node).start_point[0] + 1
         recv = _t(f.child_by_field_name("operand")) if f is not None and f.type == "selector_expression" else ""
+        with_ = re.match(r"(\w+)\.With\(", recv)
+        if with_:       # chi `g.With(mw).Get(...)`: the routes are still `g`'s, under its prefix
+            recv = with_.group(1)
         # `g := r.Group("/api")`: remember the prefix on the variable
         if f is not None and f.type == "selector_expression" and _t(f.child_by_field_name("field")) in self.group_names:
             p = node.parent
@@ -3162,7 +3600,7 @@ class Go(Lang):
             return self._named(d, fn.file, t)
         head, _, field = expr.rpartition(".")
         if head in self.imports.get(fn.file, {}) and head not in vars_:
-            return None
+            return self._pkg_var_type(self.imports[fn.file][head], field)
         base = self._type_of(fn, head, depth + 1)
         if not base:
             return base
@@ -3863,6 +4301,12 @@ class PathRoles:
             self.roles.append((role, set(spec.get("dirs", [])), set(spec.get("tokens", [])),
                                [re.compile(p) for p in spec.get("files", [])]))
         self._cache: dict[str, str] = {}
+        self.skip: set[str] = set()         # directory names that say nothing here (see `mcp_tools`)
+
+    def mcp_tools(self) -> None:
+        """The repository registers MCP tools: its `tools/` directory holds their handlers, not tooling."""
+        self.skip = {"tools", "tool"}
+        self._cache.clear()
 
     def of_dir(self, d: str) -> str:
         got = self._cache.get(d)
@@ -3870,6 +4314,8 @@ class PathRoles:
             got = ""
             for seg in reversed([s for s in d.split("/") if s]):
                 low = seg.lower()
+                if low in self.skip:
+                    continue
                 words = set(re.split(r"[-_. ]+", low))
                 for role, dirs, tokens, _ in self.roles:
                     if low in dirs or words & tokens:
@@ -4127,6 +4573,10 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         ix, langs, entries, callers = build(root, by_lang, rules, wanted, progress, cfg)
     finally:
         TREE_HOOK = None
+    if KEEP_GRAPH:
+        global GRAPH
+        GRAPH = {"ix": ix, "langs": langs, "entries": entries, "callers": callers, "max_depth": cfg.max_depth,
+                 "max_nodes": cfg.max_nodes}
     lp = loops.Tracker(root, ix, langs, callers, entries, sites, loop_settings, prescan)
     by_target: dict[int, list[int]] = defaultdict(list)
     by_view: dict[tuple[str, str], list[int]] = defaultdict(list)       # Python view class -> its entry points
@@ -4176,7 +4626,7 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         paths: dict[int, list[int]] = {}
         keep = lp.keep(found, states)
         for e, state in states.items():
-            if not state[1] and not RECORD_PATHS and e not in keep:
+            if not state[1] and not RECORD_PATHS and e not in keep and entries[e].kind != "job":
                 continue
             edges, cur = [], state           # (callee, caller, implementations), walked from the entry point down
             while cur in parent:
@@ -4193,6 +4643,7 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         return found
 
     entry_sites = Counter()
+    entry_effects = Counter()       # call sites of other kinds (a call out, a publish) an entry point reaches
     extra_ids = {id(s) for s in extra}
     for s in sites + extra:
         s["role"], s["role_basis"], s["origins"], s["origin_count"] = "unknown", "path", [], 0
@@ -4228,6 +4679,10 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
                     found = {-1: 0}
         if in_test_fn and not s["is_test"]:
             s["is_test"] = True
+        if found and _handed_on(s):
+            # a template context processor runs what it evaluates; a queryset it hands to the template runs only where
+            # the template reads it (and the template may not): not counted as run on every rendered page
+            found = {e: h for e, h in found.items() if not (h == 0 and e >= 0 and entries[e].method == "RENDER")}
         if by_view and s["language"] == "python" and (fn is None or fn.module) and not s["is_test"]:
             # a statement written in a class body (`queryset = Site.objects.all()` of a view): the methods the framework
             # calls on that class, or on a class that inherits the attribute, are what runs it. Said as a guess.
@@ -4249,6 +4704,8 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
             ranked.append((ent.kind in TEST_KINDS, e in via, hops, KIND_ORDER.get(ent.kind, 9), ent.name, ent.kind, ent.file, ent.line, e))
             if id(s) not in extra_ids:
                 entry_sites[e] += 1
+            elif not s["is_test"]:
+                entry_effects[e] += 1
         real = [r for r in ranked if not r[0]]
         shown = sorted(real) if (real and not s["is_test"]) else sorted(ranked)
         if not s["is_test"]:
@@ -4257,7 +4714,12 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         else:
             counted = ranked
         s["origins"] = []
-        for r in shown[:cfg.max_origins]:
+        listed = shown[:cfg.max_origins]
+        # background work past the listed routes keeps the last place, with its path: a schedule is read from it (heat.py)
+        bg = next((r for r in shown if r[5] in ("job", "workflow", "activity", "consumer")), None)
+        if bg is not None and listed and bg not in listed and not any(r[5] == bg[5] for r in listed):
+            listed = listed[:-1] + [bg]
+        for r in listed:
             origin = {"kind": r[5], "name": r[4], "file": r[6], "line": r[7], "hops": r[2]}
             if r[1]:
                 # reached only through a call that was followed to several implementations: a static guess
@@ -4280,7 +4742,7 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
                     origin["via"].update(kind="framework", framework=why)
             # a kind's call site (extra) keeps its path: the heat of a finding (heat.py) reads the functions between
             # the site and the entry point, to find a measured statement in a caller up the chain
-            if (RECORD_PATHS or id(s) in extra_ids) and r[8] in paths:
+            if (RECORD_PATHS or id(s) in extra_ids or (r is bg and r[5] == "job" and r[2] > 0)) and r[8] in paths:
                 origin["path"] = [f"{ix.fns[i].file}:{ix.fns[i].start}-{ix.fns[i].end} {ix.fns[i].symbol}" for i in paths[r[8]]]
             lp.attach(s, origin, paths.get(r[8]))
             s["origins"].append(origin)
@@ -4301,20 +4763,47 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
             raise
         ix.errors += 1
         used = {}
+    if any(e.kind == "http" and str(e.name).startswith("MCP ") for e in entries):
+        roles.mcp_tools()
     _assign_roles(sites + extra, roles)
     for s in sites + extra:
         s.pop("_kinds", None)
         s.pop("_starts", None)
 
+    def at_start(e: Entry) -> bool:
+        """A background loop started, through its callers, by a startup hook or a process start."""
+        if not isinstance(e.decl, Fn):
+            return False
+        seen, todo = {e.decl.id}, deque([(e.decl.id, 0)])
+        while todo:
+            f, d = todo.popleft()
+            if any(entries[k].kind in ("main", "cli") for k in by_target.get(f, ())):
+                return True
+            if d < cfg.max_depth and len(seen) < cfg.max_nodes:
+                for c in callers.get(f, ()):
+                    if c not in seen:
+                        seen.add(c)
+                        todo.append((c, d + 1))
+        return False
+
     entry_points = []
     for i, e in enumerate(entries):
         n = entry_sites.get(i, 0)
+        no_store = False
         if not n and (e.kind in TEST_KINDS or e.loop_only or e.tag == "loop"):
-            continue        # tests and spawned loops that reach no query are noise in the listing
+            # tests and spawned loops that reach nothing are noise in the listing; a loop that calls out or publishes,
+            # or that a startup hook or a process start runs, is a job whose store was not found
+            if e.kind in TEST_KINDS or not (entry_effects.get(i) or at_start(e)):
+                continue
+            no_store = True
         entry_points.append({"kind": e.kind, "name": e.name, "file": e.file, "line": e.line,
-                             "symbol": e.targets[0].symbol if e.targets else "", "sites": n})
-    entry_points.sort(key=lambda e: (e["file"], e["line"], e["name"]))
-    live = [s for s in sites if not s["is_test"]]
+                             "symbol": e.targets[0].symbol if e.targets else "", "sites": n,
+                             **({"no_store": True} if no_store else {}), **({"imported": True} if e.tag == "imported" else {})})
+    entry_points.sort(key=lambda e: (e["file"], e["line"], e["name"], -e["sites"]))
+    # one registration read by two rules (a "use server" export that is also a wrapped action) is listed once
+    entry_points = [e for i, e in enumerate(entry_points) if not i or
+                    any(e[k] != entry_points[i - 1][k] for k in ("kind", "name", "file", "line"))]
+    live =[s for s in sites if not s["is_test"]]
     hops = Counter(s["origins"][0]["hops"] for s in live if s["origins"])
     guess_only = sum(1 for s in live if s["origins"] and not s.get("origin_count_certain"))
     return {
@@ -4335,6 +4824,13 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
             "result_use": used,
         },
     }
+
+
+def _handed_on(site: dict) -> bool:
+    """An ORM read the function hands on unevaluated (returned, or put in a dict or list): it runs where that is read."""
+    from . import orm_django as dj, orm_sqlalchemy as sa
+    notes = (site.get("orm") or {}).get("notes") or ""
+    return any(n in notes for n in (dj.RETURNED, dj.HANDED_ON, sa.RETURNED, sa.HANDED_ON))
 
 
 def _const_users(ix: Index, site: dict, const: str, wanted: dict) -> list[int]:
@@ -4465,6 +4961,8 @@ def _build_graph(ix: Index, langs: dict[str, Lang], entries: list[Entry]) -> dic
     # interface or a base class was followed to several definitions of the method: a guess, not a fact
     guessed: dict[tuple[int, int], int] = {}
     certain: set[tuple[int, int]] = set()
+    named: dict[tuple[int, int], int] = {}     # (callee, caller) -> line where the caller names the function as a value
+    called: set[tuple[int, int]] = set()
     for fn in ix.fns:
         lang = langs.get(fn.lang)
         if lang is None:
@@ -4486,7 +4984,7 @@ def _build_graph(ix: Index, langs: dict[str, Lang], entries: list[Entry]) -> dic
                     hit = memo[key] = (found, ix.by_name)
                 found, by_name = hit
                 owners = {(t.file.rpartition("/")[0] if t.lang == "go" else "", t.container)
-                          for t in found if t.container and t.id not in getattr(lang, "abstract", ())}
+                          for t in found if t.container and t.id not in getattr(lang, "abstract", ()) and not t.abstract}
                 fan = len(owners) if len(owners) > 1 and len({t.name for t in found}) == 1 else 0
                 fan = fan or ix.fanout.get((fn.id, call[1]), 0)
                 if not fan and by_name and found:
@@ -4494,6 +4992,10 @@ def _build_graph(ix: Index, langs: dict[str, Lang], entries: list[Entry]) -> dic
                 for t in found:
                     if t.id != fn.id and not (call[0] == "r" and t.id in handlers):
                         callers[t.id].add(fn.id)
+                        if call[0] == "r":
+                            named.setdefault((t.id, fn.id), call[3])
+                        else:
+                            called.add((t.id, fn.id))
                         if fan:
                             guessed[(t.id, fn.id)] = max(fan, guessed.get((t.id, fn.id), fan))
                         else:
@@ -4511,6 +5013,7 @@ def _build_graph(ix: Index, langs: dict[str, Lang], entries: list[Entry]) -> dic
             callers[callee].add(caller)
             guessed.setdefault((callee, caller), 1)
     ix.guessed = {k: n for k, n in guessed.items() if k not in certain}
+    ix.named_only = {k: n for k, n in named.items() if k not in called}     # edges only because the caller names the function
     return {k: sorted(v) for k, v in callers.items()}
 
 
@@ -4572,3 +5075,8 @@ try:        # TypeScript / JavaScript live in their own file and register themse
     from . import origins_ts  # noqa: E402,F401
 except ImportError:     # a grammar that is not installed must not stop discovery
     pass
+for _mod in ("origins_kt", "origins_rb", "origins_ex"):     # Kotlin, Ruby, Elixir: the same, one file each
+    try:
+        __import__(f"codecop.discover.{_mod}")
+    except ImportError:
+        pass

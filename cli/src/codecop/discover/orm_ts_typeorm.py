@@ -46,8 +46,35 @@ QB_TERMINAL = {"getMany", "getOne", "getOneOrFail", "getRawMany", "getRawOne", "
                "getExists", "stream", "getRawAndEntities", "getSql", "getQuery", "getQueryAndParameters"}
 
 
+_STRATEGY_CLASS = re.compile(r"class\s+([A-Za-z_][\w$]*)\s+extends\s+(?:\w+\.)?DefaultNamingStrategy\b")
+_STRATEGY_USE = re.compile(r"namingStrategy\s*:\s*new\s+(?:\w+\.)?([A-Za-z_][\w$]*)")
+
+
 def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
+class Naming:
+    """The DataSource's naming strategy: typeorm-naming-strategies' SnakeNamingStrategy, or a class of the repository that
+    extends DefaultNamingStrategy with snakeCase. With it, columns named after their property and default join columns
+    are snake_case (a name given in the decorator is kept)."""
+
+    def __init__(self):
+        self.snake_classes = {"SnakeNamingStrategy"}
+        self.used: set[str] = set()
+
+    def add(self, src: bytes) -> None:
+        if b"NamingStrategy" not in src:
+            return
+        text = src.decode("utf-8", "replace")
+        for m in _STRATEGY_CLASS.finditer(text):
+            if "snakeCase(" in text[m.end():m.end() + 4000]:
+                self.snake_classes.add(m.group(1))
+        self.used |= set(_STRATEGY_USE.findall(text))
+
+    @property
+    def snake(self) -> bool:
+        return bool(self.used & self.snake_classes)
 
 
 class Entity:
@@ -58,6 +85,7 @@ class Entity:
         self.is_entity = False
         self.base = ""
         self.columns: dict[str, str] = {}       # property -> column
+        self.named: set[str] = set()            # properties whose column name is given (`name:`): no naming strategy
         self.pk: list[str] = []
         self.deleted_at = ""                    # property of the @DeleteDateColumn
         self.relations: dict[str, dict] = {}    # property -> {kind, target, join_column, inverse, join_table}
@@ -133,6 +161,8 @@ def read_entities(rel: str, src: bytes) -> list[Entity]:
                 name, dargs, dkw = dec_parts(d)
                 if name in COLUMN_DECORATORS:
                     ent.columns[prop] = o.string_value(dkw.get("name")) or prop
+                    if o.string_value(dkw.get("name")):
+                        ent.named.add(prop)
                     if name.startswith("Primary") or txt(dkw.get("primary")) == "true":
                         ent.pk.append(prop)
                     if name == "DeleteDateColumn":
@@ -170,8 +200,10 @@ class Library:
         self.active = True
         self.by_class: dict[str, list[Entity]] = {}
         self._deps_ok: dict[int, bool] = {}
+        self.naming = Naming()
 
     def wants(self, rel: str, src: bytes, deps) -> bool:
+        self.naming.add(src)
         if b"@Entity(" in src or b"Column(" in src and b"typeorm" in src:
             try:
                 for e in read_entities(rel, src):
@@ -182,7 +214,15 @@ class Library:
             return False
         return bool(PRE.search(src))
 
+    @property
+    def snake(self) -> bool:
+        return self.naming.snake
+
     def prepare(self, wanted) -> None:
+        if self.snake:
+            for ents in self.by_class.values():
+                for e in ents:
+                    e.columns = {p: (c if p in e.named else _snake(p)) for p, c in e.columns.items()}
         # columns and relations inherited from base classes
         def fill(e: Entity, seen: set) -> None:
             if not e.base or e.cls in seen:
@@ -389,7 +429,9 @@ class Base:
     def fk(self, ent: Entity, prop: str) -> str:
         rel = ent.relations[prop]
         jc = rel.get("join_column") or {}
-        return jc.get("name") or prop + "Id"
+        if jc.get("name"):
+            return jc["name"]
+        return _snake(f"{prop}_{jc.get('referenced') or 'id'}") if self.lib.snake else prop + "Id"
 
     def target(self, ent: Entity, prop: str) -> Entity | None:
         rel = ent.relations.get(prop)

@@ -147,7 +147,7 @@ class SqlProject:
             self.fks.extend(D.foreign_keys(stmt))
             t = self.tables.get(table)
             if t is not None:
-                for cm in re.finditer(rf"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})\s+([^,]+)", rest, re.I):
+                for cm in re.finditer(rf"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})\s+((?:[^,()]|\([^()]*\))+)", rest, re.I):
                     col = D.unquote(cm.group(1))
                     stop = D.TYPE_END.search(" " + cm.group(2))
                     t.columns.setdefault(col, (cm.group(2)[:stop.start() - 1] if stop else cm.group(2)).strip())

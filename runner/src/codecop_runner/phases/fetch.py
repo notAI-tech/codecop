@@ -1,6 +1,7 @@
 """Phase 1, fetch: clone through the gateway into the job's `src` volume, in the job image, as the fetch user.
 
-No submodules, no LFS, hooks off (core.hooksPath=/dev/null), core.symlinks=false, only the http protocol (the
+A scoped job (job.scope.paths: folders of the repository) gets a sparse checkout of those folders and the files at the
+top; what was left out is counted (fetched.scope). No submodules, no LFS, hooks off (core.hooksPath=/dev/null), core.symlinks=false, only the http protocol (the
 gateway), no credential in the container: the gateway adds it. The head commit is checked out (not a merge commit:
 line numbers must match the head); a pull request also gets the base branch as origin/<base>. Execute bits are
 stripped. A pull-request job's out volume is seeded with a copy of the repository's state volume (earlier agent
@@ -48,6 +49,19 @@ if [ -n "$QJ_BRANCH" ]; then
 else
   git checkout -q --detach "$target"
 fi
+# what the repository holds at the top: folders with their file counts, files at the top, submodules (never fetched)
+git ls-tree -r HEAD | awk -F'\t' '{split($1, a, " "); if (a[2] != "blob") next; n = split($2, p, "/"); if (n > 1) c[p[1]]++; else r++}
+  END {for (k in c) printf "@top %d\t%s\n", c[k], k; printf "@root %d\n", r + 0}'
+git ls-tree -r HEAD | awk -F'\t' '{split($1, a, " "); if (a[2] == "commit") print "@sub " $2}'
+if [ -n "${QJ_PATHS:-}" ]; then
+  # a job scoped to some folders: only those (and the files at the top) are in the working tree
+  printf '%s\n' "$QJ_PATHS" > /tmp/qj-scope
+  git sparse-checkout set --cone --stdin < /tmp/qj-scope
+  while IFS= read -r p; do
+    printf '@path %d\t%s\n' "$(git ls-tree -r HEAD -- "$p" | awk -F'\t' '{split($1, a, " "); if (a[2] == "blob") n++} END {print n + 0}')" "$p"
+  done < /tmp/qj-scope
+  printf '@kept %d\n' "$(git ls-files -t | grep -c '^H ' || true)"
+fi
 chmod -R a-x+X "$d"
 head=$(git rev-parse HEAD)
 files=$(git ls-files | wc -l)
@@ -62,6 +76,58 @@ TRANSIENT = re.compile(r"returned error: 5\d\d|error: 5\d\d|Could not resolve ho
 NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 REF = re.compile(r"^[A-Za-z0-9._/@^~-]{1,250}$")
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+PATH = re.compile(r"^[A-Za-z0-9._@+-][A-Za-z0-9._@+ /-]{0,299}$")
+TOP = re.compile(r"^@top (\d+)\t(.+)$")
+SUB = re.compile(r"^@sub (.+)$")
+GOT = re.compile(r"^@path (\d+)\t(.+)$")
+
+
+def scope_paths(job: dict) -> list[str] | None:
+    """The folders a scoped job checks out (job.scope.paths), cleaned; [] for the whole repository; None when one is not
+    a plain relative folder path (the console checks them too)."""
+    raw = (job.get("scope") or {}).get("paths") or []
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for p in raw:
+        p = str(p).strip().strip("/")
+        if not p or not PATH.match(p) or ".." in p.split("/") or "//" in p:
+            return None
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def tree_of(lines: list[str]) -> dict:
+    """The repository's top level as the fetch saw it: folders with their file counts, files at the top, submodules."""
+    folders, subs, root = [], [], 0
+    for line in lines:
+        m = TOP.match(line)
+        if m and PATH.match(m.group(2)):
+            folders.append({"name": m.group(2), "files": int(m.group(1))})
+        elif line.startswith("@root "):
+            root = int(line.split()[1]) if line.split()[1].isdigit() else 0
+        elif (m := SUB.match(line)) and PATH.match(m.group(1)):
+            subs.append(m.group(1))
+    return {"folders": sorted(folders, key=lambda f: f["name"])[:500], "root_files": root, "submodules": sorted(subs)[:200]}
+
+
+def scope_report(job: dict, paths: list[str], lines: list[str], tree: dict) -> dict:
+    """What a scoped job looked at and what it left out, as counts: files in its folders and at the top, the rest by
+    reason (outside the scope; a submodule, never fetched; a path that matched no file)."""
+    got = {m.group(2): int(m.group(1)) for line in lines if (m := GOT.match(line))}
+    kept = next((int(line.split()[1]) for line in lines if line.startswith("@kept ") and line.split()[1].isdigit()), None)
+    total = sum(f["files"] for f in tree["folders"]) + tree["root_files"]
+    subs = [p for p in paths if p in tree["submodules"] or any(p.startswith(s + "/") for s in tree["submodules"])]
+    tops = {p.split("/", 1)[0] for p in paths}
+    return {"parts": [str(x)[:100] for x in (job.get("scope") or {}).get("parts") or []][:50], "paths": paths,
+            "files_total": total, "files_in": kept if kept is not None else sum(got.values()) + tree["root_files"],
+            "files_at_top": tree["root_files"], "folders_total": len(tree["folders"]),
+            "folders_in": sum(1 for f in tree["folders"] if f["name"] in tops),
+            "paths_files": got, "matched_nothing": [p for p in paths if not got.get(p) and p not in subs],
+            "submodules": subs, "submodules_total": len(tree["submodules"])}
 
 
 def branch_for(job: dict) -> str:
@@ -79,11 +145,43 @@ def branch_for(job: dict) -> str:
     return name if REF.match(name or "x") and ".." not in name else ""
 
 
+def fetch_package_sources(ctx, mounts) -> list[dict]:
+    """The frontend part's package sources (job.frontend.package_sources: connected repositories the server could
+    clone) into /src/.codecop-pkg-<n>, through the gateway's gitsrc route, the same script as the repository's clone
+    (no hooks, no submodules, no credential in the container). [{name, repo (the path for the CLI), subdir, ref, shown,
+    unavailable}]: the CLI builds and packs each in its sandbox (CODECOP_UI_PACKAGE_SOURCES)."""
+    srcs = ((ctx.job.get("frontend") or {}).get("package_sources") or [])[:20]
+    out = []
+    for i, s in enumerate(srcs):
+        if not isinstance(s, dict):
+            continue
+        ref = str(s.get("ref") or "HEAD")
+        rec = {"name": str(s.get("name") or ""), "repo": f"/src/.codecop-pkg-{i}", "subdir": str(s.get("subdir") or ""),
+               "ref": "", "shown": f"{s.get('repo') or '?'}@{ref}"}
+        if s.get("unavailable") or ctx.local_source or not REF.match(ref):
+            out.append({**rec, "unavailable": str(s.get("unavailable") or "not cloned in a local run" if ctx.local_source
+                                                    else s.get("unavailable") or "the ref has unexpected characters")})
+            continue
+        env = {"QJ_NAME": f".codecop-pkg-{i}", "QJ_REF": ref, "QJ_PATHS": "", "QJ_BASE_REF": "", "QJ_HEAD_SHA": "",
+               "QJ_REMOTE": f"http://gateway:8080/gitsrc/{i}", "QJ_BRANCH": "", "QJ_DEPTH": "1", "QJ_PROTOCOL": "http",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1", "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/home/codecop",
+               "QJ_SAFE": ""}
+        ctx.gateway.open("gitsrc")
+        try:
+            code = ctx.run_container(f"fetch-pkg-{i}", ["sh", "-c", FETCH_SCRIPT], env=env, mounts=mounts[:1],
+                                     networks=[ctx.networks["ctl"]], user=ctx.FETCH_UID, on_line=lambda _l: None,
+                                     on_err=lambda _l: None)
+        finally:
+            ctx.gateway.close("gitsrc")
+        out.append(rec if code == 0 else {**rec, "unavailable": f"could not be cloned (exit {code})"})
+    return out
+
+
 class FetchPhase(Phase):
     name = "fetch"
 
     def applies(self, ctx) -> bool:
-        return bool(ctx.job.get("repo")) and ctx.job.get("kind") in ("scan", "pr_scan", "build")
+        return bool(ctx.job.get("repo")) and ctx.job.get("kind") in ("scan", "pr_scan", "build", "map")
 
     def run(self, ctx) -> PhaseResult:
         job = ctx.job
@@ -106,7 +204,10 @@ class FetchPhase(Phase):
             protocol, remote = "file", "file:///upstream"
         else:
             ctx.gateway.open("git")
-        env = {"QJ_NAME": name, "QJ_REF": ref, "QJ_BASE_REF": base, "QJ_HEAD_SHA": head_sha, "QJ_REMOTE": remote,
+        paths = scope_paths(job)
+        if paths is None:
+            return PhaseResult(False, message="the job's scope names a path that is not a plain folder path", state_reason="clone_failed")
+        env = {"QJ_NAME": name, "QJ_REF": ref, "QJ_PATHS": "\n".join(paths), "QJ_BASE_REF": base, "QJ_HEAD_SHA": head_sha, "QJ_REMOTE": remote,
                "QJ_BRANCH": branch_for(job), "QJ_DEPTH": str(int(getattr(ctx.opts, "attribution_depth", 0) or 0)),
                "QJ_PROTOCOL": protocol, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
                "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/home/codecop",
@@ -137,7 +238,10 @@ class FetchPhase(Phase):
         got_sha, got_base = str(info.get("head_sha", "")), str(info.get("base_ref", ""))
         if not SHA.match(got_sha) or (got_base and not REF.match(got_base)):
             return PhaseResult(False, code, "fetch did not report the checked-out commit", state_reason="clone_failed")
-        ctx.fetched = {"head_sha": got_sha, "base_ref": got_base or base, "files": info.get("files")}
+        ctx.fetched = {"head_sha": got_sha, "base_ref": got_base or base, "files": info.get("files"), "tree": tree_of(lines)}
+        if paths:
+            ctx.fetched["scope"] = scope_report(job, paths, lines, ctx.fetched["tree"])
+        ctx.package_sources = fetch_package_sources(ctx, mounts)
         if ctx.seed_from:       # a pull request: copy of the state volume, never the volume itself
             ctx.run_container("seed", ["sh", "-c", SEED_SCRIPT], mounts=[(ctx.seed_from, "/state", True),
                                                                         (ctx.volumes["out"], "/out", False)],

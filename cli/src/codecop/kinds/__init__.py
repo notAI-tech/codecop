@@ -1,9 +1,10 @@
 """Kinds of finding: the shared contract and the registry that lets CodeCop carry findings that are not SQL queries.
 
 A finding has a `kind` (`query`: today's, the default when absent; `regex`; `transaction`; room for more), a `harm`
-(`speed`, `correctness`: a wrong result under concurrency such as a lost update, a duplicate or a deadlock, or `both`) and
+(`speed`, `correctness`: a wrong result, measured, such as a lost update, a duplicate or a read the client cuts at its row
+cap, or `both`) and
 a `proof`: one unit that says how it was verified, the same shape for every kind (`proof()` below; docs/kinds.md is the
-contract). The four outcome states are shared (fixed, blocked shown as "Needs another fix", not_judged, nothing_to_gain);
+contract). The four outcome states are shared (fixed, blocked shown as "Problem found, no fix yet", not_judged, nothing_to_gain);
 a kind's own reason codes carry its name as a prefix (`regex.input_bounded`), and the generic codes in `GENERIC_REASONS`
 need none.
 
@@ -14,6 +15,7 @@ A kind is a `Kind` subclass registered with `@register`. Its hooks, each optiona
     questions(ctx, cands)    budget items (ctx.item(...)) for what rules cannot judge: one run budget, one queue
     ask(ctx, cands, runner)  the paid call for the chosen candidates; answers go to ctx.verdicts (per item)
     verify(ctx, cands)       findings (finding(...)) with their proof and outcome: the sandbox verifier
+    coverage(ctx, sites)     what it did not look at, as counts ({line, ...}): shown after the kind's counts
     report_html(ctx, found)  an extra section of report.html; handoff(finding) the hand-off text (default: generic)
 
 `pipeline.py` runs them; `testkind.py` is the built-in kind used only by tests (hidden: never on unless asked for).
@@ -30,17 +32,18 @@ from typing import Any
 SCHEMA_VERSION = 1
 QUERY = "query"
 # the documented kinds (docs/kinds.md): reserved names
-PLANNED = ("query", "regex", "transaction", "calls", "dbshape", "dbconn", "loop", "setup", "vector")
+PLANNED = ("query", "regex", "transaction", "calls", "dbshape", "dbconn", "loop", "setup", "vector", "migration", "llm")
 NAME = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
 STATES = ("fixed", "blocked", "not_judged", "nothing_to_gain")
-HARMS = ("speed", "correctness", "both")
+HARMS = ("speed", "correctness", "both", "cost")
 # where a proof's numbers come from: the sandbox measured them, production measured them, or someone claimed them
 SOURCES = ("sandbox", "production", "claimed")
 BETTER = ("lower", "higher")
 # The sameness check, by kind: each kind names its own (a new kind adds its name here and to the server's words).
 SAMENESS = {"query": "same_rows", "regex": "same_matches", "transaction": "same_final_state", "calls": "same_output",
             "testkind": "same_output", "dbshape": "same_rows", "dbconn": "same_output", "loop": "same_output", "setup": "same_output", "rls": "same_rows",
-            "vector": "same_output"}
+            "vector": "same_output", "migration": "same_schema", "scale": "same_rows",
+            "llm": "same_output"}
 # How a proof ran (docs/kinds.md "proof levels"): replay = CodeCop's own harness calls the library on generated inputs (no
 # line of the repository runs); snippet and function are later slices (the exec container).
 LEVELS = ("replay", "snippet", "function")
@@ -55,6 +58,7 @@ GENERIC_REASONS = {
     "no_gain_measured": "blocked",          # measured: no fix gains beyond the spread of the repeated runs
     "fix_results_differ": "blocked",        # a fix gained, the sameness check failed: a trade-off, never fixed
     "no_variant_proposed": "blocked",       # nothing was proposed to measure
+    "fix_not_asked": "blocked",             # measured, the fix never asked for (budget or a free pass; fixasked.py)
     "not_asked": "not_judged",              # waits on the agent: not asked yet (the run budget, or --no-agent)
     "agent_no_answer": "not_judged",
     "agent_failed": "not_judged",
@@ -62,18 +66,24 @@ GENERIC_REASONS = {
     "sandbox_could_not_run": "not_judged",
     "internal_error": "not_judged",         # CodeCop itself failed on this item; the traceback is in errors.log under evidence.error_id
     "needs_production_fact": "not_judged",  # the gain depends on a size or rate nobody measured
+    "good_practice": "not_judged",          # replayed, same results, the fix right at any size; the size is assumed ("Good practice")
     "exec_level": "not_judged",             # needs a higher proof level (a lifted snippet) than replay; the detail in evidence.code
     "exec_refused": "not_judged",           # the exec container refused the run (a fork, or the audit saw a network call or a write
                                             # outside the scratch directory); evidence.code
     "exec_could_not_run": "not_judged",     # the exec container could not run it; evidence.code from exec.CODES (cannot_lift, ...)
     "already_cheap_measured": "nothing_to_gain",
     "negligible_gain": "nothing_to_gain",   # "Low value fix": verified, the saving is negligible at the plausible size
+    # the review before a measured fix is called proven (sceptic.py)
+    "review_not_a_finding": "nothing_to_gain",
+    "review_fix_not_proven": "blocked",
+    "measured_not_reviewed": "not_judged",
 }
 GENERIC_WORDS = {
     "verified": "a fix gains beyond the spread, same result",
     "no_gain_measured": "no fix gains beyond the spread",
     "fix_results_differ": "a fix gains, the result differs (a trade-off)",
     "no_variant_proposed": "no fix was proposed",
+    "fix_not_asked": "the fix was not asked for yet (budget): a top-up asks it",
     "not_asked": "not asked yet",
     "agent_no_answer": "examined, the agent returned nothing",
     "agent_failed": "its agent call failed",
@@ -81,14 +91,18 @@ GENERIC_WORDS = {
     "sandbox_could_not_run": "the sandbox could not run it",
     "internal_error": "could not be judged: internal error",
     "needs_production_fact": "needs a production fact",
+    "good_practice": "good practice: the fix is right at any size, measured only at an assumed one",
     "exec_level": "needs a higher execution level (a lifted snippet)",
     "exec_refused": "the run was refused",
     "exec_could_not_run": "the code could not be run",
     "already_cheap_measured": "already cheap (measured)",
     "negligible_gain": "Low value fix: verified, the saving is negligible at the plausible size",
+    "review_not_a_finding": "measured, and not a problem here (the review says why)",
+    "review_fix_not_proven": "measured, not proven: part of it was not measured",
+    "measured_not_reviewed": "measured, not reviewed yet",
 }
 STATE_WORDS = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
-HARM_WORDS = {"speed": "speed", "correctness": "wrong results under concurrency", "both": "speed and wrong results under concurrency"}
+HARM_WORDS = {"speed": "speed", "cost": "cost: tokens paid for again on every call (estimated)", "correctness": "correctness bugs under concurrency", "both": "speed and correctness bugs under concurrency"}
 
 
 def negligible_ms(root) -> float:
@@ -101,12 +115,108 @@ def negligible_ms(root) -> float:
         return 0.5
 
 
-def harm_words(kind: str, harm: str) -> str:
-    """The words of a harm for one kind: a kind may say what its correctness harm is (`Kind.harm_words`), such as a call
-    that can hang, instead of the shared "wrong results under concurrency"."""
+# The labels a correctness harm is shown under: a wrong result ("Correctness bug"), an error that appears only past a size
+# the sandbox reached ("Fails at scale"), or a call or statement that can hang (the kind's own words). The server's words
+# are the same (backend kinds.BUG, kinds.SCALE).
+BUG = "Correctness bug"
+SCALE = "Fails at scale"
+# A sub-label of a Good practice row, never a harm: the fix matters under a high rate (`only_at_scale` on the finding, or
+# the rule's own entry in `Kind.throughput_rules`).
+HIGH_THROUGHPUT = "For high throughput"
+
+
+def harm_label(kind: str, rule: str = "") -> str:
+    """"bug", "scale" or "hang": what a correctness harm of this kind and rule is. A rule's own entry
+    (`Kind.rule_harm`) comes first, then the kind's (`harm_is_bug`, `fails_at_scale`)."""
+    k = get(kind) if kind else None
+    own = ((getattr(k, "rule_harm", None) or {}).get(rule) if rule else None) or ()
+    if own:
+        return own[1]
+    if k is not None and getattr(k, "fails_at_scale", False):
+        return "scale"
+    return "bug" if k is None or getattr(k, "harm_is_bug", True) else "hang"
+
+
+def harm_words(kind: str, harm: str, rule: str = "") -> str:
+    """The words of a harm for one kind: a rule may have its own (`Kind.rule_harm`), then the kind's (`Kind.harm_words`),
+    such as a call that can hang, instead of the shared "correctness bugs under concurrency"."""
     k = REGISTRY.get(kind) if kind else None
+    by_rule = ((getattr(k, "rule_harm", None) or {}).get(rule) if rule and harm in ("correctness", "both") else None) or ()
+    if by_rule:
+        return by_rule[0]
     own = getattr(k, "harm_words", None) or {}
     return own.get(harm) or HARM_WORDS.get(harm, harm)
+
+
+def rule_of(f: dict) -> str:
+    """The rule that made a finding: `rule`, else the transaction kind's `scenario`."""
+    v = f.get("rule") or f.get("scenario") or ""
+    return v if isinstance(v, str) else ""
+
+
+def _shown(f: dict) -> bool:
+    state = (f.get("outcome") or {}).get("state") if isinstance(f.get("outcome"), dict) else f.get("state")
+    return f.get("harm") in ("correctness", "both") and state in ("fixed", "blocked")
+
+
+# A finding's family when it is not the kind's own sort (Kind.rule_family): its tag in lists and its words in a count.
+FAMILY_WORDS = {"logic": "logic bugs (a wrong result of the code's own logic)",
+                "row cap": "row caps (a read or a list silently cut short)"}
+
+
+def family_of(f: dict) -> str:
+    """What a finding is, in one word or two: the kind's name, or its rule's own family (a logic bug, a row cap) when the
+    kind files findings of another sort (the transaction kind holds the hunts' proved leads)."""
+    kind = str(f.get("kind") or "query")
+    k = get(kind)
+    if k is None:
+        return kind
+    fam = getattr(k, "family", None)
+    got = fam(f) if callable(fam) else None
+    return got or (getattr(k, "rule_family", None) or {}).get(rule_of(f)) or kind
+
+
+def is_bug(f: dict) -> bool:
+    """A finding that shows a correctness bug: a correctness harm its outcome showed (fixed or blocked), whose kind or rule
+    says the harm is a wrong result. One the review calls rare (likely.py) is labelled so and not counted as one."""
+    from ..likely import is_rare
+    return _shown(f) and harm_label(f.get("kind") or "", rule_of(f)) == "bug" and not is_rare(f)
+
+
+def is_scale(f: dict) -> bool:
+    """A finding that shows it fails at scale: the sandbox reached the size where it breaks and the review of its code read
+    it (showgate.py); not reviewed yet or set aside, it is not one."""
+    state = (f.get("outcome") or {}).get("state") if isinstance(f.get("outcome"), dict) else f.get("state")
+    return f.get("harm") in ("correctness", "both") and state in ("fixed", "blocked") \
+        and harm_label(f.get("kind") or "", rule_of(f)) == "scale"
+
+
+def high_throughput(f: dict) -> bool:
+    """A Good practice row that carries the sub-label "For high throughput"."""
+    if f.get("only_at_scale") is True:
+        return True
+    k = get(f.get("kind") or "")
+    return bool(k is not None and rule_of(f) and rule_of(f) in (getattr(k, "throughput_rules", None) or ()))
+
+
+def correctness_bugs(kinds_meta: dict) -> int:
+    """Correctness bugs over every kind (`findings.json` `kinds`, whose harm counts only findings that showed it): one
+    figure counted apart from verified fixes. A kind whose correctness harm is its own (a call that can hang, a failure
+    past a size) is not one. `bugs`, counted per finding (pipeline.summary), wins over the kind's harm counts."""
+    n = 0
+    for name, meta in (kinds_meta or {}).items():
+        meta = meta or {}
+        if isinstance(meta.get("bugs"), int):
+            n += meta["bugs"]
+            continue
+        if harm_label(name) == "bug":
+            n += sum(int(v or 0) for h, v in (meta.get("harm") or {}).items() if h in ("correctness", "both"))
+    return n
+
+
+def fails_at_scale(kinds_meta: dict) -> int:
+    """Findings that fail past a size the sandbox reached, over every kind: counted apart from fixes and from bugs."""
+    return sum(int((meta or {}).get("scale") or 0) for meta in (kinds_meta or {}).values())
 
 
 class ContractError(ValueError):
@@ -134,7 +244,20 @@ class Kind:
     measures: dict[str, tuple[str, str]] = {}
     # One agent question kind in the run budget's queue (budget.py): items per call and the first-run prior per item.
     items_per_call: int = 20
+    harm_is_bug: bool = True        # its correctness harm is a wrong result ("Correctness bug"), not a call that can hang
+    fails_at_scale: bool = False    # its correctness harm is an error past a size the sandbox reached ("Fails at scale")
+    # A rule's own words for its correctness harm: rule -> (words, "bug" | "scale" | "hang"); the finding's `rule` picks it.
+    rule_harm: dict[str, tuple[str, str]] = {}
+    throughput_rules: tuple[str, ...] = ()     # rules whose Good practice rows carry "For high throughput"
+    # What a finding is, when a rule's finding is not of the kind's own sort: rule -> family (a key of FAMILY_WORDS); the
+    # transaction kind files the hunts' logic bugs and row caps under its rules (kinds/transaction: rule_family, family)
+    rule_family: dict[str, str] = {}
     cost_per_item_usd: tuple[float, float] = (0.03, 0.06)
+    own_review: bool = False        # its blocked findings were shown by its own proof (sceptic.py's code-reading review,
+                                    # whose set-aside reasons such as client code do not apply, skips them)
+    scoped_sites: bool = False      # its count of sites is what `rules` kept (the scope: a PR check's changed elements),
+                                    # not the whole inventory `discover` listed
+    unit: str = "call site"         # one site, in the count line ("42 call sites", "28 elements")
 
     # hooks ------------------------------------------------------------------------------------------------------------
     def discover(self, ctx: "Context") -> list[dict]:
@@ -154,6 +277,10 @@ class Kind:
 
     def report_html(self, ctx: "Context", findings: list[dict]) -> str:
         return ""
+
+    def coverage(self, ctx: "Context", sites: list[dict]) -> dict | None:
+        """What the kind did not look at, as counts: {line: one compact line, ...detail}; None when it looked at everything."""
+        return None
 
     def handoff(self, finding: dict) -> str:
         return handoff_text(finding)
@@ -219,6 +346,10 @@ def _load_builtin() -> None:
     from . import setup  # noqa: F401  (a schema, template or validator built, or a config file parsed, on every call)
     from . import rls  # noqa: F401  (row-level security policies: per-row auth calls, unindexed policy filters)
     from . import resultset  # noqa: F401  (whole result sets read into memory where a part or a stream is needed)
+    from . import migration  # noqa: F401  (migrations of a change that make readers or writers of a table wait)
+    from . import scale  # noqa: F401  (statements that fail past a size: an id list past the driver's bind-parameter limit)
+    from . import ui  # noqa: F401  (the frontend part: interactive elements, product profile, coverage per element)
+    from . import llm  # noqa: F401  (requests to language models: prompt cache order, unchecked truncation, reasoning caps)
 
 
 def parse_list(text: Any) -> list[str]:
@@ -340,6 +471,9 @@ def outcome(kind: str, state: str, reason: str, *, source: str = "sandbox", evid
     kind's own `<kind>.<code>`; either must belong to the state."""
     if state not in STATES:
         raise ContractError(f"state {state!r}: one of {', '.join(STATES)}")
+    if state == "blocked" and source == "claimed":
+        # "Problem found, no fix yet" needs a measured problem: a rule's reading of the code is not_judged at most
+        raise ContractError(f"reason {reason}: blocked needs a measured problem, not a claim")
     if reason in GENERIC_REASONS:
         if GENERIC_REASONS[reason] != state:
             raise ContractError(f"reason {reason} belongs to {GENERIC_REASONS[reason]}, not {state}")
@@ -354,6 +488,9 @@ def outcome(kind: str, state: str, reason: str, *, source: str = "sandbox", evid
     if next_step:
         out["next_step"] = next_step
     return out
+
+
+FIX_OPTIONS_MAX = 6     # the most ranked fix options a finding carries
 
 
 def finding(kind: str, *, id: str, title: str, site: dict, outcome: dict, proof: dict | None = None, harm: str = "speed",
@@ -373,6 +510,10 @@ def finding(kind: str, *, id: str, title: str, site: dict, outcome: dict, proof:
         out["proof"] = proof
     if fix:
         out["fix"] = {k: str(v)[:4000] for k, v in fix.items() if isinstance(v, str)}
+        opts = [o for o in fix.get("options") or [] if isinstance(o, dict)][:FIX_OPTIONS_MAX]
+        if opts:        # ranked alternatives, each {id, title, why, tradeoffs, fits_when, words, before, after, recommended}
+            out["fix"]["options"] = [{**{k: str(v)[:4000] for k, v in o.items() if isinstance(v, str)}, "recommended": o.get("recommended") is True}
+                                     for o in opts]
     if extra:
         out.update({k: v for k, v in extra.items() if k not in out})
     return out
@@ -444,7 +585,7 @@ def measure_words(kind: str, name: str) -> str:
 COMMON_MEASURES = {"read_rows": ("rows read", "rows"), "read_bytes": ("bytes read", "bytes"), "duration_ms": ("time", "ms"),
                    "throughput": ("operations per second", "ops/s")}
 SAMENESS_WORDS = {"same_rows": "same rows", "same_matches": "same matches", "same_final_state": "same final state",
-                  "same_output": "same output"}
+                  "same_output": "same output", "same_schema": "same schema"}
 
 
 def _fmt(n: Any) -> str:
@@ -513,6 +654,26 @@ def proof_lines(kind: str, p: dict | None) -> list[str]:
     return out
 
 
+def option_lines(options: list, ident: str = "") -> list[str]:
+    """A finding's ranked fix options, numbered, the recommended one marked, each with why, trade-offs, when it fits and
+    its snippet; the line to give a coding agent to apply one. The console's hand-off says the same (backend kinds.py)."""
+    opts = [o for o in options if isinstance(o, dict)]
+    if not opts:
+        return []
+    rec = next((i for i, o in enumerate(opts, 1) if o.get("recommended")), 1)
+    out = [f"Fix options ({len(opts)}; option {rec} recommended):"]
+    for i, o in enumerate(opts, 1):
+        out.append(f"{i}. {o.get('title') or o.get('id')}" + (" [recommended]" if o.get("recommended") else ""))
+        out += [f"   {k}: {o[f]}" for k, f in (("Why", "why"), ("Trade-offs", "tradeoffs"), ("Fits when", "fits_when"), ("Do", "words")) if o.get(f)]
+        out += [f"   - {x}" for x in str(o.get("before") or "").splitlines()] + [f"   + {x}" for x in str(o.get("after") or "").splitlines()]
+    out.append(f'To apply one, tell your coding agent: "Apply option {rec} of {ident}" (or another number).' if ident else
+               f'To apply one, tell your coding agent: "Apply option {rec}" (or another number).')
+    return out
+
+
+LOWER_VALUE = "Lower value"     # a finding its kind rates `worth.level` low: real, likely not worth doing first
+
+
 def handoff_text(f: dict) -> str:
     """The generic hand-off of a finding of any kind: where, what, the state, the proof, the fix. Plain text."""
     kind = f.get("kind") or QUERY
@@ -522,16 +683,30 @@ def handoff_text(f: dict) -> str:
              f"{f.get('title', '')}",
              f"State: {STATE_WORDS.get(o.get('state'), o.get('state') or 'unknown')}"
              + (f" ({reason_words(kind, o['reason'])})" if o.get("reason") else "")]
+    if o.get("reason") == "good_practice":      # its own group, said as that: never a fix, never a size question
+        from ..fixgroups import GOOD_PRACTICE
+        from ..precision import good_practice_words
+        lines[-1] = f"State: {GOOD_PRACTICE}, not counted as a fix ({good_practice_words(f)})"
+    if o.get("reason") == "good_practice" and high_throughput(f):
+        lines[-1] += f" [{HIGH_THROUGHPUT}]"
     if f.get("harm") in ("correctness", "both"):
-        lines.append(f"Harm: {harm_words(kind, f['harm'])}")
+        lines.append(f"Harm: {harm_words(kind, f['harm'], rule_of(f))}")
+    w = f.get("worth") if isinstance(f.get("worth"), dict) else {}
+    if w.get("level") == "low":     # still a finding, listed after the others (docs/kinds.md, Worth)
+        lines.append(f"Worth: {LOWER_VALUE.lower()}" + (f" ({w['why']})" if w.get("why") else ""))
     h = f.get("heat") if isinstance(f.get("heat"), dict) else None
     if h and h.get("words"):
         lines.append(f"How often it runs: {h['words']} [{h.get('source') or 'none'}, {h.get('confidence') or 'low'} confidence]")
     lines += proof_lines(kind, f.get("proof"))
     fix = f.get("fix") or {}
-    if fix.get("before") or fix.get("after"):
-        lines.append("Fix:")
-        lines += [f"- {x}" for x in str(fix.get("before") or "").splitlines()] + [f"+ {x}" for x in str(fix.get("after") or "").splitlines()]
+    if fix.get("options"):
+        lines += option_lines(fix["options"], f.get("finding") or f.get("id") or "")
+    else:
+        if fix.get("words"):
+            lines.append(f"Fix: {fix['words']}")
+        if fix.get("before") or fix.get("after"):
+            lines.append("Fix:" if not fix.get("words") else "As code:")
+            lines += [f"- {x}" for x in str(fix.get("before") or "").splitlines()] + [f"+ {x}" for x in str(fix.get("after") or "").splitlines()]
     lines.append("Claims hold for the measured inputs or schedule only; production size and rate are not judged.")
     return "\n".join(lines)
 
