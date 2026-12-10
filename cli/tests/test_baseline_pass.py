@@ -53,3 +53,80 @@ def test_table_no_repository_defines_is_inferred_from_its_statements_and_labelle
     off = baseline.settings_of({"usage_definitions": False})
     _, _, doc = baseline.extend(None, None, inv, "clickhouse", settings=off)
     assert {e["reason"] for e in doc["statements"]} == {"table_not_pulled"}
+
+
+def test_plan_gate_repairs_the_schema_never_the_statement_and_labels_it():
+    """A column the statement reads and its table's definition lacks is added (the server's error names it); the
+    statement's text is kept, and the definition is labelled as repaired (a finding on it is assembled)."""
+    from codecop import plangate
+    from codecop.engines.base import QueryError
+
+    class Sandbox:
+        loaded: dict = {}
+
+        def __init__(self):
+            self.cols = {"events": {"id"}}
+
+        def create_table(self, d):
+            self.cols[d["name"]] = set(__import__("re").findall(r"`(\w+)`", d["create_sql"]))
+
+        def execute(self, sql, params=None):
+            if sql.startswith("EXPLAIN") and "extra" not in self.cols["events"]:
+                raise QueryError("Code: 47. DB::Exception: Unknown expression identifier `extra` in scope SELECT id, extra FROM events. "
+                                 "(UNKNOWN_IDENTIFIER)")
+
+        def release(self, names):
+            pass
+
+    sql = "SELECT id, extra FROM events WHERE id = {p1:String}"
+    rank = {"engine": "clickhouse", "table_definitions": [{"name": "events", "create_sql": "CREATE TABLE events (`id` String) "
+                                                           "ENGINE = MergeTree ORDER BY id", "source": "repository"}],
+            "candidates": [{"finding": "B-1", "baseline_pass": True, "baseline_sql": sql, "params": {"p1": "x"}, "tables": ["events"]}]}
+    out, record = plangate.run(Sandbox(), rank)
+    assert record["planned"] == 1 and record["repaired"] == 1 and record["repairs"] == {"add_column": 1}
+    assert out["candidates"][0]["baseline_sql"] == sql, "the statement under test is never rewritten"
+    d = out["table_definitions"][0]
+    assert "`extra` String" in d["create_sql"] and d["inferred"] and d["inferred_from"] and d["plan_repaired"]
+    _, off = plangate.run(Sandbox(), rank, settings={"plan_repair_rounds": 0})
+    assert off["planned"] == 0 and off["by_class"] == {"column": 1}
+
+
+def test_plan_gate_agent_asks_once_per_statement_caches_and_stops_on_the_budget(tmp_path):
+    """Money: the plan gate's agent asks once per statement, never past its call cap, reuses a cached answer for the same
+    text and error, and asks nothing more once the run's budget refuses a call."""
+    from codecop import planagent
+
+    class Res:
+        def __init__(self, out, cost):
+            self.output, self.cost_usd = out, cost
+
+    class Runner:
+        def __init__(self, fail=False):
+            self.calls, self.fail = 0, fail
+
+        def run(self, prompt, schema, cwd, **kw):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("budget reached: $0.00 of the run budget is left")
+            return Res({"changes": [], "why": "the server lacks the feature"}, 0.01)
+
+    class Fixer:
+        engine, defs = "clickhouse", {}
+
+        def key(self, t):
+            return t
+
+    st = {"cache_dir": str(tmp_path), "calls": 2}
+    cands = [{"finding": f"B-{i}", "baseline_sql": f"SELECT {i}", "tables": []} for i in range(4)]
+    r = Runner()
+    a = planagent.Asker(r, tmp_path, st)
+    for c in cands + cands[:1]:
+        assert a(Fixer(), c, "Syntax error") is None
+    assert r.calls == 2 and a.stats["skipped_cap"] == 2 and a.stats["declined"] == 2
+    again = planagent.Asker(Runner(), tmp_path, st)
+    again(Fixer(), cands[0], "Syntax error")
+    assert again.runner.calls == 0 and again.stats["cached"] == 1
+    refused = planagent.Asker(Runner(fail=True), tmp_path, {**st, "calls": 10})
+    for c in cands[2:]:
+        refused(Fixer(), c, "Syntax error")
+    assert refused.runner.calls == 1 and refused.stats["stopped"] == "budget"

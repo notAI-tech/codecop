@@ -22,7 +22,9 @@ import re
 from pathlib import Path
 
 from ...discover.base import read_text
+from .. import clientcode
 from ..regex.extract import _ancestors, _line, _t, _walk, browser_path, parser, vendored
+from . import guards
 
 HTTP_VERBS = {"get", "post", "put", "delete", "patch", "head", "options", "request"}
 # Python client constructors: canonical name -> (library, replayable on the stand-in)
@@ -123,10 +125,37 @@ def _canon(name: str) -> str:
     return name
 
 
+def _ends_on_success(stmts) -> bool:
+    """A loop body whose every turn that does not raise leaves the loop: a `return` or `break` reached without a condition
+    (directly, or in a `with` or `try` body). A failover or retry over endpoints, not one turn per item."""
+    for st in stmts:
+        if isinstance(st, (ast.Return, ast.Break)):
+            return True
+        if isinstance(st, (ast.With, ast.AsyncWith)) and _ends_on_success(st.body):
+            return True
+        if isinstance(st, ast.Try) and (_ends_on_success(st.body) or _ends_on_success(st.orelse)):
+            return True
+    return False
+
+
+def _first_success(stmts) -> bool:
+    """A body that returns a value from inside a `try` whose handlers swallow the error (no raise, no return): the first
+    turn that succeeds ends the loop and a failure moves on to the next turn, a fallback chain over endpoints or models,
+    not one turn per item."""
+    for st in stmts:
+        if isinstance(st, ast.Try) and st.handlers \
+                and any(isinstance(n, ast.Return) and n.value is not None for b in st.body for n in ast.walk(b)) \
+                and not any(isinstance(n, (ast.Raise, ast.Return)) for h in st.handlers for n in ast.walk(h)):
+            return True
+    return False
+
+
 def _py_loop_kind(node) -> str:
     """'retry' for a while loop, a loop over range(retries) or one that sleeps or breaks on success; 'each' for a loop
     over a collection; 'comprehension'."""
     if isinstance(node, ast.While):
+        return "retry"
+    if isinstance(node, (ast.For, ast.AsyncFor)) and (_ends_on_success(node.body) or _first_success(node.body)):
         return "retry"
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
         return "each"
@@ -149,12 +178,15 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
     out: list[dict] = []
     process_timeout = None          # socket.setdefaulttimeout anywhere: every requests/urllib call has a deadline
     adapters_with_timeout = None
-    parsed = []
+    parsed, sources = [], []
     for rel in files:
         src = read_text(root / rel)
+        if src:
+            sources.append((rel, src))
         if not src or not any(k in src for k in ("requests", "httpx", "aiohttp", "redis", "urllib", "subprocess", "sleep", "boto3",
                                                    "psycopg", "create_engine", "Mongo", "asyncpg", "Elasticsearch", "os.system",
-                                                   "clickhouse", "openai", "anthropic", "OpenAI", "Anthropic")):
+                                                   "clickhouse", "openai", "anthropic", "OpenAI", "Anthropic", "imaplib", "smtplib",
+                                                   "to_thread", "run_in_executor", "await ")):
             if src and "setdefaulttimeout" in src:
                 pass
             else:
@@ -175,9 +207,20 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
                     adapters_with_timeout = f"{rel}:{n.lineno}"
         parsed.append((rel, src, tree))
     from .inloop import py_loop_sites
+    from .onehop import py_onehop_sites
+    from .syncinasync import py_sync_sites
+    with_aliases = []
     for rel, src, tree in parsed:
         out.extend(_py_file(rel, src, tree, process_timeout, adapters_with_timeout))
         out.extend(py_loop_sites(rel, src, tree))
+        al = _Aliases(tree)
+        with_aliases.append((rel, src, tree, al))
+        out.extend(py_sync_sites(rel, src, tree, al))        # a sync SDK or HTTP client's call inside async def
+    out.extend(py_onehop_sites(with_aliases))                # a loop whose helper makes the call or opens the connection
+    from .unlisted import py_unlisted_sites
+    out.extend(py_unlisted_sites(sources, {rel: tree for rel, _, tree in parsed}, {p for f in files for p in f.removesuffix(".py").split("/")[:2]}))
+    from .sdkloop import py_sdk_loop_sites
+    out.extend(py_sdk_loop_sites(sources, {rel: tree for rel, _, tree in parsed}))     # a call per item on an external SDK object
     return out
 
 
@@ -266,7 +309,8 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
                 if kind.startswith("requests") and "timeout" not in kws:
                     aside = "keyword arguments passed through (may carry a timeout)" if starstar else \
                         f"a process-wide socket timeout is set at {process_timeout}" if process_timeout else \
-                        f"a session adapter with a timeout is defined at {adapters_with_timeout}" if adapters_with_timeout else ""
+                        f"a session adapter with a timeout is defined at {adapters_with_timeout}" if adapters_with_timeout else \
+                        _py_caller_timeout(n, fn, chain, src)
                     site(n, "no_timeout", f"requests.{verb}", fn, sym, lib="requests", verb=verb, aside=aside, via="session")
                 if fn is not None and isinstance(fn, ast.AsyncFunctionDef) and not through:
                     site(n, "blocking_in_async", f"{'requests' if kind.startswith('requests') else 'httpx'}.{verb}", fn, sym,
@@ -303,6 +347,8 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
                 aside = _py_tenant_aside(n, fn, name)
             if not aside:
                 aside = _py_task_aside(src, name)
+            if not aside and lib in ("httpx", "aiohttp", "requests"):
+                aside = _py_caller_url_aside(n, fn, parents)
             purpose = "" if aside else _py_purpose(lines, n)
             service = n.args[0].value if n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str) else \
                 next((k.value.value for k in n.keywords if k.arg == "service_name" and isinstance(k.value, ast.Constant)), None)
@@ -322,9 +368,10 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
             has = "timeout" in kws or (name == "urllib.request.urlopen" and len(n.args) >= 3)
             if not has:
                 aside = "keyword arguments passed through (may carry a timeout)" if starstar else \
-                    f"a process-wide socket timeout is set at {process_timeout}" if process_timeout else ""
+                    f"a process-wide socket timeout is set at {process_timeout}" if process_timeout else \
+                    _py_caller_timeout(n, fn, chain, src)
                 site(n, "no_timeout", name, fn, sym, lib="requests" if name.startswith("requests") else "", verb=name.split(".")[-1],
-                     aside=aside, via="module")
+                     aside=aside, via="module", stream=bool(guards.PY_STREAM.search(ast.unparse(fn) if fn is not None else text_of(n))))
         # --- blocking in async -------------------------------------------------------------------------------------------
         if name in PY_BLOCKING and fn is not None and isinstance(fn, ast.AsyncFunctionDef):
             aside = ""
@@ -343,6 +390,18 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
     return out
 
 
+def _py_caller_timeout(n, fn, chain, src: str) -> str:
+    """A blocking call whose wait the caller bounds: it runs in a thread (or an executor) awaited under `asyncio.wait_for`,
+    written around the call or around the function that makes it (same file)."""
+    for a in chain(n):
+        if isinstance(a, ast.Call) and ast.unparse(a.func).split(".")[-1] == "wait_for":
+            return "the caller bounds the wait (asyncio.wait_for)"
+    name = getattr(fn, "name", "")
+    if name and re.search(rf"\bwait_for\(\s*(?:\w+\.)*(?:to_thread|run_in_executor)\(\s*(?:None\s*,\s*)?(?:\w+\.)*{re.escape(name)}\b", src):
+        return f"the caller bounds the wait (asyncio.wait_for around {name})"
+    return ""
+
+
 def _py_tenant_aside(n, fn, name: str) -> str:
     """Why a client built per call is so on purpose by its arguments: an SQLite file (no server connection to reuse), one
     connection (the dbconn kind's connection per task), or a key, URL or credential taken from the function's parameters
@@ -353,6 +412,15 @@ def _py_tenant_aside(n, fn, name: str) -> str:
             return "an SQLite database file: no server connection to reuse"
     if name in DB_ONE_CONNECTION:
         return "one connection, not a pool (the dbconn kind's connection per task)"
+    if name in DB_POOLS:
+        var = next((t.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and a.value is n for t in a.targets if isinstance(t, ast.Name)), "")
+        if var and any(isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr == "dispose"
+                       and isinstance(a.func.value, ast.Name) and a.func.value.id == var for a in ast.walk(fn)):
+            return "built and disposed in the same function: a short-lived engine with its own lifetime, not one to share"
+    own = sorted({k.arg for k in n.keywords if k.arg in TENANT_KW and any(
+        isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name) and x.value.id == "self" for x in ast.walk(k.value))})
+    if own:
+        return f"built from the object's own settings ({', '.join(own)}): one process-wide client would mix them"
     params = {a.arg for a in fn.args.args + fn.args.kwonlyargs + fn.args.posonlyargs if a.arg not in ("self", "cls")}
     if fn.args.vararg:
         params.add(fn.args.vararg.arg)
@@ -363,6 +431,48 @@ def _py_tenant_aside(n, fn, name: str) -> str:
             any(isinstance(x, ast.Name) and x.id in params for x in ast.walk(n.args[0])):
         used = ["url"]
     return f"built per caller: its {', '.join(sorted(set(used)))} come from the function's parameters (a tenant's or caller's)" if used else ""
+
+
+URL_PARAM = re.compile(r"(?i)(^|_)(url|uri|link|href)s?($|_)")
+URL_SECOND = {"request", "stream", "build_request"}        # (method, url, ...)
+
+
+def _py_caller_url_aside(n, fn, parents) -> str:
+    """A fetcher of the caller's URL: the client has no base URL and every request it sends goes to a URL that is the
+    function's own parameter (named as one), or a value made from it without any text of this code (parsed, validated,
+    rebuilt). Each call may go to another host, so one shared client is not shown to reuse a connection."""
+    if any(k.arg == "base_url" for k in n.keywords):
+        return ""
+    p = parents.get(n)
+    while isinstance(p, ast.Await):
+        p = parents.get(p)
+    var = p.optional_vars.id if isinstance(p, ast.withitem) and isinstance(p.optional_vars, ast.Name) else \
+        p.targets[0].id if isinstance(p, ast.Assign) and len(p.targets) == 1 and isinstance(p.targets[0], ast.Name) else ""
+    given = {a.arg for a in fn.args.args + fn.args.kwonlyargs + fn.args.posonlyargs if URL_PARAM.search(a.arg)}
+    if not var or not given:
+        return ""
+
+    def from_url(e) -> bool:
+        names = {x.id for x in ast.walk(e) if isinstance(x, ast.Name)}
+        text = any(isinstance(x, ast.JoinedStr) or (isinstance(x, ast.Constant) and isinstance(x.value, str)) for x in ast.walk(e))
+        return bool(names & given) and not text
+
+    for _ in range(3):          # a value made from the URL is the URL still: parsed, validated, the loop's turn
+        for a in ast.walk(fn):
+            if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None and from_url(a.value):
+                for t in (a.targets if isinstance(a, ast.Assign) else [a.target]):
+                    given |= {x.id for x in ast.walk(t) if isinstance(x, ast.Name)}
+            elif isinstance(a, (ast.For, ast.AsyncFor)) and from_url(a.iter):
+                given |= {x.id for x in ast.walk(a.target) if isinstance(x, ast.Name)}
+    urls = []
+    for a in ast.walk(fn):
+        if isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and isinstance(a.func.value, ast.Name) and a.func.value.id == var \
+                and (a.func.attr in HTTP_VERBS or a.func.attr in URL_SECOND):
+            i = 1 if a.func.attr in URL_SECOND else 0
+            urls.append(next((k.value for k in a.keywords if k.arg == "url"), a.args[i] if len(a.args) > i else None))
+    if urls and all(u is not None and from_url(u) for u in urls):
+        return "a fetcher of the caller's URL (another host each call): one shared client is not shown to reuse a connection"
+    return ""
 
 
 ASYNC_BOUND = {"httpx.AsyncClient", "aiohttp.ClientSession", "openai.AsyncOpenAI", "openai.AsyncAzureOpenAI", "anthropic.AsyncAnthropic",
@@ -440,7 +550,7 @@ def _py_client_aside(n, fn, parents, chain, al) -> str:
             break
         if isinstance(a, ast.If):
             test = ast.unparse(a.test)
-            if re.search(r"\bis None\b|\bnot\s+[\w.]+$|^not\s|_client|_session|_pool|_conn", test):
+            if re.search(r"\bis None\b|\bnot\s+[\w.]+$|^not\s|\bnot in\b|_client|_session|_pool|_conn", test):     # `if key not in cache:` too
                 return "built once behind a guard"
     return ""
 
@@ -552,12 +662,37 @@ def _ts_name(fn) -> str:
     return ""
 
 
+TS_TIMEOUT_WRAPPER = re.compile(r"(?i)(^|\.)\w*timeout\w*$")
+
+
+def _ts_caller_timeout(n, fn, src: str) -> str:
+    """A call whose wait the caller bounds: it is an argument of a timeout wrapper (`withTimeout(fetch(...), ms)`, `pTimeout`,
+    a `Promise.race` against a timer), or the function that makes it is called that way in the same file."""
+    for a in _ancestors(n):
+        if fn is not None and a.id == fn.id:
+            break
+        if a.type == "call_expression":
+            callee = _t(a.child_by_field_name("function"))
+            if TS_TIMEOUT_WRAPPER.search(callee) or (callee == "Promise.race" and re.search(r"(?i)timeout", _t(a))):
+                return f"the caller bounds the wait ({callee})"
+    name = _ts_name(fn)
+    if not name or name == "constructor":
+        return ""
+    m = re.search(rf"\b(\w*[tT]imeout\w*)\s*(?:<[^;(){{}}]*>)?\s*\(\s*(?:await\s+)?(?:this\.)?{re.escape(name)}\s*\(", src)
+    if m and m.group(1) != name:
+        return f"the caller bounds the wait ({m.group(1)} around {name}, line {src.count(chr(10), 0, m.start()) + 1})"
+    m = re.search(rf"\bPromise\.race\(\s*\[\s*(?:await\s+)?(?:this\.)?{re.escape(name)}\s*\([^\]]*?(?:[tT]imeout|setTimeout)", src, re.S)
+    if m:
+        return f"the caller bounds the wait (Promise.race against a timer around {name}, line {src.count(chr(10), 0, m.start()) + 1})"
+    return ""
+
+
 def _ts_client_aside(n, fn) -> str:
     name = _ts_name(fn)
     if name == "constructor" or STARTUP_NAMES.search(name):
         return f"built in a start-up function ({name})"
     p = n.parent
-    while p is not None and p.type in ("await_expression", "parenthesized_expression", "as_expression", "non_null_expression"):
+    while p is not None and p.type in ("await_expression", "parenthesized_expression", "as_expression", "non_null_expression", "ternary_expression"):
         p = p.parent
     if p is not None and p.type == "assignment_expression":
         left = p.child_by_field_name("left")
@@ -588,14 +723,15 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
         if rel.endswith(".d.ts") or ".min." in rel:
             continue
         src = read_text(root / rel)
-        if not src or not re.search(r"Agent|PrismaClient|Redis|createClient|Pool|MongoClient|axios|fetch\(|Sync\(|\.request\(|\.get\(", src):
+        if not src or not (re.search(r"Agent|PrismaClient|Redis|createClient|Pool|MongoClient|axios|fetch\(|Sync\(|\.request\(|\.get\(", src)
+                           or ("await " in src and re.search(r"\bfor\s*\(", src))):      # an awaited call in a loop (inloop_node.py)
             continue
         if vendored(rel, src):
             continue
         tree = parser("tsx" if rel.endswith((".tsx", ".jsx", ".js", ".mjs", ".cjs")) else "ts").parse(src.encode())
         imports = _ts_imports(tree)
         browser = (browser_path(rel) or bool(re.match(r"\s*['\"]use client['\"]", src)) or bool(BROWSER_TREE.search(rel))) \
-            and not SERVER_FILE.search(rel)
+            and not SERVER_FILE.search(rel) or bool(clientcode.browser_source(src))
         lines = src.splitlines()
         from .inloop import ts_loop_sites
         out.extend(ts_loop_sites(rel, src, tree, imports, browser))
@@ -635,7 +771,7 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                     deliberate = opts.get("keepAlive") is False or opts.get("maxCachedSessions") == 0
                     site(n, "client_per_call", canon, fn, sym, lib=canon.split(".")[0], replay=replay, kwargs=opts, dynamic=[],
                          aside="built not to reuse connections, on purpose (keepAlive false or maxCachedSessions 0)" if deliberate
-                         else _ts_client_aside(n, fn), loop="")
+                         else guards.ts_per_call_options(n, fn) or _ts_client_aside(n, fn), loop="")
                     continue
                 if (mod, ref[1]) in TS_BLOCKING and _ts_async(fn):
                     extra = {}
@@ -657,7 +793,7 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                     if not has:
                         site(n, "no_timeout", "axios", fn, sym, lib="axios",
                              aside="a default timeout is set in this file" if "defaults.timeout" in src
-                             else "options built elsewhere" if opaque else "")
+                             else "options built elsewhere" if opaque else _ts_caller_timeout(n, fn, src))
                     continue
                 if mod in ("http", "https") and ref[1] in ("get", "request"):
                     has = any(pr.type == "pair" and _t(pr.child_by_field_name("key")) in ("timeout", "signal")
@@ -665,7 +801,8 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                     opaque = any(x.type in ("identifier", "member_expression", "spread_element") for x in a[1:2]) and not \
                         any(x.type == "arrow_function" for x in a[1:2])
                     if not has:
-                        site(n, "no_timeout", f"{mod}.{ref[1]}", fn, sym, lib="", aside="options built elsewhere" if opaque else "")
+                        site(n, "no_timeout", f"{mod}.{ref[1]}", fn, sym, lib="",
+                             aside="options built elsewhere" if opaque else _ts_caller_timeout(n, fn, src))
                     continue
             if n.type == "call_expression" and callee is not None and callee.type == "identifier" and _t(callee) == "fetch" \
                     and "fetch" not in imports:
@@ -673,8 +810,13 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                           (_t(pr.child_by_field_name("key")) if pr.type == "pair" else _t(pr)) == "signal"
                           for x in a[1:2] if x.type == "object" for pr in x.named_children)
                 opaque = len(a) > 1 and (a[1].type != "object" or any(pr.type == "spread_element" for pr in a[1].named_children))
-                if not has:
-                    site(n, "no_timeout", "fetch", fn, sym, lib="", aside="options built elsewhere" if opaque else "")
+                if not has and not guards.ts_bound(n, "fetch", src) and not guards.bundled_asset(a):
+                    site(n, "no_timeout", "fetch", fn, sym, lib="", aside="options built elsewhere" if opaque else _ts_caller_timeout(n, fn, src),
+                         stream=guards.ts_stream(n, fn))
+    callers = guards.Callers(root, files)
+    for s in out:
+        if s.get("scenario") == "no_timeout" and not s.get("aside") and not s.get("browser"):
+            s["aside"] = callers.bounded(s.get("function") or "")
     return out
 
 
@@ -726,10 +868,12 @@ def go_sites(root: Path, files: list[str]) -> list[dict]:
     out: list[dict] = []
     for rel in files:
         src = read_text(root / rel)
-        if not src or "net/http" not in src and not re.search(r"redis\.NewClient|sql\.Open|pgx|mongo\.Connect|grpc\.", src):
+        if not src or "net/http" not in src and not re.search(r"redis\.NewClient|sql\.Open|pgx|mongo\.Connect|grpc\.|go-resty", src):
             continue
         tree = parser("go").parse(src.encode())
         lines = src.splitlines()
+        from .inloop_go import go_loop_sites
+        out.extend(go_loop_sites(rel, src, tree, lines))
         deadline_in_file = bool(re.search(r"context\.With(Timeout|Deadline)|NewRequestWithContext|\.WithContext\(", src))
 
         def site(n, scenario, call, fn, sym, **kw):

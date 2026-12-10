@@ -80,14 +80,22 @@ def order_groups(groups: list[dict], scores: dict[str, float]) -> list[dict]:
 class Deadline:
     """The scan's time budget: `at` (time.monotonic) or None for none. `fired` once its report so far was written."""
 
-    def __init__(self, at: float | None, mode: str = "continue"):
+    def __init__(self, at: float | None, mode: str = "continue", minutes: float | None = None):
         self.at, self.mode, self.fired = at, (mode if mode in ("continue", "stop") else "continue"), False
+        self.minutes = minutes
 
     @classmethod
     def after(cls, minutes: float | None, mode: str = "continue", start: float | None = None) -> "Deadline":
         if not minutes or float(minutes) <= 0:
             return cls(None, mode)
-        return cls((start if start is not None else time.monotonic()) + float(minutes) * 60.0, mode)
+        return cls((start if start is not None else time.monotonic()) + float(minutes) * 60.0, mode, float(minutes))
+
+    def said(self, started: float) -> str:
+        """What stopped the measuring, for the log: the scan's time budget, reached before or during this step."""
+        of = f"the scan's time budget ({self.minutes:g} min)" if self.minutes else "the scan's time budget"
+        if self.at is not None and self.at <= started:
+            return f"{of} had passed before this measuring started (the steps before it took the time)"
+        return f"{of} was reached {(time.monotonic() - started) / 60:.1f} min into this measuring"
 
     def due(self) -> bool:
         return self.at is not None and time.monotonic() >= self.at

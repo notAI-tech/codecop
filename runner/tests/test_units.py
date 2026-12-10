@@ -110,13 +110,21 @@ def _install_cmd(target="/cache/pydantic==2.9.2@python_3.13_slim", index="https:
     return ["python", "-c", df.INSTALL_SCRIPT, target, index, spec]
 
 
+def _node_install_cmd(target="/cache/ui-0123abcd", manager="pnpm", registry="https://registry.npmjs.org/"):
+    return ["node", "-e", df.NODE_INSTALL_SCRIPT, target, manager, registry]
+
+
 EXEC = {"codecop.isolated": "1", "codecop.exec": "1"}
 INSTALL = {"codecop.install": "1"}
 WITH_PIP = df.FilterContext(job_id="job_X", network="qj-job_X-sbx", install_network="qj-job_X-pip")
+NPMRC = "@acme:registry=https://npm.example.test/\n//npm.example.test/:_authToken=tok-0123456789\n"
+WITH_NPM = df.FilterContext(job_id="job_X", network="qj-job_X-sbx", install_network="qj-job_X-pip", npmrc=NPMRC,
+                            npm_network="qj-job_X-npm", npm_proxy="http://10.0.0.2:3128")
 
 
 @pytest.mark.parametrize("name,body,ctx,want", [
     ("exec: no network, read-only, no caps, not root, its lower pids", _exec_body(EXEC), CTX, "isolated"),
+    ("exec: the Node image, the same isolation", {**_exec_body(EXEC), "Image": "node:24-slim"}, CTX, "isolated"),
     ("exec: another image", {**_exec_body(EXEC), "Image": "alpine"}, CTX, "denied"),
     ("exec: a host path", _exec_body(EXEC, Binds=["/:/host"]), CTX, "denied"),
     ("install: CodeCop's pip program on the install network", _exec_body(INSTALL, _install_cmd(), Binds=["qj-pip:/cache"]), WITH_PIP, "install"),
@@ -126,6 +134,22 @@ WITH_PIP = df.FilterContext(job_id="job_X", network="qj-job_X-sbx", install_netw
     ("install: a plain-http index", _exec_body(INSTALL, _install_cmd(index="http://evil/simple"), Binds=["qj-pip:/cache"]), WITH_PIP, "denied"),
     ("install: a target outside the cache", _exec_body(INSTALL, _install_cmd(target="/cache/../etc"), Binds=["qj-pip:/cache"]), WITH_PIP, "denied"),
     ("install: another mount", _exec_body(INSTALL, _install_cmd(), Binds=["qj-pip:/cache", "qj-out:/out"]), WITH_PIP, "denied"),
+    ("install: CodeCop's Node program in the render image",
+     {**_exec_body(INSTALL, _node_install_cmd(), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "install"),
+    ("install: the Node program with another manager",
+     {**_exec_body(INSTALL, _node_install_cmd(manager="bun"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "denied"),
+    ("install: the Node program with a plain-http registry",
+     {**_exec_body(INSTALL, _node_install_cmd(registry="http://evil/"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "denied"),
+    ("render: the render image, no network", {**_exec_body({"codecop.isolated": "1"}), "Image": "codecop-ui-render:1"}, CTX, "render"),
+    # a private registry's .npmrc: the Node install only, from the filter (never the caller), on the npm network
+    ("npmrc: the Node install gets it, on the npm network behind the proxy",
+     {**_exec_body(INSTALL, _node_install_cmd(), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_NPM, "npmrc"),
+    ("npmrc: a pip install never gets it", _exec_body(INSTALL, _install_cmd(), Binds=["qj-pip:/cache"]), WITH_NPM, "install"),
+    ("npmrc: a render container never gets it", {**_exec_body({"codecop.isolated": "1"}), "Image": "codecop-ui-render:1",
+                                                 "Env": ["CODECOP_NPMRC=eA=="]}, WITH_NPM, "render"),
+    ("npmrc: a caller's own CODECOP_NPMRC is dropped",
+     {**_exec_body(INSTALL, _node_install_cmd(), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1",
+      "Env": ["CODECOP_NPMRC=eA==", "HOME=/tmp"]}, WITH_PIP, "install"),
 ])
 def test_exec_and_install_containers(name, body, ctx, want):
     if want == "denied":
@@ -138,14 +162,37 @@ def test_exec_and_install_containers(name, body, ctx, want):
     if want == "isolated":
         assert h["NetworkMode"] == "none" and out["NetworkingConfig"] == {"EndpointsConfig": {}} and out["User"] == "65534:65534"
         assert h["PidsLimit"] == 64
+    elif want == "render":
+        assert h["NetworkMode"] == "none" and out["NetworkingConfig"] == {"EndpointsConfig": {}}
+        import base64
+        assert base64.b64encode(NPMRC.encode()).decode() not in json.dumps(out)        # the filter adds the job's file to no render
+    elif want == "npmrc":
+        import base64
+        assert h["NetworkMode"] == "qj-job_X-npm" and out["Labels"]["codecop.npmrc"] == "1"
+        assert f"CODECOP_NPMRC={base64.b64encode(NPMRC.encode()).decode()}" in out["Env"] and "HTTPS_PROXY=http://10.0.0.2:3128" in out["Env"]
     else:
-        assert h["NetworkMode"] == "qj-job_X-pip" and out["Env"] == []
+        assert h["NetworkMode"] == "qj-job_X-pip" and [e for e in out["Env"] if not e.startswith("HOME=")] == []
+
+
+def test_npmrc_never_leaves_the_install():
+    # an inspect of that install answers without its .npmrc; the npm proxy opens only the file's hosts and the public registry
+    raw = json.dumps({"Config": {"Labels": {"codecop.npmrc": "1"}, "Env": ["CODECOP_NPMRC=eA==", "HOME=/tmp"]}}).encode()
+    assert b"CODECOP_NPMRC" not in df.inspect_answer(200, raw) and b"HOME=/tmp" in df.inspect_answer(200, raw)
+    from codecop_runner.gateway import npm_allowed
+    assert npm_allowed("npm.example.test:443", ["npm.example.test"]) and npm_allowed("registry.npmjs.org:443", [])
+    assert not npm_allowed("evil.example:443", ["npm.example.test"]) and not npm_allowed("npm.example.test:22", ["npm.example.test"])
+    # the install program writes the file to its tmpfs home only, removes it, and redacts its token from the output
+    assert "homedir()+'/.npmrc'" in df.NODE_INSTALL_SCRIPT and "[redacted]" in df.NODE_INSTALL_SCRIPT
 
 
 def test_install_program_is_the_clis():
     from codecop import exec as X
-    assert X.INSTALL_SCRIPT == df.INSTALL_SCRIPT
+    assert X.INSTALL_SCRIPT == df.INSTALL_SCRIPT and X.NODE_INSTALL_SCRIPT == df.NODE_INSTALL_SCRIPT
+    assert X.NODE_MANAGERS == df.NODE_MANAGERS
+    assert df.install_cmd_ok(X.node_install_command(X.DEFAULTS, "/cache/ui-0123abcd", "pnpm"))
     assert df.install_cmd_ok(X.install_command(X.DEFAULTS, "/cache/pydantic==2.9.2@python_3.13_slim", "pydantic==2.9.2"))
+    # every language's default exec image is one the filter starts (and pulls) as an isolated container
+    assert all(df.image_allowed(X.DEFAULTS[lang["image"]], CTX.isolated_allow) for lang in X.LANGS.values())
 
 
 def test_volume_and_exec_rewrites():
@@ -197,6 +244,9 @@ def test_version_prefix():
     ("git", "POST", "/git-upload-pack", "", True), ("git", "POST", "/git-receive-pack", "", False),
     ("anthropic", "POST", "/v1/messages", "beta=true", True), ("anthropic", "POST", "/v1/messages/count_tokens", "", True),
     ("anthropic", "GET", "/v1/models", "", False), ("anthropic", "POST", "/v1/files", "", False),
+    ("openai", "POST", "/v1/responses", "", True), ("openai", "GET", "/v1/responses", "", False), ("openai", "POST", "/v1/files", "", False),
+    ("bedrock", "POST", "/model/us.anthropic.claude-opus-5-5/invoke-with-response-stream", "", True),
+    ("bedrock", "POST", "/model/x/converse", "", False), ("bedrock", "GET", "/inference-profiles", "type=SYSTEM_DEFINED", False),
     ("codecop", "GET", "/api/v1/me", "", True), ("codecop", "POST", "/api/v1/runs", "", True),
     ("codecop", "PUT", "/api/v1/runs/r1/upload/u1/parts/0", "", True), ("codecop", "GET", "/api/v1/orgs/acme/runs", "", True),
     ("codecop", "DELETE", "/api/v1/orgs/acme/runs/r1", "", False), ("codecop", "GET", "/api/v1/orgs/acme/members", "", False),
@@ -358,11 +408,23 @@ def test_pr_steps_follow_engines():
                           cli_has=lambda w: True)
     scan = scan_command(ctx)
     assert scan[-3:] == ["--changed-since", "origin/main", "--no-upload"] and "--budget" in scan
+    # a pull request whose budget grows with its change: no --budget; the console's floor and cap in the environment
+    grows = SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "pr_budget": {"floor_usd": 5, "cap_usd": 15}}})
+    assert FIXTURE["job"]["kind"] == "pr_scan" and "--budget" not in scan_command(grows)
+    from codecop_runner.phases.scan import pr_budget
+    assert pr_budget(grows.job) == {"floor_usd": 5.0, "cap_usd": 15.0} and pr_budget({**grows.job, "kind": "scan"}) is None
     steps = pr_steps(ctx, engine_dirs(eng))
-    assert [s[0] for s in steps] == ["compare", "apply-clickhouse", "apply-postgres", "suggest"]
-    assert steps[0][1][steps[0][1].index("--fail-on") + 1] == "high" and "--project" in steps[0][1]
+    assert [s[0] for s in steps] == ["questions", "compare", "apply-clickhouse", "apply-postgres", "suggest"]
+    assert steps[0][2] is False         # a question never fails the job
+    assert steps[1][1][steps[1][1].index("--fail-on") + 1] == "high" and "--project" in steps[1][1]
     full = SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "kind": "scan"}, "agent_mode": "free"})
     assert scan_command(full)[-2:] == ["--no-agent", "--upload"] and "--budget" not in scan_command(full)
+    # the job's parts (backend hosted/settings.job_parts): one part adds --parts, both or none add nothing
+    for parts, flag in ((None, None), (["database", "code"], None), (["code"], "code"), (["code", "database"], None),
+                        (["database"], "database"), (["database", "code", "frontend"], "database,code,frontend")):
+        argv = scan_command(SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "parts": parts}}))
+        assert (argv[argv.index("--parts") + 1] if "--parts" in argv else None) == flag
+        assert argv[-3:] == ["--changed-since", "origin/main", "--no-upload"]
 
 
 def test_a_scan_stopped_for_memory_is_retried_only_from_a_kept_out_volume():
@@ -378,9 +440,49 @@ def test_a_scan_stopped_for_memory_is_retried_only_from_a_kept_out_volume():
 def test_the_scan_is_told_whose_key_pays():
     from types import SimpleNamespace
     from codecop_runner.phases.scan import scan_env
-    ctx = SimpleNamespace(job={**FIXTURE["job"], "billing_source": "qopt"}, networks={"sbx": "n"}, console=False,
+    ctx = SimpleNamespace(job={**FIXTURE["job"], "billing_source": "qopt"}, networks={"sbx": "n"}, console=False, secrets=FIXTURE["secrets"],
                           agent_mode="agent", limits=SimpleNamespace(sandbox_cpus=2, sandbox_memory_bytes=2**30))
     assert scan_env(ctx)["CODECOP_BILLING_SOURCE"] == "qopt"
+
+
+AWS_SECRET = "wJalrFIXTUREnotArealSecretKey/0000+abcdEXAMPLE"
+AGENT_SECRETS = {
+    "anthropic": {"source": "org", "provider": "anthropic", "upstream": "https://api.anthropic.com", "key": "sk-ant-FIXTURE-org-key-000000000000"},
+    "openai": {"source": "org", "provider": "openai", "upstream": "https://api.openai.com", "key": "sk-proj-FIXTUREnotArealKey0000000000"},
+    "bedrock": {"source": "org", "provider": "bedrock",
+                "aws": {"access_key_id": "AKIAFIXTURE000000000", "secret_access_key": AWS_SECRET, "region": "eu-west-1"}},
+}
+
+
+@pytest.mark.parametrize("provider,route,agent,placeholder", [
+    (None, "anthropic", "claude", "ANTHROPIC_API_KEY"), ("anthropic", "anthropic", "claude", "ANTHROPIC_API_KEY"),
+    ("openai", "openai", "codex", "OPENAI_API_KEY"), ("bedrock", "bedrock", "bedrock", None),
+])
+def test_the_agent_secret_of_every_provider_stays_out_of_the_job_container(provider, route, agent, placeholder):
+    """The job document's provider contract: the container gets the gateway's address, a placeholder and the model, and
+    nothing of `secrets.agent`; the log redaction covers every value of it."""
+    from types import SimpleNamespace
+    from codecop_runner import agentenv
+    from codecop_runner.phases.scan import scan_env
+    secret = AGENT_SECRETS[provider or "anthropic"]
+    job = {**FIXTURE["job"], "agent_model": "balanced", **({"agent_provider": provider} if provider else {})}
+    ctx = SimpleNamespace(job=job, networks={"sbx": "n"}, console=False, secrets={"agent": secret}, agent_mode="agent",
+                          limits=SimpleNamespace(sandbox_cpus=2, sandbox_memory_bytes=2**30))
+    env = scan_env(ctx)
+    assert agentenv.provider(job) == route and agentenv.has_credentials(job, secret)
+    assert not agentenv.has_credentials(job, {"source": "org"})
+    assert env["CODECOP_AGENT"] == agent and env["CODECOP_MODEL"] == "balanced"
+    assert f"http://gateway:8080/{route}" in " ".join(env.values())
+    if placeholder:
+        assert env[placeholder] == "job"
+    else:
+        assert env["AWS_REGION"] == "eu-west-1" and env["CLAUDE_CODE_SKIP_BEDROCK_AUTH"] == "1"
+        assert not [k for k in env if k.startswith("AWS_") and k != "AWS_REGION"]
+    secrets = [v for v in (secret.get("key"), *(secret.get("aws") or {}).values()) if v and v != "eu-west-1"]
+    blob = json.dumps(env)
+    assert secrets and not [s for s in secrets if s in blob]
+    out = redact.Redactor(redact.secret_values({"agent": secret}))("failed: " + " ".join(secrets) + f" via {route} in eu-west-1")
+    assert not [s for s in secrets if s in out] and route in out and "eu-west-1" in out
 
 
 def test_the_console_learnings_seed_the_scan_and_the_checkout_is_never_read():
@@ -438,6 +540,9 @@ def test_events_take_the_consoles_shape(tmp_path):
     assert (a["phase"], a["stage"], a["status"]) == ("prepare", "", "progress") and "password" not in a["data"]
     assert a["data"]["v"] == "[redacted]" and a["data"]["stage"] == "kinds"
     assert b["type"] == "runner.event" and b["data"]["truncated"] is True
+    from codecop_runner.events import LOG_CHUNK_BYTES, pieces
+    big = "é" * 70_000 + "\n" + "line\n" * 30_000 + "x" * 200_000       # an oversized chunk loses nothing and keeps its order
+    assert "".join(pieces(big)) == big and max(len(p.encode()) for p in pieces(big)) <= LOG_CHUNK_BYTES < 65_536
 
 
 # ---- the trap repository: inert in the tree, live only in a test's copy ------------------------------------------------

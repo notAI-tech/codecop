@@ -618,7 +618,21 @@ def model_tables(types: Types) -> list:
         if not re.fullmatch(r"[A-Za-z_][\w.]*", m.table):
             continue
         out.append(GoTable(name=m.table, defined_at=[m.defined_at], primary_key=", ".join(m.pk),
-                           columns=[{"name": c.name, "type": c.type} for c in m.cols], indexes=list(m.indexes)))
+                           columns=[_column(c) for c in m.cols], indexes=list(m.indexes)))
+    return out
+
+
+def _column(c) -> dict:
+    """A model column with an SQL type; the Go type it came from is kept beside it, and an unknown one is said."""
+    from .orm_go_types import go_column_type
+    sql, known = go_column_type(c.under or c.type)
+    if c.pk and sql == "bigint" and sql != c.type:
+        sql = "integer"             # SQLite's rowid key, as the ORMs build an integer primary key there
+    out = {"name": c.name, "type": sql}
+    if sql != c.type:
+        out["go_type"] = c.type
+    if not known:
+        out["note"] = f"Go type {c.type} has no SQL type CodeCop knows: built as text"
     return out
 
 

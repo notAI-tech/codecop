@@ -6,7 +6,7 @@ Read here, never written:
   * a repository's `qopt.toml` when it has no `codecop.toml`;
   * ~/.config/qopt (settings, credentials.json) when ~/.config/codecop does not exist yet, and a token stored in the
     OS keychain under the old service name `qopt`. `logout` also removes that old token, so it cannot come back.
-An old out dir (`.qopt/`) is skipped by discovery like the new one; a scan writes `.codecop/`.
+An old out dir (`.qopt/`) is skipped by discovery like `.codecop/` (an earlier version's out dir; statedir.py).
 """
 
 from __future__ import annotations

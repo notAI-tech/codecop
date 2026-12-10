@@ -100,18 +100,38 @@ def changed_lines(root: Path, ref: str) -> tuple[str, dict[str, list[tuple[int, 
     return base, files
 
 
-def _reached(root: Path, files: list[str], changed: dict[str, list[tuple[int, int]]], sites: list[dict]) -> tuple[set[str], int, bool]:
-    """(ids of sites inside functions reached from changed functions, changed functions, whether a graph was built)."""
+_GRAPHS: dict[tuple, tuple] = {}
+
+
+def graph(root: Path, files: list[str]):
+    """(index, languages, callers by function id) of `files`, built once per process; raises when it cannot be built."""
     from .discover import LANG_BY_EXT
     from .discover import origins
 
-    by_lang: dict[str, list[str]] = {}
-    for f in files:
-        lang = LANG_BY_EXT.get(os.path.splitext(f)[1])
-        if lang:
-            by_lang.setdefault(lang, []).append(f)
-    try:
+    key = (str(root), tuple(files))
+    if key not in _GRAPHS:
+        by_lang: dict[str, list[str]] = {}
+        for f in files:
+            lang = LANG_BY_EXT.get(os.path.splitext(f)[1])
+            if lang:
+                by_lang.setdefault(lang, []).append(f)
         ix, langs, _entries, callers = origins.build(root, by_lang, origins.load_entry_rules())
+        _GRAPHS.clear()
+        _GRAPHS[key] = (ix, langs, callers)
+    return _GRAPHS[key]
+
+
+def last_graph():
+    """The graph the scope was computed with (the hunts' scope reads it), then freed; None when none is kept."""
+    got = next(iter(_GRAPHS.values()), None)
+    _GRAPHS.clear()
+    return got
+
+
+def _reached(root: Path, files: list[str], changed: dict[str, list[tuple[int, int]]], sites: list[dict]) -> tuple[set[str], int, bool]:
+    """(ids of sites inside functions reached from changed functions, changed functions, whether a graph was built)."""
+    try:
+        ix, langs, callers = graph(root, files)
     except Exception:       # no grammar, or a parse the graph cannot survive: fall back to changed files alone, and say so
         return set(), 0, False
     start: set[int] = set()
@@ -221,6 +241,7 @@ def activate(root: Path, inventory: dict, ref: str, include: list[str] | None = 
 def clear() -> None:
     global ACTIVE
     ACTIVE = None
+    _GRAPHS.clear()
 
 
 def restrict(inventory: dict) -> dict:
@@ -232,6 +253,11 @@ def restrict(inventory: dict) -> dict:
     return {**inventory, "call_sites": [s for s in inventory.get("call_sites") or [] if s.get("id") in keep]}
 
 
+def keeps(site_id) -> bool:
+    """Whether a call site is in this scan's scope: always, unless a --changed-since scan left it out."""
+    return ACTIVE is None or site_id in set(ACTIVE["site_ids"])
+
+
 def stamp(rank_result: dict) -> dict:
     """Record the scope in rank.json, so everything read from it later knows the run was partial."""
     if ACTIVE is not None:
@@ -239,9 +265,23 @@ def stamp(rank_result: dict) -> dict:
     return rank_result
 
 
+SCOPE_FILE = "scope.json"
+
+
+def record(out_dir: Path) -> None:
+    """Write the active scope beside the scan's results (scope.json), or remove the one a scoped scan left when this scan
+    is a full one. rank.json carries the scope only when the rank stage ran: a scan without the agent has no rank stage,
+    and `codecop ci compare` must still know the scan was scoped to the change (and to what)."""
+    path = out_dir / SCOPE_FILE
+    if ACTIVE is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(json.dumps(stamp({}), indent=1, ensure_ascii=False))
+
+
 def scope_of(out_dir: Path) -> dict | None:
     """The scope recorded by the scan that wrote this out dir (or any engine directory under it); None for a full scan."""
-    for path in [out_dir / "rank.json", *sorted(out_dir.glob("*/rank.json"))]:
+    for path in [out_dir / "rank.json", *sorted(out_dir.glob("*/rank.json")), out_dir / SCOPE_FILE, *sorted(out_dir.glob("*/" + SCOPE_FILE))]:
         try:
             scope = json.loads(path.read_text()).get("scope")
         except (OSError, ValueError, AttributeError):

@@ -24,6 +24,7 @@ import re
 from pathlib import Path
 
 from ..mechanism import VALUE_CALL
+from ..sqlcut import part_was_cut
 from . import model
 
 PH = re.compile(r"«([^»]*)»")
@@ -251,7 +252,9 @@ def raw_role(left: str, right: str) -> str:
         return "qvalue"
     if l.count("'") % 2 == 1 and "'" in right.split("\n")[0]:
         return "instring"
-    if re.search(r"(\bLIMIT|\bOFFSET|[=<>]|!=|\bLIKE|\bILIKE|\bIN\s*\(|\bANY\s*\(|\bINTERVAL|toInterval\w+\(|\bVALUES\s*\((?:[^()]|\([^()]*\))*|\bTOP|\bSET\s+\w+\s*=|\bTHEN|\bELSE|\bBETWEEN)\s*$", lu):
+    if re.search(r"\bBETWEEN\s+(?:«[^»]*»|\S+)\s+AND\s*$", lu):
+        return "value"          # the upper bound of BETWEEN, not a predicate after AND
+    if re.search(r"(\bLIMIT|\bOFFSET|[=<>]|!=|\bLIKE|\bILIKE|\bIN\s*\(|\bANY\s*\(|\bINTERVAL|toInterval\w+\(|\bAT\s+TIME\s+ZONE|\bVALUES\s*\((?:[^()]|\([^()]*\))*|\bTOP|\bSET\s+\w+\s*=|\bTHEN|\bELSE|\bBETWEEN)\s*$", lu):
         return "value"
     if re.search(r"(\bFROM|\bJOIN|\bINTO|\bUPDATE|\bTABLE|\bEXISTS|\bONLY)\s*$", lu) or (
             re.search(r"\w\.$", l) and re.search(r"(\bFROM|\bJOIN|\bINTO|\bUPDATE|\bTABLE)\s+[\w\"`]+\.$", lu)):
@@ -290,6 +293,11 @@ def role(left: str, right: str) -> str:
     return ROLE_OF[raw_role(left, right)]
 
 
+def _short(text: str, n: int = 60) -> str:
+    """`text` with each run-time part's code text cut to `n` characters: context for role(), never statement text."""
+    return PH.sub(lambda m: m.group(0) if len(m.group(1)) <= n else "«" + m.group(1)[:n] + "…»", text)
+
+
 def fill(site: dict, src: Source, settings: dict | None = None) -> tuple[list[dict], list[str]]:
     """The static variants of one site: ([model.variant], reasons it could not be filled). Never both empty when the
     site has parts: either variants or at least one reason."""
@@ -316,21 +324,33 @@ def fill(site: dict, src: Source, settings: dict | None = None) -> tuple[list[di
     choices: list[tuple[str, object]] = []
     fails: list[str] = []
     approx: list[str] = []
+    cut: list[str] = []         # optional arms whose text was cut: their variant is not built
     for (a, b, e) in holes:
-        left, right = sql[max(0, a - 200):a], sql[b:b + 80]
+        # the SQL around the part, a long neighbouring part shown by its start only: it must not hide the clause it sits in
+        left, right = _short(sql[:a])[-200:], _short(sql[b:b + 4000])[:80]
         es = e.strip()
         ro = raw_role(left, right)
         if es.startswith("or:"):
             arm = es[3:].strip()
+            if part_was_cut(arm):       # the arm's text was cut: only the statement without it is whole
+                choices.append(("opt", [("", f"without {arm[:40]}")]))
+                cut.append(f"the arm {arm[:60]}: not measured, SQL cut off")
+                continue
             choices.append(("opt", [(" " + arm + " " if arm else "", f"with {arm[:40]}"), ("", f"without {arm[:40]}")]))
             continue
+        if part_was_cut(es) and ro not in ("bool", "tail", "order"):    # left out below whatever its text: no cut text is used
+            fails.append(f"{ROLE_OF[ro]}: not measured, SQL cut off: {es[:60]}")
+            choices.append(("fail", [("NULL", "")]))
+            continue
         lv = as_literal(es)
+        if lv is not None and es.startswith("`") and "${" in es:
+            lv = None           # a JS template with a value in it (`%${q}%`) is built at run time: a value, not a literal
         if lv is not None:
             choices.append(("lit", [(lv, "literal")]))
             continue
         name_only = re.fullmatch(r"[A-Za-z_$][\w$]*", es)
         ea = empty_arm(es) or (empty_arm(def_stmt(win, es, lang) or "") if name_only else None)
-        if ea is not None:          # the clause is optional: the statement without it is sent (base), the arm when known
+        if ea is not None and ro != "value":        # the clause is optional: the statement without it is sent (base), the arm when known
             cond, arm = ea
             opts = [("", f"without {arm[:40]} ({cond[:30]} false)")]
             av = as_literal(arm)
@@ -348,7 +368,10 @@ def fill(site: dict, src: Source, settings: dict | None = None) -> tuple[list[di
         mfield = re.fullmatch(r"(?:&)?((?:self\.)?\w+(?:\[[^\]]*\])?)\.(\w+)", es)
         mname = re.fullmatch(r"(?:&)?(?:self\.)?(\w+)(?:\.as_str\(\)|\.to_string\(\)|\.clone\(\))?", es)
         mcall = re.fullmatch(r"(?:&)?(?:self\.|Self::|\w+::)?(\w+)\((.*)\)", es, re.S)
-        if mfield and joint.get(mfield.group(1)):
+        # a field's text found in the code stands for the part only where SQL text is expected: where a value stands,
+        # text that is not a number would be written bare (`id = acct-1`), so the value is bound instead
+        if mfield and joint.get(mfield.group(1)) and not (ro == "value" and not all(
+                re.fullmatch(r"[\d.]+", str(g.get(mfield.group(2), ""))) for g in joint[mfield.group(1)])):
             choices.append(("joint", (mfield.group(1), mfield.group(2))))
             continue
         if mname:
@@ -399,7 +422,7 @@ def fill(site: dict, src: Source, settings: dict | None = None) -> tuple[list[di
         fails.append(f"{ROLE_OF[ro]} from {'a call' if mcall else 'a field' if mfield else 'a name' if mname else 'an expression'}: {es[:60]}")
         choices.append(("fail", [("NULL", "")]))
     if fails:
-        return [], fails
+        return [], fails + cut
 
     def render(pick: dict, jpick: dict) -> tuple[str, list[str]]:
         out: list[str] = []
@@ -448,4 +471,4 @@ def fill(site: dict, src: Source, settings: dict | None = None) -> tuple[list[di
             continue
         seen.add(v["id"])
         out.append(v)
-    return out, []
+    return out, cut

@@ -25,11 +25,12 @@ from .base import RawSite, is_test_path, trim
 DEFAULTS = {
     "orm": True,                    # translate ORM calls at all
     "orm_helper_depth": 6,          # helper functions followed when a queryset or statement is built through calls
-    "orm_marker_chars": 80,         # longest source expression kept inside one «run-time part»
+    "orm_marker_chars": 2000,       # longest source expression kept inside one «run-time part»
     "orm_max_sql_chars": 60_000,    # a synthesised statement longer than this is not emitted (counted instead)
     "orm_max_relation_depth": 12,   # relation hops followed in one lookup path (a__b__c ...)
     "orm_lazy_loads": True,         # emit sites for lazy relation access (the N+1 shape)
     "orm_reexport_depth": 12,       # `from x import y` hops followed to find where a name is defined
+    "orm_generic_models": 4,        # a generic repository class used with at most this many models is read once per model
     "orm_tests": False,             # also read test files (several times the work and memory; the rank stage skips test sites)
 }
 SETTINGS = dict(DEFAULTS)

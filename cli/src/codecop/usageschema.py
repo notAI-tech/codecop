@@ -232,6 +232,9 @@ def columns_used(sql: str, engine: str) -> dict[str, dict[str, bool]] | None:
 
 INSERT_COLS = re.compile(r"\bINSERT\s+INTO\s+(?:TABLE\s+)?([`\"\w.]+)\s*\(([^()]*)\)", re.I)
 FINAL = re.compile(r"(?<![\w'])FINAL\b(?!\s*\()", re.I)
+# `INSERT INTO t ... ON CONFLICT (a, b)`: PostgreSQL and SQLite refuse the statement unless a unique index or constraint
+# on exactly those columns exists, so the code itself proves that key (a target with a WHERE is a partial one: left out)
+CONFLICT = re.compile(r"\bINSERT\s+INTO\s+(?:TABLE\s+)?([`\"\w.]+).*?\bON\s+CONFLICT\s*\(([^()]*)\)(?!\s*WHERE\b)", re.I | re.S)
 
 
 def _index(inventory: dict, engine: str) -> dict:
@@ -264,7 +267,7 @@ def _index(inventory: dict, engine: str) -> dict:
                 continue
             per.setdefault(b, {})
             entry = tables.setdefault(b, {"columns": {}, "json": set(), "statements": 0, "final": False, "eq": Counter(),
-                                          "rng": Counter(), "files": set(), "name": re.sub(r"[`\"]", "", t)})
+                                          "rng": Counter(), "files": set(), "name": re.sub(r"[`\"]", "", t), "unique": set()})
             if sql in entry.setdefault("_seen", set()):
                 continue
             entry["_seen"].add(sql)
@@ -272,6 +275,10 @@ def _index(inventory: dict, engine: str) -> dict:
             entry["files"].add(s.get("file") or "")
             if FINAL.search(sql):        # read with FINAL (by this table or another of the statement: either builds)
                 entry["final"] = True
+        for m in CONFLICT.finditer(sql):
+            cols = tuple(c.strip().strip('`"') for c in m.group(2).split(","))
+            if cols and all(re.fullmatch(r"\w+", c) for c in cols) and _bare(m.group(1)) in tables:
+                tables[_bare(m.group(1))]["unique"].add(cols)
         for b, cols in per.items():
             entry = tables.get(b)
             if entry is None:
@@ -363,14 +370,19 @@ def _postgres(name: str, t: dict, cols: dict[str, str], key: list[str], typed: i
     body = ",\n  ".join(f"{_pg_ident(c)} {pg_type(typ)}" for c, typ in cols.items())
     stmts = ([f"CREATE SCHEMA IF NOT EXISTS {_pg_ident(exact.split('.')[0])}"] if "." in exact else []) + \
         [f"CREATE TABLE {_pg_ident(exact)} (\n  {body}\n)"]
-    if key:
+    lower = {c.lower() for c in cols}
+    unique = sorted(u for u in t.get("unique") or () if all(c.lower() in lower for c in u))
+    for u in unique:
+        stmts.append(f"CREATE UNIQUE INDEX ON {_pg_ident(exact)} ({', '.join(_pg_ident(c) for c in u)})")
+    if key and not any([c.lower() for c in u[:len(key)]] == [c.lower() for c in key] for u in unique):
         stmts.append(f"CREATE INDEX ON {_pg_ident(exact)} ({', '.join(_pg_ident(c) for c in key)})")
     return {"name": exact, "create_sql": ";\n".join(stmts), "inferred": True, "from_usage": True, "schema_only": True,
             "source": "repository", "inferred_from": t["statements"],
             "basis": (f"Assembled by CodeCop from the {t['statements']} statement(s) that use it: the repository has no definition "
                       f"of it. {len(cols)} columns; {typed} typed from what they are compared with or passed to, the rest from "
                       "their names or text. " + (f"One index on ({', '.join(key)}) is a guess from the columns its statements "
-                                                 "filter by." if key else "No index: its statements filter by no common column."))}
+                                                 "filter by." if key else "No index: its statements filter by no common column.")
+                      + "".join(f" Unique on ({', '.join(u)}): an INSERT's ON CONFLICT names that key." for u in unique))}
 
 
 def complete(d: dict, inventory: dict, engine: str, config: dict | None = None) -> dict:

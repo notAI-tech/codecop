@@ -16,8 +16,9 @@ from pathlib import Path
 from . import orm_stats
 from .base import RawSite, is_test_path, read_text, trim, walk_tree
 from .orm_rb_activerecord import (LIBRARY, NOT_QUERIES, QUERY_METHODS, RUBY_LOADS, TERMINALS, Ctx, Models, Translator,
-                                  Untranslatable, call_parts, const_text, interpolated, make_site, norm, string_text,
+                                  Untranslatable, call_parts, const_text, interpolated, make_site, mark, norm, string_text,
                                   symbol_name, txt)
+from .ruby_assoc import RECORD_WRITES, built_here, enum_bang, through_parts, typed_chain, typed_record, typed_relation
 from .schema import Table
 
 STATS = orm_stats.Stats()
@@ -209,6 +210,29 @@ def _databases(root: Path) -> dict[str, str]:
     return out
 
 
+def _migration_engines(root: Path, databases: dict[str, str]) -> dict[str, str]:
+    """`migrations_paths: db/clickhouse_migrate` of a named database in config/database.yml -> that database's engine."""
+    text = read_text(root / "config" / "database.yml") or ""
+    out: dict[str, str] = {}
+    adapters: dict[str, str] = {}
+    keys: list[tuple[int, str]] = []
+    for line in text.split("\n"):
+        m = re.match(r"^(\s*)([\w-]+):\s*(.*)$", line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        ind, key, rest = len(m.group(1)), m.group(2), m.group(3).strip().strip("'\"")
+        keys = [(i, k) for i, k in keys if i < ind]
+        if key == "adapter" and keys and "clickhouse" in rest.lower():
+            adapters[keys[-1][1]] = "clickhouse"
+        elif key == "migrations_paths" and keys and rest and "<%" not in rest:
+            eng = databases.get(keys[-1][1]) or adapters.get(keys[-1][1])
+            if eng:
+                out.setdefault(rest.rstrip("/"), eng)
+        elif not rest or rest.startswith(("&", "<<")):
+            keys.append((ind, key))
+    return out
+
+
 def extract(root: Path, files: list[str], rules) -> list[RawSite]:
     STATS.clear()
     TABLES[:] = []
@@ -217,6 +241,7 @@ def extract(root: Path, files: list[str], rules) -> list[RawSite]:
     models = Models()
     constants: dict[str, object] = {}
     trees: list[tuple[str, object, bool]] = []
+    texts: list[str] = []
     for rel in files:
         test = is_ruby_test(rel)
         if test and not orm_stats.IN_TESTS:
@@ -230,14 +255,21 @@ def extract(root: Path, files: list[str], rules) -> list[RawSite]:
         except Exception:
             continue
         trees.append((rel, tree, test))
+        texts.append(src)
         models.collect(rel, tree.root_node)
         _constants(tree.root_node, constants)
     schema = _schema(root, files)
     TABLES.extend(schema)
     models.schema_tables = {t.name: {c["name"] for c in t.columns} for t in schema}
+    # unique keys a create_or_find_by can collide with (an `id` primary key is Rails' default; a table created with
+    # `id: false` or another key still has its unique indexes listed)
+    models.schema_unique = {t.name: [set(ix["columns"]) for ix in t.indexes if ix.get("unique") and ix.get("columns")]
+                            + ([{c.strip() for c in t.primary_key.split(",") if c.strip()}] if t.primary_key else [{"id"}]) for t in schema}
     scope = FileScope(constants)
     tr = Translator(models, engine, scope)
     tr.databases = _databases(root)
+    tr.migration_engines = _migration_engines(root, tr.databases)
+    tr.called_on_relation = _called_on_relation(models, texts)
     out: list[RawSite] = []
     for rel, tree, test in trees:
         scope.begin(tree.root_node)
@@ -248,6 +280,31 @@ def extract(root: Path, files: list[str], rules) -> list[RawSite]:
                 raise
             STATS.miss(LIBRARY, "file could not be read", rel, 0, test)
     return out
+
+
+def _called_on_relation(models: Models, texts: list[str]) -> set[str]:
+    """Names of the models' class methods some call sends to a receiver that is not a class (`order.items.by_sku(k)`,
+    `scope.by_key(k)`): Rails runs a class method called on a relation inside that relation's scope, so the queries of
+    its body read with the caller's conditions. By name over the source text (a name two models share counts for both:
+    the cautious side, the query is then marked as reading in a scope it cannot name)."""
+    names = sorted({n for m in models.by_name.values() for n in m.class_methods}, key=len, reverse=True)
+    if not names:
+        return set()
+    pat = re.compile(r"(?<![\w:@$])(@{0,2}[A-Za-z_][\w:]*|\)|\])\s*&?\.\s*(" + "|".join(re.escape(n) for n in names) + r")(?![\w?!=])")
+    out: set[str] = set()
+    for text in texts:
+        for m in pat.finditer(text):
+            recv = m.group(1).split("::")[-1]
+            if recv != "self" and not recv[:1].isupper():
+                out.add(m.group(2))
+    return out
+
+
+def _enclosing_method(node) -> str:
+    n = node.parent
+    while n is not None and n.type not in ("method", "singleton_method", "class", "module"):
+        n = n.parent
+    return txt(n.child_by_field_name("name")) if n is not None and n.type in ("method", "singleton_method") else ""
 
 
 def _constants(root, out: dict) -> None:
@@ -277,13 +334,25 @@ def _file_sites(rel: str, root, tr: Translator, test: bool, engine: str) -> list
             continue
         # SQL through the connection: `ActiveRecord::Base.connection.execute(sql)`, `connection.select_all(...)`
         raw_at = next((i for i, s in enumerate(steps) if s[1] in RAW_METHODS and (
-            (i > 0 and steps[i - 1][1] in ("connection", "lease_connection")) or (i == 0 and txt(base) in ("connection", "conn")))), None)
+            (i > 0 and steps[i - 1][1] in ("connection", "lease_connection")) or (i == 0 and txt(base) in ("connection", "conn"))
+            or (i == 0 and base is None and _in_migration(node)))), None)
         if raw_at is not None:
             out.extend(_raw_site(rel, node, steps[raw_at], tr, test, engine))
             continue
         sites = _chain_sites(rel, node, base, steps, tr, test, engine)
         out.extend(sites)
     return out
+
+
+def _in_migration(node) -> bool:
+    """Inside a class that inherits ActiveRecord::Migration (a bare `execute(sql)` is the migration's own)."""
+    n = node.parent
+    while n is not None:
+        if n.type == "class":
+            sup = n.child_by_field_name("superclass")
+            return sup is not None and "Migration" in txt(sup)
+        n = n.parent
+    return False
 
 
 def _raw_site(rel, node, step, tr: Translator, test: bool, engine: str) -> list[RawSite]:
@@ -304,7 +373,9 @@ def _raw_site(rel, node, step, tr: Translator, test: bool, engine: str) -> list[
         sql = norm(sql)
     return [RawSite(file=rel, line=node.start_point[0] + 1, end_line=node.end_point[0] + 1, language="ruby", kind="call",
                     sink=trim(re.sub(r"\s+", "", sink), 80), symbol=_symbol(node), sql=sql, resolution=res,
-                    expr=trim(norm(txt(first))), in_loop=_in_loop(node), engine_hint=engine, is_test=test, known_sink=True)]
+                    expr=trim(norm(txt(first))), in_loop=_in_loop(node), is_test=test, known_sink=True,
+                    engine_hint=next((e for d, e in getattr(tr, "migration_engines", {}).items()
+                                      if rel.startswith(d + "/")), engine))]
 
 
 def _root_model(base, steps, tr: Translator, nesting: list[str], node):
@@ -440,6 +511,8 @@ def _kind(steps) -> str:
 def _chain_sites(rel, node, base, steps, tr: Translator, test: bool, engine: str) -> list[RawSite]:
     nesting = _nesting(node)
     variants: list[tuple] = []        # (model, steps, note)
+    pre: list[str] = []               # conditions of a relation held by a receiver told by its name (a run-time part)
+    caller_scope = False
     if base is not None and base.type in ("identifier", "instance_variable"):
         if steps[0][1] not in QUERY_METHODS and steps[0][1] not in TERMINALS:
             # `account.statuses` and other methods of plain objects: unless a scope/enum scope of the bound model
@@ -451,7 +524,17 @@ def _chain_sites(rel, node, base, steps, tr: Translator, test: bool, engine: str
                 bound = [(got[0], [], [], "relation")]
                 steps = got[1]
         if not bound:
-            return []
+            typed = typed_chain(base, steps, tr, nesting, node)
+            if typed is not None:
+                return _record_sites(rel, node, base, typed[0], typed[2], tr, test, engine, nesting, var=typed[1])
+            m = typed_record(base, steps, tr, nesting)
+            if m is not None:
+                return _record_sites(rel, node, base, m, steps, tr, test, engine, nesting)
+            m = typed_relation(base, steps, tr, nesting)
+            if m is None:
+                return []
+            pre = [mark(txt(base))]
+            bound = [(m, [], [], "relation")]
         if bound[0][3] == "record":
             return _record_sites(rel, node, base, bound[0][0], steps, tr, test, engine, nesting)
         from .arms import max_variants
@@ -467,8 +550,17 @@ def _chain_sites(rel, node, base, steps, tr: Translator, test: bool, engine: str
     else:
         got = _root_model(base, steps, tr, nesting, node)
         if got is None:
-            return []
+            typed = typed_chain(base, steps, tr, nesting, node)
+            if typed is not None:
+                return _record_sites(rel, node, base, typed[0], typed[2], tr, test, engine, nesting, var=typed[1])
+            m = typed_record(base, steps, tr, nesting, node)
+            return _record_sites(rel, node, base, m, steps, tr, test, engine, nesting, var="self") if m is not None else []
         variants.append((got[0], got[1], ""))
+        if (base is None or base.type == "self") and _enclosing_method(node) in getattr(tr, "called_on_relation", ()):
+            # a query on the implicit receiver of a class method that is called on a relation somewhere: it reads in the
+            # caller's scope (association, scope chain), which is not known here; the caller's own site carries it
+            pre = [mark(f"scope of the relation {_enclosing_method(node)} is called on")]
+            caller_scope = True
         # a relation assigned to a local that a later chain extends is reported there, not here (a record a finder
         # loaded is sent here: `org = Organization.find_by(..)` then `org&.enabled?` is not a second query)
         if _kind(got[1]) == "relation" and _assigned_and_reused(node):
@@ -486,7 +578,14 @@ def _chain_sites(rel, node, base, steps, tr: Translator, test: bool, engine: str
     first_err = None
     for m, chain, note in variants:
         try:
-            stmts, q = _translate(tr, m, chain, rel, nesting)
+            stmts, q = _translate(tr, m, chain, rel, nesting, pre=pre)
+            if caller_scope:
+                q.lower("low")
+                q.notes.append(f"a class method Rails runs in its caller's scope (it is called on a relation): its conditions "
+                               "are a run-time part here")
+            elif pre:
+                q.lower("low")
+                q.notes.append(f"`{txt(base)}` is read as a relation of {m.name}: its own conditions are a run-time part")
         except Untranslatable as e:
             first_err = first_err or str(e)
             continue
@@ -538,15 +637,29 @@ def _assigned_and_reused(node) -> bool:
     return False
 
 
-def _record_sites(rel, node, base, m, steps, tr: Translator, test: bool, engine: str, nesting) -> list[RawSite]:
+SINGLE_WRITES = {"update", "update!", "destroy", "destroy!", "delete", "touch", "update_columns", "update_column"}
+
+
+def _record_sites(rel, node, base, m, steps, tr: Translator, test: bool, engine: str, nesting, var: str = "") -> list[RawSite]:
     """A chain on a variable holding one record of model m: an association of the record (`account.statuses.where`)
     or an instance write (`status.update(...)`, `.destroy`)."""
     first = steps[0][1]
     ctx = Ctx(tr, rel, nesting)
-    var = txt(base)
+    var = var or txt(base)
     stmts, q, target = [], None, None
     a = tr.models.assoc(m, first)
-    if a is not None and not a.polymorphic and not a.through and a.kind != "habtm" and not steps[0][2]:
+    thr = through_parts(tr, m, a, var) if a is not None and a.through and not steps[0][2] else None
+    if thr is not None:
+        target = thr[0]
+        rest = list(steps[1:])
+        if a.kind in ("belongs_to", "has_one") and rest and rest[0][1] in TERMINALS and rest[0][1] not in SINGLE_WRITES:
+            rest = []       # `item.product&.to_h`: the record is loaded (one row), the rest is Ruby on it
+        try:
+            stmts, q = _translate(tr, target, rest, rel, nesting, pre=thr[1], pre_joins=thr[2],
+                                  single=a.kind == "has_one")
+        except Untranslatable:
+            return []
+    elif a is not None and not a.polymorphic and not a.through and a.kind != "habtm" and not steps[0][2]:
         target = tr.models.assoc_model(m, a)
         if target is None:
             return []
@@ -557,17 +670,26 @@ def _record_sites(rel, node, base, m, steps, tr: Translator, test: bool, engine:
         else:
             cond_col = a.foreign_key or underscore_name(tr.models.base(m).name.split("::")[-1]) + "_id"
             cond_val = f"«{var}.id»"
+        rest, then = list(steps[1:]), None
+        if a.kind in ("belongs_to", "has_one") and rest and rest[0][1] in TERMINALS and rest[0][1] not in SINGLE_WRITES:
+            rest = []       # `item.product&.to_h`: the record is loaded (one row), the rest is Ruby on it
+        elif a.kind in ("belongs_to", "has_one") and rest and (rest[0][1] in RECORD_WRITES or enum_bang(tr, target, rest[0][1])):
+            rest, then = [], rest[0]        # `item.order.lock!`: loaded, then the record's own statement
         try:
-            stmts, q = _translate(tr, target, list(steps[1:]), rel, nesting,
+            stmts, q = _translate(tr, target, rest, rel, nesting,
                                   pre=[f"{tr.col(tr.models.table(target), cond_col)} = {cond_val}"]
                                   + ([f"{tr.col(tr.models.table(target), a.as_ + '_type')} = '{tr.models.base(m).name}'"] if a.as_ else []),
                                   single=a.kind in ("belongs_to", "has_one"))
         except Untranslatable:
             return []
-    elif first in ("update", "update!", "update_columns", "update_column", "update_attribute", "destroy", "destroy!", "delete",
-                   "touch", "increment!", "decrement!"):
+        if then is not None:
+            stmts = stmts + [(sql.replace("«record.id»", f"«{var}.{first}.id»"), op, n)
+                             for sql, op, n in _instance_followup(tr, q, then, ctx)]
+    elif first in RECORD_WRITES or enum_bang(tr, m, first) is not None:
         q = tr.start(m)
         stmts = [(sql.replace("«record.id»", f"«{var}.id»"), op, n) for sql, op, n in _instance_followup(tr, q, steps[0], ctx)]
+        if first in ("save", "save!") and built_here(base):
+            stmts = [(f"INSERT INTO {tr.q(q.table)} («attributes») VALUES («values»)", "insert", f"`{var}` is built just before")]
     if not stmts or q is None:
         return []
     STATS.seen(LIBRARY, test)
@@ -585,10 +707,38 @@ def underscore_name(name: str) -> str:
     return underscore(name)
 
 
-def _translate(tr: Translator, m, chain, rel: str, nesting: list[str], pre: list[str] | None = None, single: bool = False):
+def _finder_method(tr: Translator, m, chain, ctx: Ctx):
+    """The chain with a class method of the model that ends in a finder (`def self.by_sku(sku) = find_by(sku:)&.product`)
+    replaced by its body's steps, its parameters bound to the call's arguments in `ctx.env`. Rails runs such a method in
+    the scope of the relation it is called on (`order.items.active.by_sku(k)` reads with the association's
+    and the scope's conditions), so the body is read as part of the caller's chain, not as a query of the whole table.
+    One level; a method returning a relation is inlined by named_scope instead."""
+    for i, (node, meth, pos, pairs, block) in enumerate(chain):
+        if meth in QUERY_METHODS or meth in TERMINALS or meth in RUBY_LOADS:
+            continue
+        if tr.models.find(m, "scopes", meth)[1] is not None:
+            continue
+        owner, cm = tr.models.find(m, "class_methods", meth)
+        if cm is None or cm[1] is None or cm[1].type != "call":
+            continue
+        params, body = cm
+        root, steps = tr.tr_steps(body)
+        if root is not None and root.type == "identifier" and txt(root) not in params:
+            steps, root = [(root, txt(root), [], [], None)] + list(steps), None
+        if (root is not None and root.type != "self") or not any(s[1] in TERMINALS for s in steps):
+            return chain
+        ctx.env.update({p: (pos[j] if j < len(pos) else None) for j, p in enumerate(params) if p})
+        return list(chain[:i]) + list(steps) + list(chain[i + 1:])
+    return chain
+
+
+def _translate(tr: Translator, m, chain, rel: str, nesting: list[str], pre: list[str] | None = None, single: bool = False,
+               pre_joins: list[str] | None = None):
     ctx = Ctx(tr, rel, nesting)
+    chain = _finder_method(tr, m, chain, ctx)
     q = tr.start(m)
     q.wheres.extend(pre or [])
+    q.joins.extend(pre_joins or [])
     if single and (not chain or chain[0][1] in RUBY_LOADS):
         q.limit = "1"         # a belongs_to / has_one reader loads one row
     if not any(s[1] == "unscoped" for s in chain):
@@ -634,14 +784,31 @@ def _instance_followup(tr: Translator, q, step, ctx) -> list[tuple[str, str, str
             name = symbol_name(pos[0])
             sets = [(name, tr.value(pos[1], ctx))] if name else []
         else:
-            hp, _ = tr.hash_pairs(pos, pairs)
+            hp, unknown = tr.hash_pairs(pos, pairs)
             sets = tr.assignments(q, q.model, hp, ctx)
+            if unknown:         # `update!(attrs)`, `update!(**attrs)`: the columns are known at run time
+                sets.insert(0, (mark(txt(pos[0])), mark(txt(pos[0]))))
         if meth not in ("update_columns", "update_column"):
             sets += [(c, "«now»") for c in tr.timestamps(t) if c == "updated_at" and all(c != s for s, _ in sets)]
         if sets:
             return [(f"UPDATE {tr.q(t)} SET " + ", ".join(f"{tr.q(c)} = {v}" for c, v in sets) + f" WHERE {idc} = «record.id»", "update", "")]
     if meth in ("destroy", "destroy!", "delete"):
         return [(f"DELETE FROM {tr.q(t)} WHERE {idc} = «record.id»", "delete", "")]
+    if meth in ("discard", "discard!", "undiscard", "undiscard!") and q.model is not None and tr.models.discard(q.model):
+        val = "NULL" if meth.startswith("un") else "«now»"
+        return [(f"UPDATE {tr.q(t)} SET {tr.q(tr.models.discard(q.model))} = {val} WHERE {idc} = «record.id»", "update", "")]
+    if meth in ("reload", "lock!", "with_lock"):
+        lock = "" if meth == "reload" else " " + ((string_text(pos[0]) if pos else None) or "FOR UPDATE")
+        return [(f"SELECT {tr.q(t)}.* FROM {tr.q(t)} WHERE {idc} = «record.id» LIMIT 1{lock}", "select", "")]
+    if meth in ("save", "save!"):
+        q.lower("low")
+        return [(f"UPDATE {tr.q(t)} SET «changed attributes» WHERE {idc} = «record.id»", "update",
+                 "save: an UPDATE of the changed attributes (none when nothing changed), an INSERT for a new record")]
+    bang = enum_bang(tr, q.model, meth) if q.model is not None else None
+    if bang is not None:
+        sets = [(bang[0], bang[1])] + [(c, "«now»") for c in tr.timestamps(t) if c == "updated_at"]
+        return [(f"UPDATE {tr.q(t)} SET " + ", ".join(f"{tr.q(c)} = {v}" for c, v in sets) + f" WHERE {idc} = «record.id»",
+                 "update", "")]
     if meth in ("touch",):
         return [(f"UPDATE {tr.q(t)} SET {tr.q('updated_at')} = «now» WHERE {idc} = «record.id»", "update", "")]
     if meth in ("increment!", "decrement!") and pos:
@@ -682,13 +849,20 @@ def _parse_defs(rel: str, text: str, tables: dict[str, Table], order: list[str])
             name, opts, var = m.group(1), m.group(2), m.group(3) or m.group(4)
             t = Table(name=name, defined_at=[f"{rel}:{i + 1}"], name_basis="sql")
             idm = re.search(r"\bid:\s*(false|:(\w+))", opts)
-            if not idm:
-                t.columns.append({"name": "id", "type": "bigint"})
-            elif idm.group(2):
-                t.columns.append({"name": "id", "type": _type(idm.group(2), "")})
-            pk = re.search(r"primary_key:\s*[\"':](\w+)", opts)
-            if pk and idm and idm.group(1) == "false":
-                pass
+            # the key Rails creates: `id` unless `primary_key:` names another (or several); none with `id: false` alone
+            pkm = re.search(r"primary_key:\s*(\[[^\]]*\]|[\"':]\w+)", opts)
+            keys = re.findall(r"[\"':](\w+)", pkm.group(1)) if pkm else ["id"]
+            if not idm or idm.group(2):
+                if len(keys) == 1:
+                    col = {"name": keys[0], "type": _type(idm.group(2), "") if idm else "bigint"}
+                    # Rails makes an integer `id` (`id: :integer`, the implicit bigint) a serial / identity column; a
+                    # uuid or other key is filled only when the schema says `default:` (`-> { "gen_random_uuid()" }`)
+                    if not idm or idm.group(2) in ("bigint", "integer", "serial", "bigserial") or "default:" in opts:
+                        col["default"] = True
+                    t.columns.append(col)
+                t.primary_key = ", ".join(keys)
+            elif pkm:
+                t.primary_key = ", ".join(keys)      # `id: false, primary_key: ...`: the key's columns are in the body
             depth = 1
             j = i + 1
             while j < len(lines) and depth > 0:

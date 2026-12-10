@@ -178,12 +178,13 @@ def groups(connections: list[dict]) -> list[tuple[tuple, list[str]]]:
     """Connections that share tiers and a window are pulled by one `codecop db pull`; the CLI's flags are per run."""
     out: dict[tuple, list[str]] = {}
     for c in connections:
-        key = (tuple(sorted(set(c.get("tiers") or ["catalog"]))), int(c.get("hours") or 24))
+        key = (tuple(sorted(set(c.get("tiers") or ["catalog"]))), int(c.get("hours") or 24), int(c.get("max_tables") or 0))
         out.setdefault(key, []).append(c["name"])
     return list(out.items())
 
 
-def pull_args(tiers: tuple, hours: int, names: list[str], out: str) -> list[str]:
+def pull_args(key: tuple, names: list[str], out: str) -> list[str]:
+    tiers, hours, max_tables = (*key, 0)[:3]
     argv = ["codecop", "db", "pull", f"{ROOT}/cfg", "--env-file", f"{ROOT}/db.env", "--out", out, "--hours", str(max(1, min(hours, 168)))]
     for n in names:
         argv += ["--connection", n]
@@ -193,6 +194,8 @@ def pull_args(tiers: tuple, hours: int, names: list[str], out: str) -> list[str]
         argv.append("--plans")
     if "sample" in tiers:
         argv.append("--sample")
+    if max_tables:
+        argv += ["--max-tables", str(max_tables)]
     return argv
 
 
@@ -215,15 +218,15 @@ def check_script(names: list[str], *, fresh: bool) -> str:
 def pull_script(plan_groups: list[tuple[tuple, list[str]]]) -> str:
     lines = ["set -u", "umask 077", f"python3 -I -c {shlex.quote(WRITE_FILES)} {ROOT}", "rc=0"]
     if len(plan_groups) == 1:
-        (tiers, hours), names = plan_groups[0]
-        lines.append(" ".join(shlex.quote(a) for a in pull_args(tiers, hours, names, "/out")) + " || rc=$?")
+        key, names = plan_groups[0]
+        lines.append(" ".join(shlex.quote(a) for a in pull_args(key, names, "/out")) + " || rc=$?")
     else:
         parts = []
-        for k, ((tiers, hours), names) in enumerate(plan_groups):
+        for k, (key, names) in enumerate(plan_groups):
             d = f"/out/.dbpull/g{k}"
             parts.append(d)
             lines.append(f"rm -rf {d}; mkdir -p {d}")
-            lines.append(" ".join(shlex.quote(a) for a in pull_args(tiers, hours, names, d)) + " || rc=$?")
+            lines.append(" ".join(shlex.quote(a) for a in pull_args(key, names, d)) + " || rc=$?")
         lines.append(f"python3 -I -c {shlex.quote(MERGE)} /out {' '.join(parts)} || rc=$?")
         lines.append("rm -rf /out/.dbpull")
     lines += [f"rm -rf {ROOT}", "exit $rc"]

@@ -29,7 +29,7 @@ import math
 import re
 
 from . import sizes
-from .datagen import FIXTURE_SLOTS, REALISM, ProfileError
+from .datagen import FIXTURE_SLOTS, REALISM, ProfileError, constrained, constrained_values
 
 PHRASE = "the request returned a result with status and content for the user "      # 64 characters that compress
 
@@ -267,6 +267,7 @@ def fit_kind(kind: str, col: dict, bt: str) -> tuple[str, dict]:
 
 
 def column_expr(col: dict, pg_type: str, seeds: _Seeds, nullable: bool = True, realism: tuple = REALISM, scale: str = "") -> str:
+    col = constrained(col, pg_type)
     kind = col.get("kind", "")
     bt = base_type(pg_type)
     name = col.get("name", "?")
@@ -615,7 +616,8 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
             c = {k: v for k, v in c.items() if k not in ("distinct", "distribution", "values", "value", "min", "max")} | {"kind": "unique"}
         known.append(c)
     if not known:
-        raise ProfileError(f"{table}: none of the profiled columns exist in the table")
+        raise ProfileError(f"{table}: none of the profiled columns exist in the table (profiled: "
+                           f"{', '.join(sorted(profiled)[:5]) or 'none'}; the table: {', '.join(list(types)[:5]) or 'no columns'})")
     known = paired_times(known, notes)
     known = [_fit_int_range(c, types.get(c["name"], ""), notes) for c in known]
     conditions = _fixture_conditions(fixtures or [], placed or {})
@@ -671,7 +673,8 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
             info = meta.get(name, {})
             fallback = required_expr(types[name], info) if info.get("notnull") and not info.get("identity") else f"CAST(NULL AS {types[name]})"
             exprs.append(f"{_with_fixtures(fallback, name, types[name], conditions)} AS {ident(name)}")
-        exprs += [f"{required_expr(types[name], meta.get(name, {}))} AS {ident(name)}" for name in needed]
+        exprs += [f"{_literal_cast(constrained_values(name, types[name])[0], types[name]) if constrained_values(name, types[name]) and not meta.get(name, {}).get('enum') else required_expr(types[name], meta.get(name, {}))} AS {ident(name)}"
+                  for name in needed]
         names = [c["name"] for c in known] + extra + needed
         cols = ", ".join(ident(x) for x in names)
         series = f"generate_series({offset}::bigint, {offset + n - 1}::bigint) AS number"

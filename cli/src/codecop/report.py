@@ -13,6 +13,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from . import __version__, blockers as blockers_mod, coverage as coverage_mod, engines, joins_view
+from . import coverage_parts
 from . import crashlog, fidelity as fidelity_mod, fixgroups, resources as resources_mod
 from .realdb.facts import resources_measured, spread_upload
 from .realdb.match import RESOURCE_KEYS
@@ -239,9 +240,14 @@ def measured_chips(real: dict | None) -> list[str]:
                     else ["likely match"] if real["match"] == "likely" else [])
 
 
+# not judged because the sandbox tested nothing of the statement: an agent's reading of its cost stays a claim
+UNTESTED = ("parameters_match_no_rows", "sandbox_could_not_run", "bench_not_run")
+
+
 def build_findings(rank: dict, profile: dict | None, bench: dict | None, inventory: dict | None = None, facts=None,
                    settings: dict | None = None, gates: dict | None = None, observed: dict | None = None, joins: dict | None = None,
-                   bench_settings: dict | None = None, report_settings: dict | None = None, previous: dict | None = None) -> dict:
+                   bench_settings: dict | None = None, report_settings: dict | None = None, previous: dict | None = None,
+                   stated: dict | None = None) -> dict:
     """`previous`: the last scan's findings.json of this out dir (flips.py: a win that flipped on the same data stays cautious).
     `facts`: the pulled real-database files (realdb.facts.Facts), when the run had them. `settings`: the `[blockers]`
     table of codecop.toml (blockers.DEFAULTS). `gates`: call-site id -> why its observed statement could not be made
@@ -266,18 +272,29 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
     by_site = {c["id"]: c for c in (inventory or {}).get("call_sites") or [] if c.get("id")}
     from . import joins as joins_mod
     from . import observed as observed_mod
+    from .shapes import capped as capped_mod
     records: dict[str, tuple] = {}         # finding -> (its bench record at the largest scale, the candidate)
     from . import worth as worth_mod
     write_classes: dict[str, dict] = {}
     for cand in rank["candidates"]:
         cand = {**cand, "sql_from": observed_mod.sql_from_of(cand, by_site.get(cand["id"])), "located": observed_mod.located_of(cand),
-                "result_use": (by_site.get(cand["id"]) or {}).get("result_use")}
+                "result_use": (by_site.get(cand["id"]) or {}).get("result_use"),
+                "client_cap": capped_mod.client_cut(by_site.get(cand["id"]) or {})}
         per_scale = []
         for s in scales:
             f = next((x for x in s["findings"] if x["finding"] == cand["finding"]), None)
-            if f and "carried_from" not in f:       # carried to a scale it was not measured at (cli.bench, follow-up)
+            if f and f.get("candidate_id", cand.get("id")) != cand.get("id") and cand.get("id"):
+                # write findings are numbered in the order they are built, which differs between passes: the statement's
+                # own record is the one with its candidate id, when exactly one was measured at this scale
+                same = [x for x in s["findings"] if x.get("candidate_id") == cand["id"] and "carried_from" not in x]
+                f = same[0] if len(same) == 1 else f
+            # (carried to a scale it was not measured at (cli.bench, follow-up), or a record of another statement that had
+            # this finding id in an earlier pass: not this candidate's measurement)
+            if f and "carried_from" not in f and f.get("candidate_id", cand.get("id")) == cand.get("id"):
                 per_scale.append({"fraction": s["fraction"], "rows": max((t.get("rows", 0) for t in s["tables"]), default=0), **f})
         largest = per_scale[-1] if per_scale else None
+        # the large-tenant stage's record: of the scale it ran at (a write measured again at a later scale keeps it there)
+        tenant_rec = next((ps for ps in reversed(per_scale) if isinstance(ps.get("large_tenant"), dict)), None)
         records[cand["finding"]] = (largest, cand)
         variants = []
         for i, v in enumerate(cand["variants"]):
@@ -295,6 +312,9 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
                 # what the sandbox had to add for the setup to run, which the migration needs too (a table setting)
                 "setup_notes": (last.get("setup_notes") or []) if last else [],
                 "storage_delta_bytes": last["storage_delta_bytes"] if last else 0,
+                # a write's rows changed on the run that judged it (winrules.ZERO_ROW_WRITE)
+                **({"changed_rows": int(last["baseline"]["write"].get("affected_rows") or 0)}
+                   if last and isinstance(last["baseline"].get("write"), dict) else {}),
                 # the write side of a table-level variant, measured beside its read verdict (writecost.py)
                 **({"insert_cost": last["insert_cost"]} if last and last.get("insert_cost") else {}),
                 # CPU, memory, time, spill and result size against the baseline on the same sandbox (resources.py): ratios of
@@ -307,6 +327,8 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
                 # measured on the typical and on the heavy run as well (bench.bench_candidate, `variants_on`)
                 **({run: {k: last[run].get(k) for k in ("verdict", "reason", "compared", "results_match") if k in last[run]}
                     for run in ("typical", "heavy") if last and isinstance(last.get(run), dict)}),
+                # measured again while one tenant owns most rows (tenantcurve.py): its verdict there and a label, never a win
+                **_large_tenant_variant(tenant_rec, i),
             })
             prof = variants[-1].get("resources") or {}
             if prof.get("measured"):
@@ -318,6 +340,10 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
             # a yes/no proof at this call site (yesno_merge): the candidate's own EXISTS form of its statement is verified
             from .yesno_merge import promote
             promote(rank["engine"], cand, variants)
+        # a win that drops a row lock, a yes/no form some caller does not only test, a row count taken for a rewrite's
+        # sameness: never a win (winrules.py)
+        from .winrules import demote_variants
+        demote_variants(cand.get("baseline_sql") or "", variants)
         blocked = (largest or {}).get("not_benchmarked")
         if largest is not None and not largest["baseline"]["ok"]:
             # Nothing was measured at the largest scale. What a smaller scale measured stays in `scales`; it is not
@@ -396,6 +422,8 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
             "read_shape": classify(cand["baseline_sql"]),
             "variants": variants,
             **({"variants_on": largest["variants_on"]} if largest and largest.get("variants_on") else {}),
+            # the curve while one tenant owns more and more rows (tenantcurve.py)
+            **({"large_tenant": tenant_rec["large_tenant"]} if tenant_rec else {}),
             # None when it was measured (or no benchmark ran); else {reason, tables: [{table, error}], detail}
             "not_benchmarked": blocked or None,
             # the baseline hit the statement time limit at the largest scale (bench.judge_timeouts): where, at how many rows,
@@ -411,7 +439,8 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         })
         # where the SQL text comes from and where the place in code comes from (observed.py): two claims, two labels
         findings[-1]["sql_from"], findings[-1]["located"] = cand["sql_from"], cand["located"]
-        inferred = [{"table": t, "statements": int(definitions[t]["inferred_from"]), "whole": bool(definitions[t].get("from_usage"))}
+        inferred = [{"table": t, "statements": int(definitions[t]["inferred_from"]), "whole": bool(definitions[t].get("from_usage")),
+                     **({"repaired": True} if definitions[t].get("plan_repaired") else {})}
                     for t in cand["tables"] if t in definitions and definitions[t].get("inferred_from")]
         if inferred:
             # a table the repository never defines (or defines in part), its definition inferred from the statements that use
@@ -434,7 +463,17 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         findings[-1]["outcome"] = blockers_mod.candidate_outcome(
             rank["engine"], cand, largest, blockers_mod.variants_from_findings(variants), access, loaded_rows, short_definitions,
             blocker_settings, floors, site_rows.get(cand["id"]), benched=bool(scales))
+        if cand.get("causes") and (findings[-1]["outcome"] or {}).get("state") == "not_judged" \
+                and (findings[-1]["outcome"] or {}).get("reason") in UNTESTED:
+            # the sandbox could not test the agent's reading (no row matched, the statement did not run): its claim is kept
+            # as a claim, and the row is named for what the statement is, not for a cost nobody measured
+            from .baseline import statement_title
+            findings[-1]["agent_claim"] = findings[-1]["title"]
+            findings[-1]["title"] = statement_title(cand.get("baseline_sql") or "", cand.get("tables") or [], cand.get("site") or {})
         if isinstance(cand.get("write"), dict):
+            if findings[-1]["status"] == "verified" and (findings[-1]["outcome"] or {}).get("state") == "not_judged":
+                # a write's win its outcome does not judge (no row changed, a guessed definition): not verified
+                findings[-1]["status"] = "unverified"
             # a write statement (writes.py): what it does, the values it ran with, rows changed, WAL, the final-state check
             from .writes import finding_block
             findings[-1]["write"] = finding_block(cand, largest)
@@ -450,11 +489,16 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         if n:
             d = definitions.get(t) or {}
             plausible[worth_mod.short(t)] = (int(n), "real catalog" if d.get("source") == "real catalog" and d.get("rows") else "profile estimate")
+    from . import statedsizes       # sizes a person gave beat the profile's estimate (statedsizes.py)
+    plausible = statedsizes.plausible(plausible, stated)
     worth_counts = worth_mod.apply(findings, table_rows=[blockers_mod.table_rows_of(s) for s in scales], plausible=plausible,
                                    settings=blocker_settings, inventory=inventory, facts=facts, engine=rank["engine"], scales=scales)
+    for f in findings:      # a minor fix (verified, too small or too rare to matter) is low severity, as the advisor's are
+        if fixgroups.proof_state(f) in fixgroups.MINOR:
+            f["severity"] = "low"
     from . import mattersfrom       # from what size a negligible or not-yet saving would matter: an estimate, never a win
-    worth_counts["matters_from"] = mattersfrom.attach(findings, blocker_settings, mattersfrom.known_sizes(
-        (profile or {}).get("tables"), rank.get("table_definitions")), plausible)
+    worth_counts["matters_from"] = mattersfrom.attach(findings, blocker_settings, {**{t: v for t, v in plausible.items() if statedsizes.known(v[1])},
+                                                      **mattersfrom.known_sizes((profile or {}).get("tables"), rank.get("table_definitions"))}, plausible)
     from . import flips
     worth_counts["flipped_kept_cautious"] = flips.cautious(findings, previous, bench)
     machine = resource_grades(findings, records, facts.production(rank["engine"], rank["candidates"]) if facts else {},
@@ -543,6 +587,8 @@ def build_findings(rank: dict, profile: dict | None, bench: dict | None, invento
         # scales not loaded because no table could grow over the previous one, and typical runs made to return nothing
         **({"scales_skipped": bench["scales_skipped"]} if (bench or {}).get("scales_skipped") else {}),
         **({"empty_runs": bench["empty_runs"]} if (bench or {}).get("empty_runs") else {}),
+        # the tenant column found from usage and what its large tenant's curve covered (tenantcurve.py)
+        **({"large_tenant": bench["large_tenant"]} if isinstance((bench or {}).get("large_tenant"), dict) else {}),
         "rejected_by_agent": rejected,
         # statements production ran, used as baselines (observed.py): what became a candidate, what the gate refused, the
         # shapes below the line, and production statements with no place in code
@@ -723,8 +769,8 @@ def rows_label(rows, evidence: str) -> str:
     if not rows:
         return ""
     if evidence == "real catalog":
-        return f"{human(rows)} rows in production (real catalog)"
-    return f"about {human(rows)} rows assumed (the agent's estimate: no database was read)"
+        return f"{human(rows)} {noun(rows, 'row')} in production (real catalog)"
+    return f"about {human(rows)} {noun(rows, 'row')} assumed (the agent's estimate: no database was read)"
 
 
 REALISM_WORDS = {"sizes": "column sizes from the profile", "content": "text shaped like its content", "physical": "parts and duplicate versions as on a live table",
@@ -758,12 +804,19 @@ def describe_data(rank: dict, profile: dict | None, bench: dict | None, database
 
 
 def status_label(f: dict) -> str:
-    """The status as shown: a finding whose tables were not built is "Not benchmarked", not a failed test."""
+    """The status as shown: a finding whose tables were not built is "Couldn't test", not a failed test."""
     if f.get("not_benchmarked"):
-        return "Not benchmarked"
-    if f["status"] == "verified" and fixgroups.proof_state(f) in ("trade_off", "write_cost_unknown", "negligible", "already_indexed", "same_fix"):
+        return "Couldn't test"
+    if f["status"] == "verified" and (f.get("review") or {}).get("verdict") not in (None, "proven") or (f.get("outcome") or {}).get("reason") == "measured_not_reviewed":
+        return (reason_label(f["outcome"]) if f["outcome"].get("reason") in REASON_LABEL else "") or fixgroups.PROOF_WORDS.get(fixgroups.proof_state(f), "Not confirmed")
+    if f["status"] == "verified" and fixgroups.proof_state(f) in ("index", "trade_off", "write_cost_unknown", "negligible", "already_indexed", "same_fix", "rare_path"):
         # read less in the sandbox, but not a proven fix: said as the finding's outcome says it
         return fixgroups.PROOF_WORDS[fixgroups.proof_state(f)]
+    o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
+    if f["status"] == "unverified" and o.get("state") in ("nothing_to_gain", "not_judged", "blocked"):
+        # what the finding's outcome says (the label its Outcome section shows), not "Not verified": a write at its floor,
+        # set aside, is "Nothing to fix"
+        return STATE_LABEL.get(fixgroups.display_state(o), STATUS_LABEL[f["status"]])
     return STATUS_LABEL[f["status"]]
 
 
@@ -875,10 +928,12 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--accent);font-size:13.5px
 .mini{display:inline-block;vertical-align:middle;width:70px;margin-right:8px}
 a{color:var(--accent);white-space:nowrap}table .mono{overflow-wrap:anywhere}
 .stack{display:flex;height:18px;border-radius:4px;overflow:hidden;background:var(--track);margin:8px 0}.stack i{display:block;height:100%;min-width:2px}
-.st-fixed{background:var(--good)}.st-blocked{background:var(--bad)}.st-not_judged{background:var(--warn)}.st-nothing_to_gain{background:var(--base)}
+.st-fixed{background:var(--good)}.st-index{background:var(--accent)}.tag.index{color:var(--accent);border-color:var(--accent)}.st-blocked{background:var(--bad)}.st-not_judged{background:var(--warn)}.st-nothing_to_gain{background:var(--base)}
 .tag.fixed{color:var(--good);border-color:var(--good);background:var(--good-bg)}.tag.blocked{color:var(--bad);border-color:var(--bad);background:var(--bad-bg)}
 .tag.not_judged{color:var(--warn);border-color:var(--warn);background:var(--warn-bg)}.tag.nothing_to_gain{color:var(--muted)}
 .cause.no-evidence{border-left-color:var(--base)}
+/* nothing wider than the page (1054 px and up): long paths, SQL and labels wrap; grid and flex children may shrink */
+th,td{overflow-wrap:anywhere}td a,.tag{white-space:normal;max-width:100%}.cards>*,.grid2>*,.bars>*,main>*{min-width:0}.keyrow>*{max-width:100%;overflow-wrap:anywhere}
 """
 
 
@@ -1013,9 +1068,9 @@ def _scan_html(scan: dict | None) -> str:
     whole = max(scan["table_rows"], scan.get("read_rows") or 0)
     marks = f" · {scan['selected_marks']}/{scan['total_marks']} marks" if scan.get("total_marks") else ""
     if scan.get("nodes") is not None:
-        marks = f" · {scan.get('buffers', 0):,} buffers"
+        marks = f" · {plural(scan.get('buffers', 0), 'buffer')}"
     nodes = "".join(
-        tag(f"{n['node']}{' using ' + n['index'] if n.get('index') else ''} on {n['relation']}: {human(n['rows'])} rows fetched"
+        tag(f"{n['node']}{' using ' + n['index'] if n.get('index') else ''} on {n['relation']}: {human(n['rows'])} {noun(n['rows'], 'row')} fetched"
             + (f", {human(n['removed'])} thrown away" if n.get("removed") else "") + (f", x{n['loops']}" if n.get("loops", 1) > 1 else ""),
             "none" if n["node"] == "Seq Scan" else "") for n in scan.get("nodes") or [] if n.get("loops"))
     return ("<h4>What one run reads (sandbox, largest scale)</h4>" + (f"<div class=chips>{nodes}</div>" if nodes else "") + "<div class=bars>"
@@ -1054,8 +1109,8 @@ def _fill_class(verdict: str) -> str:
 def _rows_badge(a: dict) -> str:
     """A table's production row count: a fact when it came from the real catalog, an estimate otherwise."""
     if a.get("rows_evidence") == "real catalog":
-        return tag(f"{human(a['rows_estimate'])} rows in production", "verified")
-    return tag(f"~{human(a['rows_estimate'])} rows assumed (agent estimate, no database read)")
+        return tag(f"{human(a['rows_estimate'])} {noun(a['rows_estimate'], 'row')} in production", "verified")
+    return tag(f"~{human(a['rows_estimate'])} {noun(a['rows_estimate'], 'row')} assumed (agent estimate, no database read)")
 
 
 def _ratio_row(label: str, share: float, value: str, detail: str, cls: str) -> str:
@@ -1077,18 +1132,18 @@ def _ratio_html(f: dict) -> str:
     for label, key, unit in (("rows read per row returned", "rows_read_per_row_returned", ""), ("bytes read per row read", "bytes_read_per_row_read", "B")):
         points = []
         if real.get(key) is not None:
-            detail = (f"{human(real.get('rows_read_per_run'))} rows → {human(real.get('rows_returned_per_run'))} per run" if not unit
-                      else f"{human_bytes(real.get('bytes_read_per_run'))} / {human(real.get('rows_read_per_run'))} rows per run")
+            detail = (f"{human(real.get('rows_read_per_run'))} {noun(real.get('rows_read_per_run'), 'row')} → {human(real.get('rows_returned_per_run'))} per run" if not unit
+                      else f"{human_bytes(real.get('bytes_read_per_run'))} / {human(real.get('rows_read_per_run'))} {noun(real.get('rows_read_per_run'), 'row')} per run")
             points.append(("production", real[key], detail, "read"))
         base = before or scan
         if base.get(key) is not None:
-            detail = (f"{human(base.get('read_rows'))} rows → {human(base.get('result_rows'))}" if not unit
-                      else f"{human_bytes(base.get('read_bytes'))} / {human(base.get('read_rows'))} rows")
+            detail = (f"{human(base.get('read_rows'))} {noun(base.get('read_rows'), 'row')} → {human(base.get('result_rows'))}" if not unit
+                      else f"{human_bytes(base.get('read_bytes'))} / {human(base.get('read_rows'))} {noun(base.get('read_rows'), 'row')}")
             points.append(("sandbox before", base[key], detail, ""))
         if after and after["variant"].get(key) is not None:
             m = after["variant"]
-            detail = (f"{human(m.get('read_rows'))} rows → {human(m.get('result_rows'))}" if not unit
-                      else f"{human_bytes(m.get('read_bytes'))} / {human(m.get('read_rows'))} rows")
+            detail = (f"{human(m.get('read_rows'))} {noun(m.get('read_rows'), 'row')} → {human(m.get('result_rows'))}" if not unit
+                      else f"{human_bytes(m.get('read_bytes'))} / {human(m.get('read_rows'))} {noun(m.get('read_rows'), 'row')}")
             points.append(("sandbox after", m[key], detail, _fill_class(after["verdict"])))
         if not points:
             continue
@@ -1209,6 +1264,36 @@ def _times(r) -> str:
     return f"x{r:.2g}" if r >= 1 else f"1/{1 / r:.2g}"
 
 
+def _large_tenant_variant(largest: dict | None, i: int) -> dict:
+    """The variant's verdict for the large tenant (tenantcurve.py), under `large_tenant`, or nothing."""
+    got = next((x for x in ((largest or {}).get("large_tenant") or {}).get("variants") or [] if x.get("index") == i), None)
+    return {"large_tenant": {k: got[k] for k in ("verdict", "reason", "results_match", "label") if k in got}} if got else {}
+
+
+def _large_tenant_html(f: dict) -> str:
+    """One line: the curve while one tenant owns more rows, and any fix worth it for large tenants only."""
+    from . import tenantcurve, winrules
+    lt = f.get("large_tenant") or {}
+    if not lt.get("measured"):
+        return ""
+    labels = [f"variant {v.get('kind', '')}: {v['large_tenant']['label']}" for v in f.get("variants") or []
+              if (v.get("large_tenant") or {}).get("label")]
+    labels += [f"index {a.get('name') or a.get('id')}: {a['label']}" for a in lt.get("advisor") or [] if a.get("label")]
+    chips = tag(tenantcurve.line(lt), "unverified" if (lt.get("growth") or {}).get("shape") in ("linear", "faster than linear") else "")
+    chips += "".join(tag(x, "" if winrules.LARGE_TENANT_ONLY in x else "unverified") for x in labels)
+    return f"<div class=chips>{chips}</div>"
+
+
+def _large_tenant_run_html(data: dict, findings: list[dict]) -> str:
+    """The run's large-tenant line (one line; the columns weighed on demand)."""
+    from . import tenantcurve
+    text, detail = tenantcurve.summary(data.get("large_tenant"), findings)
+    if not text:
+        return ""
+    more = f"<details><summary>details</summary><div class=chips>{''.join(tag(x) for x in detail)}</div></details>" if detail else ""
+    return f"<div class=chips>{tag(text)}</div>{more}"
+
+
 def _fidelity_html(f: dict) -> str:
     """One line: does the sandbox baseline read what production reads per run."""
     fid = f.get("fidelity") or {}
@@ -1291,23 +1376,25 @@ def _layout_tag(t: dict) -> str:
                f"({lay.get('real_newest_parts') or 0:g} in the real one), {lay['oldest_parts']} in the oldest", "verified") + timed
 
 
-STATE_LABEL = {"fixed": "Fixed", "blocked": "Needs another fix", "not_judged": "Could not be judged", "nothing_to_gain": "Nothing to gain"}
-# A state after a count, lowercase: (one, many). The one place the CLI joins a count and a state word (the console has
-# the same table and helper).
-STATE_COUNT_WORDS = {"fixed": ("fixed", "fixed"), "blocked": ("needs another fix", "need another fix"),
-                     "not_judged": ("could not be judged", "could not be judged"),
-                     "nothing_to_gain": ("nothing to gain", "nothing to gain")}
+STATE_LABEL = fixgroups.STATE_LABEL        # the words a person reads, kept in one place (fixgroups.py)
 
 
-def state_count(n, state: str) -> str:
-    """A count and its state, agreeing: '1 needs another fix', '3 need another fix', '2 fixed'."""
-    one, many = STATE_COUNT_WORDS.get(state, (state, state))
-    return f"{int(n or 0):,} {one if n == 1 else many}"
+def reason_label(o: dict) -> str:
+    """The reason as a person reads it; a measured fix the money did not reach says so ("...: budget")."""
+    text = REASON_LABEL.get(o.get("reason"), o.get("reason") or "")
+    why = (o.get("evidence") or {}).get("why") if isinstance(o.get("evidence"), dict) else None
+    return f"{text}: budget" if o.get("reason") == "measured_not_reviewed" and why in ("budget_reached", "budget") else text
+# A state after a count, lowercase: (one, many) (the console has the same table and helper).
+STATE_COUNT_WORDS = fixgroups.STATE_COUNT_WORDS
+state_count = fixgroups.state_count
+plural, noun = fixgroups.plural, fixgroups.noun
 
 REASON_LABEL = {
     "verified": "a variant reads less, same results",
+    "index_suggestion": "an added index reads faster, same results; costs write time and storage",
     "no_variant_reads_less": "no variant reads meaningfully less", "fix_changes_results": "only a fix that changes the results reads less",
     "fix_results_differ": "a fix returned different results", "no_variant_proposed": "no variant was proposed",
+    "fix_not_asked": "the fix was not asked for yet (budget): a top-up asks it",
     "heavy_by_count": "cheap per run, heavy in total",
     "fix_costs_inserts": "reads less, costs more on every insert (a trade-off)",
     "insert_cost_near_limit": "reads less; insert cost near the limit: the measured spread of the insert time crosses it (a trade-off)",
@@ -1332,12 +1419,19 @@ REASON_LABEL = {
     "sandbox_unlike_production": "sandbox reads unlike production",
     "small_table": "small table (agent)", "already_cheap": "already cheap (agent)", "same_as_another": "same as another candidate",
     "one_off": "one-off script", "cached": "behind a cache", "already_cheap_measured": "already cheap (measured)",
-    "rejected_other": "agent gave no code",
-    "negligible_gain": "Low value fix", "already_indexed": "Low value fix: already indexed",
+    "rejected_other": "agent gave no code", "no_cheaper_form": "no cheaper form (agent)",
+    "negligible_gain": "Low value fix", "already_indexed": "Low value fix: already indexed", "rare_path": "Low value fix: rare path",
     "index_ignores_other_filters": "doubtful: the index ignores the narrowing filter on a joined table",
+    "review_not_a_finding": "Not a problem here", "review_fix_not_proven": "Measured, part of it not measured",
+    "measured_not_reviewed": "Measured, not reviewed yet", "needs_production_fact": "Needs the real size",
     "engine_not_benchmarkable": "engine not benchmarkable",
     "definition_incomplete": "reads a table or column no table definition has",
+    "read_inside_its_window": "it reads inside its own time window: the sandbox's rows all fall in that window, so the whole read is the sandbox's data, not a problem",
+    "table_definition_inferred": "the table's definition was inferred from the statements: no problem is claimed on a guessed key; add the definition",
     "baseline_timed_out": "baseline hit the time limit at the largest scale",
+    "no_cheaper_same_output": "nothing to gain: no form returns the same rows reading less",
+    "depends_on_state_share": "the index walks an order to find rows in a few states: the gain depends on the share of active rows",
+    "needs_partial_index_on_states": "the statement walks an order to find its rows in a few states: the fix to try is a partial index on those states",
 }
 BLOCKER_LABEL = {"key_not_usable": "Filter can't use the key", "join_side_unfiltered": "Joined table read whole",
                  "dedup_read_required": "Deduplicating read (FINAL)", "full_partition_range_read": "Every partition read",
@@ -1357,7 +1451,7 @@ NEXT_STEP_LABEL = {
 
 def _state_tag(r: dict) -> str:
     o = r.get("outcome") or {}
-    return tag(STATE_LABEL.get(o["state"], o["state"]), o["state"]) if o.get("state") else ""
+    return tag(STATE_LABEL.get(fixgroups.display_state(o), o["state"]), o["state"]) if o.get("state") else ""
 
 
 def _ratio_chip(name: str, r) -> str:
@@ -1370,7 +1464,7 @@ def _blocker_html(b: dict, engine: str) -> str:
     if "granules_total" in read:
         counts = f"{read['granules_read']:,}/{read['granules_total']:,} granules read"
     elif "rows_fetched" in read:
-        counts = f"{human(read['rows_fetched'])} of {human(read['table_rows'])} rows fetched · {', '.join(read.get('nodes') or [])}"
+        counts = f"{human(read['rows_fetched'])} of {human(read['table_rows'])} {noun(read['table_rows'], 'row')} fetched · {', '.join(read.get('nodes') or [])}"
     elif "table_rows" in read:
         counts = f"{human(read.get('rows_read'))} of {human(read['table_rows'])} rows read"
     elif "share_of_read_bytes" in read:
@@ -1426,7 +1520,7 @@ def _outcome_html(f: dict, engine: str) -> str:
     if not o:
         return f"<div class=chips>{tag('state unknown: findings.json from an older CodeCop')}</div>"
     ev = o.get("evidence") or {}
-    chips = [tag(STATE_LABEL.get(o["state"], o["state"]), o["state"]), tag(REASON_LABEL.get(o["reason"], o["reason"]))]
+    chips = [tag(STATE_LABEL.get(fixgroups.display_state(o), o["state"]), o["state"]), tag(reason_label(o))]
     if ev.get("kind"):
         chips.append(tag(str(ev["kind"]).replace("_", " ")))
     chips += [_ratio_chip("rows", ev.get("rows_ratio")), _ratio_chip("bytes", ev.get("bytes_ratio")), _ratio_chip("memory", ev.get("memory_ratio"))]
@@ -1470,18 +1564,31 @@ def _outcomes_html(data: dict) -> str:
         return ""
     from .blockers import STATES
     total = o["ranked"]
-    stack = "".join(f"<i class='st-{s}' style='width:{pct(o['states'].get(s, 0), total):.2f}%' title='{e(STATE_LABEL[s])}'></i>"
-                    for s in STATES if o["states"].get(s))
-    legend = "".join(tag(f"{state_count(o['states'].get(s, 0), s)} · {o['sites'].get(s, 0)} site{'' if o['sites'].get(s, 0) == 1 else 's'}", s)
-                     for s in STATES)
+    # an index to add (indexadd.py) is its own count, never Fixed: `states` keeps it under fixed, shown apart here
+    ix, ix_sites = int(o.get("fixed_index_suggestions") or 0), int(o.get("fixed_index_sites") or o.get("fixed_index_suggestions") or 0)
+    states = {**o["states"], "fixed": max(int(o["states"].get("fixed") or 0) - ix, 0), "index": ix}
+    sites = {**o["sites"], "fixed": max(int(o["sites"].get("fixed") or 0) - ix_sites, 0), "index": ix_sites}
+    shown = ("fixed", "index", *STATES[1:])
+    stack = "".join(f"<i class='st-{s}' style='width:{pct(states.get(s, 0), total):.2f}%' title='{e(STATE_LABEL[s])}'></i>"
+                    for s in shown if states.get(s))
+    legend = "".join(tag(f"{state_count(states.get(s, 0), s)} · {fixgroups.plural(sites.get(s, 0), 'site')}", s)
+                     for s in shown if s != "index" or ix)
     if o.get("unknown"):
         legend += tag(f"{o['unknown']} state unknown")
-    top = max((r["queries"] for r in o.get("reasons") or []), default=1)
+    rows = [dict(r) for r in o.get("reasons") or []]
+    if ix:      # every index to add is a verified fix outcome (state fixed, reason verified): its own row
+        for r in rows:
+            if r["state"] == "fixed" and r["reason"] == "verified":
+                r["queries"], r["sites"] = max(r["queries"] - ix, 0), max(r["sites"] - ix_sites, 0)
+        rows = [r for r in rows if r["queries"] or r["state"] != "fixed"]
+        rows.insert(next((i for i, r in enumerate(rows) if r["state"] != "fixed"), len(rows)),
+                    {"state": "index", "reason": "index_suggestion", "queries": ix, "sites": ix_sites})
+    top = max((r["queries"] for r in rows), default=1)
     reasons = "".join(
         f"<tr><td>{tag(STATE_LABEL.get(r['state'], r['state']), r['state'])}</td><td>{e(REASON_LABEL.get(r['reason'], r['reason']))} "
         f"<span class='muted mono'>{e(r['reason'])}</span></td>"
         f"<td class=num><div class='track mini'><div class='fill st-{e(r['state'])}' style='width:{pct(r['queries'], top):.0f}%'></div></div>{r['queries']}</td>"
-        f"<td class=num>{r['sites']}</td></tr>" for r in o.get("reasons") or [])
+        f"<td class=num>{r['sites']}</td></tr>" for r in rows)
     labels = PG_BLOCKER_LABEL if data.get("engine") in ("postgres", "sqlite") else BLOCKER_LABEL
     window = o.get("window_hours")
 
@@ -1500,7 +1607,7 @@ def _outcomes_html(data: dict) -> str:
             f"<div class=stack>{stack}</div><div class=chips>{legend}</div>"
             "<p></p><div class=wrap><table><tr><th>State</th><th>Reason</th><th class=num>Queries</th><th class=num>Call sites</th></tr>"
             + reasons + "</table></div>"
-            + ("<h4>Needs another fix, by table</h4><div class=wrap><table><tr><th>Table</th><th>What stands in the way</th><th>Findings</th><th class=num>Call sites</th>"
+            + ("<h4>Problem found, no fix yet, by table</h4><div class=wrap><table><tr><th>Table</th><th>What stands in the way</th><th>Findings</th><th class=num>Call sites</th>"
                f"<th class=num>{e(measured_head)}</th><th class=num>Sandbox read, one run</th></tr>" + tables + "</table></div>" if tables else "")
             + (f"<div class=chips>{tag(str(o['blocked_without_table']) + ' with no table-level cause in the engine output')}</div>"
                if o.get("blocked_without_table") else "")
@@ -1518,7 +1625,7 @@ def _repository_coverage_html(data: dict) -> str:
 
     steps = "".join(
         f"<tr><td>{e(f['label'])}</td><td class=num><div class='track mini'><div class='fill st-fixed' style='width:{pct(f['sites'], n):.0f}%'>"
-        f"</div></div>{f['sites']:,}</td><td>{e(lost(f))}</td></tr>"
+        f"</div></div>{f['sites']:,}{' (%s after a schema repair)' % format(f['repaired'], ',') if f.get('repaired') else ''}</td><td>{e(lost(f))}</td></tr>"
         for f in r["funnel"])
     reasons = "".join(f"<tr><td>{e(x['label'])}</td><td class=num>{x['sites']:,}</td><td>{e(x['next_step'])}</td></tr>" for x in r["not_judged"])
     engines_ = " + ".join(r.get("engines_scanned") or []) or "no engine"
@@ -1528,7 +1635,8 @@ def _repository_coverage_html(data: dict) -> str:
     return (f"<h2>Repository coverage: {r['judged_share']:.1f}% judged</h2>"
             f"<div class=chips>{tag(judged, 'fixed')}{tag(measured, 'verified')}{tag(word, 'unverified')}{tag('engines scanned: ' + engines_)}</div>"
             "<div class=wrap><table><tr><th>Stage</th><th class=num>Sites</th><th>Lost before it</th></tr>" + steps + "</table></div>"
-            "<h4>Could not be judged</h4><div class=wrap><table><tr><th>Reason</th><th class=num>Sites</th><th>Next step</th></tr>"
+            + coverage_parts.html_engines(r)      # per engine and part, on demand (coverage_parts.py)
+            + "<h4>Couldn't test</h4><div class=wrap><table><tr><th>Reason</th><th class=num>Sites</th><th>Next step</th></tr>"
             + reasons + "</table></div>")
 
 
@@ -1557,7 +1665,8 @@ def _labels_html(f: dict) -> str:
     return (tag(SQL_FROM_LABEL.get(f["sql_from"], f["sql_from"]), "verified" if f["sql_from"] in ("code", "orm", "query_log") else "unverified")
             + tag(LOCATED_LABEL.get(f.get("located"), f.get("located") or ""), "verified" if sure else "unverified")
             + "".join(tag(f"{t['table']}: definition inferred from {t['statements']} statement{'s' if t['statements'] != 1 else ''}"
-                          + ("" if t.get("whole") else " (columns added)"), "unverified") for t in f.get("inferred_tables") or []))
+                          + ("" if t.get("whole") else " (columns added)") + (" and repaired to plan" if t.get("repaired") else ""),
+                          "unverified") for t in f.get("inferred_tables") or []))
 
 
 def _observed_html(f: dict) -> str:
@@ -1605,7 +1714,7 @@ def _unlocated_html(data: dict) -> str:
         f"<td class=num>{human(s['executions'])}</td><td class=num>{human_bytes(s['read_bytes'])}</td><td class=num>{s['share_of_read_bytes']:.3%}</td>"
         f"<td>{''.join(tag('possible: ' + p['file'].split('/')[-1], 'unverified') for p in s.get('possible_places') or []) or tag('place in code not found')}</td></tr>"
         for s in (u.get("statements") or [])[:40])
-    return (f"<h2>In production, place in code not found</h2><p class=muted>{u['shapes']:,} statements · {u['share_of_read_bytes']:.2%} of bytes read · "
+    return (f"<h2>In production, place in code not found</h2><p class=muted>{plural(u['shapes'], 'statement')} · {u['share_of_read_bytes']:.2%} of bytes read · "
             f"{u['share_of_executions']:.1%} of runs. Measured in the query log; no call site in the scanned code sends them. A possible place is a "
             "likely match by tables and tokens, never a location. Tagging the code that builds them (log_comment codecop:&lt;tag&gt;) places them.</p>"
             f"<div class=chips>{who}</div><div class=wrap><table><tr><th>Tables</th><th>Who</th><th class=num>Runs</th><th class=num>Read</th>"
@@ -1681,7 +1790,7 @@ def _finding_html(f: dict, engine: str = "") -> str:
         f"<h4>Where it runs</h4>{_flow_html(f)}"
         + (f"<div class=chips>{''.join(tag(c, 'verified' if i == 0 else '') for i, c in enumerate(measured_chips(f.get('real'))))}</div>" if f.get("real") else "")
         + (f"<h4>Why it reads too much</h4>{access}<div class=chips>{causes}</div>" if access or causes else "")
-        + _scan_html(f.get("scan")) + _ratio_html(f) + _fidelity_html(f) + _resources_html(f, engine)
+        + _scan_html(f.get("scan")) + _ratio_html(f) + _fidelity_html(f) + _large_tenant_html(f) + _resources_html(f, engine)
         + f"<details><summary>Query as benchmarked</summary><pre>{e(f['baseline_sql'])}</pre><div class=chips>{assumptions}{params}</div></details>"
         + "".join(_variant_html(v, f) for v in f["variants"]) + "</section>")
 
@@ -1838,8 +1947,11 @@ def _budget_strip(s: dict | None) -> str:
     lim = s.get("usage_limits") or {}
     pauses = (f"<p class=muted>The agent's limits paused the run {lim['events']} time(s) ({e(', '.join(k.replace('_', ' ') for k in lim.get('kinds') or []))}); "
               f"waited {float(lim.get('waited_s') or 0) / 60:.0f} min; then {lim.get('concurrency_after')} call(s) at a time.</p>") if lim else ""
+    from .budget import bump_line
+    bumped = bump_line(s).replace("bumped   ", "Bumped ", 1)
     return (f"<h2>Run budget</h2><p class=sub>{noun} ${float(s.get('spent_usd') or 0):,.2f} of {budget} · {e(basis)}"
             + (" · free look: nothing asked" if s.get("no_agent") else "") + "</p>"
+            + (f"<p class=sub>{e(bumped)}</p>" if bumped else "")
             + f"<div class=chips>{''.join(tag(b, 'verified' if i == 0 and s.get('verified_fixes') else '') for i, b in enumerate(bought))}</div>"
             + (f"<h4>Spent by step</h4><div class=wrap><table><tr><th>Step</th><th class=num>{'Cost' if billed else 'Usage (est.)'}</th><th></th></tr>{steps}</table></div>" if steps else "")
             + (f"<h4>Not asked yet · {na.get('items', 0):,} · est. ${na.get('est_low_usd', 0):,.2f}–{na.get('est_high_usd', 0):,.2f}</h4>"
@@ -1866,10 +1978,31 @@ def _part(name: str, fn, *args) -> str:
     return crashlog.guard(f"report: {name} section", lambda: fn(*args), "")
 
 
+def _pending_html(pending: list[dict], engine: str = "") -> str:
+    """Measured, not reviewed yet: one count line, the items and their measurements on demand. Not findings, not counted."""
+    if not pending:
+        return ""
+    rows = "".join(f"<tr><td><a href='#{e(f['finding'])}'>{e(f['finding'])}</a></td><td>{e(f.get('title'))}</td>"
+                   f"<td><code>{e(str((f.get('site') or {}).get('file') or '').split('/')[-1])}:{(f.get('site') or {}).get('line')}</code></td></tr>"
+                   for f in pending)
+    return (f"<details><summary>{len(pending)} measured, not reviewed yet: the review did not reach them; not findings, not "
+            "counted (a top-up reviews them)</summary><div class=wrap><table><tr><th>Id</th><th>Statement</th><th>Where</th></tr>"
+            f"{rows}</table></div>" + "".join(_part(f"finding {f.get('finding')}", _finding_html, f, engine) for f in pending)
+            + "</details>")
+
+
 def render_html(data: dict, patterns_html: str = "") -> str:
-    from . import flagged as flagged_mod
+    from . import flagged as flagged_mod, indexadd
+    from .likely import html as likely_html
+    from . import notmeasured, showless
     findings = [f for f in data["findings"] if (f.get("kind") or "query") == "query"]       # the other kinds: kinds/pipeline.report_html
+    view = ((data.get("default_view") or {}).get("show")) or "all"      # a findings.json written before the default view: all
+    fl_shown = showless.shown_flagged(data.get("flagged"), view)
     counts = {s: sum(1 for f in findings if f["status"] == s) for s in STATUS_LABEL}
+    # measured, and the review did not reach it: not a finding (showgate.py), so not a row of the findings either; one count
+    # line under them, the items on demand (findings.json keeps every one)
+    pending = [f for f in findings if (f.get("outcome") or {}).get("reason") == "measured_not_reviewed"]
+    listed = [f for f in findings if (f.get("outcome") or {}).get("reason") != "measured_not_reviewed"]
     fx = fixgroups.summary(findings, data.get("engine") or "")
     shared_rows = "".join(
         f"<tr><td>{tag(g['label'])}<code>{e(g['text'][:300])}</code></td><td class=num>{len(g['sites'])}</td>"
@@ -1881,7 +2014,12 @@ def render_html(data: dict, patterns_html: str = "") -> str:
         f"<td>{e(f['title'])}<div class=muted><code>{e(f['site']['file'].split('/')[-1])}:{f['site']['line']}</code>"
         f"{' · one of the places that build it' if f.get('located') == 'part' else ''}</div><div class=chips>{_labels_html(f)}</div></td>"
         f"<td>{tag(status_label(f), f['status'])}</td><td class=num>{_best_cell(f)}</td></tr>", "")
-        for f in findings)
+        for f in listed if view == "all" or not showless.finding_why(f))
+    # the default view (showless.py): the rows with no proven fix or measured problem on demand, their cards stay below
+    rest = [f for f in listed if view != "all" and showless.finding_why(f)]
+    rest_rows = "".join(crashlog.guard(f"report: finding {f.get('finding')} row", lambda f=f:
+        f"<tr><td><a href='#{e(f['finding'])}'>{e(f['finding'])}</a></td><td>{e(f['title'])}<div class=muted><code>{e(f['site']['file'].split('/')[-1])}:{f['site']['line']}</code></div></td>"
+        f"<td>{tag(status_label(f), f['status'])}</td><td class=num>{_best_cell(f)}</td></tr>", "") for f in rest)
     prof_rows = "".join(
         f"<tr><td class=mono>{e(t['name'])}</td><td class=num>{t['rows']:,}</td>"
         f"<td title='{e(t['rows_basis'])}'>{tag('real catalog', 'verified') if t.get('rows_evidence') == 'real catalog' else tag('agent estimate')}"
@@ -1890,7 +2028,7 @@ def render_html(data: dict, patterns_html: str = "") -> str:
         for t in data["profile"])
     sandbox_rows = "".join(
         f"<tr><td class=mono>{e(t['name'])}</td><td class=num>{t.get('rows', 0):,}</td><td class=num>{human_bytes(t.get('bytes_on_disk'))}</td>"
-        f"<td class=num>{t.get('parts', t.get('indexes', '-'))}</td><td>{tag('real database catalog', 'verified') if t.get('source') == 'real catalog' else tag(f'definition inferred from {t["inferred_from"]} statements', 'unverified') if t.get('inferred_from') else tag('assembled from evidence', 'unverified') if t.get('inferred') else tag('copied from code', 'verified')}"
+        f"<td class=num>{t.get('parts', t.get('indexes', '-'))}</td><td>{tag('real database catalog', 'verified') if t.get('source') == 'real catalog' else tag(f'definition inferred from {plural(t["inferred_from"], "statement")}', 'unverified') if t.get('inferred_from') else tag('assembled from evidence', 'unverified') if t.get('inferred') else tag('copied from code', 'verified')}"
         f"{_table_fidelity(t)}{tag(str(round(t['duplicate_share'] * 100)) + '% duplicate versions') if t.get('duplicate_share') else ''}"
         f"{tag(t['error'][:120], 'failed') if t.get('error') else ''}{''.join(tag(x[:120]) for x in t.get('stripped') or [])}</td></tr>" for t in data["sandbox_tables"])
     rejected = "".join(
@@ -1919,6 +2057,10 @@ def render_html(data: dict, patterns_html: str = "") -> str:
     # one source of truth for money and for wins: the run's budget record (every step's spend, not the rank's alone) and
     # one headline count of verified fixes (statement fixes and the index advisor's), the same in the strip and the cards
     hl, ab = headline_budget(data, data.get("agent_budget"))
+    from .kinds import correctness_bugs
+    bugs = correctness_bugs(data.get("kinds"))      # a wrong result shown: its own card, never a verified fix
+    from .kinds import fails_at_scale
+    scale = fails_at_scale(data.get("kinds"))      # an error past a size the sandbox reached: its own card
     if isinstance(ab, dict) and ab.get("spent_usd") is not None:
         cost, across = float(ab["spent_usd"]), ", every step"
     else:
@@ -1931,6 +2073,7 @@ def render_html(data: dict, patterns_html: str = "") -> str:
 <p class=sub>{e(data['engine'])} {e(data['server_version'] or data['engine_version'])} · evidence tier: {e(data['evidence_tier'])} ·
 {e(data['generated_at'])} · commit {e((repo.get('commit') or '')[:10])} · agent {e(data['agent']['model'])}, {f"cost {COST_START}${cost:.2f}{across}{COST_END} (billed to an API key)" if data.get('billing') == 'api_key' else f"est. cost {COST_START}${cost:.2f}{across}{COST_END} (API rates{e(BILLING_NOTE.get(data.get('billing') or '', ''))})"}</p>
 {f"<div class=chips>{tag(version_note, 'unverified')}</div>" if version_note else ''}
+{_part("failures", coverage_parts.html_banner, (data.get("coverage") or {}).get("repository"))}
 <div class=cards>
 <div class=card><b>{inv.get('sites', '-')}</b>SQL call sites found</div>
 <div class=card><b>{data['select_sites']}</b>{e(data['engine'])} SELECT sites</div>
@@ -1940,20 +2083,31 @@ def render_html(data: dict, patterns_html: str = "") -> str:
 <div class=card><b>{skipped}</b>not benchmarked</div>
 <div class=card><b>{counts['verified']}</b>tested: read less</div>
 <div class=card title="Findings that share one fix (the same index, key, layout or rewrite) count once; trade-offs and Low value fixes never. {hl['statement_fixes']} from statements, {hl['advisor_fixes']} from the index advisor{f"; {hl['sites_of_same_fix']} call site(s) counted through a finding with the same index" if hl['sites_of_same_fix'] else ''}"><b>{hl['fixes']}</b>verified fix{'es' if hl['fixes'] != 1 else ''} at {hl['call_sites']} call site{'s' if hl['call_sites'] != 1 else ''}</div>
+<div class=card title="Verified faster reads for write time and storage: listed apart, never counted as fixes"><b>{hl['indexes']}</b>index{'es' if hl['indexes'] != 1 else ''} to add</div>
 <div class=card><b>{counts['rejected'] + counts['unverified']}</b>not verified or rejected</div>
-<div class=card title="Worth a look, not verified wins: risks, savings that matter at a larger size (est.), trade-offs, noticed and not proven"><b>{((data.get('flagged') or {}).get('counts') or {}).get('total', 0)}</b>flagged</div>
+{f"<div class=card title='A wrong result shown in the sandbox: counted apart from verified fixes'><b>{bugs}</b>correctness bug{'s' if bugs != 1 else ''}</div>" if bugs else ''}
+{f"<div class=card title='Works at the size of today, fails past a size the sandbox reached (each finding states it): counted apart'><b>{scale}</b>fail{'' if scale != 1 else 's'} at scale</div>" if scale else ''}
+<div class=card title="Worth a look, not verified wins: risks, savings that matter at a larger size (est.), trade-offs, noticed and not proven"><b>{(fl_shown.get('counts') or {}).get('total', 0)}</b>flagged</div>
 </div>
 <div class=chips>{tag(data_label)}{_database_chips(data)}{tag(engines.get(data['engine']).evidence)}{tag('laptop timings matter least')}</div>
+{_part("large tenant", _large_tenant_run_html, data, findings)}
 {_part("budget", budget_strip, ab)}
-{_part("flagged", flagged_mod.html, data)}
+{_part("flagged", flagged_mod.html, {**data, "flagged": fl_shown})}
+{_part("not shown", showless.html, data, [("not measured", _part("not measured", notmeasured.html, {"not_measured": showless.split_not_measured(data.get("not_measured"))[1]})),
+    ("flagged", _part("flagged", flagged_mod.html, {"flagged": showless.hidden_flagged(data.get("flagged"))}))]) if view != "all" else
+ _part("not measured", notmeasured.html, data)}
+{_part("likely", likely_html, data)}
 {_part("coverage", _repository_coverage_html, data)}
 {_part("outcomes", _outcomes_html, data)}
+{_part("indexes", indexadd.html, data)}
 {patterns_html}
 {_part("joins", joins_view.section, data, _state_tag, _next_step_chips)}
 <h2>Findings</h2>
 {'<h4>One fix, several call sites</h4><div class=wrap><table><tr><th>Fix</th><th class=num>Verified call sites</th><th>Where</th></tr>' + shared_rows + '</table></div><p></p>' if shared_rows else ''}
 <div class=wrap><table><tr><th>Id</th><th>Severity</th><th>Runs from</th><th>Finding</th><th>Status</th><th class=num>Rows read vs before</th></tr>{rows}</table></div>
-{''.join(_part(f"finding {f.get('finding')}", _finding_html, f, data.get('engine', '')) for f in findings)}
+{f"<details><summary>{len(rest)} other statement(s) looked at with no proven fix or measured problem</summary><div class=wrap><table><tr><th>Id</th><th>Statement</th><th>Status</th><th class=num>Rows read vs before</th></tr>{rest_rows}</table></div></details>" if rest else ''}
+{_part("pending", _pending_html, pending, data.get('engine', ''))}
+{''.join(_part(f"finding {f.get('finding')}", _finding_html, f, data.get('engine', '')) for f in listed)}
 <h2>Data the benchmark ran on</h2>
 <div class=wrap><table><tr><th>Table</th><th class=num>Rows assumed</th><th>Where the number comes from</th><th class=num>Guessed columns</th><th>Row width</th></tr>{prof_rows}</table></div>
 <p></p><div class=wrap><table><tr><th>Sandbox table</th><th class=num>Rows loaded</th><th class=num>On disk</th><th class=num>{'Indexes' if data['engine'] == 'postgres' else 'Parts'}</th><th>Definition</th></tr>{sandbox_rows}</table></div>

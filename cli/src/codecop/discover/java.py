@@ -20,7 +20,7 @@ from pathlib import Path
 import tree_sitter_java
 from tree_sitter import Language, Node, Parser
 
-from .base import PLACEHOLDER, LangRules, RawSite, Sink, is_test_path, looks_like_sql, read_text, trim
+from .base import PLACEHOLDER, LangRules, RawSite, Sink, is_test_path, looks_like_sql, part_text, read_text, trim
 from .base import walk_tree
 
 LANG = Language(tree_sitter_java.language())
@@ -48,7 +48,7 @@ PASSTHROUGH = {"trim", "strip", "stripIndent", "stripLeading", "stripTrailing", 
                "toUpperCase", "translateEscapes"}
 LOGGERS = re.compile(r"^(log|logger|LOG|LOGGER|System\.out|System\.err)$")
 # Sink names that are also everyday method names: an unresolved argument needs more evidence.
-GENERIC_SINKS = {"query", "update", "execute", "fetch", "fetchOne", "fetchMany", "addBatch"}
+GENERIC_SINKS = {"query", "update", "execute", "fetch", "fetchOne", "fetchMany", "addBatch", "sql"}
 RECEIVER = re.compile(r"(jdbc|template|conn|stmt|statement|client|db|dao|repo|session|entityManager|\bem\b|dsl|ctx|"
                       r"clickhouse|\bch\b|graph|neo4j|database|datasource|cursor)", re.I)
 SQLISH_NAME = re.compile(r"(sql|query|stmt|statement|ddl|cypher|jpql|hql)", re.I)
@@ -129,7 +129,7 @@ def _txt(node: Node) -> str:
 
 
 def _ph_text(text: str) -> Res:
-    return Res("«" + trim(text, 60).replace("»", ">").replace("«", "<") + "»", dynamic=True)
+    return Res("«" + part_text(text).replace("»", ">").replace("«", "<") + "»", dynamic=True)
 
 
 def _ph(node: Node) -> Res:
@@ -320,6 +320,7 @@ class JavaFile:
         self.static_wildcards: list[str] = []          # classes imported with `import static X.*`
         self.classes: dict[str, list[Node]] = defaultdict(list)
         self.class_fields: dict[int, dict[str, Node]] = {}
+        self.ctor_fields: dict[int, dict[str, Node]] = {}  # class -> field set once in a constructor -> the value
         self.field_types: dict[str, str] = {}
         self.fields_flat: dict[str, Node] = {}
         self.static_consts: list[tuple[str, Node]] = []
@@ -377,6 +378,7 @@ class JavaFile:
         for m in list(members):
             if m.type == "enum_body_declarations":
                 members.extend(m.named_children)
+        unset: set[str] = set()
         for m in members:
             if m.type not in ("field_declaration", "constant_declaration"):
                 continue
@@ -394,11 +396,35 @@ class JavaFile:
                 if ftype is not None:
                     self.field_types.setdefault(name, _txt(ftype))
                 if value is None:
+                    unset.add(name)
                     continue
                 fields[name] = value
                 self.fields_flat.setdefault(name, value)
                 if static:
                     self.static_consts.append((name, value))
+        # a field with no initializer that one constructor sets (`this.schemaSql = sb.toString();`, the RowMapper idiom
+        # whose `schema()` returns it): its value is what the constructor assigns
+        seen: dict[str, list[Node]] = defaultdict(list)
+        for m in members:
+            if m.type != "constructor_declaration" or not unset:
+                continue
+            for n in _walk(m, stop=("lambda_expression", "class_body")):
+                if n.type != "assignment_expression":
+                    continue
+                left = n.child_by_field_name("left")
+                if left is None:
+                    continue
+                if left.type == "field_access" and _txt(left.child_by_field_name("object")) == "this":
+                    nm = _txt(left.child_by_field_name("field"))
+                elif left.type == "identifier":
+                    nm = _txt(left)
+                else:
+                    continue
+                if nm in unset and n.child_by_field_name("right") is not None:
+                    seen[nm].append(n.child_by_field_name("right"))
+        got = {k: v[0] for k, v in seen.items() if len(v) == 1}
+        if got:
+            self.ctor_fields[cls.id] = got
 
     def supers(self, cls: Node) -> list[str]:
         out = []
@@ -705,6 +731,9 @@ class JavaFile:
             if not owner[:1].isupper():
                 owner = self._type_of(owner, node)
             return self.repo.methods(owner, name, argc) if owner else []
+        if obj.type == "field_access" and _txt(obj.child_by_field_name("object")) == "this":
+            owner = self._type_of(_txt(obj.child_by_field_name("field")), node)     # `this.rowMapper.schema()`
+            return self.repo.methods(owner, name, argc) if owner else []
         return []
 
     def _tuple_part(self, obj: Node, k: int, at: Node, depth: int) -> Res | None:
@@ -858,7 +887,7 @@ class JavaFile:
         cls = self._enclosing(at, CLASS_TYPES)
         first = cls
         while cls is not None:
-            value = self.class_fields.get(cls.id, {}).get(name)
+            value = self.class_fields.get(cls.id, {}).get(name) or self.ctor_fields.get(cls.id, {}).get(name)
             if value is not None:
                 return self.field_res(value)
             cls = self._enclosing(cls, CLASS_TYPES)
@@ -1457,8 +1486,13 @@ def _is_query(text: str) -> bool:
     return looks_like_sql(text, any_case=True) or is_cypher(text)
 
 
+_SELECT_PH = re.compile(r"\s*select\s+(?:distinct\s+)?«", re.I)
+
+
 def _leading_ph(text: str) -> bool:
-    return text.lstrip().startswith("«")
+    """A template whose start is a run-time part, or a SELECT whose column list is one (`"select " + mapper.schema()
+    + " where ..."`): its text alone does not say it is a query, the call has to."""
+    return text.lstrip().startswith("«") or bool(_SELECT_PH.match(text))
 
 
 def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:

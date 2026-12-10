@@ -51,6 +51,8 @@ DEFAULTS = {
     "index_rule": True,         # propose an index for an UPDATE/DELETE whose predicate no index serves
     "roles": "migration",       # comma list of call-site roles to leave out; migrations, seeds and backfills run once: nothing to
                                 # gain there, so they are not benchmarked ("" benchmarks every non-test role)
+    "shape_sites": 5,           # the hottest write sites whose evaluated builder gave several statements (evalbuild.py): each of
+    "shapes_per_site": 3,       # up to this many shapes measured; the other sites measure their first shape only
 }
 # Why a write call site has no write candidate: exactly one reason, one next step (the shared vocabulary's wording)
 REASONS = {
@@ -63,6 +65,7 @@ REASONS = {
     "write_role_left_out": "change_writes_roles_setting",         # its role is in [writes] roles
     "write_over_max": "raise_writes_max_candidates",              # over [writes] max_candidates
     "write_same_as_another": "none",                              # the same text as another site's candidate (shares its outcome)
+    "write_engine_not_run": "none_codecop_side",                  # MongoDB: a write is measured as a loop's per-item write only
 }
 WORDS = {
     "write_other_engine": "a write for another engine than this run's",
@@ -74,6 +77,7 @@ WORDS = {
     "write_role_left_out": "its role is left out ([writes] roles)",
     "write_over_max": "over [writes] max_candidates",
     "write_same_as_another": "the same statement as another call site",
+    "write_engine_not_run": "a write on this engine is measured only as a loop's per-item write, not alone",
 }
 # outcome reasons of a benchmarked write (blockers.STATES vocabulary; the ones below are new)
 OUTCOME_REASONS = {
@@ -90,6 +94,18 @@ INV_FRAGMENT = re.compile(r"«([^«»]*)»")
 VALUE_BEFORE = re.compile(r"(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bILIKE|\bIN|\bANY|\bALL|\bVALUES|\bSET\s+[\w\".]+\s*=)\s*\(?\s*$|[(,]\s*$", re.I)
 LIMIT_BEFORE = re.compile(r"\b(LIMIT|OFFSET)\s*$", re.I)
 VALUE_INNER = re.compile(r"[\w.]+\(\)|(?:[\w.]+\()*[\w.]+(?:\[[\w.'\"]+\])*(?:\.\w+)*\)*")
+# one value computed by an expression (`new Date()`, `a ?? b`, `hash(x, y)`): no object, spread, label, callback or `undefined`
+# (an ORM leaves a column out for `undefined`, so such a part decides the columns, not a value)
+VALUE_EXPR = re.compile(r"(?!\.\.\.|columns of\b|optional\b|[\w$]+\s*:)[^{}`;]{1,200}")
+
+
+def value_inner(inner: str) -> bool:
+    if inner.startswith("...") or inner.startswith("columns of"):
+        return False
+    if VALUE_INNER.fullmatch(inner):
+        return True
+    return bool(VALUE_EXPR.fullmatch(inner)) and "=>" not in inner and not re.search(r"\bundefined\b", inner) and \
+        all(inner.count(a) == inner.count(b) for a, b in ("()", "[]")) and not inner.startswith("[")
 DRIVER = re.compile(r"%\((\w+)\)s|%s|(?<![:\w]):([A-Za-z_]\w*)\b(?!\s*\()|\?(?![?|&])|\$(\d+)|@(\w+)\b")
 PG_CASTS = re.compile(r"::\s*[A-Za-z_][\w ]*(?:\[\])?")
 
@@ -172,6 +188,17 @@ def write_text(site: dict, engine: str, cfg: dict | None = None) -> tuple[str | 
     sql = re.sub(r"«\s*(?:col\()?\s*\w+\.(\w+)\s*\)?\s*\.(in_|not_in_)\(([^«»()]*(?:\([^«»()]*\))?[^«»()]*)\)\s*»", in_list, sql)
     if ins:
         notes.append("an ORM `.in_(values)` runs as `= ANY($n)` with a list of values")
+    # an ORM upsert of a list of rows (`.insert(t).values(rows).onConflictDoUpdate(...)`): its columns are not in the text,
+    # but every one is named by the conflict key and the update (`col = excluded.col`). It runs as one row of the list
+    m = re.match(r"(?is)(\s*INSERT\s+INTO\s+\S+\s*)\(\s*«columns of [^»]*»\s*\)\s*VALUES\s*\(\s*«[^»]*»\s*\)(\s*ON\s+CONFLICT\s*\(([^)]*)\)\s*DO\s+UPDATE\s+SET\s+(.*))$", sql)
+    if m:
+        sets = re.findall(r"(\"?\w+\"?)\s*=\s*excluded\.(\"?\w+\"?)\s*(?:,|$)", m.group(4).strip(), re.I)
+        keys = [k.strip() for k in m.group(3).split(",") if k.strip()]
+        if sets and all(a.strip('"') == b.strip('"') for a, b in sets) and len(sets) == m.group(4).count("=") and \
+                all(re.fullmatch(r"\"?\w+\"?", k) for k in keys):
+            cols = keys + [a for a, _ in sets if a not in keys]
+            sql = f"{m.group(1)}({', '.join(cols)}) VALUES ({', '.join(f'${i}' for i in range(1, len(cols) + 1))}){m.group(2)}"
+            notes.append("an ORM's list of rows runs as one row: the conflict key's columns and the updated ones")
     if "«" in sql:
         out, last, n = [], 0, 0
         taken = {int(x) for x in re.findall(r"\$(\d+)", sql)}
@@ -179,8 +206,10 @@ def write_text(site: dict, engine: str, cfg: dict | None = None) -> tuple[str | 
         for m in INV_FRAGMENT.finditer(sql):
             before = sql[last:m.start()]
             inner = m.group(1).strip()
-            if not VALUE_INNER.fullmatch(inner) or inner.count("(") != inner.count(")") or inner.startswith("**"):
+            if not value_inner(inner) or inner.count("(") != inner.count(")") or inner.startswith("**"):
                 return None, [], "write_has_run_time_parts"
+            if re.search(r"(?is)\bINSERT\s+INTO\s+[^\s(]+\s*\([^()]*$", "".join(out) + before):
+                return None, [], "write_has_run_time_parts"         # in the column list: a column chosen at run time
             if LIMIT_BEFORE.search(before):
                 out.append(before + str(int(cfg["limit_value"])))
                 notes.append(f"{LIMIT_BEFORE.search(before).group(1).upper()} «{inner[:40]}» run as {int(cfg['limit_value'])} ([writes] limit_value)")
@@ -198,6 +227,7 @@ def write_text(site: dict, engine: str, cfg: dict | None = None) -> tuple[str | 
         return None, [], "write_has_run_time_parts"
     if engine == "clickhouse" and re.search(r"\{\w+\s*:\s*[^{}]+\}", sql) and not re.search(r"\$\d+|\?", sql):
         return sql, notes, ""
+    sql = re.sub(r"(?<![\w?])\?(\d+)\b", r"$\1", sql)       # SQLite's numbered `?1` is `$1`
     # driver placeholders, outside quotes, numbered in order of appearance (a repeated name keeps its number)
     has_dollar = bool(re.search(r"\$\d+", sql))
     out, names, n = [], {}, 0
@@ -233,6 +263,22 @@ def write_text(site: dict, engine: str, cfg: dict | None = None) -> tuple[str | 
     if n and not has_dollar:
         notes.append("the driver's placeholders read as $n")
     return text, notes, ""
+
+
+def _evaluated_texts(site: dict, engine: str, cfg: dict) -> list[tuple[str, list[str], str]]:
+    """Every statement builder evaluation (evalbuild.py) took for the site that runs as a write: (sql, notes, condition)."""
+    out = []
+    for ev in site.get("evaluated") or []:
+        sql, notes, _why = write_text({**site, "sql": ev.get("sql") or "", "resolution": "literal"}, engine, cfg)
+        if sql is not None and sql not in {o[0] for o in out}:
+            out.append((sql, notes + [f"the statement the code built when run with sample inputs ({ev.get('condition') or ''}; "
+                                      f"{ev.get('function') or ''}, builder evaluated)"], ev.get("condition") or ""))
+    return out
+
+
+def _evaluated_text(site: dict, engine: str, cfg: dict, why: str) -> tuple[str | None, list[str], str]:
+    got = _evaluated_texts(site, engine, cfg)
+    return (got[0][0], got[0][1], "") if got else (None, [], why)
 
 
 # ---------------------------------------------------------------------------- what the statement does
@@ -287,6 +333,16 @@ def _aliases(tree) -> dict[str, str]:
     return out
 
 
+
+def _conflict_key(key) -> str:
+    """One key of ON CONFLICT (...): a column's name, or the SQL of an expression (`sha256(url::bytea)`) as the
+    unique index has it; an expression is never a column name to quote."""
+    inner = key.this if isinstance(key, exp.Ordered) else key
+    if isinstance(inner, (exp.Column, exp.Identifier)):
+        return inner.name
+    return inner.sql(dialect="postgres")
+
+
 def analyse(sql: str, engine: str) -> dict | None:
     """What a write does, from its parsed text. None when it does not parse as a write.
 
@@ -294,8 +350,8 @@ def analyse(sql: str, engine: str) -> dict | None:
     table it names, CTEs left out), slots: {pN: {role, table, column, op}}, returning, conflict: [cols], where: text of
     the target's WHERE (UPDATE / DELETE), key: {eq: [...], range: [...]} the target's predicate columns, set_columns}"""
     tree = parse(sql, engine)
-    if tree is None:
-        return None
+    if tree is None or (getattr(exp, "Block", None) is not None and isinstance(tree, exp.Block)):
+        return None     # (several statements, a migration's `ALTER TABLE ...; UPDATE ...`: not one write EXPLAIN can run)
     root = tree
     if isinstance(root, exp.With):
         root = root.this
@@ -365,7 +421,7 @@ def analyse(sql: str, engine: str) -> dict | None:
                         slots.setdefault(s, {"role": "insert", "table": target, "column": cols[i]})
         if conflict is not None:
             info["kind"] = "upsert"
-            info["conflict"] = [c.name for c in (conflict.args.get("conflict_keys") or []) if hasattr(c, "name")]
+            info["conflict"] = [_conflict_key(c) for c in (conflict.args.get("conflict_keys") or []) if hasattr(c, "name")]
             info["conflict_action"] = "update" if conflict.args.get("action") is not None and "UPDATE" in conflict.sql().upper() else "nothing"
             for e in conflict.find_all(exp.EQ):
                 if isinstance(e.this, exp.Column):
@@ -568,6 +624,19 @@ def _inline_keys(definition: dict) -> list[str]:
     return out
 
 
+UNIQUE_INDEX = re.compile(r"CREATE\s+UNIQUE\s+INDEX[^;]*?\(([^;]*?)\)\s*(?:WHERE\b([^;]*))?", re.I)
+
+
+def _keys_every_row(m: re.Match) -> bool:
+    """A unique index that keys every row a write gives values to: a full one, or one whose predicate only asks its
+    own columns to be set (`WHERE stage IS NOT NULL`, the optional-unique idiom): a row copied there repeats its key."""
+    if m.group(2) is None:
+        return True
+    cols = set(_cols(m.group(1)))
+    conds = [c.strip().strip("()").strip() for c in re.split(r"\bAND\b", m.group(2).strip(), flags=re.I)]
+    return all((mm := re.fullmatch(r'"?(\w+)"?\s+IS\s+NOT\s+NULL', c, re.I)) and mm.group(1).lower() in cols for c in conds)
+
+
 def unique_columns(definition: dict | None) -> set[str]:
     """Columns that hold one value per row: a one-column primary key or unique key (a value written there must be new)."""
     if not definition:
@@ -576,10 +645,25 @@ def unique_columns(definition: dict | None) -> set[str]:
     out = set(_inline_keys(definition))
     for m in list(PK_TABLE.finditer(text)) + list(UNIQUE_TABLE.finditer(text)):
         out.update(_cols(m.group(1)))
-    for m in re.finditer(r"CREATE\s+UNIQUE\s+INDEX[^;]*?\(([^;]*?)\)", text, re.I):
-        out.update(c for c in _cols(m.group(1)) if not c.startswith("expr:"))
+    for m in UNIQUE_INDEX.finditer(text):
+        if _keys_every_row(m):      # a partial unique index keys only the rows of its predicate (a boolean flag set on one row)
+            out.update(c for c in _cols(m.group(1)) if not c.startswith("expr:"))
     out.update(str(c).lower() for c in definition.get("unique_columns") or [])
     return {c for c in out if not c.startswith("expr:")}
+
+
+def unique_keys(definition: dict | None) -> list[list[str]]:
+    """Each primary or unique key as its columns (unique_columns flattens them): a row is one row only when every column
+    of one key is given. A partial unique index keys only the rows of its predicate: left out."""
+    if not definition:
+        return []
+    text = definition.get("create_sql") or ""
+    keys = [[c] for c in _inline_keys(definition)] + [[str(c).lower()] for c in definition.get("unique_columns") or []]
+    keys += [_cols(m.group(1)) for m in list(PK_TABLE.finditer(text)) + list(UNIQUE_TABLE.finditer(text))]
+    for m in UNIQUE_INDEX.finditer(text):
+        if _keys_every_row(m):
+            keys.append(_cols(m.group(1)))
+    return [k for k in keys if k and not any(c.startswith("expr:") for c in k)]
 
 
 def served(key: list[str], keys: list[list[str]]) -> bool:
@@ -705,6 +789,8 @@ def plan(inventory: dict, engine: str, definition_of, settings: dict | None = No
     rows, cands = [], []
     by_hash: dict[str, str] = {}
     defs: dict[str, dict] = {}
+    # the hottest sites with several evaluated shapes measure more than their first (heat, then entry points: the order above)
+    hot = [str(s.get("id")) for s in sites if len(s.get("evaluated") or []) > 1][: int(cfg["shape_sites"])]
     for s in sites:
         row = {"site_id": s.get("id"), "file": s.get("file"), "line": s.get("line"), "statement": s.get("statement"),
                "engine": s.get("engine") or "", "role": s.get("role") or "", "sql_hash": s.get("sql_hash"), "in_loop": bool(s.get("in_loop"))}
@@ -725,6 +811,8 @@ def plan(inventory: dict, engine: str, definition_of, settings: dict | None = No
         if covered and str(s.get("id")) in covered:
             continue
         sql, notes, why = write_text(s, engine, cfg)
+        if sql is None and s.get("evaluated"):
+            sql, notes, why = _evaluated_text(s, engine, cfg, why)
         if sql is None and s.get("agent_write_sql"):
             # no text by rule: the paid step wrote the per-item statement (loops.json agent_statements); run as written
             sql, notes = s["agent_write_sql"], ["the agent's per-item statement (sql_from agent): measured as written"]
@@ -758,6 +846,22 @@ def plan(inventory: dict, engine: str, definition_of, settings: dict | None = No
         row["finding"] = finding
         if h:
             by_hash[h] = finding
+        if row.get("sql_from") != "agent" and s.get("evaluated") and (s.get("sql") or "") and write_text(s, engine, cfg)[0] is None:
+            shapes = _evaluated_texts(s, engine, cfg)
+            row["shapes"] = {"found": len(shapes), "measured": [shapes[0][2]] if shapes else []}
+            if str(s.get("id")) in hot:
+                for sql2, notes2, cond in shapes[1: int(cfg["shapes_per_site"])]:
+                    info2 = analyse(sql2, engine)
+                    if info2 is None or not info2.get("target") or len(cands) >= int(cfg["max_candidates"]) or \
+                            any(bare(x) not in defs for x in info2["tables"]):
+                        continue
+                    f2 = f"W-{len(cands) + 1:03d}"
+                    cands.append(candidate(s, sql2, info2, f2, engine, defs, notes2, cfg))
+                    row["shapes"]["measured"].append(cond)
+                    row.setdefault("shape_findings", []).append(f2)
+            if len(row["shapes"]["measured"]) < len(shapes):
+                row["shapes"]["left"] = "not measured: built at run time, low heat" if str(s.get("id")) not in hot else \
+                    f"over [writes] shapes_per_site ({cfg['shapes_per_site']})"
     why = Counter(r["reason"] for r in rows if r.get("reason") and r["reason"] != "write_same_as_another")
     doc = {"schema_version": SCHEMA_VERSION, "generated_at": now(), "engine": engine, "settings": cfg, "sites": rows,
            "summary": {"write_sites": len(rows), "candidates": len(cands), "sites_with_candidate": sum(1 for r in rows if r.get("finding")),
@@ -775,7 +879,24 @@ def is_write_candidate(cand: dict) -> bool:
 
 
 def outcome(engine: str, cand: dict, record: dict | None, variants: list[dict], settings: dict, floors: tuple[int, int] = (0, 0),
-            benched: bool = True) -> dict:
+            benched: bool = True, definitions: dict | None = None) -> dict:
+    """The outcome below, then the read side's inferred-definition gate (blockers.DEFINITION_INFERRED): an index or a "no
+    fix yet" on a target table whose definition was assembled from the statements (usageschema.py) rests on a guessed
+    key, so it is not judged. `definitions`: short table name -> definition (blockers' `definitions`)."""
+    out = _outcome(engine, cand, record, variants, settings, floors, benched)
+    from . import blockers as B
+    target = (cand.get("write") or {}).get("target") or ""
+    d = (definitions or {}).get(B.short(target)) if target else None
+    if d and d.get("from_usage") and (out.get("state") == "fixed" or out.get("reason") in B.NO_FIX_YET
+                                      or out.get("reason") in ("fix_costs_inserts", "insert_cost_near_limit", "insert_cost_not_measured")):
+        return B.outcome("not_judged", B.DEFINITION_INFERRED, "sandbox",
+                         {**(out.get("evidence") or {}), "inferred_tables": [target], "next_step": "add_the_table_definition",
+                          "was": out.get("reason")})
+    return out
+
+
+def _outcome(engine: str, cand: dict, record: dict | None, variants: list[dict], settings: dict, floors: tuple[int, int] = (0, 0),
+             benched: bool = True) -> dict:
     """The outcome of one benchmarked write (blockers' vocabulary: fixed / blocked / nothing_to_gain / not_judged).
 
       no record                          bench_not_run
@@ -856,7 +977,7 @@ def outcome(engine: str, cand: dict, record: dict | None, variants: list[dict], 
 # ---------------------------------------------------------------------------- the rank and profile with the writes
 
 def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str, facts=None, settings: dict | None = None,
-           schema_settings: dict | None = None) -> tuple[dict, dict | None, dict]:
+           schema_settings: dict | None = None, previous: dict | None = None) -> tuple[dict, dict | None, dict]:
     """rank and profile with the write candidates: each write table's definition (the run's own; else the pulled
     catalog's; else the repository's schema, `schema only`) and a profile for every table the profile does not describe.
     Copies; the files on disk are not changed. Returns (rank, profile, writes doc)."""
@@ -866,6 +987,9 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
                                               "agent": {"runner": "", "model": "", "cost_usd": 0.0}, "shortlist": [], "rejected": []}
     if not cfg["build"]:
         return rank, profile, {"schema_version": SCHEMA_VERSION, "engine": engine, "sites": [], "summary": {"off": True}}
+    if engine == "mongodb":     # a command as JSON: measured as a loop's per-item write (loopmongo.py), not alone
+        from . import loopmongo
+        return rank, profile, loopmongo.writes_doc(inventory, cfg, _roles_left_out(cfg))
     loaded = {bare(d["name"]): d for d in rank.get("table_definitions") or []}
     added: dict[str, dict] = {}
 
@@ -901,6 +1025,7 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         return d
     heat = _site_heat(facts, engine)
     cands, doc = plan(inventory, engine, definition_of, cfg, heat=heat)
+    keep_names(cands, doc, previous)
     used = {bare(t) for c in cands for t in c["tables"]}
     added = {k: v for k, v in added.items() if k in used}
     if not cands:
@@ -1076,6 +1201,65 @@ def with_outcomes(doc: dict, findings: list[dict]) -> dict:
     return doc
 
 
+def name_key(cand: dict) -> str:
+    """What a write finding stands for across passes: its call site and its statement's text."""
+    return f"{cand.get('id')}|{text_hash(cand.get('baseline_sql') or '')}"
+
+
+def keep_names(cands: list[dict], doc: dict, previous: dict | None) -> None:
+    """Give each write the name (`W-012`) it had in the out dir's last writes.json, so a later pass that builds fewer or
+    more writes (a follow-up, another engine's run) does not number the same statement differently: the bench's records
+    and the report meet on the name. New statements are numbered after the highest name used before."""
+    old = {name_key(c): c["finding"] for c in (previous or {}).get("candidates") or [] if c.get("finding")}
+    if not old or not cands:
+        return
+    taken = set(old.values())
+    top = max((int(n[2:]) for n in taken if n[2:].isdigit()), default=0)
+    rename: dict[str, str] = {}
+    for c in cands:
+        want = old.get(name_key(c))
+        if want is None or want in rename.values():
+            top += 1
+            want = f"W-{top:03d}"
+        rename[c["finding"]] = want
+    for c in cands:
+        c["finding"] = rename[c["finding"]]
+    for r in doc.get("sites") or []:
+        if r.get("finding") in rename:
+            r["finding"] = rename[r["finding"]]
+        if r.get("shape_findings"):
+            r["shape_findings"] = [rename.get(x, x) for x in r["shape_findings"]]
+
+
+def keep_measured(doc: dict, previous: dict | None, out_dir) -> None:
+    """Keep the writes an earlier pass of this out dir built and the bench measured (bench.json holds their record), when
+    this pass did not build them (a follow-up with fewer table definitions): writes.json is what the report reads, and a
+    measured write must not drop out of it."""
+    import json
+    from pathlib import Path
+    if not previous or previous.get("engine") != doc.get("engine"):
+        return
+    try:
+        bench = json.loads((Path(out_dir) / "bench.json").read_text())
+    except (OSError, ValueError):
+        return
+    measured = {(f.get("finding"), f.get("candidate_id")) for sc in bench.get("scales") or [] for f in sc.get("findings") or []
+                if "carried_from" not in f}
+    have = {c["finding"] for c in doc.get("candidates") or []}
+    kept = [c for c in previous.get("candidates") or [] if c.get("finding") not in have and (c.get("finding"), c.get("id")) in measured]
+    if not kept:
+        return
+    doc["candidates"] = list(doc.get("candidates") or []) + kept
+    names = {bare(d["name"]) for d in doc.get("table_definitions") or []}
+    used = {bare(t) for c in kept for t in c.get("tables") or []}
+    doc["table_definitions"] = list(doc.get("table_definitions") or []) + [
+        d for d in previous.get("table_definitions") or [] if bare(d["name"]) in used - names]
+    rows = {str(r.get("site_id")): r for r in previous.get("sites") or []}
+    ids = {str(c.get("id")) for c in kept}
+    doc["sites"] = [rows.get(str(r.get("site_id")), r) if str(r.get("site_id")) in ids else r for r in doc.get("sites") or []]
+    doc.setdefault("summary", {})["kept_from_earlier_pass"] = len(kept)
+
+
 def text_hash(sql: str) -> str:
     return hashlib.sha1(" ".join(sql.split()).encode()).hexdigest()[:12]
 
@@ -1197,7 +1381,7 @@ def _register_reasons() -> None:
         return
     stage = {"write_other_engine": "runs", "write_engine_not_benchmarkable": "runs", "write_no_statement_text": "obtained",
              "write_has_run_time_parts": "obtained", "write_does_not_parse": "plans", "write_table_not_defined": "plans",
-             "write_role_left_out": "runs", "write_over_max": "runs"}
+             "write_role_left_out": "runs", "write_over_max": "runs", "write_engine_not_run": "runs"}
     steps = {"scan_with_its_engine": "scan every engine (--engine auto)", "none_codecop_side": "nothing on the repository's side",
              "ask_agent_for_statement": "ask the agent by heat", "pull_its_database": "pull its database",
              "change_writes_roles_setting": "change [writes] roles", "raise_writes_max_candidates": "raise [writes] max_candidates"}

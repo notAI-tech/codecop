@@ -40,6 +40,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -184,6 +185,7 @@ class Facts:
     settings: dict = field(default_factory=lambda: settings_of(None))
     sites: dict = field(default_factory=dict)          # kind site id -> the inventory site (origins with path, loops)
     by_place: dict = field(default_factory=dict)       # (file, line) -> a kind site (a finding whose id is not a site's)
+    statements: dict = field(default_factory=dict)     # (file, line) -> a statement's call site (what a policy guards)
     measured: dict = field(default_factory=dict)       # query site id -> {per_day, executions, window, shared, file, line, ...}
     by_function: dict = field(default_factory=dict)    # (file, symbol) -> [measured]
     by_file: dict = field(default_factory=dict)        # file -> [measured]
@@ -193,6 +195,7 @@ class Facts:
     answers: dict = field(default_factory=dict)        # finding id -> the agent's cited answer
     workloads: list = field(default_factory=list)      # words per workload file read: engine, window
     _lines: dict = field(default_factory=dict)
+    _crons: list | None = None                          # files holding a cron text (keyed_schedule), read once
 
     def lines(self, rel: str) -> list[str]:
         """A repository file's lines (cached; [] when it cannot be read). Never `.env` files or `envs/`."""
@@ -233,6 +236,8 @@ def load(out_dir: Path | None, *, root: Path | None = None, config: dict | None 
                 fx.sites[s["id"]] = s
                 fx.by_place.setdefault((s.get("file") or "", int(s.get("line") or 0)), s)
     call_sites = {s.get("id"): s for s in inv.get("call_sites") or [] if isinstance(s, dict) and s.get("id")}
+    for s in call_sites.values():
+        fx.statements.setdefault((s.get("file") or "", int(s.get("line") or 0)), s)
     for p in _workload_files(Path(out_dir) if out_dir else None, fx.root, list(st["workload"]) + list(workload or [])):
         try:
             doc = json.loads(p.read_text())
@@ -657,7 +662,7 @@ _INTERVALS = [
     (re.compile(r"(?:NewTicker|Tick|Sleep|Every:)\s*\(?\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)"), "go"),
     (re.compile(r"(?:NewTicker|Tick|Sleep|Every:)\s*\(?\s*time\.(Millisecond|Second|Minute|Hour)\b"), "go1"),
     # Python: asyncio.sleep(60), time.sleep(300), interval=30, seconds=30 / minutes=5 / hours=1 (APScheduler, repeat_every, timedelta)
-    (re.compile(r"(?:asyncio\.sleep|time\.sleep|\bsleep)\(\s*(\d+(?:\.\d+)?)\s*\)"), "sleep_s"),
+    (re.compile(r"(?:asyncio\.sleep|time\.sleep|\bsleep)\(\s*(\d+(?:\.\d+)?)\s*(?:\*\s*(\d+(?:\.\d+)?)\s*)?\)"), "sleep_s"),
     (re.compile(r"\b(seconds|minutes|hours|days)\s*=\s*(\d+(?:\.\d+)?)"), "kw"),
     # gocron / schedule: Every(5).Minutes(), schedule.every(10).minutes
     (re.compile(r"[Ee]very\(\s*(\d+)\s*\)\.(Seconds?|Minutes?|Hours?|Days?|seconds?|minutes?|hours?|days?)\b"), "every"),
@@ -686,7 +691,7 @@ def schedule_in(text: str) -> tuple[float, str] | None:
         elif how == "go1":
             secs = {"Millisecond": 0.001, "Second": 1, "Minute": 60, "Hour": 3600}[m.group(1)]
         elif how == "sleep_s":
-            secs = float(m.group(1))
+            secs = float(m.group(1)) * float(m.group(2) or 1)
         elif how == "kw":
             secs = float(m.group(2)) * _UNIT_S[m.group(1)]
         elif how == "every":
@@ -717,7 +722,9 @@ def _secs_words(s: float) -> str:
 
 
 _SCHED_CONTEXT = re.compile(r"schedul|cron|interval|periodic|repeat_every|add_job|beat_schedule|every", re.I)
-_FOREVER = re.compile(r"while\s*\(?\s*(?:True|true|1)\s*\)?\s*:?\s*\{?\s*$|^\s*for\s*\{\s*$|^\s*loop\s*\{\s*$|for\s*\(\s*;\s*;\s*\)")
+# a loop that never ends, or ends only when a run flag is cleared (`while self.is_running:`, `while not self._stopped:`)
+_FOREVER = re.compile(r"while\s*\(?\s*(?:True|true|1)\s*\)?\s*:?\s*\{?\s*$|^\s*for\s*\{\s*$|^\s*loop\s*\{\s*$|for\s*\(\s*;\s*;\s*\)|"
+                      r"while\s+(?:not\s+)?(?:self|this)\.\w*(?:running|stop|stopped|stopping|alive|active|shutdown)\w*\s*:\s*$")
 
 
 def declared_schedule(lines: list[str], lo: int, hi: int) -> tuple[float, str, int] | None:
@@ -729,6 +736,8 @@ def declared_schedule(lines: list[str], lo: int, hi: int) -> tuple[float, str, i
         if not text.strip():
             continue
         m = _CRON_TEXT.search(text) or re.search(r"crontab\(|setInterval\(|[Ee]very\(\s*\d+\s*\)\.", text)
+        if m and re.search(r"(?:\?\?|\|\||\bor\b|\bdefault\w*\s*[:=])\s*$", text[:m.start()]):
+            continue        # a fallback value of a setting read from data (`policy?.cron ?? '0 6 * * *'`), not this job's schedule
         near = "\n".join(lines[max(lo, i - 6):i + 1])
         if not m and not (_SCHED_CONTEXT.search(near) and re.search(r"Every:|\b(?:seconds|minutes|hours|days)\s*=", text)):
             continue
@@ -747,18 +756,97 @@ def forever_loop_sleep(lines: list[str], lo: int, hi: int) -> tuple[float, str, 
         if _FOREVER.search(lines[i]):
             for j in range(i + 1, min(len(lines), i + 60)):
                 if re.search(r"sleep|Sleep|NewTicker|Tick\(|\.C\b|setTimeout", lines[j]):
-                    text = lines[j]
-                    m = re.search(r"(?:sleep|Sleep|NewTicker|Tick)\(\s*([A-Za-z_][\w.]*)\s*\)", text)
-                    if m:           # a named interval: the constant's value in the same file (POLL_INTERVAL = 120)
+                    text, note = lines[j], ""
+                    m = re.search(r"(?:sleep|Sleep|NewTicker|Tick)\(\s*([A-Za-z_][\w.]*)\s*(?:\*\s*[\d.]+\s*)?\)", text)
+                    if m:           # a named interval: the constant's value in the same file (POLL_INTERVAL = 120, or a
+                        # constructor's default, `interval_minutes: int = 15` for `self.interval_minutes * 60`)
                         consts = consts if consts is not None else _file_consts(lines)
-                        value = consts.get(m.group(1).split(".")[-1])
+                        name = m.group(1).split(".")[-1]
+                        value = consts.get(name)
+                        if not value and m.group(1).startswith("self."):
+                            value = _init_defaults(lines).get(name)
+                            note = f" (the default of {name})" if value else ""
                         if value:
                             text = text.replace(m.group(1), value)
                     got = schedule_in(text) or schedule_in("\n".join(lines[max(lo, i - 10):i + 1]))
                     if got:
-                        return got[0], got[1], j + 1
+                        return got[0], got[1] + note, j + 1
+                    if m:
+                        return None     # the pass's own wait names a value not read here; a later sleep is a retry's
+                                        # back-off (`except: await asyncio.sleep(60)`), not the interval
             return None
     return None
+
+
+_CASE = re.compile(r"""^\s*case\s+["'`]([\w:.\-/]{3,80})["'`]\s*:""")
+_SOURCE_EXT = (".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".go", ".rb", ".rs", ".java", ".kt", ".cs", ".php", ".ex", ".exs")
+_SKIP_DIRS = {"node_modules", ".git", "dist", "build", "vendor", ".next", "out", "coverage", "__pycache__", ".venv", "venv", "target",
+              "test", "tests", "__tests__", "spec", "fixtures"}
+
+
+def _cron_files(facts: Facts) -> list[tuple[str, list[str]]]:
+    """The repository's source files that hold a cron text, read once per scan."""
+    if facts._crons is not None:
+        return facts._crons
+    out: list[tuple[str, list[str]]] = []
+    root = facts.root
+    if root is not None:
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in _SKIP_DIRS and not x.startswith(".")]
+            for name in files:
+                if not name.endswith(_SOURCE_EXT) or name.startswith(".env") or re.search(r"(?:^|[._-])(?:test|spec)s?[._]", name):
+                    continue
+                p = os.path.join(d, name)
+                try:
+                    if os.path.islink(p) or os.path.getsize(p) > 1_000_000:
+                        continue
+                    with open(p, errors="replace") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                if ("*" in text or "@" in text) and _CRON_TEXT.search(text):
+                    out.append((os.path.relpath(p, root), text.splitlines()))
+    facts._crons = out
+    return out
+
+
+def keyed_schedule(path: list[tuple[str, int, int, str]], facts: Facts) -> tuple[tuple[float, str, int] | None, str]:
+    """A job queue's processor that dispatches on the job's name (`switch (job.data.kind) { case 'compliance_scan': ...`),
+    and a repeat definition elsewhere that pairs that name with a cron text (`data: { kind: 'compliance_scan' }, pattern:
+    '* * * * *'`, BullMQ, Agenda, node-cron tables). The name must be the case whose body calls the next function down
+    the path; the cron text the nearest one to the name in the file that declares it. (runs a day, words, line), where."""
+    for k in range(len(path) - 1):
+        callee, (cf, cs, ce, _) = path[k][3].split(".")[-1], path[k + 1]
+        lines = facts.lines(cf)
+        if not lines or not (0 < ce - cs <= 400):
+            continue
+        for i in range(cs - 1, min(ce, len(lines))):
+            if not re.search(rf"\b{re.escape(callee)}\s*\(", lines[i]):
+                continue
+            key = None
+            for j in range(i, max(cs - 2, i - 40), -1):
+                m = _CASE.match(lines[j])
+                if m:
+                    key = m.group(1)
+                    break
+                if re.search(r"\bswitch\s*\(|^\s*default\s*:", lines[j]) or (j < i and re.search(r"^\s*(?:return|break)\b", lines[j])):
+                    break
+            if not key:
+                continue
+            quoted = re.compile(rf"""["'`]{re.escape(key)}["'`]""")
+            best = None
+            for rel, fl in _cron_files(facts):
+                for a, text in enumerate(fl):
+                    if not quoted.search(text) or _CASE.match(text):
+                        continue
+                    for b in range(max(0, a - 6), min(len(fl), a + 7)):
+                        m = _CRON_TEXT.search(fl[b])
+                        n = cron_per_day(m.group(1)) if m else None
+                        if n and (best is None or abs(b - a) < best[0]):
+                            best = (abs(b - a), n, f"schedule {m.group(1)} for '{key}'", rel, b + 1)
+            if best:
+                return (best[1], best[2], best[4]), f"{best[3]}:{best[4]}"
+    return None, ""
 
 
 def _file_consts(lines: list[str]) -> dict[str, str]:
@@ -770,6 +858,18 @@ def _file_consts(lines: list[str]) -> dict[str, str]:
                      r"([\d_.]+(?:\s*\*\s*(?:[\d_.]+|time\.(?:Millisecond|Second|Minute|Hour)))*)\s*;?\s*(?:#.*|//.*)?$", text)
         if m and not re.search(r"backoff|retry|retries|jitter", m.group(1), re.I):
             out.setdefault(m.group(1), m.group(2).replace("_", ""))
+    return out
+
+
+def _init_defaults(lines: list[str]) -> dict[str, str]:
+    """Numeric defaults of a Python constructor's parameters (`def __init__(self, interval_minutes: int = 15)`)."""
+    out = {}
+    for i, text in enumerate(lines):
+        if re.match(r"\s*def\s+__init__\s*\(", text):
+            sig = " ".join(lines[i:i + 12]).split("):", 1)[0]
+            for name, value in re.findall(r"\b([A-Za-z_]\w*)\s*(?::\s*(?:int|float))?\s*=\s*(\d+(?:\.\d+)?)\b", sig):
+                if not re.search(r"backoff|retry|retries|jitter", name, re.I):
+                    out.setdefault(name, value)
     return out
 
 
@@ -828,6 +928,23 @@ def _geo(rng) -> float | None:
 def _fn_of_path(entry: str) -> tuple[str, int, int, str] | None:
     m = re.match(r"^(.*?):(\d+)-(\d+) (.*)$", str(entry or ""))
     return (m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)) if m else None
+
+
+_HEALTH_WORD = re.compile(r"health|healthz|healthcheck|health-check|ready|readyz|readiness|live|livez|liveness|ping|metrics|status", re.I)
+_ROUTE_PREFIX = re.compile(r"api|v\d+|-|_|internal|system|sys", re.I)
+
+
+def health_route(name: str) -> bool:
+    """A probe a machine polls: the whole route, a prefix aside (`/api`, `/v1`, `/-`), is a health word (`/healthz`,
+    `/api/status`, `/health/ready`), it takes no parameter and is read, not written. A route that only has such a word
+    in its path (`/api/og/status`, `POST /connections/{id}/health`) is a route like any other."""
+    method, _, route = str(name or "").strip().rpartition(" ")
+    if method and method.upper().split()[-1] not in ("GET", "HEAD", "ANY", "ALL"):
+        return False
+    segs = [s for s in route.strip("/").split("/") if s]
+    while segs and _ROUTE_PREFIX.fullmatch(segs[0]):
+        segs = segs[1:]
+    return 1 <= len(segs) <= 2 and all(_HEALTH_WORD.fullmatch(s) for s in segs)
 
 
 def infer(site: dict, f: dict, facts: Facts) -> dict | None:
@@ -890,6 +1007,8 @@ def infer(site: dict, f: dict, facts: Facts) -> dict | None:
                         where = f"{pf}:{got[2]}"
                         break
         if got is None and kind == "job" and path:
+            got, where = keyed_schedule(path, facts)
+        if got is None and kind == "job" and path:
             jf, js, je, _ = path[-1]
             jl = facts.lines(jf)
             if jl and 0 < je - js < 400:
@@ -907,6 +1026,11 @@ def infer(site: dict, f: dict, facts: Facts) -> dict | None:
     background = [o for o in origins[:5] if o.get("kind") in ("job", "main", "workflow", "activity", "consumer")]
     loops = ([ls] + list(site.get("loop_context") or []) if background and len(background) == len(origins[:5]) else []) \
         + [c for o in background for c in o.get("loop_context") or []]
+    # a loop that never ends farther up than every route: it is not inside a request, it is its own caller (a scheduler's
+    # `while self.is_running:` started at boot, beside a route that triggers the same work by hand)
+    fore = [int(o.get("hops") or 0) for o in origins if o.get("kind") not in ("job", "main", "workflow", "activity", "consumer")]
+    if fore and len(origins) == int(site.get("origin_count") or len(origins)):
+        loops += [c for c in site.get("loop_context") or [] if isinstance(c, dict) and int(c.get("hop") or 0) > max(fore)]
     for lp in loops:
         if seen_sched:
             break
@@ -927,7 +1051,13 @@ def infer(site: dict, f: dict, facts: Facts) -> dict | None:
         path_syms = " ".join((_fn_of_path(x) or ("", 0, 0, ""))[3] for x in o.get("path") or [])
         if kind == "http":
             route = name.split(" ", 1)[-1]
-            if _HEALTH.search(route):
+            if name.startswith("TAURI "):       # a desktop app's command: one user per install, so no request range
+                basis.append({"source": "inferred", "code": "desktop_command", "evidence": where,
+                              "text": f"desktop app command {route[:60]}: once per user action, one user per install; how often is not known"[:160]})
+            elif name.startswith("RENDER "):     # a template context processor (discover/origins.py)
+                take(_RANGE["middleware"], "warm", "low", "context_processor",
+                     f"template context processor {route[:60]}: on every rendered page", evidence=where)
+            elif health_route(name):
                 take(_RANGE["health"], "warm", "low", "health_check", f"health check or metrics route {name[:60]}: polled every few seconds",
                      evidence=where)
             elif _ADMIN.search(route) or _ADMIN.search(path_syms.split(" ")[-1] if path_syms else ""):
@@ -1243,6 +1373,12 @@ def compute(f: dict, facts: Facts) -> dict:
     st = facts.settings
     site = facts.sites.get(f.get("id")) or facts.by_place.get(((f.get("site") or {}).get("file") or "",
                                                                 int((f.get("site") or {}).get("line") or 0))) or {}
+    if f.get("kind") == "rls":
+        # a policy runs with every statement on its table: its frequency is theirs, never that of the migration file
+        # that declares it. The statement it was measured with stands for them; with none, how often is not known
+        ss = f.get("statement_site") if isinstance(f.get("statement_site"), dict) else {}
+        site = facts.statements.get((ss.get("file") or "", int(ss.get("line") or 0))) or {"role": "app"}
+        f = {**f, "origin": {}} if not site.get("origins") else f
     basis: list[dict] = []
     chosen = None           # (source, level, per_day, range, confidence)
 
@@ -1353,6 +1489,15 @@ def compute_query(f: dict, facts: Facts | None = None) -> dict | None:
         if facts is not None and facts.measured.get(f.get("id")):
             m = facts.measured[f["id"]]
             per_day, window = m["per_day"], m["window"]
+    if per_day is None and facts is not None:
+        # a schedule the code declares is a fact, as for the kinds (a guess from the kind of entry point is not used here)
+        s = f.get("site") if isinstance(f.get("site"), dict) else {}
+        site = facts.statements.get((s.get("file") or "", int(s.get("line") or 0))) or {}
+        inf = infer(site, f, facts) if site else None
+        top = (inf or {}).get("basis") or [{}]
+        if inf and top[0].get("code") in ("schedule", "poll_loop") and inf.get("calls_per_day"):
+            return finish(f, ("inferred", inf["level"], inf["calls_per_day"], inf["range"], inf["confidence"], inf["why"]), inf["basis"],
+                          facts.settings)
     if per_day is None:
         return finish(f, None, [], facts.settings if facts else None)
     basis = [{"source": "measured", "code": "executions", "calls_per_day": round(per_day, 3),
@@ -1364,9 +1509,10 @@ def compute_query(f: dict, facts: Facts | None = None) -> dict | None:
 # --- ranking and applying ---------------------------------------------------------------------------------------------
 
 def rank_key(f: dict):
-    """Sort key: proven gain first, then heat x gain (log scale), then the finding's own order."""
+    """Sort key: proven gain first, then a finding its kind rates lower value (`worth.level` low) last, then heat x gain
+    (log scale), then the finding's own order."""
     h = f.get("heat") or {}
-    return (0 if h.get("proven") else 1, -(h.get("rank") or 0.0))
+    return (0 if h.get("proven") else 1, 1 if (f.get("worth") or {}).get("level") == "low" else 0, -(h.get("rank") or 0.0))
 
 
 def annotate(findings: list[dict], facts: Facts, *, sort: bool = True) -> list[dict]:

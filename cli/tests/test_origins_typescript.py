@@ -260,6 +260,16 @@ export async function totals(org) { return pool.query(TOTALS_SQL, [org]); }
 export async function seedUsers() { return pool.query("INSERT INTO users (id) VALUES (1)"); }
 export async function onMail(msg) { return pool.query("UPDATE mail SET seen = true WHERE id = $1", [msg.id]); }
 export async function tested() { return pool.query("SELECT 1 FROM only_tested"); }
+export async function plans(org) { return pool.query("SELECT 1 FROM plans WHERE org_id = $1", [org]); }
+export async function rename(id) { return pool.query("UPDATE plans SET name = $2 WHERE id = $1", [id]); }
+''',
+        "src/plans.ts": '''
+import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { plans, rename } from "./queries";
+import { actionClient } from "./safe-action";
+const listRoute = createRoute({ method: "get", path: "/{org}/plans", responses: {} });
+export const app = new OpenAPIHono().openapi(listRoute, async (c) => c.json(await plans(c.req.param("org"))));
+export const renamePlan = actionClient.schema(schema).action(async ({ parsedInput }) => rename(parsedInput.id));
 ''',
         "src/worker.ts": '''
 import { Worker } from "bullmq";
@@ -312,6 +322,9 @@ it("works", async () => { await tested(); });
     mail = site(inv, "UPDATE mail")           # `register(queue, processor)` wraps `new Worker(queue, processor)`
     assert names(mail) == ["mail-queue"] and kinds(mail) == {"job"}
     assert names(site(inv, "sum(amount)")) == ["GET /billing/totals/:org"]
+    assert names(site(inv, "FROM plans")) == ["GET /:org/plans"]           # Hono OpenAPI: the route object's method and path
+    renamed = site(inv, "UPDATE plans")                                     # next-safe-action, not a commander command
+    assert names(renamed) == ["ACTION renamePlan"] and kinds(renamed) == {"http"}
     seed = site(inv, "INSERT INTO users")
     assert names(seed) == ["node tools/seed.ts"] and kinds(seed) == {"cli"} and seed["role"] in ("script", "tooling")
     only = site(inv, "only_tested")

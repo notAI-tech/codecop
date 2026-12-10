@@ -199,12 +199,28 @@ def test_compare_finds_new_and_worse_and_nothing_else():
     assert cicmd.threshold(results, "critical") == []
     assert cicmd.threshold([none], "any") == []
 
+    # What a change introduced: the base run first, its changed lines second. With the diff known, a finding the base run
+    # lacks is the change's only on a changed line; the same fingerprint reading more on untouched lines is not; both are
+    # counted as already there, once for the scan (`counted` is shared by its engines), and never fail any threshold.
+    diff = {"app/store.py": [(10, 10)]}
+    scan = [finding("n", "Q-005"), finding("o", "Q-006", line=30), finding("b", "Q-002", read_rows=60_000, line=30),
+            finding("p", "Q-007", status="failed")]
+    counted: set = set()
+    own = cicmd.compare(scan, base, lines=diff, counted=counted)
+    assert ([f["id"] for f in own["new"]], own["worse"], own["already_there"]) == (["n", "p"], [], 2)
+    assert cicmd.compare(scan, base, lines=diff, counted=counted)["already_there"] == 0
+    assert cicmd.threshold([own], "any") == ["2 new findings"]
+    # The New code gate: an introduced problem that is proven (measured, same results, a fix). Not proven: it passes.
+    assert len(cicmd.threshold([own], "new_code")) == 1
+    assert cicmd.threshold([cicmd.compare(scan[1:], base, lines=diff)], "new_code") == []
+    assert cicmd.threshold([cicmd.compare(scan, base, lines={})], "new_code") == []      # a diff that touches none of them
+
 
 def run_compare(*args):
     return CliRunner().invoke(cli.app, ["ci", "compare", *[str(a) for a in args]])
 
 
-def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path):
+def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path, monkeypatch):
     repo, head, base = tmp_path / "shop", tmp_path / "head", tmp_path / "base"
     repo.mkdir()
     write_findings(base, [finding("a", "Q-001"), finding("b", "Q-002")], commit="base000111222")
@@ -219,7 +235,7 @@ def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path):
     body = md.read_text()
     assert body.splitlines()[0] == cicmd.MARKER
     assert "### CodeCop · 1 new · 1 worse · 2 verified fixes" in body and "`abc1234` vs `main` scan of `base000` · 3 call sites in scope of 40 · cost $1.25" in body
-    assert "| Q-003 | high | `app/x\\|y.py:10` `fn_n` | Slow query Q-003 | Verified win: reads 10% of the rows |" in body
+    assert "| Q-003 | high | `app/x\\|y.py:10` `fn_n` | Slow query Q-003 | Fixed: reads 10% of the rows |" in body
     assert "| Q-002 | high | `app/store.py:10` `fn_b` | 1.0K rows of 100.0K (1.0%), 80.0K bytes | 90.0K rows of 100.0K (90%), 80.0K bytes | 90.0x rows |" in body
     assert "3 of 40 call sites (2 in 2 changed files, 1 reached from 1 changed functions)" in body
     assert "Agent cost $1.25, billed to the API key." in body and "est." not in body, "an API key was billed: not an estimate"
@@ -243,6 +259,62 @@ def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path):
     # Nothing new, nothing worse: one short comment, exit 0 even with a threshold.
     clean = run_compare(repo, "--out", head, "--base-out", base, "--fail-on", "any")
     assert clean.exit_code == 0 and "### CodeCop · No new findings" in clean.output
+    # A function that gives a different result than before is a question: counted in the heading, never a failure. One
+    # with no difference found is not mentioned anywhere; one the author marks intended is not asked about.
+    ex = {"input": "'1,5'", "old": "1.5", "new": "15.0", "old_raised": False, "new_raised": False}
+    (head / "change_questions.json").write_text(json.dumps({"schema_version": 1, "questions": [
+        {"id": "q-1", "kind": "different_result", "file": "app/money.py", "line": 7, "function": "parse_amount", "inputs": 2960, "differed": 4,
+         "examples": [ex]}],
+        "functions": [{"file": "app/money.py", "function": "normalize", "state": "no_difference_found", "inputs": 4100}]}))
+    feature = run_compare(repo, "--out", head, "--base-out", base, "--json", js)       # a change that is meant to differ: not asked
+    assert "question" not in feature.output.lower() and json.loads(js.read_text())["questions"] == []
+    monkeypatch.setenv("CODECOP_PR_TITLE", "refactor: money parsing")
+    asked = run_compare(repo, "--out", head, "--base-out", base, "--fail-on", "any", "--json", js)
+    assert asked.exit_code == 0 and "### CodeCop · No new findings · 1 question" in asked.output
+    assert "| `'1,5'` | `1.5` | `15.0` |" in asked.output and "4 of 2,960 generated inputs" in asked.output
+    assert "normalize" not in asked.output and "4100" not in js.read_text() and "4,100" not in asked.output
+    got = json.loads(js.read_text())
+    assert (got["failed"], got["new"], [q["function"] for q in got["questions"]]) == (False, 0, ["parse_amount"])
+    quiet = run_compare(repo, "--out", head, "--base-out", base, "--intended", "parse_amount", "--json", js)
+    assert "question" not in quiet.output.lower() and json.loads(js.read_text())["questions_not_asked"][0]["why"] == "intended"
+
+
+def test_which_differences_count_for_a_question():
+    """An error on an input of a type nothing declares is not a difference; a real one is, and a function the change names
+    is not asked about."""
+    import importlib.util
+    from codecop import changequestions as cq, exec as exec_mod
+    spec = importlib.util.spec_from_file_location("codecop_exec_parent", exec_mod.HARNESS / "parent.py")
+    parent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parent)
+    rec = lambda h: {"h": h * 64, "s": h * 64, "v": []}     # noqa: E731
+    row = lambda i, new_ok: {"i": i, "old": rec("a"), "new": rec("b"), "old_ok": True, "new_ok": new_ok,     # noqa: E731
+                             "old_text": "1", "new_text": "2" if new_ok else "TypeError"}
+    eq = {"rtol": 0.0, "atol": 0.0, "exact_only": True}
+    plan = {"inputs": [{"a": ["x"], "g": 0}, {"a": [[]], "g": 1}, {"a": [None], "g": 1}]}
+    for rows, differed, dropped in (([row(1, False)], 0, 1),                    # only an error on a guessed input: dropped
+                                    ([row(1, False), row(0, True)], 1, 1),      # a real difference beside it
+                                    ([row(2, True)], 1, 0),                     # both returned on a guessed input: it counts
+                                    ([row(0, False)], 1, 0)):                   # an error on a declared type: it counts
+        got = parent.summarise_diff({"compared": 3, "rows": rows}, eq, plan)
+        assert (got["differed"], got["dropped"]) == (differed, dropped), rows
+    doc = {"questions": [{"function": "parse_amount", "file": "a.py"}, {"function": "normalize", "file": "a.py"}]}
+    ask, quiet = cq.to_ask(doc, "cleanup: normalize() now strips the trailing unit")
+    assert [q["function"] for q in ask] == ["parse_amount"] and quiet == [{"function": "normalize", "file": "a.py", "why": "named_in_change"}]
+    assert cq.to_ask(doc, "renormalize everything", listing=True)[1] == [] and cq.lines([]) == []
+    # asked only on a change that says it keeps behaviour (or `questions_when = "always"`), and at most `questions_asked`:
+    # a changed value before an error, the shortest input first; the rest are counted, never dropped silently
+    for text, st, n in (("feat: amounts with a comma", {}, 0), ("feat: amounts with a comma", {"questions_when": "always"}, 2),
+                        ("Refactored the parser", {}, 2), ("chore(money): parser", {}, 2), ("no chores here\n- [ ] refactor", {}, 0),
+                        ("fix parser", {"questions_words": ["parser"]}, 2), ("tidy up", {"questions_asked": 1}, 1)):
+        assert len(cq.to_ask(doc, text, settings=st)[0]) == n, text
+    ex = lambda text, old, new: {"input": text, "old_raised": old, "new_raised": new}     # noqa: E731
+    five = {"questions": [{"function": "errors", "examples": [ex("1", True, True)]}, {"function": "long", "examples": [ex("123456", False, False)]},
+                          {"function": "short", "examples": [ex("12", False, False)]}, {"function": "raises", "examples": [ex("1", False, True)]},
+                          {"function": "longest", "examples": [ex("1234567", False, False)]}]}
+    ask, quiet = cq.to_ask(five, "simplify the helpers")
+    assert [q["function"] for q in ask] == ["short", "long", "longest"] and [q["why"] for q in quiet] == ["more_than_asked"] * 2
+    assert "2 more functions differ: run `codecop ci questions` to see them." in cq.lines([{**q, "file": "a.py", "line": 1} for q in ask], 10, 2)
 
 
 class Console_(BaseHTTPRequestHandler):

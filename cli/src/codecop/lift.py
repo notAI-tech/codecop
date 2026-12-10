@@ -42,9 +42,9 @@ class Cannot(Exception):
 
 
 class _Module:
-    def __init__(self, root: Path, rel: str):
+    def __init__(self, root: Path, rel: str, text: str | None = None):
         self.rel = rel
-        src = read_text(Path(root) / rel)
+        src = text if text is not None else read_text(Path(root) / rel)
         if src is None:
             raise Cannot("unresolved", rel)
         self.src = src
@@ -59,7 +59,8 @@ class _Module:
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
                 for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
                     for n in ast.walk(t):
-                        if isinstance(n, ast.Name):
+                        # only a name the statement binds: `stripe.api_key = ...` sets an attribute, it never defines `stripe`
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                             self.defs[n.id] = st
             elif isinstance(st, ast.Import):
                 for a in st.names:
@@ -105,7 +106,12 @@ def _bound(node) -> set[str]:
 
 def free_names(node) -> set[str]:
     used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-    inner = _bound(node) if not isinstance(node, (ast.Assign, ast.AnnAssign)) else set()
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        # a module constant binds only inside itself: comprehension targets and lambda parameters
+        inner = {x.id for n in ast.walk(node) if isinstance(n, ast.comprehension) for x in ast.walk(n.target) if isinstance(x, ast.Name)}
+        inner |= {a.arg for n in ast.walk(node) if isinstance(n, ast.Lambda) for a in ast.walk(n.args) if isinstance(a, ast.arg)}
+    else:
+        inner = _bound(node)
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         inner.discard(node.name)
     return {u for u in used - inner if u not in BUILTINS}
@@ -158,8 +164,11 @@ class _Rewrite(ast.NodeTransformer):
 
 
 class Lifter:
-    def __init__(self, root: Path, *, max_lines: int = 400, max_depth: int = 3):
+    def __init__(self, root: Path, *, max_lines: int = 400, max_depth: int = 3, stand_ins=(), texts: dict | None = None):
         self.root = Path(root)
+        # names left to CodeCop's prelude (a stand-in for a database session, a model, a framework module), never lifted;
+        # `texts`: files read from these texts instead of the checkout (a fix applied to a copy in memory)
+        self.stand_ins, self.texts = set(stand_ins or ()), dict(texts or {})
         self.max_lines, self.max_depth = int(max_lines), int(max_depth)
         self.mods: dict[str, _Module] = {}
         self.chosen: dict[str, tuple[str, int]] = {}      # name -> (file, line): one definition per name
@@ -174,7 +183,7 @@ class Lifter:
     def mod(self, rel: str) -> _Module:
         if rel not in self.mods:
             try:
-                self.mods[rel] = _Module(self.root, rel)
+                self.mods[rel] = _Module(self.root, rel, self.texts.get(rel))
             except SyntaxError:
                 raise Cannot("unresolved", rel) from None
         return self.mods[rel]
@@ -219,12 +228,17 @@ class Lifter:
 
     # the walk ------------------------------------------------------------------------------------------------------------
     def need(self, rel: str, name: str, depth: int) -> None:
+        if depth and name in self.stand_ins:
+            return
         m = self.mod(rel)
         if name in m.defs:
             node = m.defs[name]
             key = (rel, node.lineno)
             prev = self.chosen.get(name)
             if prev and prev != key:
+                other = self.mod(prev[0]).defs.get(name)
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and other is not None and ast.dump(other) == ast.dump(node):
+                    return      # the same constant written in two files (`logger = logging.getLogger(__name__)`): one of them
                 raise Cannot("name_conflict", name)
             self.chosen[name] = key
             if key in self.seen:
@@ -258,7 +272,7 @@ class Lifter:
 
     def resolve(self, rel: str, name: str, depth: int) -> None:
         m = self.mod(rel)
-        if name in BUILTINS:
+        if name in BUILTINS or name in self.stand_ins:
             return
         if name in m.defs:
             self.need(rel, name, depth)
@@ -320,15 +334,18 @@ class Lifter:
 
 
 def lift(root: Path, rel: str, names: list[str], *, expr: str = "", extra: str = "", max_lines: int = 400, max_depth: int = 3,
-         helper: str = "") -> dict:
+         helper: str = "", more=(), stand_ins=(), texts: dict | None = None) -> dict:
     """{code, imports (third-party top-level names), spans {file: [[a, b]]}, lines, sha256} or {cannot, why}.
     `names`: top-level names of `rel` to lift; `expr`: an expression evaluated in the lifted module (`_codecop_build()`
-    returns it); `helper`: the function whose body must hold no I/O; `extra`: CodeCop's own lines appended."""
-    lf = Lifter(root, max_lines=max_lines, max_depth=max_depth)
+    returns it); `helper`: the function whose body must hold no I/O; `extra`: CodeCop's own lines appended; `more`: (file,
+    name) pairs of other files to lift too; `stand_ins`, `texts`: as Lifter's."""
+    lf = Lifter(root, max_lines=max_lines, max_depth=max_depth, stand_ins=stand_ins, texts=texts)
     try:
         m = lf.mod(rel)
         for n in names:
             lf.need(rel, n, 0)
+        for f2, n in more or ():
+            lf.need(f2, n, 0)
         expr_src = ""
         if expr:
             rw = _Rewrite(lf.module_aliases(m, rel))

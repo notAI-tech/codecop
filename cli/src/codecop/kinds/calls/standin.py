@@ -7,6 +7,8 @@ without the repository's code or its real upstream.
   round trip later in each direction, so a TLS handshake pays its own round trips as it would on a real link.
 - `hang()`: a URL whose listener accepts, reads, and never answers ("never answers" mode).
 - `redis()`: (host, port) of a server that answers every RESP command with a fixed reply.
+- `mail(proto)`: (host, port) of an IMAP4rev1 or SMTP server, without TLS: enough to log in, select a mailbox and fetch a
+  message by number or UID (a deterministic body per number), or to hand over a message (the reply carries its hash).
 
 What the verdicts rest on is counted here, not timed: connections accepted, TLS handshakes completed and requests
 answered, read with `counts()` before and after a run. Only 127.0.0.1 is ever bound. The TLS certificate is
@@ -100,7 +102,7 @@ class StandIn:
     def __init__(self, tls: bool = True):
         self.counts_lock = threading.Lock()
         self._counts = {"connections": 0, "tls_handshakes": 0, "requests": 0, "hang_connections": 0, "redis_connections": 0,
-                        "redis_commands": 0, "relay_connections": 0, "embedding_inputs": 0}
+                        "redis_commands": 0, "relay_connections": 0, "embedding_inputs": 0, "mail_connections": 0, "mail_commands": 0}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
         self.servers: list = []
@@ -170,6 +172,10 @@ class StandIn:
         s = await asyncio.start_server(self._redis, HOST, 0)
         self.servers.append(s)
         self.ports["redis"] = s.sockets[0].getsockname()[1]
+        for proto, serve in (("imap", self._imap), ("smtp", self._smtp)):
+            s = await asyncio.start_server(serve, HOST, 0)
+            self.servers.append(s)
+            self.ports[proto] = s.sockets[0].getsockname()[1]
 
     # --- counts ----------------------------------------------------------------------------------------------------------
     def _bump(self, key: str, n: int = 1) -> None:
@@ -204,6 +210,10 @@ class StandIn:
     def redis(self, rtt_ms: float = 0.0) -> tuple[str, int]:
         """(host, port) of the RESP stand-in, behind the delaying relay when `rtt_ms` is given."""
         return HOST, (self._relay(self.ports["redis"], float(rtt_ms)) if rtt_ms else self.ports["redis"])
+
+    def mail(self, proto: str, rtt_ms: float = 0.0) -> tuple[str, int]:
+        """(host, port) of the IMAP or SMTP stand-in (no TLS), behind the delaying relay when `rtt_ms` is given."""
+        return HOST, (self._relay(self.ports[proto], float(rtt_ms)) if rtt_ms else self.ports[proto])
 
     def _relay(self, upstream: int, rtt_ms: float) -> int:
         key = (upstream, rtt_ms)
@@ -317,6 +327,71 @@ class StandIn:
                     writer.write(b"*6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.0.0\r\n$5\r\nproto\r\n:2\r\n")
                 else:
                     writer.write(b"+OK\r\n")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:       # noqa: BLE001
+                pass
+
+    async def _imap(self, reader, writer) -> None:
+        """IMAP4rev1: CAPABILITY, LOGIN, SELECT / EXAMINE, FETCH and UID FETCH of one message, LOGOUT; anything else is OK."""
+        self._bump("mail_connections")
+        try:
+            writer.write(b"* OK IMAP4rev1 codecop stand-in\r\n")
+            await writer.drain()
+            while True:
+                parts = (await reader.readuntil(b"\r\n")).strip().split(b" ")
+                tag, words = parts[0], [p.upper() for p in parts[1:]]
+                self._bump("mail_commands")
+                uid = words[:1] == [b"UID"]
+                cmd = words[1] if uid and len(words) > 1 else words[0] if words else b""
+                if cmd == b"CAPABILITY":
+                    writer.write(b"* CAPABILITY IMAP4rev1\r\n")
+                elif cmd in (b"SELECT", b"EXAMINE"):
+                    writer.write(b"* 1000 EXISTS\r\n* 0 RECENT\r\n")
+                elif cmd == b"FETCH":
+                    n = parts[3 if uid else 2].decode("latin-1")
+                    body = b"Subject: " + n.encode() + b"\r\n\r\n" + body_for("mail/" + n, 0) + b"\r\n"
+                    writer.write(f"* {n} FETCH (UID {n} RFC822 {{{len(body)}}}\r\n".encode() + body + b")\r\n")
+                elif cmd == b"LOGOUT":
+                    writer.write(b"* BYE\r\n" + tag + b" OK done\r\n")
+                    await writer.drain()
+                    break
+                writer.write(tag + b" OK done\r\n")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError, IndexError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:       # noqa: BLE001
+                pass
+
+    async def _smtp(self, reader, writer) -> None:
+        """SMTP: EHLO / HELO, MAIL, RCPT, DATA (the reply names the message's hash), RSET, QUIT."""
+        self._bump("mail_connections")
+        try:
+            writer.write(b"220 codecop stand-in\r\n")
+            await writer.drain()
+            while True:
+                cmd = (await reader.readuntil(b"\r\n")).strip().split(b" ")[0].upper()
+                self._bump("mail_commands")
+                if cmd == b"EHLO":
+                    writer.write(b"250-stand-in\r\n250 8BITMIME\r\n")
+                elif cmd == b"DATA":
+                    writer.write(b"354 go on\r\n")
+                    await writer.drain()
+                    data = await reader.readuntil(b"\r\n.\r\n")
+                    writer.write(b"250 kept " + hashlib.sha256(data).hexdigest()[:16].encode() + b"\r\n")
+                elif cmd == b"QUIT":
+                    writer.write(b"221 bye\r\n")
+                    await writer.drain()
+                    break
+                else:
+                    writer.write(b"250 OK\r\n")
                 await writer.drain()
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError, OSError):
             pass

@@ -1,7 +1,7 @@
 """TypeScript / JavaScript module resolution, shared by the call-site extractor and the call graph.
 
 Turns an import specifier into a file of the repo: relative paths, `tsconfig.json`
-`paths` and `baseUrl`, and workspace packages (`@acme/shared`, found through the
+`paths` and `baseUrl`, `package.json` `"imports"` (`#lib/x`), and workspace packages (`@acme/shared`, found through the
 `package.json` files of the repo). Nothing outside the repo is resolved, and nothing
 is executed: `package.json` and `tsconfig.json` are read as data.
 """
@@ -199,6 +199,36 @@ class Resolver:
                 out += ["/".join(["src"] + parts[2:])]
         return [o for o in out if o]
 
+    def _subpath_import(self, d: str, spec: str) -> str | None:
+        """`import { db } from "#lib/server/db.js"`: Node subpath imports, the `"imports"` map of the nearest
+        package.json only (`"#lib/*": "./src/lib/*"`, or a map of conditions)."""
+        near = self.nearest_package(d + "/x")
+        imports = near[1].get("imports") if near else None
+        if not isinstance(imports, dict):
+            return None
+        best = None
+        for key, value in imports.items():
+            if not isinstance(key, str):
+                continue
+            if key == spec:
+                best = (len(key) + 1, "", value)
+                break
+            pre, star, post = key.partition("*")
+            if star and spec.startswith(pre) and spec.endswith(post) and len(spec) >= len(pre) + len(post) and \
+                    (best is None or len(pre) > best[0]):
+                best = (len(pre), spec[len(pre): len(spec) - len(post)], value)
+        if best is None:
+            return None
+        targets = [t for v in (best[2] if isinstance(best[2], list) else [best[2]]) for t in self._export_targets(v)]
+        for t in targets:
+            if not t.startswith("./"):
+                continue        # a bare target names a dependency, outside the repo
+            for variant in self._source_variants(t[2:].replace("*", best[1])):
+                hit = self.as_file((near[0] + "/" if near[0] else "") + variant)
+                if hit is not None:
+                    return hit
+        return None
+
     def resolve(self, from_rel: str, spec: str) -> str | None:
         """The repo file that `import ... from spec` in `from_rel` names, or None for an outside module."""
         key = (os.path.dirname(from_rel), spec)
@@ -216,6 +246,8 @@ class Resolver:
             return self.as_file(os.path.join(d, spec))
         if spec.startswith("/"):
             return None
+        if spec.startswith("#"):
+            return self._subpath_import(d, spec)
         # tsconfig paths of the nearest config that has any
         cur = d
         while True:

@@ -29,7 +29,10 @@ A batch that changes what the code does is never a win, whatever it measures ("N
   conflict_key_twice        two items with the same conflict key: the batch errors (or keeps another row) where the
                             loop's statements did not; measured with a repeated item
 
-PostgreSQL is measured; SQLite and ClickHouse write loops are found and planned, not run in this build.
+PostgreSQL is measured. A SQLite write loop in Rust, Go or Node is measured as one commit per item against one
+transaction (loopcommit.py); a MongoDB one as its N commands against one command of the same statements (loopmongo.py);
+other SQLite (Python: the driver and Django open transactions of their own) and ClickHouse write loops are found and
+planned, not run in this build.
 """
 
 from __future__ import annotations
@@ -84,6 +87,8 @@ TRADEOFF_WORDS = {
     "loop_reads_rows_it_writes": "the loop also reads the table it writes; a later item may read what an earlier one wrote",
     "statement_triggers": "a statement-level trigger on the table fires once for the batch instead of once per item",
     "conflict_key_twice": "two items with the same conflict key: the batched statement fails or keeps another row",
+    "network_work_in_loop": "the loop does network or file work between its writes; a batch written after the loop leaves "
+                            "another state when that work fails half way",
 }
 
 
@@ -116,6 +121,8 @@ def detect(sites: list[dict], cfg: dict, ordinal, set_aside: Counter, set_aside_
                 continue
             key = P._loop_key(lp)
             reason = P._set_aside_reason(lp, cfg["fixed_min_items"])
+            if reason is None and P.QUEUED.search(str(s.get("sink") or "")):
+                reason = "already_batches"      # queued into a batch sent once (pgx Batch.Queue, JDBC addBatch), as for reads
             if reason is None and one_off:
                 reason = "one_off_code"
             if reason is not None:
@@ -273,11 +280,19 @@ def prepare(p: dict, m: dict, i: int, cand: dict | None, site: dict | None, engi
     plan = {"id": f"{p['id']}.{i + 1}", "pattern": p["id"], "fingerprint": p["fingerprint"], "kind": KIND, "write_loop": True,
             "site_id": m["site_id"], "file": m.get("file"), "line": m.get("line"), "symbol": m.get("symbol"),
             "tables": m.get("tables") or [], "engine": engine}
+    if engine == "mongodb":     # the same statements in one command (loopmongo.py); the command is JSON, not SQL
+        from . import loopmongo
+        return loopmongo.prepare_write(plan, p, m, site, root, inventory)
     if cand is None or not isinstance(cand.get("write"), dict):
         plan["skip"] = "loop_member_not_runnable"
         plan["why"] = "no write candidate stands for the statement (its text has a run-time part, or a table it writes is not defined)"
         return plan
     plan.update(finding=cand["finding"], cand=cand)
+    if engine == "sqlite":      # one commit per item against one transaction (loopcommit.py); no batching rule is needed
+        from . import loopcommit
+        got = loopcommit.prepare(plan, p, m, cand, site, root, inventory)
+        if got is not None:
+            return got
     rule, why = batch_rule(cand)
     source = "mechanical"
     if rule is None and m.get("agent_write_batch"):
@@ -307,6 +322,12 @@ def describe(rule: dict) -> str:
 
 def run_plan(sb, plan: dict, cfg_loops: dict, log=lambda msg: None, tables=None) -> dict:
     """The member's N per-item writes against the batched write, at a few N, on PostgreSQL. Every run rolled back."""
+    if plan.get("commit_loop"):
+        from . import loopcommit
+        return loopcommit.run_plan(sb, plan, cfg_loops, log, tables)
+    if plan.get("mongo_loop"):
+        from . import loopmongo
+        return loopmongo.run_write(sb, plan, cfg_loops, log, tables)
     from .writebench import PgWrites, choose_values, render, pg_literal
     from . import writes as W
     started = time.monotonic()
@@ -514,9 +535,9 @@ def rejudge(o: dict, cfg: dict | None = None) -> dict:
     """A member outcome that says the batch costs more, judged again from its stored numbers by the rule above (the noise
     floor and the spread): when no size costs more beyond the noise, the batch is verified, or a change of semantics when
     the loop's body says so. Any other outcome as it is."""
-    if o.get("reason") != "write_batch_costs_more":
-        return o
     ev = o.get("evidence") or {}
+    if o.get("reason") != "write_batch_costs_more" or ev.get("examined_decides"):
+        return o
     runs = ev.get("runs") or {}
     floor = float(settings_of(cfg)["write_noise_floor_us"]) / 1000
     for r in runs.values():
@@ -534,6 +555,13 @@ def rejudge(o: dict, cfg: dict | None = None) -> dict:
 
 
 def member_outcome(plan: dict, result: dict | None) -> dict:
+    if plan.get("commit_loop"):
+        from . import loopcommit
+        return loopcommit.member_outcome(plan, result)
+    if plan.get("mongo_loop"):
+        from . import loopmongo
+        return loopmongo.write_outcome(plan, result)
+
     def done(state, reason, **evidence):
         from .loopbench import NEXT_STEP as LN
         return {"state": state, "reason": reason, "next_step": NEXT_STEP.get(reason) or LN.get(reason, "none"),
@@ -585,3 +613,5 @@ def register() -> None:
             L.ORDER = tuple(L.ORDER[:-1]) + (r, L.ORDER[-1])
     if "write_batch_verified" not in L.ORDER:
         L.ORDER = tuple(L.ORDER) + ("write_batch_verified",)
+    from . import loopcommit
+    loopcommit.register()

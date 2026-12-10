@@ -46,7 +46,7 @@ def test_per_task_not_fixed_when_a_pool_breaks_it():
     assert f["outcome"]["state"] == "blocked" and f["outcome"]["reason"] == "dbconn.pool_breaks_task"
     assert "event loop" in f["outcome"]["evidence"]["why"]
     f2 = k._per_task(_cand(g), {"error": "x"}, dbconn.settings_of(None), site, "dc1")
-    assert f2["outcome"]["state"] == "blocked"
+    assert f2["outcome"]["state"] == "not_judged"       # nothing measured: never "Problem found, no fix yet"
 
 
 def test_one_scan_rules(tmp_path):

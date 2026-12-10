@@ -110,12 +110,21 @@ def test_a_variant_whose_typical_run_returns_nothing_is_verified_on_the_heavy_ru
 def test_the_verdicts_of_two_runs_combine():
     win, same, slower, mixed = ("win", "reads 25%"), ("no_change", "reads 100%"), ("slower", "reads 300%"), ("mixed", "by design")
     assert bench.combined_verdict(win, None) == win
-    assert bench.combined_verdict(same, win)[0] == "win" and bench.combined_verdict(win, same)[0] == "win"
+    # less read on the heavy run alone is no gain on the typical run: not a win
+    assert bench.combined_verdict(same, win)[0] == "no_change" and bench.combined_verdict(win, same)[0] == "win"
     assert bench.combined_verdict(slower, win)[0] == "mixed" and bench.combined_verdict(slower, same)[0] == "slower"
     assert bench.combined_verdict(slower, slower)[0] == "slower" and bench.combined_verdict(same, same)[0] == "no_change"
     assert bench.combined_verdict(mixed, win)[0] == "mixed"
     assert bench.combined_verdict(win, ("rejected", "results differ")) == ("rejected", "heavy run: results differ")
     assert bench.combined_verdict(("failed", "setup failed"), win) == ("failed", "typical run: setup failed")
+    # measured again while one tenant owns most rows (tenantcurve.py): a gain there alone is a label, never a win
+    from codecop.winrules import large_tenant_label, LARGE_TENANT_ONLY, LARGE_TENANT_SLOWER
+    assert [large_tenant_label(t, h) for t, h in (("no_change", "win"), ("win", "slower"), ("win", "win"), ("mixed", "win"), ("no_change", "no_change"))] \
+        == [LARGE_TENANT_ONLY, LARGE_TENANT_SLOWER, "", "", ""]
+    # a write that changed no row compared no row: never a win
+    from codecop.winrules import variant_check
+    assert [(variant_check("UPDATE t SET a = 1 WHERE b = 2", {"verdict": "win", "reason": "reads 1%", "changed_rows": n}) or ("win",))[0]
+            for n in (0, 1)] == ["mixed", "win"]
 
 
 # ---- the real sizes reach an existing profile ----------------------------------------------

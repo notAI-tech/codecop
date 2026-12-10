@@ -54,7 +54,10 @@ LABEL = "codecop.testdata"                 # saved | work
 OUT_LABEL = "codecop.testdata.out"         # hash of the out dir the volume belongs to
 OWNER_LABEL = "codecop.owner_pid"
 
-DEFAULTS = {"enabled": True, "max_bytes": 50 * 2**30, "max_idle_days": 30}
+# max_volumes: CodeCop test-data volumes kept on this machine across every out dir (each out dir keeps its own saved
+# copy, and scans to new out dirs leave theirs behind); the oldest unattached ones past it are removed at the sweep
+DEFAULTS = {"enabled": True, "max_bytes": 50 * 2**30, "max_idle_days": 30, "max_volumes": 24}
+VOLUME_PREFIX = "codecop-td-"
 
 # Sandbox attributes that hold what create_table and the load learnt about a table (engines/*), keyed by the table:
 # restored for a table reused from the saved copy, whose create_table did not run in this process.
@@ -69,12 +72,13 @@ ATTACHED: dict[str, "Attachment"] = {}
 
 # ---- settings and context ------------------------------------------------------------------------------------------
 def settings_of(cfg: dict | None) -> dict:
-    """The `[testdata]` table of codecop.toml: enabled [true], max_bytes [50 GiB], max_idle_days [30]."""
+    """The `[testdata]` table of codecop.toml: enabled [true], max_bytes [50 GiB], max_idle_days [30], max_volumes [24]
+    (0: no cap)."""
     cfg = cfg or {}
     out = dict(DEFAULTS)
     if isinstance(cfg.get("enabled"), bool):
         out["enabled"] = cfg["enabled"]
-    for k in ("max_bytes", "max_idle_days"):
+    for k in ("max_bytes", "max_idle_days", "max_volumes"):
         try:
             if cfg.get(k) is not None:
                 out[k] = max(int(cfg[k]), 0)
@@ -278,10 +282,12 @@ def _alive(pid: int) -> bool:
 
 def sweep_local(runtime: str, out_dir: Path | None = None, settings: dict | None = None, log=lambda msg: None) -> dict:
     """This machine: remove working copies of runs that are gone (their process ended without removing them), saved
-    copies no record names, and saved copies idle past `max_idle_days` or over `max_bytes`. Only volumes carrying
-    CodeCop's test-data label are ever touched. Returns {work, orphans, idle, over_budget} counts."""
+    copies no record names, and saved copies idle past `max_idle_days` or over `max_bytes`; then, across every out dir,
+    the oldest test-data volumes past `max_volumes` that no container uses (never a live run's working copy, never this
+    out dir's saved copy). Only volumes carrying CodeCop's test-data label and name are ever touched. Returns {work,
+    orphans, idle, over_budget, over_count} counts."""
     s = settings_of(settings)
-    out = {"work": 0, "orphans": 0, "idle": 0, "over_budget": 0}
+    out = {"work": 0, "orphans": 0, "idle": 0, "over_budget": 0, "over_count": 0}
     listing = _rt(runtime, "volume", "ls", "--filter", f"label={LABEL}", "--format", "{{.Name}}", timeout=60).stdout.split()
     named: set[str] = set()
     recs: list[tuple[Path, dict]] = []
@@ -291,18 +297,22 @@ def sweep_local(runtime: str, out_dir: Path | None = None, settings: dict | None
             named.add(rec.get("volume") or "")
             recs.append((p, rec))
     key = out_key(out_dir) if out_dir is not None else ""
+    kept: list[tuple[str, str, dict]] = []      # (created, name, labels) of the volumes still there
     for vol in listing:
-        info = _rt(runtime, "volume", "inspect", "--format", "{{json .Labels}}", vol, timeout=60).stdout
+        info = _rt(runtime, "volume", "inspect", "--format", "{{json .Labels}}|{{.CreatedAt}}", vol, timeout=60).stdout
+        info, _, created = (info or "").strip().partition("|")
         try:
             labels = json.loads(info or "{}") or {}
         except ValueError:
             labels = {}
+        kept.append((created, vol, labels))
         if labels.get(LABEL) == "work" and key and labels.get(OUT_LABEL) == key:
             # a working copy of a run of this out dir whose process is gone (one that became the saved copy is named)
             pid = labels.get(OWNER_LABEL, "")
             if pid.isdigit() and not _alive(int(pid)) and vol not in named:
                 if remove_volume(runtime, vol):
                     out["work"] += 1
+                    kept.pop()
     for path, rec in recs:
         if rec.get("kind") != "database" or rec.get("state") != "sealed" or not rec.get("volume"):
             continue
@@ -325,7 +335,31 @@ def sweep_local(runtime: str, out_dir: Path | None = None, settings: dict | None
                 write_record(path, {k: v for k, v in rec.items() if k != "_path"})
             out[why] += 1
             log(f"saved test data {rec.get('id')}: {rec['state_reason']}")
+            kept = [k for k in kept if k[1] != rec["volume"]] if rec.get("volume") else kept
+    out["over_count"] = _cap_volumes(runtime, kept, named, int(s["max_volumes"]), log)
     return out
+
+
+def _cap_volumes(runtime: str, kept: list[tuple[str, str, dict]], named: set[str], cap: int, log) -> int:
+    """Remove the oldest test-data volumes past `cap` (all out dirs) that no container uses. A working copy whose run is
+    alive and this out dir's saved copies are never removed; they still count."""
+    if cap <= 0 or len(kept) <= cap:
+        return 0
+    gone = 0
+    for created, vol, labels in sorted(kept):
+        if len(kept) - gone <= cap:
+            break
+        pid = labels.get(OWNER_LABEL, "")
+        if not vol.startswith(VOLUME_PREFIX) or vol in named or (labels.get(LABEL) == "work" and pid.isdigit() and _alive(int(pid))):
+            continue
+        used = _rt(runtime, "ps", "-a", "--filter", f"volume={vol}", "--format", "{{.ID}}", timeout=60)
+        if used.returncode != 0 or used.stdout.strip():
+            continue
+        if remove_volume(runtime, vol):
+            gone += 1
+    if gone:
+        log(f"saved test data: {gone} older volume(s) removed, over the cap of {cap} (testdata.max_volumes)")
+    return gone
 
 
 # ---- one engine's database in this run -----------------------------------------------------------------------------

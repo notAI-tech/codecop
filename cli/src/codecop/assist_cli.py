@@ -6,6 +6,7 @@ The same records and the same answers as the MCP tools (assist_mcp.py): one ask,
 from __future__ import annotations
 
 import json
+from . import statedir
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -20,7 +21,7 @@ sandbox_app = typer.Typer(add_completion=False, no_args_is_help=True,
 
 def _dirs(path: Path, out: Optional[Path]) -> tuple[Path, Path]:
     root = path.resolve()
-    return root, (out or (root / ".codecop")).resolve()
+    return root, (out or (statedir.default_out(root))).resolve()
 
 
 def _repo(root: Path) -> Optional[Path]:
@@ -36,7 +37,7 @@ def _need(out_dir: Path) -> None:
 def check(
     sql: Optional[str] = typer.Argument(None, help="The statement to check (one SELECT). Or give --at or --file."),
     path: Path = typer.Option(Path("."), "--path", help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
     at: Optional[str] = typer.Option(None, "--at", help="file:line, finding id or call-site id of a statement the scan found."),
     file: Optional[Path] = typer.Option(None, "--file", help="Read the statement from this file."),
     candidate: List[str] = typer.Option([], "--candidate", "--alt", help="An alternative statement to measure (repeatable)."),
@@ -70,7 +71,7 @@ def check(
 def plan(
     intent: Optional[str] = typer.Argument(None, help="The data you need, in words."),
     path: Path = typer.Option(Path("."), "--path", help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
     spec: Optional[Path] = typer.Option(None, "--spec", help="A JSON spec: {from, fields, filter: [{col, op}], sort: [{col, dir}], page: {size}}."),
     candidate: List[str] = typer.Option([], "--candidate", help="A statement you wrote (repeatable)."),
     writer: Optional[str] = typer.Option(None, "--writer", help="caller (you write candidates) | codecop (CodeCop's agent writes them)."),
@@ -99,7 +100,7 @@ def plan(
 def asks(
     ask_id: Optional[str] = typer.Argument(None, help="An ask id: show it. None: list the asks."),
     path: Path = typer.Option(Path("."), "--path", help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
     wait: float = typer.Option(0.0, "--wait", help="Seconds to wait for a queued or running ask."),
     cancel: bool = typer.Option(False, "--cancel", help="Cancel the ask."),
     limit: int = typer.Option(20, "--limit", help="How many asks to list."),
@@ -121,7 +122,7 @@ def asks(
 
 @sandbox_app.command("status")
 def sandbox_status(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-                   out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+                   out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
                    as_json: bool = typer.Option(False, "--json")) -> None:
     """Whether the sandbox is warm, which tables are loaded at which scale, what is still warming, when it stops."""
     from . import assist_mcp
@@ -132,7 +133,7 @@ def sandbox_status(path: Path = typer.Argument(Path("."), help="Repository that 
 
 @sandbox_app.command("up")
 def sandbox_up(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-               out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+               out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
                wait: float = typer.Option(0.0, "--wait", help="Seconds to wait until it is warm."),
                as_json: bool = typer.Option(False, "--json")) -> None:
     """Start the warm sandbox from the last scan's stored tables (it stops itself after [assist] sandbox_idle_s idle)."""
@@ -145,7 +146,7 @@ def sandbox_up(path: Path = typer.Argument(Path("."), help="Repository that was 
 
 @sandbox_app.command("down")
 def sandbox_down(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-                 out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: <path>/.codecop"),
+                 out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
                  as_json: bool = typer.Option(False, "--json")) -> None:
     """Stop the warm sandbox and remove its container and volume."""
     from . import assist_mcp

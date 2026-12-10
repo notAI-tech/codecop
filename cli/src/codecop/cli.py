@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 import re
+import os
 import sys
 from collections import Counter
 import time
@@ -16,6 +18,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, crashlog, live
+from . import stages as stages_mod
 from .agent import DEFAULT_AGENT
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Find, rank and test database query optimizations.")
@@ -48,6 +51,10 @@ def load_config(root: Path) -> dict:
     if extra and Path(extra).exists():
         for k, v in tomllib.loads(Path(extra).read_text()).items():
             out[k] = {**out[k], **v} if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    if os.environ.get("CODECOP_LLM_AGENT") == "1":
+        # `codecop scan --llm-agent`, or a hosted scan with the setting agent.llm_questions on: the llm kind's agent questions
+        kinds = out["kinds"] = dict(out.get("kinds") or {}) if isinstance(out.get("kinds"), dict) else {}
+        kinds["llm"] = {**(kinds.get("llm") if isinstance(kinds.get("llm"), dict) else {}), "agent_on": True}
     return out
 
 
@@ -59,6 +66,16 @@ RUN = None
 POOL = None
 # Set by `codecop scan` while its bench runs: writes the report of what is measured so far when the time budget is reached.
 REPORT_SO_FAR = None
+# Set by `codecop scan` and `codecop review` around their report: () -> the runner the review of the measured fixes asks
+# through (sceptic.py), and what it asks again. None: a report applies the stored reviews and asks nobody.
+REVIEWER = None
+REVIEW_FRESH = False
+# `codecop scan --top-up`: the same out dir continued with new money for what the budget left (topup.py); the hunts
+# continue over the entry points no pass read
+TOP_UP = False
+# `codecop scan --area N|PATH|wins`: one step of the size plan (sizeplan.py), as a top-up of that area when the out dir
+# holds a scan
+AREA: str | None = None
 # What measures on this machine (the bench's sandbox, a kind's verifier) runs one at a time, so the steps and engines that
 # run side by side never load or time two things at once; the pool's lock when engines run side by side.
 import threading as _threading  # noqa: E402
@@ -89,9 +106,10 @@ class _measuring:
 
 
 def _agent_cfg(root: Path) -> dict:
-    from . import budget as budget_mod
+    from . import agent as agent_mod, budget as budget_mod
     try:
-        return budget_mod.agent_settings(load_config(root).get("agent"))
+        agent_mod.configure(load_config(root).get("agent"))       # [agent] provider and model, under --agent and --model
+        return budget_mod.agent_settings(load_config(root).get("agent"), load_config(root).get("review"))
     except ValueError as e:
         err.print(f"[red]{e}[/red]")
         raise typer.Exit(2)
@@ -113,8 +131,32 @@ def _budget_of(root: Path, budget: Optional[str], max_budget: Optional[float], *
     s = _agent_cfg(root)
     cfg = (load_config(root).get("agent") or {})
     key = "pr_budget_usd" if changed else "budget_usd"
+    from . import prbudget
+    if changed and prbudget._env_float(prbudget.ENV_FLOOR) is not None:
+        return False, prbudget.floor_of(s), "the console's pull-request budget"     # a hosted job: never the checkout's toml
     where = f"codecop.toml [agent] {key}" if key in cfg else ("pull-request default" if changed else "default")
     return False, s[key], where
+
+
+def _pr_rule_line(rule: dict | None) -> None:
+    """The scan's first lines: a pull request's budget scales with its change (prbudget.py), chosen at the plan."""
+    if rule:
+        console.print(f"pull-request budget: scales with the change, from ${rule['floor_usd']:g} up to the cap ${rule['cap_usd']:g}; "
+                      "chosen at the plan, after the first look ([agent] pr_budget_scale; --budget sets it)",
+                      markup=False, highlight=False)
+
+
+def _pr_budget(root: Path, out_dir: Path, items: list[dict], estimator, cfg: dict, budget_usd: float, kinds) -> dict:
+    """A pull request's budget from a plan of its queue at the floor (prbudget.py): what reading the whole change once
+    and one proof need (the review's reserve as that plan keeps it), clamped to [floor, cap]."""
+    from . import budget as budget_mod, huntscope, likely, prbudget, provemore, sceptic
+    tier = likely.money(out_dir, load_config(root), estimator.ledger) if huntscope.runs(out_dir, kinds) else 0.0
+    keep = sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir), cfg["min_call_usd"], budget_usd, tier)
+    p = budget_mod.plan([dict(it) for it in items], budget_usd, estimator, concurrency=cfg["concurrency"],
+                        items_per_call=cfg["items_per_call"], reserve=(keep, keep))
+    rule = prbudget.RULE or {}
+    choice = prbudget.choose(prbudget.need_of(p), budget_usd, max(float(rule.get("cap_usd") or 0.0), budget_usd))
+    return {**choice, "why": prbudget.why(choice, prbudget.change_size(out_dir))}
 
 
 def _runner(agent: str, step: str = ""):
@@ -193,6 +235,41 @@ def _over_budget(est_low: float, est_high: float, yes: bool) -> str:
 @app.callback()
 def main() -> None:
     """CodeCop: query optimization from the repo, tested on a sandbox database."""
+    _fork_safe()
+
+
+def _fork_safe() -> None:
+    """macOS: the scan forks (engines side by side, discovery); a child that touches an Objective-C class the parent
+    initialized (system proxy settings, keychain) is killed unless the runtime was told at start-up. The process starts
+    itself again once with that setting; elsewhere, or when it is set, nothing happens."""
+    if sys.platform != "darwin" or os.environ.get("OBJC_DISABLE_INITIALIZE_FORK_SAFETY") or not getattr(sys, "orig_argv", None):
+        return
+    if not _started_as_codecop():
+        # called from inside another program (a test runner's CliRunner, an embedding tool): starting that program again
+        # would run all of it a second time, out of sight, and end it with that run's code. Set it for the children only
+        os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
+        return
+    env = {**os.environ, "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execve(sys.executable, sys.orig_argv, env)
+    except OSError:
+        os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"   # cannot start again: the children may still be killed
+
+
+def _started_as_codecop() -> bool:
+    """The process was started to run this CLI: the `codecop` command, `python -m codecop...`, or `python -c` code that
+    imports codecop. Only then is starting the same command line again the same run."""
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    if spec is not None and spec.name.split(".")[0] == "codecop":
+        return True
+    if Path(sys.argv[0] or "").stem == "codecop":
+        return True
+    argv = list(getattr(sys, "orig_argv", None) or [])
+    if "-c" in argv[:-1]:
+        return "codecop" in argv[argv.index("-c") + 1]
+    return False
 
 
 @app.command()
@@ -204,7 +281,7 @@ def version() -> None:
 @app.command()
 def discover(
     path: Path = typer.Argument(Path("."), help="Repository to scan."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory for inventory.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory for inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     fmt: str = typer.Option("table", "--format", help="table or json (json prints the inventory to stdout)."),
     engine: Optional[str] = typer.Option(None, "--engine", help="Only list call sites for this engine in the table."),
     include: list[str] = typer.Option([], "--path", help="Only scan this sub-path. Repeatable."),
@@ -231,6 +308,8 @@ def discover(
     go_resolve_depth, python_resolve_depth   steps of indirection followed for one SQL argument, 8 and 6
     go_handle_depth         callers followed to tell a Go `*sql.DB` parameter's engine from what they pass, default 3
     max_const_chars         longest Go package constant shared across packages, default 20000
+    part_text_chars         longest code text kept in one run-time part of a raw statement, default 2000 (a longer one is cut:
+                            the site is counted `sql_cut_off`); orm_marker_chars, ar_marker_chars: the same for ORM calls
     max_table_chars, max_table_tail_chars    size of a CREATE TABLE column list and of its clauses read
     min_migration_statements, migration_share   when the schema's dialect settles several drivers, 5 and 0.95
     embedded_store_share    when SQLite or H2 counts as a store of its own, default 0.2
@@ -257,13 +336,14 @@ def discover(
                   wrappers=cfg.get("wrappers"), progress=progress,
                   on_event=lambda name, label, counts: _event("discover", "progress", name, label, counts),
                   max_file_bytes=max_file_bytes or cfg.get("max_file_bytes"),
-                  default_engine=default_engine or cfg.get("default_engine"), settings=cfg,
+                  default_engine=default_engine or cfg.get("default_engine") or load_config(root).get("scan", {}).get("default_engine"),
+                  settings=cfg,
                   kinds=kind_names, kind_settings=load_config(root).get("kinds"))
     except ValueError as exc:
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(2)
 
-    out_dir = out or (root / ".codecop")
+    out_dir = out or (statedir.default_out(root))
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "inventory.json"
     target.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
@@ -294,21 +374,22 @@ def _print_summary(inv: dict, engine: str | None, limit: int) -> None:
         console.print(f"  [yellow]Not read, over {s.get('max_file_bytes', 0):,} bytes[/yellow] (raise max_file_bytes under [discover] "
                       "in codecop.toml or pass --max-file-bytes): " + ", ".join(f"{f['file']} ({f['bytes']:,} bytes)" for f in skipped))
     dflt = s.get("engine_default") or {}
+    from rich.markup import escape as _esc      # (a reason names [discover]: not markup)
     if dflt:
         from_file = dflt.get("sites_from_file", 0) + dflt.get("sites_from_tables", 0)
         if dflt.get("engine"):
-            console.print(f"  [bold]Project engine:[/bold] {dflt['engine']} ({dflt['basis']}: {dflt['reason']}). "
+            console.print(f"  [bold]Project engine:[/bold] {dflt['engine']} ({dflt['basis']}: {_esc(dflt['reason'])}). "
                           f"{dflt['sites']} sites with no engine of their own were given it"
                           + (f"; {from_file} more took the engine of their file or tables" if from_file else "") + ".")
         else:
-            console.print(f"  [bold]Project engine:[/bold] not set ({dflt.get('reason', '')})"
+            console.print(f"  [bold]Project engine:[/bold] not set ({_esc(dflt.get('reason', ''))})"
                           + (f". {from_file} sites took the engine of their file or tables" if from_file else "") + ".")
             choice = dflt.get("choice") or {}
             if choice.get("sites"):
                 found = ", ".join([choice["engine"]] + list(choice.get("alternatives") or []))
                 console.print(f"  [bold]Engines found:[/bold] {found}. {choice['sites']:,} statements with no dialect of their own "
                               f"({choice.get('orm_sites', 0):,} from ORMs and builders) are read as [bold]{choice['engine']}[/bold] "
-                              f"({choice['basis']}: {choice['reason']}). To choose another, {choice['how_to_choose']}.")
+                              f"({choice['basis']}: {_esc(choice['reason'])}). To choose another, {_esc(choice['how_to_choose'])}.")
     for title, key in (("Engine", "by_engine"), ("Statement", "by_statement"), ("How the SQL was resolved", "by_resolution"),
                        ("Heuristic flags", "flags")):
         console.print(f"  [bold]{title}:[/bold] " + ", ".join(f"{k} {v}" for k, v in s[key].items()))
@@ -454,6 +535,17 @@ def _facts(out_dir: Path, engine: str | None = None):
 
 
 OBSERVED_FILE = "observed.json"
+
+
+def _has_selects(out_dir: Path, engine: str) -> bool:
+    """The engine has a SELECT call site to rank (or a pulled workload): else the rank, and its sandbox, have nothing to do."""
+    if (out_dir / OBSERVED_FILE).exists():
+        return True
+    try:
+        from . import rank as rank_mod
+        return bool(rank_mod.shortlist(json.loads((out_dir / "inventory.json").read_text()), engine, 1, None)[1])
+    except Exception:       # noqa: BLE001 -- not known: the rank decides, as before
+        return True
 
 
 def _observed_stage(root: Path, out_dir: Path, rank_data: dict | None, engine: str | None = None, rebuild: bool = False) -> dict | None:
@@ -604,13 +696,15 @@ def _with_baseline(root: Path, out_dir: Path, rank_data: dict | None, prof: dict
     return rank_aug, prof_aug, doc
 
 
-def _plan_gate_hook(out_dir: Path):
+def _plan_gate_hook(out_dir: Path, root: Path | None = None):
     """bench.run's `before_load`: the plan gate (plangate.py) on the sandbox's empty schema; its results go to
-    baseline.json and, as `plan` on each call site, to the shared inventory (coverage.py stops a site there)."""
+    baseline.json and, as `plan` on each call site, to the shared inventory (coverage.py stops a site there). In a paid
+    scan the agent repairs what no rule does (planagent.py), through the run's budget."""
     from . import baseline as baseline_mod, plangate
 
     def hook(sb, rank: dict):
-        out, record = plangate.run(sb, rank, log=lambda msg: err.print(f"[dim]  {msg}[/dim]"))
+        out, record = plangate.run(sb, rank, log=lambda msg: err.print(f"[dim]  {msg}[/dim]"),
+                                   settings=(baseline_mod.load(out_dir) or {}).get("settings"), fallback=_plan_agent(root))
         doc = baseline_mod.load(out_dir) or {"engine": rank.get("engine"), "statements": []}
         baseline_mod.save(out_dir, doc, record.get("results") or {})
         doc = baseline_mod.load(out_dir) or doc
@@ -619,6 +713,21 @@ def _plan_gate_hook(out_dir: Path):
         _mark_plans(out_dir, doc)
         return out, {k: v for k, v in record.items() if k != "results"}
     return hook
+
+
+def _plan_agent(root: Path | None):
+    """The plan gate's agent (planagent.Asker) in a paid scan with room in its budget; None under --no-agent."""
+    if RUN is None or root is None:
+        return None
+    from . import agent as agent_mod, planagent
+    try:
+        st = planagent.settings_of(load_config(root))
+        if not st["on"] or not st["calls"]:
+            return None
+        inner = KIND_RUNNER(None) if KIND_RUNNER else agent_mod.get_runner(None)
+    except Exception:       # noqa: BLE001 - no agent CLI: the gate's rules only
+        return None
+    return planagent.Asker(RUN.wrap(inner, planagent.STEP), root, st, log=lambda msg: err.print(f"[dim]  {msg}[/dim]"))
 
 
 def _write_inventory(inv_path: Path, inv: dict) -> None:
@@ -719,7 +828,7 @@ def _observed_variants(root: Path, out_dir: Path, engine: str, version: str, age
 @app.command()
 def observe(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json and the pulled db files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json and the pulled db files. Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: Optional[str] = typer.Option(None, "--engine", help="clickhouse or postgres. Default: the engine of rank.json, else the one "
                                          "the pulled files hold (the first with matched statements)."),
 ) -> None:
@@ -929,7 +1038,8 @@ def _advisor_outcomes(root: Path, out_dir: Path, engine: str, doc: dict, previou
         return False
     if rec is None:
         rec = advisor_bench.record_of_doc(previous)
-    advisor_bench.apply_record(doc, rec, load_config(root).get("bench"), _advisor_worth_inputs(root, out_dir, rec))
+    apply = advisors.apply_record_of(engine)
+    apply(doc, rec, load_config(root).get("bench"), _advisor_worth_inputs(root, out_dir, rec))
     return True
 
 
@@ -958,6 +1068,8 @@ def _advisor_worth_inputs(root: Path, out_dir: Path, rec: dict | None) -> dict:
                 plausible[worth.short(d.get("name"))] = (int(d["rows"]), "real catalog")
     except (OSError, ValueError):
         pass
+    from . import statedsizes       # sizes a person gave (a catalog listing, [sizes], learn expect): over the estimate
+    plausible = statedsizes.plausible(plausible, statedsizes.load(root, out_dir, load_config(root)))
     measured: dict = {}
     try:
         fracs = [sc.get("fraction") for sc in (rec or {}).get("scales") or []]
@@ -1006,8 +1118,17 @@ def _advisor_stage(root: Path, out_dir: Path, rank_data: dict | None, obs: dict 
         if eng in keep and previous is not None:
             _advisor_outcomes(root, out_dir, eng, previous, None, bench, only_newer=True)
             continue
-        doc = _ch_advisor(root, out_dir, rank_data, obs, scen, only_tables, previous) if eng == "clickhouse" else \
-            _pg_advisor(root, out_dir, pg_rank if pg_rank is not None else rank_data, only_tables)
+        if eng == "sqlite":
+            from . import advisor_sqlite         # the run's statements the baseline may measure as full scans
+            inv = json.loads((out_dir / "inventory.json").read_text()) if (out_dir / "inventory.json").exists() else None
+            doc = advisor_sqlite.advise(pg_rank if pg_rank is not None else rank_data, load_config(root).get("advisor"), inv)
+        elif eng == "mongodb":
+            from . import advisor_mongo          # read commands no declared index serves
+            inv = json.loads((out_dir / "inventory.json").read_text()) if (out_dir / "inventory.json").exists() else None
+            doc = advisor_mongo.advise(pg_rank if pg_rank is not None else rank_data, load_config(root).get("advisor"), inv, root)
+        else:
+            doc = _ch_advisor(root, out_dir, rank_data, obs, scen, only_tables, previous) if eng == "clickhouse" else \
+                _pg_advisor(root, out_dir, pg_rank if pg_rank is not None else rank_data, only_tables)
         if doc is None:
             stage["engines"].pop(eng, None)
             continue
@@ -1045,13 +1166,23 @@ def _advisor_hook(root: Path, out_dir: Path, engine: str, doc: dict, rank_data: 
     def record(complete: bool, loaded=None) -> dict:
         h = holder["hook"]
         return {**advisor_bench.bench_record(h.results, largest, loaded if loaded is not None else (h.loaded if complete else None), complete),
-                "started_at": started}
+                "started_at": started, "engine": engine}
     adv_settings = dict(cfg.get("advisor") or {})
     if ADVISOR_CAP and "max_bench_seconds" not in adv_settings:
         from . import baseline as _bl
         adv_settings["max_bench_seconds"] = int(_bl.settings_of(cfg.get("baseline"))["advisor_seconds"])
+    gate = None
+    if engine == "sqlite":
+        from . import advisor_sqlite
+        gate = advisor_sqlite.gate(cfg.get("advisor"))
+        adv_settings["bind_code_statements"] = False        # the run's own statements only (bind() writes PostgreSQL)
+    elif engine == "mongodb":
+        from . import advisor_mongo
+        gate = advisor_mongo.gate(cfg.get("advisor"))
+        adv_settings["bind_code_statements"] = False
     holder["hook"] = advisor_bench.after_scale(doc, rank_data, runs, largest, adv_settings, cfg.get("bench", {}), log,
-                                               on_record=lambda _r: advisors.write_partial(out_dir, record(False)))
+                                               on_record=lambda _r: advisors.write_partial(out_dir, record(False)),
+                                               engine=engine, gate=gate)
     log(f"index advisor: {len(doc['table_suggestions'])} suggestion(s) to build and measure at scale {largest:g}")
     return holder["hook"], record
 
@@ -1066,8 +1197,8 @@ def _advisor_after_bench(root: Path, out_dir: Path, engine: str, doc: dict, reco
         from . import advisor_ch
         advisor_ch.outcomes(doc, {"advisor": record}, load_config(root).get("bench"))
     else:
-        from . import advisor_bench
-        advisor_bench.apply_record(doc, record, load_config(root).get("bench", {}), _advisor_worth_inputs(root, out_dir, record))
+        apply = advisors.apply_record_of(engine)
+        apply(doc, record, load_config(root).get("bench", {}), _advisor_worth_inputs(root, out_dir, record))
     stage["engines"][engine] = doc
     advisors.save(out_dir, stage)
     for line in advisor_view.summary_lines({"engines": {engine: doc}}, 5):
@@ -1099,7 +1230,7 @@ def _with_advisor(out_dir: Path, rank_data: dict | None, prof: dict | None, doc:
 @app.command()
 def advise(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and the pulled db files). Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and the pulled db files). Default: its out dir in CodeCop's state dir, outside the repository"),
     fmt: str = typer.Option("table", "--format", help="table or json (json prints advisor.json to stdout)."),
     limit: int = typer.Option(15, "--limit", help="Tables to print per engine, most load first."),
     engine: Optional[str] = typer.Option(None, "--engine", help="clickhouse or postgres: advise for this engine only. Default: the "
@@ -1218,7 +1349,7 @@ def _scenario_variants(root: Path, out_dir: Path, engine: str, version: str, age
 @app.command()
 def scenarios(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and the pulled db files). Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json (and the pulled db files). Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: Optional[str] = typer.Option(None, "--engine", help="Default: the engine of rank.json, else the one the pulled files hold."),
     fmt: str = typer.Option("table", "--format", help="table or json (json prints scenarios.json to stdout)."),
     limit: int = typer.Option(12, "--limit", help="Candidates to print, heaviest first."),
@@ -1281,6 +1412,8 @@ def _patterns_stage(root: Path, out_dir: Path) -> dict | None:
     # the loop benchmark's results (loops.json, written by `codecop bench`), joined by fingerprint (loopbench.py)
     from . import loopbench
     loopbench.merge(data, loopbench.load(out_dir), load_config(root).get("loops"))
+    from . import loophoist     # the same read every turn, run again in the sandbox (hoist.json)
+    loophoist.merge(data, loophoist.load(out_dir))
     (out_dir / "patterns.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
     return data
 
@@ -1358,8 +1491,10 @@ def _with_writes(root: Path, out_dir: Path, rank_data: dict | None, prof: dict |
     for s in inv_w.get("call_sites") or []:
         if str(s.get("id")) in agent_sql:
             s["agent_write_sql"] = agent_sql[str(s["id"])]      # the paid step's per-item write: run when rules have no text
+    previous_doc = writes_mod.load(out_dir)
     rank2, prof2, doc = writes_mod.extend(rank_data, prof, inv_w, engine, _facts(out_dir, engine),
-                                          cfg.get("writes"), cfg.get("loopschema"))
+                                          cfg.get("writes"), cfg.get("loopschema"),
+                                          previous=previous_doc if (previous_doc or {}).get("engine") == engine else None)
     s = doc.get("summary") or {}
     if s.get("write_sites"):
         why = "; ".join(f"{n} {writes_mod.WORDS.get(r, r)}" for r, n in (s.get("not_built") or {}).items())
@@ -1376,6 +1511,7 @@ def _with_writes(root: Path, out_dir: Path, rank_data: dict | None, prof: dict |
     if save:
         doc["candidates"] = [c for c in rank2.get("candidates") or [] if writes_mod.is_write_candidate(c)]
         doc["table_definitions"] = [d for d in rank2.get("table_definitions") or [] if writes_mod.bare(d["name"]) in set(doc.get("tables_added") or [])]
+        writes_mod.keep_measured(doc, previous_doc, out_dir)
         (out_dir / writes_mod.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
     return rank2, prof2
 
@@ -1560,12 +1696,11 @@ def _yesno_for_bench(root: Path, out_dir: Path, rank_data: dict):
 
 
 def _yesno_after_bench(out_dir: Path, plans: list[dict], collector, engine: str | None) -> dict:
-    from . import yesno
+    from . import fixgroups, yesno
     doc = yesno.results_doc(plans, collector, engine)
     (out_dir / yesno.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
     st = doc["outcomes"]["states"]
-    console.print(f"Yes/no reads: {len(plans)}; fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged "
-                  f"{st['not_judged']}, nothing to gain {st['nothing_to_gain']}. Yes/no: [bold]{out_dir / yesno.FILE}[/bold]")
+    console.print(f"Yes/no reads: {len(plans)}; {fixgroups.states_line(st)}. Yes/no: [bold]{out_dir / yesno.FILE}[/bold]")
     return {"file": yesno.FILE, "sites": len(plans), "outcomes": doc["outcomes"]}
 
 
@@ -1588,12 +1723,11 @@ def _shapes_for_bench(root: Path, out_dir: Path, rank_data: dict):
 
 
 def _shapes_after_bench(out_dir: Path, plans: list[dict], collector, engine: str | None) -> dict:
-    from . import shapes
+    from . import fixgroups, shapes
     doc = shapes.results_doc(plans, collector, engine)
     (out_dir / shapes.FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))
     st = doc["outcomes"]["states"]
-    console.print(f"Statement shapes: {len(plans)}; fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged "
-                  f"{st['not_judged']}, nothing to gain {st['nothing_to_gain']}. Shapes: [bold]{out_dir / shapes.FILE}[/bold]")
+    console.print(f"Statement shapes: {len(plans)}; {fixgroups.states_line(st)}. Shapes: [bold]{out_dir / shapes.FILE}[/bold]")
     return {"file": shapes.FILE, "plans": len(plans), "outcomes": doc["outcomes"]}
 
 
@@ -1618,7 +1752,7 @@ def _groups_for_bench(root: Path, out_dir: Path, rank_data: dict, prof: dict | N
 @app.command("groups")
 def groups_cmd(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     fmt: str = typer.Option("table", "--format", help="table or json (json prints groups.json to stdout)."),
     limit: int = typer.Option(15, "--limit", help="Groups to print, heaviest first."),
     agent_variants: bool = typer.Option(False, "--agent-variants", help="Ask the agent for combined statements of the groups no rule "
@@ -1838,7 +1972,7 @@ def _groups_ask(root: Path, out_dir: Path, plan: dict, agent: str, model: Option
 @app.command()
 def patterns(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     fmt: str = typer.Option("table", "--format", help="table or json (json prints patterns.json to stdout)."),
     limit: int = typer.Option(10, "--limit", help="Patterns to print, heaviest first."),
     agent_variants: bool = typer.Option(False, "--agent-variants", help="Ask the agent for batched statements of the loop members no rule "
@@ -1874,7 +2008,7 @@ def patterns(
     traced and its query taking the item): the member once per item against one batched statement (loops.json).
     Settings under the loops table: items_typical 50, heavy_factor 10, max_items 5000, min_items 2, chunk_size 1000,
     absent_share 0.1, duplicate_items 1, max_compare_rows 500000, min_items_per_run_measured 1.5, runs 1,
-    fan_out_items true, agent_cost_per_member_usd_low 0.03 / _high 0.06, agent_max_sql_chars 12000.
+    fan_out_items true, agent_cost_per_member_usd_low 0.03 / _high 0.06, agent_max_sql_chars 60000.
     """
     from . import loopbench, patterns_view
 
@@ -1935,7 +2069,7 @@ def patterns(
 def handoff(
     ref: str = typer.Argument(..., help="A pattern's id in the last run (P-001) or its fingerprint (pat_...), a scan group (G-001), or a finding (Q-001)."),
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding patterns.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding patterns.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     fmt: str = typer.Option("text", "--format", help="text or json."),
 ) -> None:
     """The hand-off for one pattern: where the loop is, what happens, what was measured, what is suggested and not
@@ -1987,7 +2121,7 @@ def handoff(
 @app.command()
 def mcp(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned (for the line saying how far HEAD moved since the scan)."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     print_config: bool = typer.Option(False, "--print-config", help="Print the JSON for Claude Code (.mcp.json) or Cursor (.cursor/mcp.json) and exit."),
     remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", help="Also serve the console tools of the server you are signed in to. Default: [mcp] remote, true."),
     server: Optional[str] = typer.Option(None, "--server", help="The CodeCop server for the console tools. Default: the one of `codecop login`."),
@@ -2043,7 +2177,7 @@ def _minutes(seconds: float) -> str:
 @app.command()
 def rank(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: str = typer.Option("clickhouse", "--engine"),
     engine_version: Optional[str] = typer.Option(None, "--engine-version", help="Default: codecop.toml, else the best evidence from discover."),
     top: int = typer.Option(10, "--top", hidden=True, help="Deprecated: there is no limit on the candidates per agent call."),
@@ -2106,7 +2240,7 @@ def rank(
     from .agent import AgentError
 
     root = path.resolve()
-    out_dir = out or (root / ".codecop")
+    out_dir = out or (statedir.default_out(root))
     inv_path = out_dir / "inventory.json"
     if not inv_path.exists():
         err.print(f"[red]No inventory at {inv_path}.[/red] Run `codecop discover` first.")
@@ -2318,8 +2452,10 @@ def rank(
             except AgentError:
                 if plan.batches:
                     raise
-                runner = _NoAgent(agent)        # every query was answered before: no agent is started
-            limit = run.left()
+                runner = _NoAgent(agent or "agent")        # every query was answered before: no agent is started
+            # what other steps' calls hold now comes back when they finish (BudgetRunner waits for it): a batch is not
+            # skipped as "budget reached" because a hunt beside it holds its cap; the runner keeps the budget a hard limit
+            limit = None if run.left() is None else run.left() + run.held()
             result = rank_mod.run_plan(inv_s, root, runner, plan, engine_version=version, top=top, model=model, max_budget_usd=limit,
                                        out_dir=out_dir, resume=resume is True, concurrency=concurrency, on_event=on_batch, facts=facts,
                                        prompt_version=prompt_version, other_costs={"areas": spent} if spent else None, keep_earlier=keep,
@@ -2414,12 +2550,12 @@ def _with_join_notes(root: Path, out_dir: Path, inv: dict, engine: str) -> dict:
 
 def _estimator(root: Path, out_dir: Path):
     from . import budget as budget_mod
-    return budget_mod.Estimator(_agent_cfg(root), budget_mod.load_ledger(out_dir))
+    return budget_mod.Estimator(_agent_cfg(root), budget_mod.load_ledger(out_dir), out_dir)
 
 
 def _stage_dir(path: Path, out: Optional[Path]) -> tuple[Path, Path]:
     root = path.resolve()
-    crashlog.OUT = out or (root / ".codecop")     # where a guarded failure is written (crashlog.guard)
+    crashlog.OUT = out or (statedir.default_out(root))     # where a guarded failure is written (crashlog.guard)
     return root, crashlog.OUT
 
 
@@ -2495,6 +2631,35 @@ def _profile_need(rank_data: dict, earlier: dict | None) -> tuple[set[str], int]
         else:
             reused += 1
     return need, reused
+
+
+def _profile_cap(run, tables: int) -> float:
+    """The table-sizes call's cap: the estimate's high end for its tables, at least `table_sizes_min_cap_usd`, so a call for
+    a few tables is sized to them rather than to min_call_usd (it is started whole or not at all)."""
+    return round(max(run.estimator.range("profile", tables)[1], float(run.settings.get("table_sizes_min_cap_usd") or 0.0)), 2)
+
+
+def _profile_fewer(sub: dict, run, held: bool = False) -> dict | None:
+    """The table-sizes question cut to the tables the money free now pays for at the estimate's high end (the tables
+    most candidates read first), or None when not even one table's worth is free or every table fits. `held`: count
+    what calls side by side hold as free (it flows back when they finish; the call waits for them)."""
+    if run is None or run.budget is None:
+        return None
+    left = (run.left("profile") or 0.0) + (run.held() if held else 0.0) - float(run.settings.get("turn_usd") or 0.0)
+    per = run.estimator.per_item("profile")[1]
+    if per <= 0 or left < max(per, float(run.settings.get("table_sizes_min_cap_usd") or 0.0)):
+        return None
+    n = int(round(left / per, 6))
+    if n < 1 or n >= len(sub["table_definitions"]):
+        return None
+    reads: dict[str, int] = {}
+    for c in sub.get("candidates") or []:
+        for t in c.get("tables") or []:
+            reads[t] = reads.get(t, 0) + 1
+    keep = sorted(sub["table_definitions"], key=lambda d: -reads.get(d["name"], 0))[:n]
+    names = {d["name"] for d in keep}
+    return {**sub, "table_definitions": keep,
+            "candidates": [c for c in sub.get("candidates") or [] if set(c.get("tables") or []) & names] or sub.get("candidates") or []}
 
 
 def _profile_merge(earlier: dict, got: dict, need: set[str]) -> dict:
@@ -2586,7 +2751,7 @@ def _profile_observed(root: Path, out_dir: Path, path: Path, out: Optional[Path]
 @app.command()
 def profile(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding rank.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding rank.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     agent: str = typer.Option(DEFAULT_AGENT, "--agent", help="The coding agent to run (default: claude)."),
     model: Optional[str] = typer.Option(None, "--model"),
     max_budget: Optional[float] = typer.Option(None, "--max-budget-usd"),
@@ -2690,13 +2855,40 @@ def profile(
         with _paid_step(root, out_dir, None, limit):
             runner = _runner(agent, "profile")
             err.print(f"[dim]  {runner.billing_note()}[/dim]")
-            if hasattr(runner, "tell"):
-                runner.tell("profile", len(sub["table_definitions"]))
-            _event("profile", "progress", "agent_started", "Agent proposing table sizes",
-                   {"tables": len(sub["table_definitions"]), "candidates": len(sub["candidates"]), "answered_before": reused})
-            got = profile_mod.propose(sub, root, runner, model=model, max_budget_usd=None if RUN is not None else limit,
-                                      facts=_facts(out_dir, rank_data["engine"]), db_sizes=db_sizes, expect=expect, notes=notes)
+            for attempt in (0, 1):
+                cap = limit
+                fit = _profile_fewer(sub, RUN, held=True) if attempt == 0 and RUN is not None and hasattr(runner, "run_") and not limit else None
+                if fit is not None:     # from the start: the most-read tables the money pays for, not all or nothing
+                    console.print(f"  table sizes: asking for the {len(fit['table_definitions'])} most-read of "
+                                  f"{len(sub['table_definitions'])} tables (what the budget left pays for)", markup=False, highlight=False)
+                    need, sub = {d["name"] for d in fit["table_definitions"]}, fit
+                if RUN is not None and hasattr(runner, "run_") and not limit:
+                    # sized from the table count (the estimate's high end, at least one call): started whole or not at
+                    # all, never cut and failed
+                    cap = _profile_cap(RUN, len(sub["table_definitions"]))
+                    runner.tell("profile", len(sub["table_definitions"]), whole=True)
+                elif hasattr(runner, "tell"):
+                    runner.tell("profile", len(sub["table_definitions"]))
+                _event("profile", "progress", "agent_started", "Agent proposing table sizes",
+                       {"tables": len(sub["table_definitions"]), "candidates": len(sub["candidates"]), "answered_before": reused})
+                try:
+                    got = profile_mod.propose(sub, root, runner, model=model, max_budget_usd=cap,
+                                              facts=_facts(out_dir, rank_data["engine"]), db_sizes=db_sizes, expect=expect, notes=notes)
+                    break
+                except AgentError as e:
+                    fewer = _profile_fewer(sub, RUN) if attempt == 0 and str(e).startswith("not started") else None
+                    if fewer is None:
+                        raise
+                    # what is free pays for fewer tables: the most-read ones now, the rest asked by the next scan or top-up
+                    console.print(f"  table sizes: {e}; asking for the {len(fewer['table_definitions'])} most-read of "
+                                  f"{len(sub['table_definitions'])} tables", markup=False, highlight=False)
+                    need = {d["name"] for d in fewer["table_definitions"]}
+                    sub = fewer
     except AgentError as e:
+        if str(e).startswith("not started"):
+            console.print(f"  table sizes: skipped, {e}; the bench uses default sizes", markup=False, highlight=False)
+            STAGE_SKIPPED["profile"] = f"{e} (the bench uses default sizes)"
+            return
         err.print(f"[red]Profile failed:[/red] {e}")
         raise typer.Exit(1)
     prof = _profile_stamp(_profile_merge(earlier, got, need) if earlier else got, rank_data)
@@ -2717,7 +2909,7 @@ def profile(
 @app.command()
 def bench(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding rank.json and profile.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding rank.json and profile.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     max_rows: int = typer.Option(2_000_000, "--max-rows", help="Largest table size to generate in the sandbox."),
     scales: str = typer.Option("0.1,1", "--scales", help="Fractions of --max-rows to benchmark at, comma separated."),
     runs: int = typer.Option(3, "--runs", help="Timed runs per query, after one warm-up."),
@@ -2801,12 +2993,14 @@ def bench(
     (ClickHouse, parts cut by time: "copy" generates the rows into a table sorted by time and copies each range out,
     "direct" generates each range from its row numbers, ranges side by side, default "direct"), sandbox_cpus and
     sandbox_memory (caps of the sandbox container, e.g. 4 and "16g"; or CODECOP_SANDBOX_CPUS / CODECOP_SANDBOX_MEMORY;
-    default none). Under resources:
+    default none), clickhouse_memory_share (ClickHouse: the container's memory cap as a share of the host's memory when
+    sandbox_memory gives none, default 0.75, 0 for none), clickhouse_server_memory_ratio (the server's own limit, of that
+    cap, default 0.8), clickhouse_cache_share (each server cache, of that cap, default 0.05). Under resources:
     resource_max_statements (a group's or a loop's side of more statements: its CPU runs are not taken, default 500).
     The insert side of an index is measured once per distinct index on a loaded table, one session per round.
     Settings under the definitions table: add_schema_indexes (build the sandbox tables with the secondary indexes of
     the repository's own schema that the agent's definitions left out, default true), schema_unique_as_plain (such a
-    unique index is built as a plain one, default true: the generated rows are not made unique on its columns).
+    unique index is built as a plain one, default false: kept unique, the load drops rows that repeat its columns).
     Settings under the members table (PostgreSQL): build (make scan-group and loop members no candidate stands for
     runnable by rule, from their own fixed SQL or the statement production ran, on the pulled catalog's tables, default
     true), max_candidates (default 300)."""
@@ -2859,8 +3053,15 @@ def bench(
         # no profile and no rank candidates (the agent was asked only about loops, none of them on this engine's tables):
         # nothing of this engine needs a profile, so the proof goes on without one instead of stopping the engine
         no_need = not (out_dir / "profile.json").exists() and not (rank_data or {}).get("candidates")
-        prof = None if no_need else (_load_stage(out_dir, "profile", "profile")
-                                     if (out_dir / "profile.json").exists() or not other else None)
+        if not no_need and not (out_dir / "profile.json").exists() and not other and fail_empty is False:
+            # from a scan whose plan dropped the table-size step: an optional step never stops the scan; each table
+            # is built from its definition (bench.py's schema-only profile), as for a table no agent was asked about
+            err.print("[dim]  no profile.json (the table-size step was not in the plan): tables are built from their "
+                      "definitions only[/dim]")
+            prof = {"engine": (rank_data or {}).get("engine"), "tables": []}
+        else:
+            prof = None if no_need else (_load_stage(out_dir, "profile", "profile")
+                                         if (out_dir / "profile.json").exists() or not other else None)
     else:
         rank_data, prof = None, None            # no agent was run: only the statements production ran are benchmarked
     observed_production: dict = {}
@@ -2885,7 +3086,7 @@ def bench(
         rank_data, prof, _ = _with_joins(root, out_dir, rank_data, prof, (rank_data or {}).get("engine"))
     # the access-path advisor of the run's engine (advisor.json; the other engine's document is kept as it is)
     adv_doc, adv_engine = None, (rank_data or {}).get("engine") or "clickhouse"
-    if (advisor is not False or advisor_only is True) and adv_engine in ("clickhouse", "postgres") and not retry:
+    if (advisor is not False or advisor_only is True) and adv_engine in ("clickhouse", "postgres", "sqlite", "mongodb") and not retry:
         from . import advisors
         keep_t = {x.strip() for x in advisor_tables.split(",") if x.strip()} if isinstance(advisor_tables, str) else None
         adv_stage = _advisor_stage(root, out_dir, rank_first, obs_first, scen_first, engines=[adv_engine], only_tables=keep_t or None,
@@ -3012,6 +3213,7 @@ def bench(
         if not sandbox["image_ok"]:
             err.print(f"[red]No sandbox image:[/red] {sandbox['image'] or rank_data['engine']} is not available ({sandbox['image_state']}). "
                       f"Supported: {engines_mod.get(rank_data['engine']).supported_text()}.")
+            stages_mod.say(f"sandbox did not start: no sandbox image ({sandbox['image_state']})")
             raise typer.Exit(1)
         _say_sandbox(sandbox)
         wanted = tuple(x.strip() for x in realism.split(",") if x.strip() and x.strip() != "none")
@@ -3039,6 +3241,16 @@ def bench(
                     out = _g(sb, tables, profile, fraction, findings=findings) if _g is not None else None
                     _l(sb, tables, profile, fraction, findings=findings)
                     return out
+        # the same read on every turn of a loop: run again against once (loophoist.py)
+        from . import loophoist
+        hoist_plans = loophoist.prepare(loops_pats, rank_data) if loops_pats and not follow_up and not retry else []
+        hoist_hook = loophoist.Hook(hoist_plans, load_config(root).get("hoist"), lambda msg: err.print(f"[dim]  {msg}[/dim]")) \
+            if any(not p.get("skip") for p in hoist_plans) else None
+        if hoist_hook is not None:
+            def hook(sb, tables, profile, fraction, findings=None, _p=hook, _h=hoist_hook):
+                out = _p(sb, tables, profile, fraction, findings=findings) if _p is not None else None
+                _h(sb, tables, profile, fraction, findings=findings)
+                return out
         # reads whose result the code only tests for being there: their EXISTS / LIMIT form (yesno.py)
         yes_plans, yes_hook = _yesno_for_bench(root, out_dir, rank_data) if not follow_up and not retry else ([], None)
         if yes_hook is not None:
@@ -3101,9 +3313,10 @@ def bench(
                                production_settings=facts.pg_settings() if facts and rank_data["engine"] == "postgres" else None,
                                # what the groups, loops and the advisor send besides the candidates: the columns they name are read
                                statement_docs=[group_plans, loop_plans, bench_mod.advisor_statements(adv_doc)],
-                               before_load=_plan_gate_hook(out_dir) if base_engine and not narrowed else None)
+                               before_load=_plan_gate_hook(out_dir, root) if base_engine and not narrowed else None)
     except SandboxError as e:
         err.print(f"[red]Sandbox failed:[/red] {e}")
+        stages_mod.say(f"sandbox failed: {e}")      # the stage's row says why, not "stopped (exit 1)" (coverage_parts.py)
         if adv_record is not None:
             # what the advisor measured before the sandbox stopped is kept (advisor_bench.json) and judged now
             _advisor_after_bench(root, out_dir, adv_engine, adv_doc, adv_record(False, None))
@@ -3141,17 +3354,20 @@ def bench(
             full["outcomes"] = groupbench.summarize(full)
             done = full
         (out_dir / groups_mod.FILE).write_text(json.dumps(done, indent=1, ensure_ascii=False))
+        from .fixgroups import states_line
         st = done["outcomes"]["states"]
         console.print(f"Scan groups: {len(done['groups'])}; benchmarked as units {sum(1 for p in group_plans if not p.get('skip'))}: "
-                      f"fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged {st['not_judged']}, "
-                      f"nothing to gain {st['nothing_to_gain']}. Groups: [bold]{out_dir / groups_mod.FILE}[/bold]")
+                      f"{states_line(st)}. Groups: [bold]{out_dir / groups_mod.FILE}[/bold]")
     if loops_pats is not None and loop_plans:
         ldoc = _loops_after_bench(root, out_dir, loops_pats, loop_plans, loop_hook, result.get("generated_at"), only_sites=sel_loops)
         result["loops"] = {"file": "loops.json", "members": len(loop_plans), "outcomes": ldoc.get("outcomes")}
+        from .fixgroups import states_line
         st = ldoc["outcomes"]["states"]
         console.print(f"Loop patterns: {len(ldoc['patterns'])}; members benchmarked {sum(1 for p in loop_plans if not p.get('skip'))}: "
-                      f"fixed {st['fixed']}, needs another fix {st['blocked']}, could not be judged {st['not_judged']}, "
-                      f"nothing to gain {st['nothing_to_gain']}. Loops: [bold]{out_dir / 'loops.json'}[/bold]")
+                      f"{states_line(st)}. Loops: [bold]{out_dir / 'loops.json'}[/bold]")
+    if hoist_plans:
+        loophoist.save(out_dir, loophoist.results_doc(loops_pats, hoist_plans, hoist_hook.last() if hoist_hook else []))
+        _patterns_stage(root, out_dir)
     if yes_plans:
         result["yes_no"] = _yesno_after_bench(out_dir, yes_plans, yes_hook, rank_data.get("engine"))
     if shape_plans:
@@ -3210,8 +3426,13 @@ def bench(
     console.print(f"Bench: [bold]{out_dir / 'bench.json'}[/bold]")
     if s["nothing_benchmarked"]:
         err.print("[red]Nothing could be benchmarked:[/red] not one baseline ran. bench.json has the error of every table and query.")
+        stages_mod.say("sandbox ran nothing: not one baseline ran")
         if fail_empty is not False:
             raise typer.Exit(NOTHING_BENCHMARKED)
+
+
+def _lost(rec) -> bool:
+    return isinstance(rec, dict) and (rec.get("not_benchmarked") or {}).get("reason") == "sandbox_lost"
 
 
 def _merge_follow_up_scales(previous: list[dict], new: list[dict], again: set[str]) -> list[dict]:
@@ -3229,7 +3450,13 @@ def _merge_follow_up_scales(previous: list[dict], new: list[dict], again: set[st
     for sc in previous:
         new_sc = by_fraction.get(round(float(sc.get("fraction") or 0), 6)) or {}
         fresh_recs = {f["finding"]: f for f in new_sc.get("findings") or [] if f.get("finding") in again}
-        recs = [fresh_recs.pop(f.get("finding"), f) for f in sc.get("findings") or []] + list(fresh_recs.values())
+        # a sandbox lost before this pass measured a statement (the machine out of disk or memory) says nothing about it:
+        # the earlier measurement stays
+        recs = []
+        for f in sc.get("findings") or []:
+            got = fresh_recs.pop(f.get("finding"), f)
+            recs.append(f if _lost(got) and not f.get("not_benchmarked") else got)
+        recs += list(fresh_recs.values())
         tables = {t.get("name"): t for t in sc.get("tables") or []}
         tables.update({t.get("name"): t for t in new_sc.get("tables") or [] if t.get("name") not in tables})
         groups_now = sc.get("groups")
@@ -3298,7 +3525,7 @@ def _unfinished_run(out_dir: Path) -> str | None:
     return None
 
 
-RETRY_REASONS = ("sandbox_could_not_run", "sandbox_table_not_loaded")
+RETRY_REASONS = ("sandbox_could_not_run", "sandbox_table_not_loaded", "sandbox_out_of_resources")
 
 
 def _record_failed(f: dict) -> bool:
@@ -3445,7 +3672,16 @@ def _with_incomplete(out_dir: Path, data: dict) -> dict:
 
 def _incomplete_html(data: dict, page: str) -> str:
     missed = data.get("could_not_finish") or []
+    from . import coverage_parts     # a stage the failures banner names (coverage_parts.html_banner) is not said twice
+    said = coverage_parts.stages_said((data.get("coverage") or {}).get("repository"))
+    missed = [m for m in missed if not any(m.startswith(f"could not finish: {t}: ") for t in said)]
     sofar = data.get("results_so_far") or {}
+    nr = (data.get("parts") or {}).get("not_read") if isinstance(data.get("parts"), dict) else None
+    if isinstance(nr, dict) and nr.get("line"):      # what was not read, above any count (scanparts.not_read)
+        from html import escape as _e
+        page = _banner(page, "<div style='border:2px solid #9a6700;padding:10px 14px;margin:12px 0;border-radius:6px'><b>"
+                       + _e(nr["line"]) + "</b>" + (" Every count below is about those files only: it is not a clean result for the "
+                                                     "repository." if nr.get("majority") else "") + "</div>")
     if sofar:
         n = int(sofar.get("not_measured_yet") or 0)
         page = _banner(page, "<div style='border:2px solid #9a6700;padding:10px 14px;margin:12px 0;border-radius:6px'><b>Results so far.</b> "
@@ -3458,7 +3694,7 @@ def _incomplete_html(data: dict, page: str) -> str:
     n = sum(1 for m in missed if ": internal error " in m)
     box = ("<div style='border:2px solid #b3261e;padding:10px 14px;margin:12px 0;border-radius:6px'><b>"
            + (f"{n} item(s) hit an internal error." if n == len(missed) else "This scan is incomplete.") + "</b> "
-           "The report covers the rest; tracebacks are in errors.log beside findings.json, under each id.<ul>"
+           "The report covers the rest" + ("; tracebacks are in errors.log beside findings.json, under each id." if n else ".") + "<ul>"
            + "".join(f"<li>{escape(m)}</li>" for m in missed) + "</ul></div>")
     return _banner(page, box)
 
@@ -3524,16 +3760,65 @@ def _print_bench(rank_data: dict, result: dict) -> None:
     console.print(table)
 
 
+def _review_runner():
+    try:
+        return REVIEWER() if REVIEWER is not None else None
+    except Exception as e:      # noqa: BLE001 -- no agent CLI: nothing is asked, so nothing measured is called proven
+        err.print(f"[yellow]  review: no agent to ask ({e})[/yellow]", highlight=False)
+        return None
+
+
+def _loops_reviewed(root: Path, out_dir: Path) -> None:
+    from . import loopgate, sceptic
+    said = sceptic.line(crashlog.guard("report: review of the loop batches", lambda: loopgate.apply(
+        out_dir, root if root.is_dir() else None, load_config(root), _review_runner(), concurrency=_agent_cfg(root)["concurrency"],
+        fresh=REVIEW_FRESH, log=lambda t: console.print(f"  {t}", markup=False, highlight=False)), None, out_dir))
+    if said:
+        console.print("loop batches " + said, markup=False, highlight=False)
+
+
+def _reviewed(root: Path, out_dir: Path, data: dict, kind_names: list[str] | None = None) -> None:
+    """The review of every would-be-proven finding (sceptic.py), in place: stored answers, and new ones when a scan or
+    `codecop review` gave a runner (REVIEWER)."""
+    from . import ctxgate, sceptic
+    cfg = load_config(root)
+    # the facts the code states, checked before the review reads anything (ctxgate.py)
+    crashlog.guard("report: context checks", lambda: ctxgate.apply(data, root if root.is_dir() else None, out_dir), None, out_dir)
+
+    def run():
+        return sceptic.apply(data, root, out_dir, cfg, _review_runner(), concurrency=_agent_cfg(root)["concurrency"], fresh=REVIEW_FRESH,
+                             log=lambda t: console.print(f"  {t}", markup=False, highlight=False))
+    said = sceptic.line(crashlog.guard("report: review of the measured fixes", run, None, out_dir))
+    if said:
+        console.print(said, markup=False, highlight=False)
+    from . import huntscope, likely     # leads no sandbox measured, read by two reviews (likely.py): a tier apart from the findings
+    if RUN is not None:     # the money kept for the tier alone since the plan (budget.TIER_KEEP) is its own to spend now
+        from . import budget as _budget
+        RUN.keep(_budget.TIER_KEEP, 0.0)
+    said = "" if not huntscope.runs(out_dir, kind_names) else likely.line(crashlog.guard("report: likely issues", lambda: likely.apply(
+        data, root, out_dir, cfg, _review_runner(), concurrency=_agent_cfg(root)["concurrency"],
+        log=lambda t: console.print(f"  {t}", markup=False, highlight=False)), None, out_dir))
+    if said:
+        console.print(said, markup=False, highlight=False)
+    from . import checks        # what this scan could not settle, for the coding agent (checks.py)
+    asked = crashlog.guard("report: checks", lambda: checks.write(root, out_dir, data, cfg), [], out_dir)
+    if asked:
+        console.print(f"Checks ({len(asked)}): things to confirm in the code. `codecop checks` lists them.", markup=False, highlight=False)
+
+
 @app.command()
 def report(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     kinds: Optional[str] = typer.Option(None, "--kinds", hidden=True, help="The kinds of finding of this scan (comma list); default: "
                                         "every kind with a stage file in <out>/kinds."),
+    show_all: bool = typer.Option(False, "--all", help="List everything as findings, not only what was proven on trustworthy ground "
+                                  "(default: fixes measured with the same output, measured problems, possible fixes; the rest is one "
+                                  "line of counts). Setting: [report] show = \"all\"."),
 ) -> None:
     """Write findings.json and the local HTML report from the stage files.
 
-    Every ranked query gets one of four states (fixed, needs another fix, could not be judged, nothing to gain) with a reason code
+    Every ranked query gets one of four states (fixed; problem found, no fix yet; couldn't test; nothing to fix) with a reason code
     and its evidence. Settings under the blockers table of codecop.toml: full_read_share (a table counts as read whole when
     a run reads at least this share of its granules or rows, default 0.5), heavy_share_of_read_bytes (a query called
     cheap whose measured share of all bytes read is at least this is heavy in total, default 0.01)."""
@@ -3547,6 +3832,7 @@ def report(
     kind_names = kinds_mod.parse_list(kinds) if isinstance(kinds, str) else None
     from . import loopworth     # loops.json judged again: what the loop does besides the read, what the batch saves
     loopworth.reweigh_file(out_dir, root if root.is_dir() else None, load_config(root).get("blockers"))
+    _loops_reviewed(root, out_dir)      # verified loop batches pass the same review gate as findings (loopgate.py)
     pats = _patterns_of(root, out_dir)
     detail = int(((load_config(root).get("patterns") or {}).get("report_detail")) or 30)
     groups_html = crashlog.guard("report: groups section", lambda: groups_view.html_section(_groups_stage(root, out_dir), detail), "", out_dir)
@@ -3562,8 +3848,9 @@ def report(
     base_engine = _baseline_engine(root, out_dir, rank_first) if (baseline_mod.load(out_dir) or {}).get("statements") \
         and (out_dir / "bench.json").exists() else None
     base_cands = bool(base_engine) and bool((_with_baseline(root, out_dir, None, None, base_engine, save=False)[0] or {}).get("candidates"))
+    # (a query pipeline whose bench could not finish: the other kinds' findings are the report, not dropped with it)
     if not has_rank and not base_cands and not (obs or {}).get("candidates") and not (scen or {}).get("runnable") and (
-            kind_names is None or kinds_mod.QUERY not in kind_names) and any(
+            kind_names is None or kinds_mod.QUERY not in kind_names or not (out_dir / "bench.json").exists()) and any(
             kinds_pipeline.load(out_dir, k.name) for k in kinds_mod.all_kinds() if kind_names is None or k.name in kind_names):
         # the other kinds of finding only (`codecop scan --only regex`): findings.json holds their findings, no query pipeline ran
         inv_doc = json.loads((out_dir / "inventory.json").read_text()) if (out_dir / "inventory.json").exists() else {}
@@ -3573,10 +3860,15 @@ def report(
                                     heat_facts=_heat_facts(root, out_dir, inv_doc or None))
         if budget_after:
             data["agent_budget"] = budget_after     # the last scan's spend, what it bought, what it did not ask
+        _reviewed(root, out_dir, data, kind_names)
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
         body = crashlog.guard("report: page", lambda: report_mod.render_patterns_page(pats, inv_doc.get("repo") or {}, detail, budget_after)
                               if pats else f"<html><body>{report_mod.budget_strip(budget_after)}</body></html>", "<html><body></body></html>", out_dir)
-        body = body.replace("</body>", kinds_pipeline.report_html(out_dir, data, root) + "</body>", 1)
+        kinds_html, top = kinds_pipeline.report_html(out_dir, data, root), "<!--/codecop-budget-->"
+        if data.get("findings") and all(f.get("kind") == "llm" for f in data["findings"]) and top in body:
+            body = body.replace(top, top + kinds_html, 1)     # model-call findings only: before the call patterns, not under them
+        else:
+            body = body.replace("</body>", kinds_html + "</body>", 1)
         data = _with_incomplete(out_dir, data)
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
         (out_dir / "report.html").write_text(_incomplete_html(data, body))
@@ -3626,13 +3918,14 @@ def report(
     rank_data = _writes_saved(out_dir, rank_data)        # the write statements the last bench measured (writes.json)
     from . import yesno_merge       # the yes/no proofs (yesno.json): a proven EXISTS / LIMIT form is the finding's verified variant
     yesno_merge.attach(rank_data, bench_data, yesno_merge.load(out_dir))
-    from . import flips as flips_mod
+    from . import flips as flips_mod, statedsizes
     def build(cands):
         return report_mod.build_findings({**rank_data, "candidates": cands}, prof, bench_data, optional("inventory"),
                                          _facts(out_dir, rank_data["engine"]), settings=load_config(root).get("blockers"),
                                          gates=(obs or {}).get("gates"), observed=obs, joins=joins_doc or None,
                                          bench_settings=load_config(root).get("bench"), report_settings=load_config(root).get("report"),
-                                         previous=flips_mod.load_previous(out_dir))
+                                         previous=flips_mod.load_previous(out_dir),
+                                         stated=statedsizes.load(root, out_dir, load_config(root)))
     try:
         data = build(rank_data["candidates"])
     except Exception as e:      # noqa: BLE001 -- one candidate that cannot be judged is its own internal error, not the report's
@@ -3658,7 +3951,7 @@ def report(
     from . import advisor_view, advisors
     # both advisors (advisor.json): the ClickHouse one advised again, a PostgreSQL document the bench wrote kept (it was
     # built from the repository's migrations), each with its newest bench record
-    adv = crashlog.guard("report: advisor", lambda: _advisor_stage(root, out_dir, rank_first, obs, scen, keep=("postgres",), pg_rank=rank_data,
+    adv = crashlog.guard("report: advisor", lambda: _advisor_stage(root, out_dir, rank_first, obs, scen, keep=("postgres", "sqlite", "mongodb"), pg_rank=rank_data,
                                                                    bench=bench_data), None, out_dir)
     if adv:
         sh = advisors.shared(adv)
@@ -3670,7 +3963,11 @@ def report(
                                                                          heat_facts=_heat_facts(root, out_dir)), data, out_dir)
     if budget_after:
         data["agent_budget"] = budget_after         # the last scan's spend, what it bought, what it did not ask
+    data["worth_sizes"] = crashlog.guard("report: sizes", lambda: statedsizes.summary(data, adv, root), None, out_dir)
     data = _with_incomplete(out_dir, data)
+    _reviewed(root, out_dir, data, kind_names)      # no measured fix is called proven before the review of it (sceptic.py)
+    from . import fixasked      # a measured problem whose fix the plan never asked for (budget) says so, not "no fix proposed"
+    crashlog.guard("report: fix not asked", lambda: fixasked.apply(data, out_dir), 0, out_dir)
     from . import writes as writes_mod
     wdoc = crashlog.guard("report: writes", lambda: writes_mod.load(out_dir), None, out_dir)
     if wdoc:
@@ -3687,6 +3984,14 @@ def report(
     from . import flagged, mattersfrom       # worth a look, not verified wins: first class beside the fixes (flagged.py)
     data["flagged"] = crashlog.guard("report: flagged", lambda: flagged.build(
         data, out_dir, (load_config(root).get("report") or {}).get("flagged_skip_dirs")), None, out_dir)
+    from . import notmeasured   # what looks like a problem and no sandbox measured: one headline line (notmeasured.py)
+    data["not_measured"] = crashlog.guard("report: not measured", lambda: notmeasured.build(
+        data, out_dir, (load_config(root).get("report") or {}).get("flagged_skip_dirs")), None, out_dir)
+    from . import showless      # show less, prove more: what is listed by default, one line of counts for the rest
+    view = showless.mode_of(load_config(root).get("report"), show_all)
+    data["default_view"] = crashlog.guard("report: default view", lambda: showless.build(data, adv, pats, view), None, out_dir)
+    from . import scanparts     # the parts' counts after the review moved outcomes (scanparts.restate)
+    crashlog.guard("report: parts", lambda: scanparts.restate(data), None, out_dir)
     crashlog.guard("report: questions", lambda: (mattersfrom.questions(data.get("findings") or [], mattersfrom.known_sizes(
         data.get("profile"), data.get("table_definitions")), out_dir), flagged.loop_questions(data["flagged"], out_dir)), None, out_dir)
     (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
@@ -3695,7 +4000,7 @@ def report(
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
     sections = "".join(crashlog.guard(f"report: {n} section", fn, "", out_dir) for n, fn in (
         ("patterns", lambda: patterns_view.html_section(pats, detail)), ("scenarios", lambda: scenarios_view.html_section(scen)),
-        ("advisor", lambda: advisor_view.html_section(adv, detail)), ("groups", lambda: groups_html),
+        ("advisor", lambda: advisor_view.html_section(adv, detail, showless.hides(data.get("default_view"), "advisor", view))), ("groups", lambda: groups_html),
         ("kinds", lambda: kinds_pipeline.report_html(out_dir, data, root))))
     page = crashlog.guard("report: page", lambda: report_mod.render_html(data, sections), None, out_dir)
     page = page or f"<!doctype html><html><body><main>{sections}</main></body></html>"
@@ -3703,25 +4008,49 @@ def report(
     data = _with_incomplete(out_dir, data)      # what failed while the page was made is named on it too
     if data.get("could_not_finish") != missed:
         (out_dir / "findings.json").write_text(json.dumps(data, indent=1, ensure_ascii=False))
-    (out_dir / "report.html").write_text(_incomplete_html(data, page))
+    (out_dir / "report.html").write_text(_incomplete_html(data, page).replace(
+        "</main>", statedsizes.html_line(data.get("worth_sizes")) + "</main>", 1))      # how many tables had a real size; the ask
     from .apply.cli import decorate
     decorate(out_dir)      # plans written by `codecop apply` stay in the report
     table = Table(title="Findings", title_justify="left")
     for col in ("finding", "severity", "runs from", "location", "status", "best result"):
         table.add_column(col, overflow="fold")
+    pending = []        # measured, the review did not reach it: not a finding (showgate.py), one count line below the table
+    rest = 0
     for f in data["findings"]:
         if (f.get("kind") or "query") != "query":
+            continue
+        if (f.get("outcome") or {}).get("reason") == "measured_not_reviewed":
+            pending.append(f["finding"])
+            continue
+        if view != "all" and showless.finding_why(f):     # the rest: findings.json, report.html, --all
+            rest += 1
             continue
         colour = {"verified": "green", "rejected": "red", "failed": "red"}.get(f["status"], "yellow")
         table.add_row(f["finding"], f["severity"], _origin_label(f.get("origin")), f"{f['site']['file']}:{f['site']['line']}",
                       f"[{colour}]{report_mod.status_label(f)}[/{colour}]", f["summary"][:110])
-    console.print(table)
+    if table.row_count:     # the other kinds' findings are printed by _print_kinds and the lines below
+        console.print(table)
+    if rest:
+        console.print(f"{rest} other statement(s) looked at with no proven fix or measured problem: in report.html, and here with --all", markup=False, highlight=False)
+    if pending:
+        console.print(f"{len(pending)} measured, not reviewed yet (not findings, not counted; listed in report.html): "
+                      f"{', '.join(pending[:6])}{' …' if len(pending) > 6 else ''}", markup=False, highlight=False)
     from . import fixgroups
-    if flagged.headline(data.get("flagged")):
-        console.print(f"[yellow]{flagged.headline(data['flagged'])}[/yellow]", highlight=False)
-        for i in data["flagged"]["items"][:5]:
+    fl_shown = showless.shown_flagged(data.get("flagged"), view)        # the rest: one line of counts (showless.py)
+    if flagged.headline(fl_shown):
+        console.print(f"[yellow]{flagged.headline(fl_shown)}[/yellow]", highlight=False)
+        for i in fl_shown["items"][:5]:
             console.print(f"  {flagged.GROUP_WORDS[i['group']]:<29} {i['finding']} {i['file'].split('/')[-1]}:{i['line']}  "
                           f"{(i['estimate'] or i['evidence'])[:110]}", markup=False, highlight=False)
+    if view == "all":
+        for t in notmeasured.lines(data.get("not_measured"), limit=3):
+            console.print(t, markup=False, highlight=False)
+    else:
+        for t in showless.likely_lines(showless.split_not_measured(data.get("not_measured"))[0]):    # apart: likely, not proven
+            console.print(t, markup=False, highlight=False)
+        if showless.line(data.get("default_view")):
+            console.print(f"{showless.line(data['default_view'])}; all of it: {showless.all_hint()}", markup=False, highlight=False)
     fx = fixgroups.summary([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("engine") or "")
     hl = fixgroups.headline([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("table_suggestions"), data.get("engine") or "")
     if hl["fixes"]:
@@ -3729,22 +4058,44 @@ def report(
         # (fixgroups.proof_state): a trade-off, reads verified with the insert side not measured or a Low value fix never do.
         # The index advisor's Fixed suggestions count too: the report header's one number (fixgroups.headline)
         console.print(f"[green]Verified: {fixgroups.words(hl['fixes'], hl['call_sites'])}[/green] ({hl['statement_fixes']} from statements, "
-                      f"{hl['advisor_fixes']} from the index advisor; trade-offs, unmeasured insert sides and Low value fixes not counted).")
+                      f"{hl['advisor_fixes']} from the index advisor; trade-offs, unmeasured insert sides and fixes too small to matter not counted).")
+    from . import indexadd      # faster reads for write time and storage: their own count, never a verified fix
+    for i, x in enumerate(indexadd.items([f for f in data["findings"] if (f.get("kind") or "query") == "query"], data.get("table_suggestions"))):
+        if i == 0:
+            console.print(f"[cyan]Indexes to add: {hl['indexes']}[/cyan] (verified faster reads; each costs write time and storage; not counted as fixes).")
+        if i < 8:
+            console.print(f"  {x['id']} {x['table']}: {indexadd.words(x)}", markup=False, highlight=False)
     wo = data.get("worth") or {}
-    if any(wo.get(k) for k in ("negligible_gain", "already_indexed", "same_as_another")):
+    if any(wo.get(k) for k in ("negligible_gain", "already_indexed", "same_as_another", "rare_path")):
         # verified in the sandbox and taken out of Fixed (worth.py), said with the count so the drop is visible
-        console.print(f"Low value fixes (verified, not counted as fixes): {wo.get('negligible_gain', 0)} saving little at a plausible size · "
-                      f"{wo.get('already_indexed', 0)} already indexed · {wo.get('same_as_another', 0)} the same fix as another finding"
+        console.print(f"Nothing to fix (verified, not counted as fixes): {wo.get('negligible_gain', 0)} too small to matter at a plausible size · "
+                      f"{wo.get('already_indexed', 0)} already has an index · {wo.get('same_as_another', 0)} covered by the same fix as another finding"
+                      + (f" · {wo['rare_path']} rarely runs" if wo.get("rare_path") else "")
                       + (f" · {wo['index_ignores_other_filters']} doubtful (an index that ignores a joined filter)" if wo.get("index_ignores_other_filters") else ""))
         for g in fx["shared"][:5]:
             console.print(f"  {g['label']}: {g['text'][:120]}  ·  {len(g['sites'])} call sites", markup=False, highlight=False)
+    from .kinds import correctness_bugs
+    if correctness_bugs(data.get("kinds")):        # a wrong result measured: its own figure, never a verified fix
+        console.print(f"[red]Correctness bugs: {correctness_bugs(data.get('kinds'))}[/red] (shown in the sandbox; counted apart from verified fixes).")
+    from .kinds import SCALE, fails_at_scale
+    if fails_at_scale(data.get("kinds")):          # refused past a size the sandbox reached: its own figure
+        console.print(f"[red]{SCALE}: {fails_at_scale(data.get('kinds'))}[/red] (each breaks past the size it states; counted apart).")
+    from .kinds import is_bug, is_scale
+    from .likely import rare_label
+    for f in [f for f in data.get("findings") or [] if is_bug(f) or is_scale(f)][:10]:
+        site = f.get("site") or {}
+        console.print(f"  {f.get('finding') or f.get('id')} {site.get('file', '')}:{site.get('line', '')}  {str(f.get('title') or '')[:110]}"
+                      + (" [rare]" if rare_label(f) else ""),
+                      markup=False, highlight=False)
     _print_kinds(data)
     _print_resources(data)
     o = data.get("outcomes") or {}
     if o.get("ranked"):
         states = o["states"]
         sc = report_mod.state_count
-        console.print(f"{o['ranked']} ranked queries: [green]{sc(states['fixed'], 'fixed')}[/green] · [red]{sc(states['blocked'], 'blocked')}[/red] · "
+        ixq = int(o.get("fixed_index_suggestions") or 0)       # fixed by an added index: Indexes to add, not fixed
+        console.print(f"{o['ranked']} ranked queries: [green]{sc(states['fixed'] - ixq, 'fixed')}[/green] · "
+                      + (f"[cyan]{sc(ixq, 'index')}[/cyan] · " if ixq else "") + f"[red]{sc(states['blocked'], 'blocked')}[/red] · "
                       f"[yellow]{sc(states['not_judged'], 'not_judged')}[/yellow] · {sc(states['nothing_to_gain'], 'nothing_to_gain')}"
                       + (f". Held back most by: {', '.join(t['table'] for t in o['tables'][:3])}" if o.get("tables") else "") + ".")
         if o.get("fixed_on_unlike_data"):
@@ -3756,6 +4107,8 @@ def report(
     if data.get("engine_version_note"):
         console.print(f"[bold yellow]{data['engine_version_note']}.[/bold yellow]")
     console.print(f"[dim]{data['evidence_label']}.[/dim]")
+    for line in statedsizes.console_lines(data.get("worth_sizes")):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
     bm = data.get("benchmark") or {}
     if bm.get("not_benchmarked") or bm.get("baseline_failed"):
         console.print(f"[yellow]{bm['benchmarked']} of {bm['candidates']} candidates were benchmarked; {bm['not_benchmarked']} were not "
@@ -3766,13 +4119,28 @@ def report(
 def _print_kinds(data: dict) -> None:
     """One line per other kind of finding: its call sites and findings by state, correctness harm counted apart, and how
     many are hot, warm, cold or not known (heat.py) with where that came from."""
-    from . import kinds as kinds_mod
-    mix = ((data.get("heat") or {}).get("by_kind") or {})
+    from . import fixgroups, kinds as kinds_mod
+    nr = (data.get("parts") or {}).get("not_read") if isinstance(data.get("parts"), dict) else None
+    if isinstance(nr, dict) and nr.get("line"):     # before any count: what was not read (scanparts.not_read)
+        console.print(nr["line"], markup=False, highlight=False)
+    mix =((data.get("heat") or {}).get("by_kind") or {})
     for name, k in (data.get("kinds") or {}).items():
-        states = " · ".join(f"{n} {kinds_mod.STATE_WORDS[s].lower()}" for s, n in (k.get("states") or {}).items() if n)
+        states = " · ".join(f"{n} read from code, not tested" if name == "llm" and s == "not_judged" else fixgroups.state_count(n, s)
+                            for s, n in (k.get("states") or {}).items() if n)     # model calls are flagged from the code by design
         wrong = sum(n for h, n in (k.get("harm") or {}).items() if h in ("correctness", "both"))
-        console.print(f"{k.get('label') or name}: {k.get('sites', 0)} call sites, {k.get('findings', 0)} findings"
-                      + (f": {states}" if states else "") + (f"; {wrong} {kinds_mod.harm_words(name, 'correctness')}" if wrong else ""),
+        by = k.get("wrong_by") if isinstance(k.get("wrong_by"), dict) else None     # by what they are (kinds.family_of)
+        possible, good = int(k.get("possible") or 0), int(k.get("good_practice") or 0)
+        console.print(f"{k.get('label') or name}: {fixgroups.plural(k.get('sites', 0), k.get('unit') or 'call site')}, {fixgroups.plural(k.get('findings', 0), 'finding')}"
+                      + (f": {states}" if states else "")
+                      + (f" ({(k.get('states') or {}).get('fixed', 0)} proven" + (f" · {possible} possible" if possible else "")
+                         + (f" · {good} {fixgroups.GOOD_PRACTICE.lower()}" if good else "") + ")" if possible or good else "")
+                      + ("".join(f"; {n} {kinds_mod.FAMILY_WORDS.get(fam) or kinds_mod.harm_words(name, 'correctness')}"
+                                 for fam, n in by.items() if n) if by is not None else
+                         f"; {wrong} {kinds_mod.harm_words(name, 'correctness')}" if wrong else "")
+                      + (f"; {k['scale']} {kinds_mod.SCALE.lower()} (the size each breaks at is stated)" if k.get("scale") else "")
+                      + (f"; {k['lower_value']} {kinds_mod.LOWER_VALUE.lower()}, listed last" if k.get("lower_value") else "")
+                      + "".join(f"; {n} more in the {e} engine's report" for e, n in (k.get("elsewhere") or {}).items())
+                      + (f"; {k['not_looked_at']}" if k.get("not_looked_at") else ""),
                       markup=False, highlight=False)
         h = mix.get(name)
         if h and h.get("findings"):
@@ -3875,6 +4243,9 @@ def _where_time_went(times: dict, calls: list[dict], total_s: float) -> tuple[di
             + (f", report {stages['report'] / 60:.1f} min" if stages.get("report") else "")
             + f", the rest {other / 60:.1f} min.")
     return record, line
+
+
+STAGE_SKIPPED: dict[str, str] = {}      # stage -> why it returned without running (run_stage says "Skipped: ...")
 
 
 def _stage_summary(name: str, out_dir: Path) -> tuple[str, dict]:
@@ -4027,6 +4398,8 @@ def _upload_live(run, out_dir: Path) -> None:
     console.print(f"Uploaded {done.get('findings', 0)} findings and {done.get('call_sites', 0):,} call sites.")
     for g in done.get("unread_libraries") or []:
         console.print(f"  [yellow]{g.get('said')}[/yellow]")
+    for g in done.get("patched") or []:
+        console.print(f"  {g.get('said')}", markup=False, highlight=False)
     console.print(f"Dashboard: [bold]{done.get('url') or run.url}[/bold]")
 
 
@@ -4034,7 +4407,7 @@ def _upload_live(run, out_dir: Path) -> None:
 @crashlog.watched
 def scan(
     path: Path = typer.Argument(Path("."), help="Repository to scan."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory for the stage files. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory for the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: Optional[str] = typer.Option(None, "--engine", help="`auto` (every engine of the repository with SELECT sites; the default, "
                                          "`[scan] engine` in codecop.toml), clickhouse, postgres, sqlite or a comma list. More than one "
                                          "engine writes each engine's files to <out>/<engine>/."),
@@ -4055,8 +4428,9 @@ def scan(
                                              "the old one (never deleted from the ledger). `--fresh` alone: everything."),
     include_tooling: bool = typer.Option(False, "--include-tooling", help="Also judge scripts and tooling (left out by default, like "
                                          "tests and migrations)."),
-    agent: str = typer.Option(DEFAULT_AGENT, "--agent", help="The coding agent to run (default: claude)."),
-    model: Optional[str] = typer.Option(None, "--model"),
+    agent: str = typer.Option(DEFAULT_AGENT, "--agent", help="The coding agent to run: claude (anthropic), bedrock or codex (openai). "
+                              "Default: CODECOP_AGENT, then [agent] provider, then claude."),
+    model: Optional[str] = typer.Option(None, "--model", help="best, balanced, fast, or a model id. Default: CODECOP_MODEL, then [agent] model, then best."),
     include: list[str] = typer.Option([], "--path", help="Only scan this sub-path. Repeatable."),
     max_rows: int = typer.Option(2_000_000, "--max-rows"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Never ask: over the budget, spend the budget in value order."),
@@ -4083,6 +4457,13 @@ def scan(
                                                 "(after_time_budget \"continue\", the default) or left for --continue (\"stop\")."),
     continue_: bool = typer.Option(False, "--continue", help="Go on with the last scan of this out dir: what it measured and the "
                                    "answers it paid for are kept; only what is not measured yet runs."),
+    top_up: bool = typer.Option(False, "--top-up", help="Spend --budget on what the last scan of this out dir left for its "
+                                "budget: entry points no hunt read, statements not asked, leads not proven or reviewed, a pass "
+                                "skipped. Stored answers are reused; nothing is paid twice (budget_short.json lists the parts)."),
+    area: Optional[str] = typer.Option(None, "--area", metavar="N|PATH|wins", help="One step of the size plan (`--plan` lists "
+                                       "them): an area by its number (1 = busiest) or path, or `wins` (the measured gains' "
+                                       "reviews). Continues the last scan of the out dir; stored answers reused. Default "
+                                       "budget: the step's estimate, its high end."),
     skip_discover: bool = typer.Option(False, "--skip-discover", hidden=True, help="Set by a multi-engine scan: discover ran once for all."),
     over_choice: Optional[str] = typer.Option(None, "--over-choice", hidden=True, help="Set by a multi-engine scan: the answer the "
                                               "first engine got to the over-budget question (budget, all, none)."),
@@ -4090,6 +4471,13 @@ def scan(
     only: Optional[str] = typer.Option(None, "--only", metavar="KIND,...", help="Run only these kinds of finding: query (the database "
                                        "pipeline) and the other kinds (docs/kinds.md). Default: every kind on by default."),
     skip: Optional[str] = typer.Option(None, "--skip", metavar="KIND,...", help="Leave these kinds of finding out (query, ...)."),
+    llm_agent: bool = typer.Option(False, "--llm-agent", help="Model calls: also ask the agent what static code could not settle "
+                                   "(off by default; `[kinds.llm] agent_on = true` in codecop.toml does the same)."),
+    parts: Optional[str] = typer.Option(None, "--parts", metavar="PART,...", help="database (database queries: proven on the "
+                                        "database sandbox), code (code issues: proven without a database), frontend (the ui "
+                                        "kind: rendered in the render sandbox); both = database,code (the default, `[scan] "
+                                        "parts` changes it), all = every part. --only/--skip narrow it further. The report keeps the other part's results "
+                                        "of an earlier scan of the same --out, marked as such."),
     exec_level: Optional[str] = typer.Option(None, "--exec-level", metavar="LEVEL", help="replay | snippets | functions: how far "
                                              "a proof may run repository code (only in the exec container). Default: your config, "
                                              "else snippets; the repository's codecop.toml can only lower it (`codecop exec level`)."),
@@ -4109,8 +4497,10 @@ def scan(
     Settings under the agent table of codecop.toml (defaults in brackets):
     budget_usd [50]          one ceiling for the whole run, est. at API rates ("none": no ceiling)
     confirm_above_usd [100]  a budget above this, from settings, is confirmed once per repository
-    pr_budget_usd [5]        the budget of a --changed-since scan
-    concurrency [6], call_timeout_s [1800], min_call_usd [0.5]
+    pr_budget_usd [5]        the budget of a --changed-since scan (with no --budget: the least it gets)
+    pr_budget_scale [true], pr_budget_cap_usd [15]: a --changed-since scan with no --budget gets what its plan says
+                             reading the whole change once and one proof need, at least pr_budget_usd, at most the cap
+    concurrency [6], call_timeout_s [1800], min_call_usd [0.5], turn_usd [0.15] (held per call past the cap it is given)
     items_per_call           rank 40, observed 20, scenario 20 (loops: [loops] agent_sites_per_call 12, agent_rounds 3;
                              groups: [groupbench] agent_groups_per_call 8)
     limit_retries [6], limit_backoff_s [30], limit_backoff_max_s [600]: a 429 or 529 from the agent is backed off and
@@ -4122,7 +4512,10 @@ def scan(
 
     \b
     Under [scan]: engine ["auto": every engine of the repository], auto_min_sites [1], auto_embedded [true: SQLite too],
-    default_engine ["": statements with no engine take the engine of the tables they read, else the repository's].
+    default_engine ["": statements with no engine take the engine of the tables they read, else the repository's],
+    whole_repo_usd [40]: above it (the whole repository's upper estimate) a repository is large and its budget goes
+    busiest area first, one whole area at a time (`--plan` lists the steps, `--area N` runs one), area_min_entry_points [20].
+    ask ["flagged": the model is asked only about statements the free pass flags or could not measure; "all": every one].
     Under [baseline] (the free pass before any agent call: every valid SELECT planned on the sandbox schema, then one
     baseline each with the rules' and advisors' variants): enabled [true], scales ["0.1"], runs [1], fit_rounds [1],
     max_statements [0: all], limit_value [100], include_tooling [true]. Under [rank]: depth ["app"], shortlist_size.
@@ -4134,6 +4527,8 @@ def scan(
         _os.environ["CODECOP_PROJECT"] = project.strip()
     if isinstance(sibling, list) and sibling:
         _os.environ["CODECOP_SIBLINGS"] = _os.pathsep.join(str(p) for p in sibling)
+    if llm_agent is True:
+        _os.environ["CODECOP_LLM_AGENT"] = "1"      # load_config: [kinds.llm] agent_on, in this process and the engines'
     if isinstance(exec_level, str) and exec_level.strip():
         from .exec import LEVELS as _exec_levels
         if exec_level.strip() not in _exec_levels:
@@ -4144,7 +4539,15 @@ def scan(
     from .multi import scan_settings as _scan_settings
     scan_cfg = _scan_settings(load_config(root).get("scan"))
     engine = engine.strip() if isinstance(engine, str) and engine.strip() else str(scan_cfg["engine"] or "auto")
-    if continue_ is True:
+    global TOP_UP, AREA
+    TOP_UP = top_up is True
+    AREA = area.strip() if isinstance(area, str) and area.strip() else None
+    if AREA and (out_dir / "inventory.json").exists():
+        TOP_UP = True           # a step of the size plan continues the last scan: stored answers and reads are kept
+        if budget is None and max_budget is None and not (isinstance(scan_id, str) and scan_id):
+            from . import sizescan
+            budget = sizescan.area_budget(root, out_dir, AREA, load_config(root), console)
+    if continue_ is True or TOP_UP:
         resume = True           # finished stages, the bench checkpoint and the stored answers are kept
     if resume is not True and fresh is not True and not fresh_only and not changed_since and offline is not True and plan_only is not True \
             and not (isinstance(scan_id, str) and scan_id):
@@ -4168,6 +4571,25 @@ def scan(
     except kinds_mod.ContractError as e:
         err.print(f"[red]--only / --skip:[/red] {e}")
         raise typer.Exit(2)
+    from . import scanparts     # --parts database|code: the kinds and hunt passes of the parts (scanparts.py)
+    try:
+        parts = scanparts.parse(parts if isinstance(parts, str) else None)
+    except scanparts.PartsError as e:
+        err.print(f"[red]--parts:[/red] {e}")
+        raise typer.Exit(2)
+    if parts is None and not only and scanparts.default(load_config(root)) != scanparts.DEFAULT:
+        parts = scanparts.default(load_config(root))     # `[scan] parts` of codecop.toml, as if given with --parts
+    if parts and not only:      # a part named runs its kinds that are off by default (the frontend part's ui), unless disabled
+        kcfg = load_config(root).get("kinds") or {}
+        selected = list(selected) + [k.name for k in kinds_mod.all_kinds() if not k.default_on and not k.hidden
+                                     and k.name not in selected and scanparts.part_of_kind(k.name) in parts
+                                     and (kcfg.get(k.name) or {}).get("enabled", True) is not False
+                                     and k.name not in kinds_mod.parse_list(skip)]
+    selected = scanparts.kinds_of(selected, parts, named=bool(only))
+    scanparts.activate(parts)
+    if parts and not selected:
+        err.print(f"[red]--parts {','.join(parts)}:[/red] --only/--skip leave no kind of this part to run.")
+        raise typer.Exit(2)
     if isinstance(env_file, Path) and not offline and not (resume and (out_dir / "db_catalog.json").exists()):
         from .dbcli import pull as db_pull
         console.rule("[bold]real database (read-only)[/bold]", align="left")
@@ -4187,7 +4609,7 @@ def scan(
                 fresh_only=fresh_only if isinstance(fresh_only, str) else None, include_tooling=include_tooling is True,
                 over_choice=over_choice if isinstance(over_choice, str) and over_choice else None,
                 budget_basis=budget_basis if isinstance(budget_basis, str) and budget_basis else None,
-                kinds=selected)
+                kinds=selected, top_up=TOP_UP, area=AREA)
     if engine.strip().lower() == "auto" or "," in engine:
         # one full scan per engine, each in <out>/<engine>/ with its own live run, all under the one budget: the budget above
         # confirm_above_usd is confirmed once here (per repository), and the over-budget question is asked once, by the first
@@ -4196,9 +4618,16 @@ def scan(
         typed, value, where = _budget_of(root, budget, max_budget, changed=bool(changed_since))
         if not (offline or plan_only):
             value, where = _confirm_budget(root, typed, value, where, yes=yes is True)
+        from . import prbudget      # a pull request's budget scales with its change (decided by the engine that reads it)
+        prbudget.RULE = prbudget.rule(_agent_cfg(root), typed=typed, changed=bool(changed_since)) \
+            if value is not None and no_agent is not True else None
+        _pr_rule_line(prbudget.RULE)
         opts.update(budget="none" if value is None else f"{value:.4f}", max_budget=None, budget_basis=where)
         opts.pop("kinds")
-        opts.update(only=",".join(selected), skip=None, scan_settings=load_config(root).get("scan"))
+        opts.update(only=",".join(selected), skip=None, scan_settings=load_config(root).get("scan"),
+                    parts=",".join(parts) if parts else None)
+        if not (offline or plan_only):
+            scanparts.record(out_dir, selected, parts, live.load_scan_id(out_dir) if resume else "", carry=not changed_since)
         state: dict = {"choice": None}
 
         def one_engine(**kw):
@@ -4215,15 +4644,21 @@ def scan(
             POOL = budget_mod.Pool(value, concurrency if isinstance(concurrency, int) and concurrency > 0
                                    else _agent_cfg(root)["concurrency"])
         try:
-            return scan_engines(one_engine, discover, path=path, out=out, out_dir=out_dir, engine=engine, engine_version=engine_version,
-                                include=include, resume=resume, offline=offline, console=console, options=opts, pool=POOL)
+            scan_engines(one_engine, discover, path=path, out=out, out_dir=out_dir, engine=engine, engine_version=engine_version,
+                         include=include, resume=resume, offline=offline, console=console, options=opts, pool=POOL)
         finally:
             POOL = None
             if owns_deadline:
                 _bench_t.DEADLINE = None
+        if not offline:
+            from . import sizescan
+            sizescan.summary(root, out_dir, path, load_config(root), console, err)
+        return None
     # One id per scan: a resumed scan keeps its own, an engine of a multi-engine scan is handed the shared one.
     scan_id = scan_id or (live.load_scan_id(out_dir) if resume else "") or live.new_scan_id()
     live.save_scan_id(out_dir, scan_id)
+    if not (offline or plan_only):
+        scanparts.record(out_dir, selected, parts, scan_id, carry=not changed_since)  # parts.json: the parts asked, each part's last scan kept
     if not resume:
         from . import flips as flips_mod
         flips_mod.keep_previous(out_dir)        # the last scan's verdicts: a win that flips on the same data stays cautious
@@ -4257,6 +4692,27 @@ def scan(
         testdata_end.end()
     if run is not None and finished:
         _upload_live(run, out_dir)
+    if skip_discover is not True:       # an engine of a multi-engine scan: multi.py prints the whole repository's line
+        _print_coverage(out_dir)
+    if not offline and skip_discover is not True:      # an engine of a multi-engine scan: the scan says it once, at its end
+        from . import sizescan     # the size plan with each step's state (sizeplan.py)
+        sizescan.summary(root, out_dir, path, load_config(root), console, err)
+
+
+def _print_coverage(out_dir: Path) -> None:
+    """The compact coverage line at the end of a single-engine scan (as multi.py prints for several engines)."""
+    from . import coverage as coverage_mod
+    try:
+        cov = (json.loads((out_dir / "findings.json").read_text()).get("coverage") or {}).get("repository")
+    except (OSError, ValueError, AttributeError):
+        return
+    if isinstance(cov, dict) and cov.get("sites") is not None:
+        line = coverage_mod.scan_line(cov)
+        console.print(f"{line[:1].upper()}{line[1:]}; detail: codecop coverage {out_dir}", markup=False, highlight=False)
+        from rich.markup import escape
+        from . import coverage_parts     # what failed, said plainly (the scan still exits 0 when it produced results)
+        for f in coverage_parts.lines(cov):
+            console.print(f"[{'yellow' if f.startswith('Run budget') else 'red'}]{escape(f)}[/]", highlight=False, soft_wrap=True)
 
 
 def _head_commit(root: Path) -> str:
@@ -4377,7 +4833,32 @@ def _sandbox_set_aside(root: Path, out_dir: Path) -> tuple[dict[str, str], dict[
             else:
                 notes[sid] = (f"sandbox (free, before any agent call): {what} {finding} read {float(m['baseline_bytes'] or 0):,.0f} "
                               f"bytes a run; rule variants: {', '.join(v for v in m['verdicts'] if v) or 'none'}")
+    _ask_flagged(root, out_dir, aside, notes)
     return aside, notes
+
+
+def _ask_flagged(root: Path, out_dir: Path, aside: dict, notes: dict) -> None:
+    """`[scan] ask = "flagged"` (askflags.py): a statement the free pass measured with no flag is not asked about; the flags
+    of the others go into their prompt. ask_flags.json says what was measured, flagged, left out. "all" changes nothing."""
+    from . import askflags, multi
+    scan_cfg = multi.scan_settings(load_config(root).get("scan"))
+    if askflags.mode_of(scan_cfg) != "flagged":
+        (out_dir / askflags.FILE).unlink(missing_ok=True)       # an earlier flagged scan's flags do not describe this one
+        return
+    try:
+        doc = askflags.compute(out_dir, scan_cfg=scan_cfg)
+    except Exception as e:      # noqa: BLE001 -- no flags: every statement is asked, as with "all"
+        err.print(f"[yellow]  ask = flagged: the flags could not be computed ({type(e).__name__}: {e}); every statement is asked.[/yellow]")
+        return
+    left = askflags.leave_out(doc, list(doc.get("sites") or {}))
+    for sid, why in left.items():
+        aside.setdefault(sid, why)
+    for sid, got in (doc.get("sites") or {}).items():
+        if got["state"] == "flagged" and sid not in aside:
+            notes[sid] = ((notes.get(sid) or "") + f"\nflagged by the free measurement: {', '.join(got['flags'])}").strip()
+    askflags.save(out_dir, doc, {"left_out": len(left)})
+    console.print(f"  [bold]ask = flagged:[/bold] {askflags.line(doc)}; {len(left):,} call sites not asked (measured, nothing flagged).",
+                  highlight=False)
 
 
 def _loops_todo(root: Path, out_dir: Path, engine: str, fresh=False, version: str | None = None) -> tuple[dict | None, list]:
@@ -4470,12 +4951,36 @@ def _measured_excess(out_dir: Path, inv: dict) -> None:
             words = shapes_mod.REASONS.get(o.get("reason"), ("", o.get("reason"), ""))[1]
             shape_notes.setdefault(p["site_id"], []).append(f"{p.get('rule')}: {words}" + (f" ({(p.get('result') or {}).get('summary')})"
                                                                                        if (p.get("result") or {}).get("summary") else ""))
+    from . import askflags      # ask = "flagged": the rules each site's statement tripped, quoted in its question
+    flagged = {sid: got["flags"] for sid, got in ((askflags._load(out_dir / askflags.FILE) or {}).get("sites") or {}).items()
+               if got.get("state") == "flagged"}
     for s in inv.get("call_sites") or []:
+        if s.get("id") in flagged:
+            s["ask_flags"] = flagged[s["id"]]
         if s.get("id") in excess:
             s["measured_excess"] = excess[s["id"]]
             s["measured_baseline"] = measured[s["id"]]
         if s.get("id") in shape_notes:
             s["shape_notes"] = shape_notes[s["id"]][:3]
+
+
+def _measured_problems(out_dir: Path) -> set[str]:
+    """Statements the first look measured as a problem with no variant (blocked, on a real table definition)."""
+    try:
+        outcomes = json.loads((out_dir / "bench.json").read_text()).get("outcomes") or {}
+    except (OSError, ValueError, AttributeError):
+        return set()
+    labels = {k for k, o in outcomes.items() if isinstance(o, dict) and o.get("state") == "blocked"
+              and o.get("reason") in ("no_variant_proposed", "fix_not_asked")}
+    try:        # the baseline pass's labels (B-...) name its statements; the queue asks by call site id
+        stmts = json.loads((out_dir / "baseline.json").read_text()).get("statements") or []
+    except (OSError, ValueError, AttributeError):
+        stmts = []
+    out = set(labels)
+    for s in stmts:
+        if isinstance(s, dict) and s.get("finding") in labels:
+            out |= {str(x) for x in s.get("site_ids") or []}
+    return out
 
 
 def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth: str, include: list[str], fresh, estimator,
@@ -4502,16 +5007,21 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
         aside = [{"id": c["id"], "why": set_aside[c["id"]]} for c in plan.items if c["id"] in set_aside]
         plan.batches = rank_mod.value_batches(keep, plan.batch_size) if plan.depth != "top" else ([keep] if keep else [])
     items = []
+    problems = _measured_problems(out_dir)
     for c in plan.items:
         m = c.get("measured") or {}
         items.append(budget_mod.item("statement", c["id"], label=f"{c['file']}:{c['line']}", file=c["file"], line=c["line"],
                                      share=float(m.get("share_of_read_bytes") or 0) or None, path=bool(c.get("on_path")), score=c.get("score", 0),
                                      low=c["id"] in SCAN_CHEAP_SMALL))
+        if c["id"] in problems:
+            items[-1]["problem"] = True     # measured, no fix asked yet: its fix is among the first things bought
     rank_path = out_dir / "rank.json"
     rank_data = json.loads(rank_path.read_text()) if rank_path.exists() else None
     from . import assemble as assemble_mod
     sites_now = {s["id"]: s for s in inv.get("call_sites") or [] if s.get("id")}
     for sid in assemble_mod.todo(rank_data, inv, asked_again=False):
+        if set_aside and sid in set_aside:
+            continue        # ask = flagged: a variant of its family was measured with nothing flagged (askflags.py)
         s = sites_now.get(sid) or {}
         # set aside as built at run time by an earlier rank: written out from its builder by the assembled pass (assemble.py)
         items.append(budget_mod.item("assembled", sid, label=f"{s.get('file', '')}:{s.get('line', 0)}", file=s.get("file", ""),
@@ -4557,12 +5067,16 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
                      for p in ((lplan or {}).get("patterns") or {}).get("patterns") or []}
         reused["loop"] = ((lplan or {}).get("sync") or {}).get("restored", 0)
         for e, m in loops:
+            if not changed_mod.keeps(m["site_id"]):
+                continue        # --changed-since: a loop member the change does not reach is not asked on its money
             items.append(budget_mod.item("loop", m["site_id"], label=f"{e.get('id') or e['fingerprint']} {m.get('file', '')}:{m.get('line', 0)} ({m['ask']})",
                                          file=m.get("file", ""), line=m.get("line", 0), path=True, share=pat_share.get(e["fingerprint"]) or None,
                                          why=f"loop member, asked for its {m['ask']}" if not pat_share.get(e["fingerprint"]) else ""))
         gplan, groups_todo = _groups_todo(root, out_dir, fresh, version)
         reused["group"] = ((gplan or {}).get("sync") or {}).get("restored", 0)
         for g in groups_todo:
+            if changed_mod.ACTIVE is not None and not any(changed_mod.keeps(s) for m in g.get("members") or [] for s in m.get("site_ids") or []):
+                continue        # --changed-since: a group none of whose statements the change reaches
             items.append(budget_mod.item("group", g["id"], label=f"{g['id']} {g.get('table', '')}", units=int(g.get("runnable_members") or 1),
                                          path=True, share=float((g.get("measured") or {}).get("share_of_read_bytes") or 0) or None))
     except Exception as e:      # noqa: BLE001 -- a loop or group plan that cannot be made is said, never a failed scan
@@ -4582,7 +5096,9 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
         items.append(budget_mod.item("table_profile", "profile", label=f"{'up to ' if upper else ''}{tables} tables", units=tables, group="profile"))
     areas = rank_mod.group_areas(inv)[:80]
     stored = (rank_mod._read_json(out_dir / rank_mod.AREAS_FILE, {}) or {}).get("areas") or {}
-    if areas and (fresh is True or any(a["path"] not in stored for a in areas)) and not any(a.get("basis") == "agent" for a in inv.get("areas") or []):
+    # the code areas are asked inside the rank step: with no statement to rank they are never asked
+    if areas and (fresh is True or any(a["path"] not in stored for a in areas)) and not any(a.get("basis") == "agent" for a in inv.get("areas") or []) \
+            and _has_selects(out_dir, engine):
         items.append(budget_mod.item("areas", "areas", label=f"{len(areas)} code areas", group="areas"))
     if sandbox_notes:
         for c in plan.items:
@@ -4618,16 +5134,18 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
           changed_since: str | None = None, skip_discover: bool = False, top=10, shortlist_size=40, agent=DEFAULT_AGENT, model=None,
           max_rows=2_000_000, max_budget=None, yes=False, depth=None, concurrency=None, upload=None, budget=None, no_agent=False,
           plan_only=False, review_profile=False, fresh=False, fresh_only=None, include_tooling=False, over_choice=None,
-          budget_basis=None, kinds=None) -> bool:
+          budget_basis=None, kinds=None, top_up=False, area=None) -> bool:
     """The stages, each reported as started and finished (or failed). True when the run reached the report. `kinds`: the
     kinds of finding to run (kinds.selection): `query` is the database pipeline; None runs every kind on by default."""
-    global RUN
-    from . import budget as budget_mod, verdicts as verdicts_mod
+    global RUN, REVIEWER
+    from . import budget as budget_mod, stages as stages_mod, verdicts as verdicts_mod
     from . import kinds as kinds_mod
     from .kinds import pipeline as kinds_pipeline
     kinds = list(kinds) if isinstance(kinds, (list, tuple)) else kinds_mod.selection(None, None, load_config(path.resolve()).get("kinds"))
     query_on = kinds_mod.QUERY in kinds
     other_kinds = [n for n in kinds if n != kinds_mod.QUERY]
+    from . import scanparts     # the report also keeps a part an earlier scan of this out dir ran (--parts)
+    report_kinds = ",".join(scanparts.report_kinds(out_dir, kinds))
     global REPORT_SO_FAR
 
     def report_so_far() -> None:
@@ -4635,7 +5153,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         (written again at the end)."""
         console.rule("[bold]report so far[/bold]", align="left")
         try:
-            report(path=path, out=out, kinds=",".join(kinds))
+            report(path=path, out=out, kinds=report_kinds)
         except typer.Exit:
             pass
         console.print(f"  Report so far: {out_dir / 'report.html'} (written again when the rest is measured)", markup=False, highlight=False)
@@ -4675,44 +5193,42 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             marker.unlink(missing_ok=True)        # a stage that is run again is not a failure until it fails again
         except OSError:
             pass
+
+        def could_not(reason: str, code) -> None:
+            if name in stages_mod.REQUIRED:
+                failed("Stage failed" if code is not None else "Stage crashed", **({"exit_code": code} if code is not None else {}))
+                return
+            # every stage but discover (stages.py): the scan goes on to the report with what the other stages finished
+            _event(name, "failed", "failed", "Could not finish", {"reason": reason, "duration_s": round(time.monotonic() - started, 1)})
+            err.print(f"[yellow]  {title} could not finish ({reason}); the scan continues with what it has.[/yellow]")
         try:
-            call()
-        except typer.Exit as e:
-            if e.exit_code:
-                failed("Stage failed", exit_code=e.exit_code)
-            raise
+            finished = stages_mod.run(name, call, out_dir=out_dir, title=title.split(" ", 1)[1] if " " in title else title,
+                                      on_fail=could_not)
         except KeyboardInterrupt:
             failed("Interrupted")
             raise
-        except Exception as e:
-            failed("Stage crashed", error=type(e).__name__)
-            if name == "discover":
-                crashlog.record(out_dir, title, e)
-                raise
-            # what the earlier stages finished is kept: the run goes on to the report with what exists, this step is named
-            # there as "could not finish" (internal error <id>)
-            fid = crashlog.fault(title.split(" ", 1)[1] if " " in title else title, e, out_dir)
-            err.print(f"[red]  {title} could not finish:[/red] internal error {fid}: {crashlog.reason_of(e)} "
-                      f"({out_dir / crashlog.ERRORS_FILE}). The scan continues with what the earlier stages finished.")
-            return
         finally:
             _stage_time(stage_times, name, title, out_dir, time.monotonic() - started)
-        label, counts = _stage_summary(name, out_dir)
-        _event(name, "finished", "finished", label, {**counts, "duration_s": round(time.monotonic() - started, 1)})
+        if finished and not (out_dir / f"{file}.json").exists():
+            # a stage that returned without its file did not run (e.g. table sizes not started for budget): said, not an error
+            why = STAGE_SKIPPED.pop(name, "") or "not run"
+            _event(name, "finished", "skipped", f"Skipped: {why}", {"skipped": why, "duration_s": round(time.monotonic() - started, 1)})
+        elif finished:
+            label, counts = _stage_summary(name, out_dir)
+            _event(name, "finished", "finished", label, {**counts, "duration_s": round(time.monotonic() - started, 1)})
 
     def step(call) -> None:
         """A paid extra inside the scan: its failure (or the budget) never stops the run; what it has is kept."""
-        try:
-            call()
-        except typer.Exit as e:
-            if e.exit_code:
-                err.print(f"[yellow]  that step stopped (exit {e.exit_code}); the scan continues with what it has.[/yellow]")
-        except Exception as e:      # noqa: BLE001 -- one step must not lose the run
-            where = crashlog.record(out_dir, getattr(call, "__name__", "step"), e)
-            crashlog.mark(out_dir, "agent step", crashlog.reason_of(e))
-            err.print(f"[yellow]  that step stopped ({type(e).__name__}: {e}); the scan continues with what it has."
-                      + (f" Traceback: {where}" if where else "") + "[/yellow]")
+        stages_mod.run("agent step", call, out_dir=out_dir, on_fail=lambda reason, code: err.print(
+            f"[yellow]  that step stopped ({reason}); the scan continues with what it has.[/yellow]", highlight=False))
 
+    errors = stages_mod.check_settings(load_config(root))
+    if errors:
+        # every setting a stage reads, refused before anything runs or is spent (stages.py), not halfway through the scan
+        for e in errors:
+            err.print(f"[red]codecop.toml {e}[/red]", highlight=False)
+        raise typer.Exit(2)
+    stages_mod.start(out_dir)
     if not skip_discover:
         run_stage("discover", "1/7 discover", "inventory",
                   lambda: discover(path=path, out=out, fmt="table", engine=engine, include=include, limit=10,
@@ -4744,6 +5260,15 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         if resume and (out_dir / "rank.json").exists() and changed_mod.scope_of(out_dir) is None:
             err.print(f"[red]{out_dir / 'rank.json'} is from a full scan.[/red] Use another --out for a --changed-since scan.")
             raise typer.Exit(2)
+    from . import changed as scope_mod
+    scope_mod.record(out_dir)       # scope.json: a scan with no rank stage (--no-agent) still says what it was scoped to
+    from . import hunt as hunt_scope_st, huntscope
+    try:
+        hunt_scope = huntscope.record(root, out_dir, hunt_scope_st.settings_of(load_config(root)))
+    except ValueError:
+        hunt_scope = huntscope.record(root, out_dir, {})
+    if hunt_scope is not None and not no_agent:
+        console.print(f"  {huntscope.describe(hunt_scope)}", markup=False, highlight=False)
 
     # ---- the budget, the plan and the one question ----------------------------------------------------------------
     cfg = _agent_cfg(root)
@@ -4763,6 +5288,11 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                   "step, and every query of app and job code is judged in value order.[/yellow]")
     concurrency = concurrency if isinstance(concurrency, int) and concurrency > 0 else cfg["concurrency"]
     typed, budget_usd, where = _budget_of(root, budget, max_budget, changed=bool(changed_since))
+    from . import prbudget
+    if not budget_basis:                # one engine: its own rule (a multi-engine scan's is set before its engines start)
+        prbudget.RULE = prbudget.rule(cfg, typed=typed, changed=bool(changed_since)) \
+            if budget_usd is not None and not no_agent else None
+        _pr_rule_line(prbudget.RULE)
     if budget_basis:
         where = budget_basis            # a multi-engine scan's: confirmed there, once for the repository
     fresh_spec = verdicts_mod.parse_fresh(fresh_only) if fresh_only else (True if fresh else False)
@@ -4811,17 +5341,24 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                          align="left")
             started_first = time.monotonic()
             try:
-                first()
-                measured_first = (out_dir / "bench.json").exists()
-            except typer.Exit:
-                measured_first = False
+                measured_first = stages_mod.run("baseline" if base_on else "measure_first", first, out_dir=out_dir,
+                                                title="baseline pass") and (out_dir / "bench.json").exists()
             finally:
                 _stage_time(stage_times, "baseline" if base_on else "measure_first", "baseline pass", out_dir,
                             time.monotonic() - started_first)
     aside, notes = _sandbox_set_aside(root, out_dir) if measured_first else ({}, {})
+    if not measured_first and query_on and (out_dir / "bench.json").exists():
+        _ask_flagged(root, out_dir, aside, notes)       # --plan and --resume: an earlier free pass's measurement prices the flagged order
     global SCAN_SET_ASIDE
     SCAN_SET_ASIDE = set(aside)
-    estimator = budget_mod.Estimator(cfg, budget_mod.load_ledger(out_dir))
+    estimator = budget_mod.Estimator(cfg, budget_mod.load_ledger(out_dir), out_dir)
+    if AREA and not no_agent:
+        from . import sizescan      # `--area N`: the step's area first, so every pick below is this step's (sizeplan.py)
+        try:
+            sizescan.early_scope(root, out_dir, inv, AREA, load_config(root))
+        except sizescan.NoSuchArea as e:
+            err.print(f"[red]--area {AREA}:[/red] {e}")
+            raise typer.Exit(2)
     if query_on:
         queue = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=fresh_spec, estimator=estimator, cfg=cfg,
                              set_aside=aside, sandbox_notes=notes)
@@ -4834,7 +5371,73 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     queue["items"] += kinds_pipeline.queue_items(root, out_dir, inv, own_kinds, load_config(root).get("kinds"),
                                                  verdicts=verdicts_mod.Store(out_dir), fresh=fresh_spec,
                                                  log=lambda t: err.print(f"[yellow]  {t}[/yellow]"))
+    if not no_agent and (not sharedkinds.active() or sharedkinds.owner()):
+        from . import hunt as hunt_mod      # the hunt's one call (hunt.py): its leads are measured first
+        try:
+            from . import prover as prover_mod      # then a replica of each lead no verifier measures (prover.py)
+            from . import sizeplan as _sp     # a pull request's change (or an area): the passes it needs
+            hunt_st = _sp.hunt_settings(out_dir, hunt_mod.settings_of(load_config(root)), cfg)
+            if huntscope.runs(out_dir, kinds, "hunt"):     # the kinds chosen, and on a pull request a change with code
+                queue["items"] += hunt_mod.queue_items(out_dir, hunt_st, top_up=TOP_UP) + prover_mod.queue_items(out_dir, hunt_st)
+            from . import generalhunt, generalprove     # the general pass and its prover: items of their own
+            gen_st = generalhunt.settings_of(load_config(root))
+            if huntscope.runs(out_dir, kinds, "general"):
+                from . import checklist
+                queue["items"] += generalhunt.queue_items(out_dir, gen_st) + generalprove.queue_items(out_dir, gen_st)
+                queue["items"] += checklist.queue_items(out_dir, checklist.settings_of(load_config(root)))
+                from . import findcli       # the finders' questions (finders/ask.py): their own queue kind
+                queue["items"] += findcli.queue_items(root, out_dir, load_config(root))
+        except ValueError as e:
+            err.print(f"[yellow]  hunt: {e}[/yellow]")
+    if TOP_UP and not AREA:
+        from . import topup     # only the parts the last scan left for money
+        queue["items"] = topup.keep(queue["items"], out_dir)
+    pr_choice = None
+    if prbudget.RULE and not no_agent and budget_usd is not None and not TOP_UP and not AREA \
+            and (not sharedkinds.active() or sharedkinds.owner()):
+        # a pull request's budget scales with its change (prbudget.py): the engine that reads it decides, for the scan
+        pr_choice = _pr_budget(root, out_dir, queue["items"], estimator, cfg, budget_usd, kinds)
+        if pr_choice["raised"]:
+            added = round(pr_choice["budget_usd"] - budget_usd, 4)
+            budget_usd = pr_choice["budget_usd"]
+            if POOL is not None and POOL.budget is not None:
+                POOL.budget = POOL.budget + added           # engines side by side share the raised total
+            else:
+                prbudget.raise_by(added)                    # engines one after the other: the next ones get it (multi.py)
+        where = pr_choice["why"]
     billing = budget_mod.billing_mode()
+    from . import scanplan      # one budget plan for the scan: measured wins' reviews first, then shares by weight
+    split_part = None
+    size_part = None            # the size plan (sizeplan.py): a large repository's budget goes busiest area first
+    scan_budget = POOL.budget if POOL is not None and POOL.budget is not None else budget_usd
+    if not no_agent and not (changed_since and not AREA):     # a pull request is scoped by its change, not by the busiest areas
+        from . import sizescan
+        size_part = sizescan.part(root, out_dir, inv, queue["items"], estimator, cfg, load_config(root), err)
+    if not no_agent and budget_usd is not None and not plan_only:
+        from . import sceptic as _sc
+        per_review = (_sc.estimate(load_config(root), estimator.ledger) or (0.0, 0.0))[0]
+        want = scanplan.demand(out_dir, queue["items"], per_review, shared_kinds=not sharedkinds.active() or sharedkinds.owner())
+        want["reading"] = budget_mod.reading_usd(queue["items"], estimator)     # a pull request reads its change first
+        if size_part is not None:
+            want["size"] = size_part
+        if POOL is not None and POOL.names:
+            split_part = scanplan.exchange(POOL, engine, want, float(cfg["min_call_usd"]),
+                                           0.0 if getattr(POOL, "ask_first", False) else 60.0 * float(_scan_cfg_of(root)["split_wait_min"]),
+                                           log=lambda t: console.print(f"  {t}", markup=False, highlight=False))
+        else:
+            split_part = scanplan.split(budget_usd, {engine: want}, float(cfg["min_call_usd"]))[engine]
+    size_scope = None
+    if size_part is not None:
+        # large (or one step asked for): only the areas the budget covers, in order; this engine's share by their cost
+        from . import sizescan
+        try:
+            size_scope = sizescan.scope(root, out_dir, inv, engine, size_part, scan_budget, split_part, queue, pool=POOL, area=AREA,
+                                        top_up=TOP_UP, config=load_config(root), agent_cfg=cfg, console=console, dry=plan_only is True)
+        except sizescan.NoSuchArea as e:
+            err.print(f"[red]--area {AREA}:[/red] {e}")
+            raise typer.Exit(2)
+        if size_scope is not None and split_part is not None and size_scope.get("share") is not None:
+            split_part = {**split_part, "share": size_scope["share"]}
     if POOL is not None and sharedkinds.active() and not sharedkinds.owner() and not no_agent:
         # engines side by side: an engine after the first plans after the first engine's plan, with its over-budget answer
         # (a scan that asks nothing has no such answer to wait for: its first look's results and its proof go on)
@@ -4843,26 +5446,82 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         over_choice = over_choice if over_choice in ("budget", "all", "none") else (POOL.choice or "budget")
     if POOL is not None and POOL.budget is not None and budget_usd is not None:
         # engines side by side: --budget is the scan's total; this engine plans with what the engines before it left
-        scan_total, budget_usd = budget_usd, POOL.plan_share()
-        where = f"{where}; what is left of the scan's ${scan_total:,.2f} for every engine"
-    p = budget_mod.plan(queue["items"], budget_usd, estimator, concurrency=concurrency, items_per_call=cfg["items_per_call"])
+        if split_part is not None and POOL.names:
+            # one plan per scan (scanplan.py): this engine's share; what it does not spend goes to the others at its end
+            # the pool's total: a pull request's may have grown with its change in the engine that reads it (prbudget.py)
+            scan_total, budget_usd = POOL.budget, float(split_part.get("share") or 0.0)
+            where = f"{where}; this engine's share of the scan's ${scan_total:,.2f} (budget_split.json)"
+        else:
+            scan_total, budget_usd = budget_usd, POOL.plan_share()
+            where = f"{where}; what is left of the scan's ${scan_total:,.2f} for every engine"
+    from . import provemore, sceptic
+    from . import likely        # each tier lead is read twice (likely.py), from the same reserve
+    # the tier reads the leads where the hunts ran: an engine that does not run them keeps nothing for it
+    # a full scan: the leads its reading passes are expected to raise (a pull request keeps the earlier prior)
+    passes = 0 if changed_since else sum(1 for it in queue["items"] if it.get("kind") in budget_mod.FULL_READING)
+    tier_usd = likely.money(out_dir, load_config(root), estimator.ledger, passes=passes) \
+        if huntscope.runs(out_dir, kinds) and (not sharedkinds.active() or sharedkinds.owner()) else 0.0
+    wins_usd = float((split_part or {}).get("review_first") or 0.0)
+    tier_need = tier_usd
+    if passes and budget_usd is not None and tier_usd and not no_agent:
+        # a full scan: the tier's two reviews of the expected leads are kept from what the reading passes, the finders'
+        # questions, one proof and the questions' share leave (budget.plan's first pass); more proofs and the other
+        # questions come after it. The tier's real need is kept as soon as the reading answers (generalcli._keep_tier)
+        measured_keep = sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir), cfg["min_call_usd"],
+                                        budget_usd, 0.0, wins_usd=wins_usd)
+        p0 = budget_mod.plan([dict(it) for it in queue["items"]], budget_usd, estimator, concurrency=concurrency,
+                             items_per_call=cfg["items_per_call"], reserve=(measured_keep, measured_keep))
+        tier_usd = round(min(tier_usd, max(budget_usd - measured_keep - float(p0.get("first_pass_usd") or 0.0), 0.0)), 2)
+    review_keep = 0.0 if no_agent or not sceptic.reviews_any(kinds) else sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir),
+                                                       cfg["min_call_usd"], budget_usd, tier_usd, wins_usd=wins_usd)
+    p = budget_mod.plan(queue["items"], budget_usd, estimator, concurrency=concurrency, items_per_call=cfg["items_per_call"],
+                        reserve=(review_keep, review_keep))
+    p["reserve_tier_usd"] = tier_usd if review_keep else 0.0     # the likely tier's part of it: released once its leads are known
+    p["tier_need_usd"] = tier_need if review_keep else 0.0
     committed = 0.0
     if POOL is not None and budget_usd is not None:
         # what this engine expects to spend (the middle of its estimate, not the high end): the engines that plan after it
         # share the rest, and what it does not spend is given back when its questions are asked (POOL.release)
-        committed = budget_mod.expected_spend(p)
+        # with one plan per scan: the whole share (its wins' reviews are held for it until its review is done)
+        committed = budget_usd if split_part is not None and POOL.names else budget_mod.expected_spend(p)
         POOL.commit(committed)
     console.rule("[bold]3/7 plan[/bold]", align="left")
+    from . import sceptic
     for line in budget_mod.plan_lines(p, billing, pulled=pulled, budget_basis=where, cached=queue["answered_before"],
-                                      set_aside=queue["set_aside"]):
+                                      set_aside=queue["set_aside"],
+                                      review=None if no_agent else sceptic.estimate(load_config(root), estimator.ledger, budget_usd)):
         console.print(line, markup=False, highlight=False, soft_wrap=True)
+    if not changed_since and size_scope is None and not no_agent and passes:     # what the money left reads (readmore.py)
+        from . import readmore
+        if (line := readmore.plan_for(root, out_dir, estimator, budget_usd, p, passes)):
+            console.print(line, markup=False, highlight=False, soft_wrap=True)
+    if pr_choice is not None:
+        pr_choice["reads"] = dict(zip(("fit_usd", "all_usd", "fit_items", "items"), prbudget.reading_fit(p)))
+    if changed_since and prbudget.plan_line(pr_choice, p):     # which budget a pull request got and why, what of it it reads
+        console.print(prbudget.plan_line(pr_choice, p), markup=False, highlight=False, soft_wrap=True)
+    if size_scope is not None:      # `--area N`: its three stages in the order they spend (sizescan.stage_lines)
+        for line in sizescan.stage_lines(p, size_scope):
+            console.print(line, markup=False, highlight=False, soft_wrap=True)
+    for line in scanparts.plan_lines(p, scanparts.active() or [q for q in scanparts.PARTS
+                                                               if any(scanparts.part_of_kind(k) == q for k in kinds)]):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
+    no_route = ""
+    if not no_agent:
+        from . import generalhunt, generalprove
+        try:
+            gen_on = generalhunt.on(generalhunt.settings_of(load_config(root)))
+        except ValueError:
+            gen_on = False
+        no_route = generalprove.NO_ROUTE if gen_on and not generalprove.has_route(out_dir) else ""
+        if no_route:
+            console.print(f"  {no_route}", markup=False, highlight=False, soft_wrap=True)
     sandbox_est = None
     if measured_first:
         took = float((json.loads((out_dir / "bench.json").read_text()).get("duration_s") or 0)) if (out_dir / "bench.json").exists() else 0.0
         console.print(f"  sandbox           measured first in {took / 60:.0f} min (free); the proof after the agent measures only what it answers",
                       markup=False, highlight=False)
     else:
-        sandbox_est = _sandbox_estimate(out_dir)
+        sandbox_est = _sandbox_estimate(out_dir) if query_on else None     # `--parts code`: no database sandbox
         if sandbox_est:
             console.print(f"  sandbox           est. {sandbox_est['low_s'] / 60:.0f}–{sandbox_est['high_s'] / 60:.0f} min to prove "
                           f"({'learned from the last bench of this out dir' if sandbox_est['basis'] == 'learned' else 'first-run estimate'})",
@@ -4871,6 +5530,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                                                    "set_aside": queue["set_aside"], "sandbox_set_aside": queue["sandbox_set_aside"],
                                                    "order": "share of database reads" if pulled else "request paths first",
                                                    "measured_first": measured_first, "no_agent": bool(no_agent),
+                                                   **({"general_not_measured": no_route} if no_route else {}),
+                                                   **({"pr_budget": pr_choice} if pr_choice is not None else {}),
+                                                   **(sizescan.plan_extra(out_dir) if size_scope is not None else {}),
                                                    **({"sandbox_estimate": sandbox_est} if sandbox_est else {})})
     _event("run", "progress", "agent.plan", f"{p['items']:,} items to judge, est. ${p['est_low_usd']:,.2f}–{p['est_high_usd']:,.2f}",
            {"items": p["items"], "est_low_usd": p["est_low_usd"], "est_high_usd": p["est_high_usd"], "budget_usd": budget_usd,
@@ -4891,7 +5553,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if choice == "all":
         budget_usd = None
     no_agent = choice == "none"
-    over = p["over_budget"] and choice == "budget"
+    # a top-up asks only what its plan chose, as a run over its budget does: a pass outside it is not asked; so does a scan
+    # limited to areas (sizeplan.py): nothing outside them
+    over = (p["over_budget"] and choice == "budget") or (TOP_UP and not no_agent) or (size_scope is not None and not no_agent)
     total_items = sum(int(it.get("units") or 1) for it in p["queue"])
 
     def on_call(call: dict, run) -> None:
@@ -4910,6 +5574,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if not no_agent:
         RUN = budget_mod.Run(out_dir, budget_usd, settings=cfg, billing=billing, run_id=scan_id or "", on_call=on_call, basis_text=where,
                              pool=POOL)
+        if pr_choice is not None:
+            RUN.record["pr_budget"] = pr_choice     # findings.json agent_budget.pr_budget: the comment says it
         console.print("  Ctrl-C now spends nothing.", markup=False, highlight=False)
         wait = float(cfg["api_key_first_run_wait_s"])
         if billing == "api_key" and ask_ok and wait > 0 and not budget_mod.ledger_total(budget_mod.load_ledger(out_dir)):
@@ -4919,6 +5585,12 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         console.print("  Free look: nothing is asked; every item above is listed as not asked yet, with its estimate.", markup=False,
                       highlight=False)
     chosen = {k: {it["ref"] for it in budget_mod.chosen(p, k)} for k in budget_mod.KINDS}
+    if RUN is not None:
+        RUN.committed = committed           # with a pool: this engine's share that the other engines leave alone
+        RUN.review_wins = min(wins_usd, review_keep)    # the measured wins' reviews: kept whole until the review (scanplan.py)
+        budget_mod.keep_first(RUN, p)       # the hunt and each lead proof the plan chose: their money is kept first
+        budget_mod.keep_review(RUN, p)      # and the review of what is headed for a finding, before extras and top-ups
+        RUN.plan = p                        # passes the plan left out are asked when the money really left pays (room_now)
     nothing_ran = False
     has_rank = False
     asked_lg: dict = {"loops": set(), "groups": set()}
@@ -4932,7 +5604,10 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     loops_lane = None
     interrupted = False
     try:
-        if not no_agent and query_on:
+        if not no_agent and query_on and not _has_selects(out_dir, engine):
+            # no statement of this engine to ask about: no rank, so no sandbox is started for it
+            console.print(f"  No {engine} SELECT call sites: the rank step is not run.", markup=False, highlight=False)
+        elif not no_agent and query_on:
             console.rule("[bold]4/7 ask[/bold]", align="left")
             run_stage("rank", "4/7 ask: rank", "rank",
                       lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
@@ -4944,7 +5619,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 for _round in range(int(cfg.get("top_up_rounds") or 0) if over and RUN is not None and RUN.budget is not None else 0):
                     # the plan cut the statements at its estimate; what was really spent may leave room: the next ones in value
                     # order, priced at what the batches so far cost, while the money left (every engine's, with a pool) pays
-                    room = POOL.room_for(committed, RUN.spent) if POOL is not None and POOL.budget is not None else RUN.left()
+                    room = POOL.room_for(committed, RUN.spent, RUN.reserved) - RUN.kept() if POOL is not None and POOL.budget is not None else RUN.left()
                     more = budget_mod.top_up(p, RUN, room, settings=cfg, finished=finished)
                     if not more:
                         break
@@ -4958,22 +5633,55 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                                       require_sandbox=True, queue=sorted(it["ref"] for it in more),
                                       fresh_items=fresh_only if fresh_only else ("all" if fresh else None)))
                     if sum(1 for c in RUN.calls if c.get("step") == "rank" and c.get("status") == "done") <= calls_before:
+                        budget_mod.unfit(more, RUN)     # refused: a later pass, with the money others gave back, asks them
                         return      # the pass asked nothing (it stopped, or every answer was stored): no more passes
+            if RUN is not None and over and not any(c.get("step") == "rank" and c.get("status") == "done" for c in RUN.calls):
+                budget_mod.unfit(budget_mod.chosen(p, "statement"), RUN)
             top_up_statements()
             rank_data = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
             version_now = rank_data.get("engine_version") or version
             from . import assemble as assemble_mod
-            assemble_ids = assemble_mod.todo(rank_data, json.loads((out_dir / "inventory.json").read_text()), asked_again=False)
-            if assemble_ids and (not over or chosen["assembled"]) and (RUN is None or RUN.remaining() is None or RUN.remaining() > 0):
+
+            def assemble_pass() -> None:
+                rd = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
+                ids = assemble_mod.todo(rd, json.loads((out_dir / "inventory.json").read_text()), asked_again=False)
+                from . import sizeplan      # a scan limited to areas: only their statements (sizeplan.py)
+                ss = sizeplan.scope(out_dir)
+                ids = ids if ss is None else [i for i in ids if i in (ss.get("site_area") or {})]
+                kept_ids = [i for i in ids if i not in SCAN_SET_ASIDE]     # ask = flagged: a family variant measured, nothing flagged
+                dropped, ids = len(ids) - len(kept_ids), kept_ids
+                room = RUN.left() if RUN is not None else None
+                if over and ids and (room is None or room >= float(cfg.get("min_call_usd") or 0.0)):
+                    chosen["assembled"] |= set(ids)     # found built at run time by this run's rank: asked while money is left
+                if not (ids and (not over or chosen["assembled"] & set(ids)) and (RUN is None or RUN.remaining() is None or RUN.remaining() > 0)):
+                    return
                 # what the rank could not resolve, written out from its builders (assemble.py): in the same run and budget
-                console.print(f"  {len(assemble_ids)} queries built at run time: the agent writes each out from its builder",
+                console.print(f"  {len(ids)} queries built at run time: the agent writes each out from its builder",
                               markup=False, highlight=False)
-                step(lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
-                                  agent=agent, model=model, include=include, budget=None, max_budget=None, dry_run=False, classify=False,
-                                  depth=depth, batch_size=None, concurrency=concurrency, resume=resume, yes=True, use_db=True, keep=True,
-                                  require_sandbox=False, queue=sorted(chosen["assembled"]) if over else None, focus="assembled",
-                                  fresh_items=fresh_only if fresh_only else ("all" if fresh else None)))
-                rank_data = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
+                queue_now = sorted(chosen["assembled"]) if over else (ids if dropped else None)
+
+                def ask(tier, queue_ids, fresh_ids):
+                    step(lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
+                                      agent=agent, model=tier, include=include, budget=None, max_budget=None, dry_run=False, classify=False,
+                                      depth=depth, batch_size=None, concurrency=concurrency, resume=resume, yes=True, use_db=True, keep=True,
+                                      require_sandbox=False, queue=queue_ids, focus="assembled", fresh_items=fresh_ids))
+                from . import agentmodels, asmcascade
+                fresh_now = fresh_only if fresh_only else ("all" if fresh else None)
+                if not (cfg.get("assemble_fast_first") and agentmodels.tier_of(model) in (None, "best")):
+                    ask(model, queue_now, fresh_now)
+                    return
+                # fast tier first; what code cannot check goes to the scan's model, asked again (asmcascade.py)
+                inv_now = json.loads((out_dir / "inventory.json").read_text())
+                known = asmcascade.known_tables(out_dir, inv_now)     # before the fast answers add definitions of their own
+                ask(asmcascade.FAST_TIER, queue_now, fresh_now)
+                asked_ids = sorted(set(queue_now if queue_now is not None else ids))
+                kept, rest, why = asmcascade.split(out_dir, asked_ids, inv_now, engine, known=known)
+                console.print(f"  fast tier first: {len(kept)} of {len(asked_ids)} kept (parse, known tables, the call site's tables); "
+                              f"{len(rest)} to the scan's model", markup=False, highlight=False)
+                if rest and (RUN is None or RUN.remaining() is None or RUN.remaining() > 0):
+                    ask(model, rest, set(rest))
+            assemble_pass()
+            rank_data = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
             if (out_dir / OBSERVED_FILE).exists() and (not over or chosen["observed_variant"]):
                 step(lambda: _observed_variants(root, out_dir, engine, version_now, agent, model, None, False, True,
                                                 only=sorted(chosen["observed_variant"]) if over else None, fresh=fresh_spec))
@@ -5011,9 +5719,15 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             # the other kinds' questions may still be under way beside them and keep theirs)
             top_up_statements(frozenset(budget_mod.STEP_OF[k] for k in ("assembled", "observed_variant", "scenario_variant", "loop", "group",
                                                                               "table_profile", "areas")))
+            assemble_pass()     # what the top-ups found built at run time
         if POOL is not None and committed:
-            POOL.release(committed)     # asked: what this engine spent is counted as spent, the rest is free for the others
-            committed = 0.0
+            # asked: what this engine spent is counted as spent, the rest is free for the others; with one plan per scan
+            # the measured wins' reviews stay held for this engine until its review is done
+            give = max(committed - (RUN.review_wins if RUN is not None and split_part is not None else 0.0), 0.0)
+            POOL.release(give)
+            committed = round(committed - give, 6)
+            if RUN is not None:
+                RUN.committed = committed
         # ---- prove ------------------------------------------------------------------------------------------------
         has_rank = (out_dir / "rank.json").exists() and bool(json.loads((out_dir / "rank.json").read_text()).get("candidates"))
         first_bench = json.loads((out_dir / "bench.json").read_text()) if measured_first and (out_dir / "bench.json").exists() else None
@@ -5105,9 +5819,28 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         # ---- how often the verified ones run, when nothing else told: one cited question each, same budget ----------
         # (side by side: started with the ask above, finished here)
         kinds_lane.join()
+        # ---- the money the hunts and proofs held and did not spend: the statements the plan left unasked, best first, and
+        # their proof (as provemore does for leads). Only now is that money free: it was kept for them until they finished
+        if RUN is not None and query_on and over and RUN.budget is not None and _has_selects(out_dir, engine):
+            def finding_ids() -> set:
+                try:
+                    return {c["finding"] for c in json.loads((out_dir / "rank.json").read_text()).get("candidates") or []}
+                except (OSError, ValueError):
+                    return set()
+            before_ids = finding_ids()
+            top_up_statements(frozenset(set(budget_mod.STEP_OF.values()) - {"rank"}) | set(budget_mod.KEPT_FIRST))
+            fresh_ids = finding_ids() - before_ids
+            if fresh_ids:
+                run_stage("bench", f"6/7 prove the statements asked with the money left ({len(fresh_ids)})", "late_proof",
+                          lambda: bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
+                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(fresh_ids)),
+                                        advisor=False, loop_sites=""))
     except KeyboardInterrupt:
         interrupted = True
         raise
+    except Exception as e:      # noqa: BLE001 -- outside any stage: named as could not finish, the report still runs (stages.py)
+        err.print(f"[yellow]  the scan could not finish a step ({stages_mod.failed(out_dir, 'scan', e)}); the report covers what "
+                  "the other stages finished.[/yellow]", highlight=False)
     finally:
         if not interrupted:
             # a stage stopped the scan: what the lanes started still finishes (and writes its files whole)
@@ -5123,7 +5856,21 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     started = time.monotonic()
     _event("report", "started", "started", "Report")
     try:
-        report(path=path, out=out, kinds=",".join(kinds))
+        # the one paid step of the report: an agent reads the code behind each measured fix before it is called proven
+        REVIEWER = None if no_agent or RUN is None else (
+            lambda: RUN.wrap(KIND_RUNNER(agent), "review") if KIND_RUNNER else _runner(agent, "review"))
+        try:
+            report(path=path, out=out, kinds=report_kinds)
+            if RUN is not None:
+                RUN.review_wins = 0.0       # reviewed: nothing more is held for the wins (scanplan.py)
+                if POOL is not None and committed:
+                    POOL.release(committed)     # this engine's share not spent: the other engines may use it now
+                    committed = RUN.committed = 0.0
+            from . import generalcli    # a pass left out for money, asked with what the review left; its leads: the report again
+            if generalcli.last_passes(root, out_dir, chosen, over, no_agent, agent, [*own_kinds, *taken_kinds]):
+                report(path=path, out=out, kinds=report_kinds)
+        finally:
+            REVIEWER = None
     except typer.Exit:
         raise
     except Exception as e:      # noqa: BLE001 -- the report of what exists: its failure is named, the scan ends non-zero
@@ -5168,6 +5915,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         console.rule("[bold]spent and bought[/bold]", align="left")
         for line in budget_mod.after_lines(s, minutes=(time.monotonic() - began) / 60):
             console.print(line, markup=False, highlight=False, soft_wrap=True)
+        from . import topup     # what the budget left, per part, and the command that spends only on it
+        for line in topup.lines(topup.finish(out_dir, root) if not sharedkinds.active() else None, str(path) + (f" --out {out}" if out else "")):
+            console.print(line, markup=False, highlight=False, soft_wrap=True)
         try:
             # where the time went: stages, the agent's wall time, the sandbox's phases (timings.json in the out dir)
             stage_times["measure_waited"] = dict(MEASURE_WAITED)
@@ -5180,8 +5930,15 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                {k: s[k] for k in ("spent_usd", "budget_usd", "billing", "calls", "judged_items", "reused_items", "verified_fixes",
                                   "cost_per_verified_fix_usd", "cost_per_judged_item_usd", "reads_covered_by_verified_fixes",
                                   "stopped_by_budget")}
-               | {"not_asked": {k: s["not_asked"][k] for k in ("items", "est_low_usd", "est_high_usd")}})
+               | {"not_asked": {k: s["not_asked"][k] for k in ("items", "est_low_usd", "est_high_usd")}}
+               | ({"bump": s["bump"]} if s.get("bump") else {}))
+        if POOL is not None:
+            scanplan.note(POOL, engine, spent_usd=round(RUN.spent, 4) if RUN is not None else 0.0,
+                          bumped_usd=round(RUN.bumped_usd, 4) if RUN is not None else 0.0,
+                          share_usd=round(float(budget_usd or 0.0), 4) if split_part is not None else None)
     finally:
+        if POOL is not None and committed:
+            POOL.release(committed)
         RUN = None
     if nothing_ran and query_on:
         err.print("[red]Nothing could be benchmarked.[/red] The report lists every candidate as not benchmarked, with the reason.")
@@ -5196,8 +5953,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         for line in missed:
             err.print(f"[yellow]  {line}[/yellow]", highlight=False)
         produced = (out_dir / "findings.json").exists()
+        tb = out_dir / crashlog.ERRORS_FILE      # a step stopped by its own exit has no traceback: the scan log says why
         err.print(f"[{'yellow' if produced else 'red'}]{len(missed)} item(s) hit an internal error or could not finish.[/] "
-                  f"The report covers the rest; tracebacks: {out_dir / crashlog.ERRORS_FILE}.")
+                  "The report covers the rest" + (f"; tracebacks: {tb}." if tb.exists() else "; the reason is in the lines above."))
         if not produced:
             _event("run", "failed", "failed", "Scan incomplete", {"duration_s": round(time.monotonic() - began, 1),
                                                                   "could_not_finish": missed})
@@ -5305,12 +6063,38 @@ def _kinds_lane(root: Path, out_dir: Path, own: list[str], taken: list[str], cho
     `early_kinds` before the first look (_early_kinds); joined before their heat."""
     from . import sharedkinds
     from .kinds import pipeline as kinds_pipeline
+    from .huntcli import stage as hunt_stage
+    from . import generalcli, huntscope
+    if huntscope.runs(out_dir, [*own, *taken], "hunt"):     # `--only`: a kind that measures its leads; a change with code
+        hunt_stage(root, out_dir, chosen, over, no_agent, agent, model)      # leads first: the kinds below measure them first
+    if huntscope.runs(out_dir, [*own, *taken], "general"):
+        generalcli.hunt_stage(root, out_dir, chosen, over, no_agent, agent)   # the general pass: its own call and lead slots
     try:
         _kind_stages(root, out_dir, [k for k in own if k not in (early_kinds or ())], chosen, over, no_agent, fresh, agent, model)
         if early is not None:
             early.join(errors=False)
+        from . import scanparts     # `--parts`: the replica prover is the database part's, the general prover the code part's
+        replica, general = "transaction" in own and scanparts.pass_on("hunt"), scanparts.general_prover_on(own)
+        if replica:
+            from .provecli import stage as prove_stage
+            prove_stage(root, out_dir, chosen, over, no_agent, agent)     # the leads no verifier measured: a replica each
+        if general:
+            generalcli.prove_stage(root, out_dir, chosen, over, no_agent, agent)   # the general leads: their function run
+        elif "transaction" in own:
+            from . import generalprove      # the stored general proofs back into the transaction stage it rewrote (no spend)
+            generalprove.attach(out_dir)
+        if replica or general:
+            from . import provemore     # past the planned proofs: more, best first across both, while the run has money
+            provemore.stage(root, out_dir, no_agent, agent, log=lambda t: console.print(f"  {t}", markup=False, highlight=False))
+        if huntscope.runs(out_dir, [*own, *taken], "general"):
+            generalcli.late_passes(root, out_dir, chosen, over, no_agent, agent)    # what the proofs and questions left
         _heat_stage(root, out_dir, own, no_agent, agent, model=model)
     finally:
+        if RUN is not None:
+            from . import budget as budget_kept
+            for kept_step in budget_kept.KEPT_FIRST + budget_kept.READING:    # kept for the reading and the proofs, not spent: back
+                # (a step registers when its module loads: an engine whose lane never imported the provers keeps nothing for them)
+                RUN.keep(budget_kept.STEP_OF.get(kept_step, kept_step), 0.0)
         sharedkinds.finished()
     if not taken:
         return
@@ -5340,7 +6124,7 @@ def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over
                  model: Optional[str]) -> None:
     """One stage per other kind of finding (kinds/pipeline.run_kind): its rules, the agent for the items the plan chose
     (through the run budget: RUN), its verifier; `<out>/kinds/<name>.json`. A kind that fails never stops the scan."""
-    from . import kinds as kinds_mod, verdicts as verdicts_mod
+    from . import fixgroups, kinds as kinds_mod, stages, verdicts as verdicts_mod
     from .kinds import pipeline as kinds_pipeline
     if not names:
         return
@@ -5360,21 +6144,26 @@ def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over
                 runner = KIND_RUNNER(agent) if KIND_RUNNER else _with_model(agent_mod.get_runner(agent), model)
             except Exception as e:      # noqa: BLE001
                 err.print(f"[yellow]  {k.name}: no agent ({e}); its questions stay not asked.[/yellow]")
-        try:
-            doc = kinds_pipeline.run_kind(_MeasuredKind(k), ctx, chosen=chosen.get(k.queue_kind) if over else None, runner=runner)
-        except Exception as e:      # noqa: BLE001 -- one kind must not lose the run
-            fid = crashlog.fault(f"kind {k.name}", e, out_dir)
-            err.print(f"[yellow]  {k.name} stopped (internal error {fid}: {type(e).__name__}: {e}); the scan continues.[/yellow]")
-            _event("run", "progress", f"kind.{k.name}", f"{k.label}: stopped", {"kind": k.name, "error": type(e).__name__})
+        got: dict = {}
+
+        def stopped(reason: str, code, k=k) -> None:
+            err.print(f"[yellow]  {k.name} stopped ({reason}); the scan continues.[/yellow]")
+            _event("run", "progress", f"kind.{k.name}", f"{k.label}: stopped", {"kind": k.name, "error": reason[:120]})
+        if not stages.run(f"kind {k.name}", lambda k=k, ctx=ctx, runner=runner: got.update(doc=kinds_pipeline.run_kind(
+                _MeasuredKind(k), ctx, chosen=chosen.get(k.queue_kind) if over else None, runner=runner)), out_dir=out_dir, on_fail=stopped):
             continue
-        sm = doc["summary"]
-        console.print(f"  {sm['sites']} call sites, {sm['findings']} findings: "
-                      + " · ".join(f"{n} {kinds_mod.STATE_WORDS[st].lower()}" for st, n in sm["states"].items() if n), markup=False, highlight=False)
+        sm = got["doc"]["summary"]
+        states = " · ".join(f"{n} read from code, not tested" if k.name == "llm" and st == "not_judged" else fixgroups.state_count(n, st)
+                            for st, n in sm["states"].items() if n)
+        console.print(f"  {fixgroups.plural(sm['sites'], sm.get('unit') or 'call site')}, {fixgroups.plural(sm['findings'], 'finding')}"
+                      + (f": {states}" if states else "")
+                      + (f"; {got['doc']['coverage']['line']}" if (got["doc"].get("coverage") or {}).get("line") else ""),
+                      markup=False, highlight=False)
         _event("run", "progress", f"kind.{k.name}", f"{k.label}: {sm['findings']} findings",
                {"kind": k.name, "sites": sm["sites"], "findings": sm["findings"], "states": sm["states"],
                 "duration_s": round(time.monotonic() - started, 1)})
-    if {"loop", "setup", "regex"} & set(names):
-        # sizes the loop, setup and regex kinds had to assume: each with the command that answers it (expected.py)
+    if {"loop", "setup", "regex", "llm"} & set(names):
+        # sizes the loop, setup and regex kinds had to assume, and models the llm kind could not read: each with the command that answers it (expected.py)
         from . import expected as expected_mod
         expected_mod.print_questions(out_dir, lambda t: console.print(f"  {t}", markup=False, highlight=False, soft_wrap=True))
 
@@ -5445,6 +6234,12 @@ def _heat_stage(root: Path, out_dir: Path, names: list[str], no_agent: bool, age
             if runner is None:
                 from . import agent as agent_mod
                 runner = KIND_RUNNER(agent) if KIND_RUNNER else _with_model(agent_mod.get_runner(agent), model)
+            from . import prowner       # a pull request: the change's own findings; the others with the money left
+            sc, by_id = prowner.scope(out_dir), prowner.leads(out_dir)
+            mine, rest = prowner.split(todo, lambda f: prowner.why(f, sc, by_id))
+            todo = mine + (rest if rest and prowner.money_left(run.wrap(runner), "kind_heat", len(rest)) else [])
+            from . import sizeplan      # `--area N`: the kinds' verified findings are the wins step's, not this step's
+            todo = todo if sizeplan.wins_in_scope(out_dir) else []
             console.print(f"  heat: asking how often {len(todo)} verified finding{'s' if len(todo) != 1 else ''} run", markup=False)
             asked = heat_mod.ask(todo, facts, run.wrap(runner), store, st["items_per_call"],
                                  log=lambda t: console.print(f"  {t}", markup=False, highlight=False))
@@ -5576,7 +6371,19 @@ def _budget_after(out_dir: Path) -> dict | None:
     # what the free sandbox pass set aside before any spend, by why (the bench's finding name left out of the reason)
     why = Counter(str(x.get("why") or "").split(" (")[0] for x in aside if isinstance(x, dict))
     return {k: v for k, v in s.items() if k != "not_asked_items"} | {"not_asked_items": (s.get("not_asked_items") or [])[:200],
-                                                                      "sandbox_set_aside": {"items": len(aside), "why": dict(why)}}
+                                                                      "sandbox_set_aside": {"items": len(aside), "why": dict(why)},
+                                                                      "ask": _ask_summary(out_dir)}
+
+
+def _ask_summary(out_dir: Path) -> dict:
+    """`[scan] ask` of the last scan, for agent_budget: with "flagged", the counts of ask_flags.json (measured, flagged,
+    nothing flagged, not measured, not measurable, left out) and one compact line; every site is in ask_flags.json."""
+    from . import askflags
+    flags = askflags._load(out_dir / askflags.FILE)
+    if not isinstance(flags, dict):
+        return {"mode": "all"}
+    return {"mode": "flagged", "line": askflags.line(flags), **(flags.get("counts") or {}), "rules": flags.get("rules") or {},
+            "left_out": (flags.get("asked") or {}).get("left_out", 0)}
 
 
 def _write_budget_summary(out_dir: Path, s: dict, plan_doc: dict) -> None:
@@ -5590,16 +6397,31 @@ def _write_budget_summary(out_dir: Path, s: dict, plan_doc: dict) -> None:
     if path.exists():
         try:
             data = json.loads(path.read_text())
-            data["agent_budget"] = {k: v for k, v in s.items() if k != "not_asked_items"} | {"not_asked_items": s["not_asked_items"][:200]}
+            data["agent_budget"] = {k: v for k, v in s.items() if k != "not_asked_items"} | {"not_asked_items": s["not_asked_items"][:200],
+                                                                                    "ask": _ask_summary(out_dir)}
+            from . import scanparts     # this scan's spend per part (scanparts.py), now that it is known
+            if data.get("parts"):
+                data["parts"] = scanparts.with_spend(data["parts"], s.get("spent_by_step"))
             path.write_text(json.dumps(data, indent=1, ensure_ascii=False))
         except (OSError, ValueError):
             pass
+    from . import scanparts
+    scanparts.finished(out_dir, s.get("spent_by_step"))
+    for line in scanparts.lines(scanparts.with_spend(scanparts.block(out_dir, _findings_or_empty(out_dir)), s.get("spent_by_step"))):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
+
+
+def _findings_or_empty(out_dir: Path) -> dict:
+    try:
+        return json.loads((out_dir / "findings.json").read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 @app.command()
 def coverage(
     path: Path = typer.Argument(Path("."), help="An out directory (single engine, or `--engine auto` with engines.json), or the "
-                                                "repository that was scanned (its stage files are then in <path>/.codecop)."),
+                                                "repository that was scanned (its stage files are then in its out dir in CodeCop's state dir)."),
     out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files, when PATH is the repository."),
     check: bool = typer.Option(False, "--check", help="Exit 1 when the judged share is under [coverage] min_judged_share, or dropped "
                                                       "more than [coverage] max_drop points against the previous scan of the branch."),
@@ -5623,7 +6445,7 @@ def coverage(
         root, out_dir = _stage_dir(path, out)
         cfg_root = root
     cov_settings = coverage_mod.coverage_settings(load_config(cfg_root).get("coverage") if cfg_root.is_dir() else None)
-    repo_cov = coverage_mod.from_out_dir(out_dir, repo, with_sites=sites)
+    repo_cov = coverage_mod.from_out_dir(out_dir, repo, with_sites=sites, settings=cov_settings)
     if repo_cov is None:
         err.print(f"[red]No inventory.json in {out_dir}.[/red] Run `codecop discover` or `codecop scan` first.")
         raise typer.Exit(2)
@@ -5643,7 +6465,12 @@ def coverage(
     r = repo_cov["repo"]
     console.print(f"[bold]codecop coverage[/bold] {out_dir}    {r.get('name', '')} @ {str(r.get('commit', ''))[:7]} · "
                   f"{' + '.join(engines.get(e).label for e in repo_cov['engines_scanned']) or 'no engine scanned'}", highlight=False)
+    from . import coverage_parts     # what failed first, then per engine and part (coverage_parts.py)
+    for line in coverage_parts.lines(repo_cov):
+        console.print(line, highlight=False, markup=False, soft_wrap=True, style="yellow" if line.startswith("Run budget") else "red")
     for line in coverage_mod.text_lines(repo_cov, prev, cov_settings):
+        console.print(line, highlight=False, markup=False, soft_wrap=True)
+    for line in [""] + coverage_parts.text_lines(repo_cov):
         console.print(line, highlight=False, markup=False, soft_wrap=True)
     if check:
         console.print()
@@ -5653,6 +6480,9 @@ def coverage(
             raise typer.Exit(1)
     if not detail:
         return
+    from .ledger import detail_lines     # the leads carried from earlier scans of unchanged files
+    for line in detail_lines((repo_cov.get("checked") or {}).get("ledger")):
+        console.print(line, highlight=False, markup=False, soft_wrap=True)
     top = coverage_mod.out_layout(out_dir)[0]
     inventory = json.loads((top / "inventory.json").read_text())
     for eng_dir in ([top / (e.get("dir") or e.get("engine")) for e in (coverage_mod._load(top / "engines.json") or {}).get("engines") or []]
@@ -5769,7 +6599,7 @@ def show(
 @app.command()
 def doctor(
     path: Optional[Path] = typer.Argument(None, help="A scanned repository: also say which server version its scan will be benchmarked on."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
 ) -> None:
     """Check what a scan needs: container runtime, sandbox images, agent CLI, disk space.
 
@@ -5798,7 +6628,7 @@ def doctor(
         # one sandbox image per engine: an engine whose image is missing cannot be benchmarked, the others still can
         pulled = []
         root = path.resolve() if isinstance(path, Path) else None
-        inv_path = ((out if isinstance(out, Path) else None) or (root / ".codecop" if root else None))
+        inv_path = ((out if isinstance(out, Path) else None) or (statedir.default_out(root) if root else None))
         inv = json.loads((inv_path / "inventory.json").read_text()) if inv_path and (inv_path / "inventory.json").exists() else None
         if root and inv is None:
             console.print(f"  [yellow]note[/yellow] no inventory.json in {inv_path}: run `codecop discover` to see which version this repository targets")
@@ -5847,13 +6677,25 @@ def doctor(
                           + __import__("rich.markup", fromlist=["escape"]).escape(detail or "available")
                           + ("" if good else f" ({getattr(k, 'doctor_missing', 'its patterns are reported as could not be judged')})"),
                           markup=True, highlight=False)
-    for name in ("claude", "codex"):
-        found = shutil.which(name)
-        line(bool(found), f"{name} CLI", found or "not installed" + (" (needed for rank and profile)" if name == "claude" else " (optional)"))
-        ok = ok and (bool(found) or name != "claude")
-    import os
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        console.print("  [yellow]note[/yellow] ANTHROPIC_API_KEY is set: agent runs are billed to that key, not to a Claude subscription")
+    # the agent a paid step would run now (--agent, CODECOP_AGENT, [agent] provider), its model, and the other providers
+    from . import agent as agent_mod
+    if root:
+        agent_mod.configure(load_config(root).get("agent"))
+    try:
+        st = agent_mod.status()
+        line(st["ok"], f"agent {st['agent']} ({st['provider']})", f"model {st['model']}; " + (
+            f"{st['how']}" if st["installed"] else f"the {st['binary']} CLI is not installed (needed for rank and profile)"))
+        ok = ok and st["installed"]
+        if st["ok"]:
+            console.print(f"  [yellow]note[/yellow] {agent_mod.runner_class()().billing_note()}", highlight=False)
+        for name in agent_mod.RUNNERS:
+            other = agent_mod.status(name)
+            if name != st["agent"]:
+                console.print(f"  {'[green]ok[/green]  ' if other['ok'] else '[yellow]none[/yellow]'} agent {name} ({other['provider']}, optional): "
+                              + (other["how"] if other["installed"] else f"the {other['binary']} CLI is not installed"), highlight=False)
+    except agent_mod.AgentError as e:
+        line(False, "agent", str(e))
+        ok = False
     raise typer.Exit(0 if ok else 1)
 
 
@@ -5885,6 +6727,8 @@ def login(server: Optional[str] = typer.Option(None, "--server", help="Server UR
     settings.update(server=url, org=org)
     api.save_settings(settings)
     console.print(f"Signed in as {granted['user']['email']}, organisation {org or '(none)'}. Token stored in {where}.")
+    for line in granted.get("next") or []:
+        console.print(str(line), markup=False, highlight=False)
 
 
 @app.command()
@@ -5967,7 +6811,8 @@ def push(
     try:
         bundle, events = api.build_bundle(out_dir, include_unmatched_queries=include_unmatched_queries is True,
                                           observed_text=push_cfg["observed_text"], observed_text_max_chars=push_cfg["observed_text_max_chars"],
-                                          learnings_root=path.resolve())
+                                          learnings_root=path.resolve(), artifacts=push_cfg["artifacts"],
+                                          max_artifact_bytes=push_cfg["max_artifact_bytes"])
     except FileNotFoundError as e:
         err.print(f"[red]{e}[/red]")
         raise typer.Exit(2)
@@ -6049,6 +6894,8 @@ def push(
                   f"({len(packed.body) / 1e6:.1f} MB compressed, {took:.1f} s).")
     for g in done.get("unread_libraries") or []:
         console.print(f"  [yellow]{g.get('said')}[/yellow]")
+    for g in done.get("patched") or []:
+        console.print(f"  {g.get('said')}", markup=False, highlight=False)
     console.print(f"Dashboard: [bold]{done.get('url') or run.get('url')}[/bold]")
 
 
@@ -6058,13 +6905,40 @@ app.add_typer(db_app, name="db")
 from .projectcli import project_app, repos_app  # noqa: E402
 app.add_typer(project_app, name="project")
 app.add_typer(repos_app, name="repos")
+from .connectionscli import connections_app  # noqa: E402
+app.add_typer(connections_app, name="connections")
+from . import managecli  # noqa: E402
+for _name, _sub in (("findings", managecli.findings_app), ("jobs", managecli.jobs_app), ("budget", managecli.budget_app),
+                    ("runs", managecli.runs_app), ("shares", managecli.shares_app), ("people", managecli.people_app),
+                    ("tokens", managecli.tokens_app), ("db-connections", managecli.dbconn_app), ("settings", managecli.settings_app)):
+    app.add_typer(_sub, name=_name)
 
 from .heatcli import heat_app  # noqa: E402
+from .verifycli import verify_cmd  # noqa: E402
+app.command("verify")(verify_cmd)
+from .reviewcli import review_cmd  # noqa: E402
+app.command("review")(review_cmd)
+from .reviewcli import likely_cmd  # noqa: E402
+app.command("likely")(likely_cmd)
 from .attributioncli import attribution_cmd  # noqa: E402
 
 app.command("attribution")(attribution_cmd)
 
 app.add_typer(heat_app, name="heat")
+from .archmap.cli import arch_app  # noqa: E402
+app.add_typer(arch_app, name="arch")
+from .huntcli import hunt_cmd  # noqa: E402
+
+app.command("hunt")(hunt_cmd)
+from .findcli import finders_cmd  # noqa: E402
+
+app.command("finders")(finders_cmd)
+from .provecli import prove_cmd  # noqa: E402
+from .censuscli import census_cmd  # noqa: E402
+
+app.command("census")(census_cmd)
+
+app.command("prove")(prove_cmd)
 from .learncli import learn_app  # noqa: E402
 
 app.add_typer(learn_app, name="learn")
@@ -6074,6 +6948,8 @@ app.add_typer(builds_app, name="builds")
 
 app.add_typer(ticket_app, name="ticket")
 from .skillcli import skill_app  # noqa: E402
+from .checkscli import checks_app  # noqa: E402
+app.add_typer(checks_app, name="checks")
 
 app.add_typer(skill_app, name="skill")
 from .datacli import data_app  # noqa: E402
@@ -6103,4 +6979,7 @@ _assist_register(app)       # check, plan, asks, sandbox (agent assist, docs/mcp
 
 
 if __name__ == "__main__":
-    app()
+    # `python -m codecop.cli`: run the module the other modules import, not this __main__ copy, so the run-wide globals
+    # they read (RUN, POOL, ...) are the ones the scan sets; else every step outside this file sees no run and is skipped
+    from codecop.cli import app as _app
+    _app()

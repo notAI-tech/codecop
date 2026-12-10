@@ -44,7 +44,8 @@ def _words(what: str) -> str:
         return MODEL_LOADERS[what]
     if what.startswith("file."):
         return f"a {what.split('.', 1)[1].upper()} config file parsed"
-    return WORDS.get(what, what)
+    from .node_measure import words as node_words
+    return WORDS.get(what) or node_words(what) or what
 
 
 @register
@@ -58,7 +59,7 @@ class Setup(Kind):
     reasons = {
         "setup.already_shared": ("nothing_to_gain", "building it each time is as cheap as once (the library caches: measured)"),
         "setup.runs_once": ("nothing_to_gain", "runs once per process (cited)"),
-        "setup.varies_per_call": ("blocked", "its argument changes per call: a keyed cache is another fix"),
+        "setup.varies_per_call": ("not_judged", "its argument changes per call: a keyed cache is another fix (not measured)"),
         "setup.runtime_not_available": ("not_judged", "the library is not available to the harness"),
         "setup.model_not_replayed_flag_only": ("not_judged", "a model loaded per call: no stand-in CodeCop runs for this loader "
                                                              "(a torch-sized library or a downloaded model); flagged, not measured"),
@@ -71,7 +72,15 @@ class Setup(Kind):
 
     def discover(self, ctx):
         st = M.settings_of(ctx.settings, M.SETUP_SETTINGS)
-        return extract.sites(ctx.root, ctx.by_lang, log=ctx.say)[: int(st["max_sites"])]
+        out = extract.sites(ctx.root, ctx.by_lang, log=ctx.say)
+        ts = list((ctx.by_lang or {}).get("typescript") or []) + list((ctx.by_lang or {}).get("javascript") or [])
+        if ts:
+            try:
+                from . import node_extract
+                out += node_extract.ts_sites(Path(ctx.root), ts)
+            except Exception as e:      # noqa: BLE001 -- one language must not lose the others
+                ctx.say(f"setup: node extraction stopped ({type(e).__name__}: {e})")
+        return out[: int(st["max_sites"])]
 
     def rules(self, ctx, sites):
         st = M.settings_of(ctx.settings, M.SETUP_SETTINGS)
@@ -87,7 +96,7 @@ class Setup(Kind):
             g = crules.gate({**s2, "origins": service_origins(s)}, int(st["max_loop_hops"]))
             cands.append({**{k: s.get(k) for k in ("id", "file", "line", "symbol", "function", "call", "what", "lib", "shape", "state", "code",
                                                    "loop", "origins", "role", "expr", "source_expr")},
-                          "scenario": "setup_per_call", "runtime": "python", "gate": g, "ask": not g.get("known")})
+                          "scenario": "setup_per_call", "runtime": s.get("runtime") or "python", "gate": g, "ask": not g.get("known")})
         try:
             p = Path(ctx.out_dir) / "kinds" / "setup-rules.json"
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +110,14 @@ class Setup(Kind):
         with self._lock:
             if k not in self._memo:
                 self._memo[k] = M.SetupMeasurer(ctx.settings, Path(ctx.root), Path(ctx.out_dir))
+            return self._memo[k]
+
+    def _node_measurer(self, ctx):
+        k = ("nm", str(ctx.out_dir))
+        with self._lock:
+            if k not in self._memo:
+                from .node_measure import NodeSetupMeasurer
+                self._memo[k] = NodeSetupMeasurer(ctx.settings, Path(ctx.root), Path(ctx.out_dir))
             return self._memo[k]
 
     def _resolver(self, ctx):
@@ -122,7 +139,7 @@ class Setup(Kind):
                 return self._memo[mk]
         st = M.settings_of(ctx.settings, M.SETUP_SETTINGS)
         shape, size = dict(c.get("shape") or {}), None
-        if c.get("state") == "snippet":
+        if c.get("state") == "snippet" and c.get("runtime") != "node":     # Node has no lifting: its snippet state is not judged
             j = self._judge_snippet(ctx, c, st)
         elif c.get("state") == "standin":
             j = self._judge_standin(ctx, c, st)
@@ -137,7 +154,8 @@ class Setup(Kind):
                     size = self._resolver(ctx).resolve("file_bytes", [f"file:{shape['path']}"] if _safe_path(shape.get("path")) else [""], [])
                 shape = {"bytes": int(size["typical"])}
             try:
-                m = self._measurer(ctx).build(c["what"], shape, c.get("lib") or "")
+                ms = self._node_measurer(ctx) if c.get("runtime") == "node" else self._measurer(ctx)
+                m = ms.build(c["what"], shape, c.get("lib") or "")
                 j = {"m": m, "v": M.setup_verdict(m, st), "size": size}
             except Unavailable as e:
                 j = {"error": "runtime", "why": str(e)[:200]}
@@ -213,7 +231,7 @@ class Setup(Kind):
         return {"m": m, "v": M.setup_verdict(m, st), "size": None, "ran": r}
 
     def _key(self, ctx, c):
-        return ctx.answer_key(f"setup|{c.get('file')}|{c.get('symbol')}|{c.get('code')}", runtime="python", prompt_version=PROMPT_VERSION)
+        return ctx.answer_key(f"setup|{c.get('file')}|{c.get('symbol')}|{c.get('code')}", runtime=c.get("runtime") or "python", prompt_version=PROMPT_VERSION)
 
     def _wants_agent(self, ctx, c) -> bool:
         if not c.get("ask") or ctx.answer(self._key(ctx, c)) is not None:
@@ -273,7 +291,7 @@ class Setup(Kind):
                         next_step="a lifted snippet (its argument is the repository's own class or value)")
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, severity="low", confidence="low", extra={"setup": info})
         if err == "varies":
-            o = outcome(self.name, "blocked", "setup.varies_per_call", source="claimed", next_step="a cache keyed by the argument")
+            o = outcome(self.name, "not_judged", "setup.varies_per_call", source="claimed", next_step="a cache keyed by the argument")
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, severity="low", confidence="low", extra={"setup": info})
         if err == "runtime":
             o = outcome(self.name, "not_judged", "setup.runtime_not_available", source="claimed", evidence={"library": c.get("lib")})
@@ -324,8 +342,13 @@ class Setup(Kind):
             return outcome(self.name, "nothing_to_gain", "setup.already_shared", evidence={"saved_ms": saved})
         if v == "cheap":
             return outcome(self.name, "nothing_to_gain", "already_cheap_measured", evidence={"saved_ms": saved, "min_saved_ms": float(st["min_saved_ms"])})
-        if v != "gain":
-            return outcome(self.name, "blocked", "no_gain_measured")
+        if v != "gain":     # no saving beyond the spread: no problem was measured
+            return outcome(self.name, "nothing_to_gain", "already_cheap_measured", evidence={"saved_ms": saved, "no_gain_beyond_spread": True})
+        from .. import negligible_ms
+        floor = negligible_ms(ctx.root)
+        if saved < floor and not info.get("in_loop"):       # once per call, under the one floor of a Low value fix: never Fixed
+            return outcome(self.name, "nothing_to_gain", "negligible_gain", evidence={"verified": True, "worth": {
+                "saved_ms": saved, "thresholds": {"negligible_saved_ms": floor}, "words": f"saves {saved:.2f} ms per call"}})
         g = c.get("gate") or {}
         if g.get("known"):
             info["gate"] = {**g, "by": "code"}
@@ -359,6 +382,9 @@ def _safe_path(p) -> bool:
 
 def _stand_in(c) -> str:
     w, sh = c["what"], c.get("shape") or {}
+    if c.get("runtime") == "node":
+        from .node_measure import stand_in
+        return stand_in(c)
     if c.get("state") == "snippet":
         return "your constructor and its class or constant, lifted; generated inputs (from its own schema or variables)"
     if c.get("state") == "standin":
@@ -379,6 +405,9 @@ def _stand_in(c) -> str:
 
 def _fix_text(c) -> str:
     w = c["what"]
+    if c.get("runtime") == "node":
+        from .node_measure import fix_text
+        return fix_text(c)
     if w.startswith("file."):
         return ("# once: parse at start-up (or cache keyed by the file's mtime when it may change while running)\n"
                 "@functools.lru_cache(maxsize=1)\ndef load_config(): ...")

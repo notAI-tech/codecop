@@ -36,7 +36,13 @@ LOOP_SETTINGS = {
     "max_sites": 50000,
     "max_loop_hops": 3,
     "max_size_bytes": 64_000_000,   # the largest payload generated, whatever a note or the code says
+    "max_image_pixels": 100_000_000,    # the largest image generated for a heavy library's replay (heavy.py), whatever is stated
     "max_inflight_bytes": 64_000_000,   # handlers x payload size at one size: fewer handlers above it (parsed results take several times that)
+    "blocking_max_depth": 3,    # calls followed from an async function into sync functions of the repository, to a blocking call
+    "flag_single_file": False,  # one file read or written outside any loop is set aside (its size is not in the code); true flags it
+    "flag_per_file": True,      # the flags of one file are one finding that lists its sites (line, function, what blocks, code)
+    "flag_sites_max": 200,      # sites listed on that finding; the rest are counted (sites_total)
+    "flag_sites_listed": 50,    # of those, listed in text (the pull-request comment, the MCP and hand-off text); then "+N more"
 }
 SETUP_SETTINGS = {
     "python": "", "provision": True,
@@ -156,6 +162,34 @@ def curve(raw_sizes: list[dict], handlers: int) -> list[dict]:
     return out
 
 
+def exec_codec(ex, st: dict, *, call: str, code: str, imports: list[str], func: str, sizes: list[int], handlers: int,
+               workers: int, unit_bytes: int, ref: str, finding: str) -> dict:
+    """A heavy library's entry call in the exec container (heavy.py): CodeCop's own program `code` (proof level replay: no
+    line of the repository) through the loop_helper template, on its own generated input of each size, on the loop, in a
+    thread and in a process pool, with the heartbeat. `unit_bytes`: memory per unit of size in flight (a decoded pixel is
+    3 bytes), for the handlers per size. {m, ran, same} or {error: exec, r}."""
+    modes = ["before", "thread"] + (["process"] if st["process_pool"] else [])
+    by_size = {str(x): max(2, min(int(handlers), int(st["max_inflight_bytes"]) // max(x * unit_bytes, 1))) for x in sizes}
+    r = ex.run(op="loop_helper", lang="python", proof_level="replay", purpose="exec-loop-codec", ref=ref, finding=finding,
+               plan={"func": func, "family": "snippet", "sizes": list(sizes), "handlers": int(handlers), "handlers_by_size": by_size,
+                     "heartbeat_ms": float(st["heartbeat_ms"]), "runs": int(st["runs"]), "modes": modes, "workers": int(workers),
+                     "seed": 1}, snippet=code, imports=imports)
+    if not r["ok"]:
+        return {"error": "exec", "r": r}
+    res = r["result"]
+    data, same = res.get("data") or {}, res.get("same") or {}
+    rows = curve(data.get("sizes") or [], int(handlers))
+    if same.get("held"):
+        for row in rows:        # the parent compared every handler's output, size by size
+            for mode in row["modes"].values():
+                mode["hashes"] = (row["modes"].get("before") or {}).get("hashes") or mode["hashes"]
+    libs = (r.get("ran") or {}).get("libs") or {}
+    m = {"call": call, "runtime": "CPython (exec container)" + "".join(f", {k} {v}" for k, v in sorted(libs.items())),
+         "handlers": int(handlers), "workers": int(workers), "rounds": None, "heartbeat_ms": float(st["heartbeat_ms"]),
+         "runs": int(st["runs"]), "cpus": data.get("cpus"), "sizes": rows, "seconds": r.get("seconds")}
+    return {"m": m, "ran": r, "same": same}
+
+
 def cuts(before: dict, after: dict, handlers: int) -> bool:
     """A fix cuts the stall: beyond the spread and at least handlers/2 times shorter (the calls kind's block verdict)."""
     sb, sa = before.get("stall_spread") or [0, 0], after.get("stall_spread") or [0, 0]
@@ -174,7 +208,10 @@ def loop_verdict(m: dict, judged: int, st: dict) -> dict:
         return out
     modes = row["modes"]
     b = modes.get("before") or {}
-    if (row.get("call_ms") or 0) < float(st["stall_matters_ms"]):
+    # the floor is judged beyond the runs' own spread: a call a few percent over it on a loaded machine is still below
+    sb = b.get("stall_spread") or [0, 0]
+    noise = min(max((sb[1] - sb[0]) / max(b.get("stall_ms") or 0, 0.001), 0.0), 0.9) if b.get("stall_ms") else 0.0
+    if (row.get("call_ms") or 0) * (1 - noise) < float(st["stall_matters_ms"]):
         out["verdict"] = "below"
         return out
     h = int(row.get("handlers") or m.get("handlers") or 2)

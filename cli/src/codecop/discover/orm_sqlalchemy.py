@@ -1,12 +1,13 @@
 """SQLAlchemy (Core and ORM, 1.x and 2.0 styles) as SQL sites and table definitions.
 
 Tables come from declarative models (`__tablename__`, `Column` / `mapped_column`, `Mapped[...]` annotations,
-`__table_args__`), from `Table(...)` objects, from SQLModel classes, and from Alembic migrations
-(`op.create_table` / `add_column` / `create_index`). Statements are followed as values through a function:
-`select(...)`, `session.query(...)`, `insert/update/delete(...)` and the calls chained on them. A site is emitted
-where the statement is sent (`session.execute/scalars/scalar`, a Query's `all/first/one/count/...`, iteration),
-one more per eager-load relation (`selectinload`, `subqueryload`), and for lazy relationship access on the rows
-of a loop. Anything decided at run time is a «run-time part»; what cannot be decided is counted, not guessed.
+`__table_args__`, also under `@declared_attr` and through module-level names), from `Table(...)` objects, from SQLModel
+classes, and from Alembic migrations (`op.create_table` / `add_column` / `create_index` / `create_unique_constraint`).
+Statements are followed as values through a function: `select(...)`, `session.query(...)`, `insert/update/delete(...)`
+and the calls chained on them. A site is emitted where the statement is sent (`session.execute/scalars/scalar`, a
+Query's `all/first/one/count/...`, iteration), one more per eager-load relation (`selectinload`, `subqueryload`), and
+for lazy relationship access on the rows of a loop. Anything decided at run time is a «run-time part»; what cannot be
+decided is counted, not guessed.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from .orm_django_models import OrmTable
 from .orm_django_sql import CONF, HIGH, LOW, MEDIUM, Op
+from .orm_sa_bound import Bound
 from .orm_py import SETTINGS, Cls, Emitter, Mod, Project, Stats, const, dotted, kwarg, marker, sql_literal, src, str_const, unmark
 
 COLUMN_CALLS = {"Column", "mapped_column", "Field", "column_property", "deferred"}
@@ -39,6 +41,10 @@ TYPES = {"Integer": "INTEGER", "BigInteger": "BIGINT", "SmallInteger": "SMALLINT
          "Unicode": "VARCHAR", "Float": "FLOAT", "Numeric": "DECIMAL", "Date": "DATE", "DateTime": "TIMESTAMP", "Boolean": "BOOLEAN",
          "Time": "TIME", "JSON": "JSON", "JSONB": "JSONB", "Uuid": "UUID", "UUID": "UUID", "LargeBinary": "BYTEA"}
 
+
+# notes of a Query the function hands on unevaluated: it runs where the caller or a template reads it (origins.py)
+RETURNED = "Query returned to the caller, which may refine it before it runs"
+HANDED_ON = "Query stored in a container: it runs where the container is read"
 
 ANN_WRAPPERS = ("Mapped", "Optional", "Annotated", "WriteOnlyMapped", "DynamicMapped", "Required", "NotRequired", "Final")
 
@@ -78,8 +84,63 @@ def ann_type(node: ast.AST | None) -> str:
     return ""
 
 
+def ann_target(node: ast.AST | None) -> str:
+    """The class a relationship's annotation names when `relationship()` itself names none
+    (`children: Mapped[list["Child"]] = relationship(back_populates="parent")`, SQLModel `team: Team | None = Relationship()`)."""
+    for _ in range(8):
+        if node is None:
+            return ""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                return ""
+            continue
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            sides = [x for x in (node.left, node.right) if not (isinstance(x, ast.Constant) and x.value is None)]
+            node = sides[0] if sides else None
+            continue
+        if isinstance(node, ast.Subscript):
+            node = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) and node.slice.elts else node.slice
+            continue
+        return dotted(node) or ""
+    return ""
+
+
 def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
+def _auto_tablename(fn: ast.AST, name: str) -> str | None:
+    """The table name a base class derives from the class name (`@declared_attr def __tablename__(cls): return
+    cls.__name__.lower()`): lower case, snake case when a regex or a *snake* helper is applied, with any constant
+    prefix or suffix. None when the body is anything else."""
+    rets = [st for st in ast.walk(fn) if isinstance(st, ast.Return)]
+    if len(rets) != 1 or rets[0].value is None:
+        return None
+
+    def part(node) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            l, r = part(node.left), part(node.right)
+            return l + r if l is not None and r is not None else None
+        if isinstance(node, ast.JoinedStr):
+            bits = [part(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values]
+            return "".join(bits) if all(b is not None for b in bits) else None
+        text = src(node)
+        if "__name__" not in text:
+            return None
+        if isinstance(node, ast.Attribute) and node.attr == "__name__":
+            return name
+        if "snake" in text.lower() or "re.sub" in text:
+            return _snake(name)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "lower" \
+                and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "__name__":
+            return name.lower()
+        return None
+
+    return part(rets[0].value)
 
 
 # ---- metadata ---------------------------------------------------------------------------------------------------
@@ -178,11 +239,75 @@ class SAIndex:
             c.type = ann_type(ann)
         return c
 
-    def _relationship(self, attr: str, call: ast.Call, owner: SATable, cls: Cls | None) -> SARel:
+    def _annotated(self, mod: Mod, node: ast.AST | None, depth: int = 0) -> tuple[list, ast.AST | None]:
+        """The `mapped_column(...)` calls an annotation carries and the Python type under them:
+        `Mapped[intpk]` with `intpk = Annotated[int, mapped_column(primary_key=True)]`, generic aliases
+        (`PrimaryKey[UUID]`), nested ones and `X | None`."""
+        if node is None or depth > 8:
+            return [], node
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                return [], None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            sides = [x for x in (node.left, node.right) if not (isinstance(x, ast.Constant) and x.value is None)]
+            return self._annotated(mod, sides[0], depth + 1) if sides else ([], None)
+        if isinstance(node, ast.Subscript):
+            head = (dotted(node.value) or "").split(".")[-1]
+            args = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if head == "Annotated" and args:
+                calls, typ = self._annotated(mod, args[0], depth + 1)
+                return calls + [a for a in args[1:] if isinstance(a, ast.Call) and self._call_name(a) in COLUMN_CALLS], typ
+            if head in ANN_WRAPPERS:
+                return self._annotated(mod, args[0], depth + 1)
+            alias = self._alias(mod, dotted(node.value))
+            if alias is not None:
+                calls, typ = self._annotated(alias[0], alias[1], depth + 1)
+                inner, inner_typ = self._annotated(mod, args[0], depth + 1)
+                return inner + calls, inner_typ if inner_typ is not None else typ
+            return [], node
+        alias = self._alias(mod, dotted(node))
+        if alias is not None:
+            return self._annotated(alias[0], alias[1], depth + 1)
+        return [], node
+
+    def _alias(self, mod: Mod, name: str | None):
+        got = self.project.resolve(mod, name) if name else None
+        if got is not None and got[0] == "value" and isinstance(got[2], ast.Subscript) \
+                and (dotted(got[2].value) or "").split(".")[-1] == "Annotated":
+            return got[1], got[2]
+        return None
+
+    def _annotated_column(self, mod: Mod, attr: str, ann: ast.AST, base: SACol | None = None) -> SACol | None:
+        """A column from what its annotation carries, merged over what `mapped_column()` on the line says."""
+        if "Annotated" not in mod.text and not mod.imports:
+            return base
+        calls, typ = self._annotated(mod, ann)
+        if not calls:
+            return base
+        out = base
+        plain = ann_type(typ)       # the Python type: what a column has when no mapped_column() names an SQL type
+        for call in reversed(calls):
+            c = self._column(attr, call, typ)
+            if out is None:
+                out = c
+                continue
+            out.pk, out.index, out.unique = out.pk or c.pk, out.index or c.index, out.unique or c.unique
+            out.fk = out.fk or c.fk
+            if c.name != attr and out.name == attr:
+                out.name = c.name
+            if c.type and c.type != plain and (not out.type or out.type in (plain, ann_type(ann))):
+                out.type = c.type
+        return out
+
+    def _relationship(self, attr: str, call: ast.Call, owner: SATable, cls: Cls | None, ann: ast.AST | None = None) -> SARel:
         target = kwarg(call, "argument") or (call.args[0] if call.args else None)
         if isinstance(target, ast.Lambda):
             target = target.body
         tname = str_const(target) or dotted(target) if target is not None else None
+        if not tname and ann is not None:
+            tname = ann_target(ann) or None
         sec = kwarg(call, "secondary") or kwarg(call, "link_model")
         fk = kwarg(call, "foreign_keys")
         hint = ""
@@ -196,6 +321,9 @@ class SAIndex:
             for k, v in zip(sk.keys, sk.values):
                 if str_const(k) == "lazy" and str_const(v):
                     lazy = str_const(v)
+                elif str_const(k) == "foreign_keys" and not hint:
+                    el = v.elts[0] if isinstance(v, (ast.List, ast.Tuple)) and v.elts else v
+                    hint = (str_const(el) or dotted(el) or "").strip("[]").split(",")[0].split(".")[-1].strip()
         return SARel(attr, tname, str_const(sec) or dotted(sec) if sec is not None else None, lazy, ul if ok else None, hint, owner, call.lineno)
 
     def _from_class(self, cls: Cls) -> SATable | None:
@@ -219,6 +347,13 @@ class SAIndex:
                 tname = str_const(table_call.args[0]) if table_call.args else None
                 break
         is_sqlmodel = False
+        auto = False
+        if tname is None and table_call is None:
+            for c in mro[1:]:
+                if "__tablename__" in c.methods:
+                    tname = _auto_tablename(c.methods["__tablename__"], cls.name)
+                    auto = tname is not None
+                    break
         if tname is None:
             # SQLModel `class Hero(SQLModel, table=True)`, Flask-SQLAlchemy `class User(db.Model)`: the class name
             for c in mro[:1]:
@@ -248,10 +383,18 @@ class SAIndex:
             self._table_args(t, table_call.args[2:] if len(table_call.args) > 2 else table_call.args[1:], cls.mod)
         for c in reversed(mro):
             self._class_columns(t, c)
+        if auto and not t.pks():
+            del self.by_cls[id(cls)]        # a mixin or an intermediate base: no table of its own
+            return None
         for c in mro:
             args = c.assigns.get("__table_args__")
             if args is not None:
-                self._table_args(t, args.elts if isinstance(args, (ast.Tuple, ast.List)) else [args], c.mod, t)
+                self._table_args(t, self._args_of(args, c.mod), c.mod, t)
+                break
+            fn = c.methods.get("__table_args__")       # `@declared_attr def __table_args__(cls): return (...)`
+            if fn is not None:
+                self._table_args(t, [a for r in ast.walk(fn) if isinstance(r, ast.Return) and r.value is not None
+                                     for a in self._args_of(r.value, c.mod)], c.mod, t)
                 break
         _ = is_sqlmodel
         return t
@@ -267,11 +410,12 @@ class SAIndex:
                 continue
             nm = self._call_name(value) if value is not None else ""
             if nm in REL_CALLS:
-                t.rels[target] = self._relationship(target, value, t, c)
+                t.rels[target] = self._relationship(target, value, t, c, ann)
             elif nm in COLUMN_CALLS:
                 if only_new and target in t.cols:
                     continue
-                t.cols[target] = self._column(target, value, ann)
+                col = self._column(target, value, ann)
+                t.cols[target] = self._annotated_column(c.mod, target, ann, col) if ann is not None else col
             elif nm == "synonym" and value.args and str_const(value.args[0]):
                 t.synonyms[target] = str_const(value.args[0])
             elif nm in ("association_proxy", "hybrid_property", "query_expression", "composite"):
@@ -285,11 +429,25 @@ class SAIndex:
                             and inner.split("[")[0].split("|")[0].strip(" '\"]") in self.by_clsname):
                         continue        # an annotated relationship without `relationship()`: no column
                     if target not in t.cols:
-                        t.cols[target] = SACol(target, target, type=ann_type(ann))
+                        t.cols[target] = self._annotated_column(c.mod, target, ann) or SACol(target, target, type=ann_type(ann))
                 elif c.node.keywords and any(k.arg == "table" for k in c.node.keywords) or (
                         "SQLModel" in [e.split(".")[-1] for e in self.project.external_bases(c)]):
                     if target not in t.cols and not a.startswith(("ClassVar", "list[", "List[", "Optional[\"", "Optional['")):
                         t.cols[target] = SACol(target, target, type=ann_type(ann))
+
+    def _args_of(self, node: ast.AST, mod: Mod, depth: int = 0) -> list:
+        """The items of a `__table_args__` value: a tuple or list, tuples joined by `+`, and names bound at module level
+        (`uq = UniqueConstraint(...)`; `__table_args__ = (uq, {...})`) followed to their value."""
+        if depth > 4:
+            return []
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return [a for e in node.elts for a in (self._args_of(e, mod, depth + 1) if isinstance(e, (ast.Name, ast.Attribute)) else [e])]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._args_of(node.left, mod, depth + 1) + self._args_of(node.right, mod, depth + 1)
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            got = self.project.resolve(mod, dotted(node) or "")
+            return self._args_of(got[2], got[1], depth + 1) if got is not None and got[0] == "value" else []
+        return [node]
 
     def _table_args(self, t: SATable, args: list, mod: Mod, model: SATable | None = None) -> None:
         for a in args:
@@ -352,9 +510,13 @@ class SAIndex:
                 self.by_clsname.setdefault(cls.name, [])
         # two passes: classes by name first (annotated relationships look names up), then columns
         cands = []
+        named = any("__tablename__" in c.methods for m in p.mods.values() if "__tablename__" in m.text for c in m.classes.values())
         for mod in p.mods.values():
             for cls in mod.classes.values():
                 if cls.name in self.by_clsname or any(k.arg == "table" for k in cls.node.keywords) or "__tablename__" in cls.assigns:
+                    cands.append(cls)
+                elif named and any("__tablename__" in c.methods for c in p.mro(cls)[1:]):
+                    self.by_clsname.setdefault(cls.name, [])
                     cands.append(cls)
         for cls in cands:
             t = self._from_class(cls)
@@ -515,6 +677,21 @@ class SAIndex:
                         oku, uniq = const(kwarg(node, "unique"))
                         t.indexes = [i for i in t.indexes if i["name"] != iname or not iname]
                         t.indexes.append({"name": iname, "columns": cols, "unique": bool(oku and uniq)})
+                elif meth == "create_unique_constraint" and args:
+                    iname = name_of(args[0], mod) or name_of(kwarg(node, "constraint_name"), mod) or ""
+                    nm = bt or name_of(args[1] if len(args) > 1 else kwarg(node, "table_name"), mod)
+                    ok, cols = const(args[1] if bt and len(args) > 1 else args[2] if not bt and len(args) > 2 else kwarg(node, "columns"))
+                    if nm and ok and isinstance(cols, list) and cols and all(isinstance(c, str) for c in cols):
+                        t = tables.get(nm)
+                        if t is None:
+                            t = tables[nm] = SATable(nm, where)
+                            t.source = "alembic-partial"
+                        t.indexes = [i for i in t.indexes if i["name"] != iname or not iname]
+                        t.indexes.append({"name": iname, "columns": cols, "unique": True})
+                elif meth == "drop_constraint" and args:
+                    iname = name_of(args[0], mod)
+                    for t in tables.values():
+                        t.indexes = [i for i in t.indexes if i["name"] != iname or not iname]
                 elif meth == "drop_table" and args:
                     tables.pop(name_of(args[0], mod) or "", None)
                 elif meth == "drop_column":
@@ -626,6 +803,15 @@ class Sel:
                    self.notes + ((note,) if note and note not in self.notes else ()), self.query, self.kind, self.table)
 
 
+class AltV:
+    """A name given a different statement on each branch (`if a: q = select(X)... else: q = select(Y)...`): what is
+    chained on it later applies to each, and where it is sent each one is a statement of that site."""
+    __slots__ = ("items",)
+
+    def __init__(self, items: list):
+        self.items = items
+
+
 class Sub:
     """A subquery / CTE / alias of a statement: `sub.c.x` is a column of it."""
     __slots__ = ("sel", "name", "scalar", "cte", "pseudo")
@@ -636,10 +822,13 @@ class Sub:
 
 
 class InstV:
-    __slots__ = ("table", "origin", "per_iter", "name", "conf")
+    __slots__ = ("table", "origin", "per_iter", "name", "conf", "aw", "per_call")
 
     def __init__(self, table: SATable, origin: Sel | None = None, per_iter: int = 0, name: str = "", conf: int = HIGH):
         self.table, self.origin, self.per_iter, self.name, self.conf = table, origin, per_iter, name, conf
+        self.aw = False         # reached through `awaitable_attrs`: an explicit load under asyncio
+        # a helper's parameter that callers fill with the row of their loop: [(the caller's statement or None, "file:line")]
+        self.per_call: list | None = None
 
 
 class ResV:
@@ -682,6 +871,7 @@ class Ctx:
     def __init__(self, root: Path, project: Project):
         self.project = project
         self.index = SAIndex(project)
+        self.bound = Bound(project, self.index)
         self.stats = Stats("sqlalchemy")
         self.out = Emitter(self.stats)
         self.seen_roots: dict[int, str] = {}
@@ -691,8 +881,30 @@ class Ctx:
         self.cache: dict = {}
         self.stack: list[int] = []
         self.lazy = 0
+        # helpers called with the row of a loop: id(def) -> (mod, def, {parameter: (table, [(caller statement or None, "file:line")])})
+        self.row_calls: dict[int, tuple] = {}
+        self._async: bool | None = None
         self._ext: dict[tuple[str, str], str] = {}
         self.anon = 0
+
+    def async_only(self) -> bool:
+        """Every session of the project is an asyncio one: implicit lazy loading cannot happen."""
+        if self._async is None:
+            mods = [m for m in self.project.mods.values()
+                    if not m.is_test and ("sqlalchemy" in m.text or "sqlmodel" in m.text) and not _MIGRATION_PATH.search(m.rel)]
+            sync = any((self.project.external(m, "create_engine") or "").startswith(("sqlalchemy", "sqlmodel")) or _SYNC_ENGINE_ATTR.search(m.text)
+                       for m in mods if _SYNC_SESSION.search(m.text))
+            self._async = any(".ext.asyncio" in m.text for m in mods) and not sync
+        return self._async
+
+    def query_property(self) -> bool:
+        """Models carry a `query` attribute: Flask-SQLAlchemy is used, or a base sets `query = session.query_property()`."""
+        if self._qprop is None:
+            self._qprop = any(not m.is_test and ("flask_sqlalchemy" in m.text or "query_property(" in m.text)
+                              for m in self.project.mods.values())
+        return self._qprop
+
+    _qprop: bool | None = None
 
     def ext(self, mod: Mod, name: str) -> str:
         key = (mod.rel, name)
@@ -705,9 +917,10 @@ class Ctx:
     def run(self) -> None:
         for mod in self.project.mods.values():
             t = mod.text
-            if not ("sqlalchemy" in t or "sqlmodel" in t or ".query(" in t or "session" in t or "Session" in t):
+            if not ("sqlalchemy" in t or "sqlmodel" in t or ".query(" in t or ".query." in t or "session" in t or "Session" in t):
                 continue
             self._scope(mod, None, mod.tree.body, "", None)
+        self.per_call_pass()
         for nid, where in self.seen_roots.items():
             if nid in self.done_roots:
                 self.stats.translated += 1
@@ -717,8 +930,30 @@ class Ctx:
         self.stats.extra["models"] = len({id(t) for t in self.index.by_cls.values()})
         self.stats.extra["tables_from_alembic_only"] = len([n for n in self.index.alembic if n not in self.index.by_name])
 
-    def _scope(self, mod: Mod, cls: Cls | None, body: list, symbol: str, func, outer_env: dict | None = None) -> None:
-        w = SAWalker(self, mod, cls, symbol, func=func, env=dict(outer_env or {}))
+    def per_call_pass(self) -> None:
+        """Lazy loads one call away: a helper that reads a relationship on the row its caller's loop passes in runs one
+        query per row. Each such helper is read again with that parameter known as a row; only its lazy loads are
+        emitted (marked per call), and loops.py links them to the caller's loop."""
+        for mod, fn_def, params in self.row_calls.values():
+            preset = {}
+            for name, (table, calls) in params.items():
+                v = InstV(table, name=name, conf=MEDIUM)
+                v.per_call = calls
+                preset[name] = v
+            w = SAWalker(self, mod, None, fn_def.name, func=fn_def, emit=False, preset=preset)
+            try:
+                w.run(fn_def.body)
+            except Exception:       # one helper we cannot read must never stop discovery
+                if os.environ.get("CODECOP_ORM_DEBUG") and os.environ["CODECOP_ORM_DEBUG"] in mod.rel:
+                    raise
+
+    def _scope(self, mod: Mod, cls: Cls | None, body: list, symbol: str, func, outer_env: dict | None = None,
+               bound: dict | None = None) -> None:
+        if bound is None:
+            for b in self.bound.sets(cls if func is not None else None):
+                self._scope(mod, cls, body, symbol, func, outer_env, b)
+            return
+        w = SAWalker(self, mod, cls, symbol, func=func, env=dict(outer_env or {}), bound=bound)
         try:
             w.run(body)
         except RecursionError:
@@ -732,15 +967,18 @@ class Ctx:
         for kind, node, owner in w.nested:
             sym = (symbol + "." if symbol else "") + node.name
             if kind == "func":
-                self._scope(mod, owner, node.body, sym, node, w.env if func is not None else None)
+                self._scope(mod, owner, node.body, sym, node, w.env if func is not None else None,
+                            bound if func is not None else None)
             else:
                 self._scope(mod, owner, node.body, sym, None)
 
 
 class SAWalker:
     def __init__(self, cx: Ctx, mod: Mod, cls: Cls | None, symbol: str, *, func=None, env: dict | None = None, emit: bool = True,
-                 depth: int = 0, preset: dict | None = None):
+                 depth: int = 0, preset: dict | None = None, bound: dict | None = None):
         self.cx, self.mod, self.cls, self.symbol, self.func = cx, mod, cls, symbol, func
+        self.bound = bound or {}
+        self.local_funcs: dict = {}
         self.env: dict = env if env is not None else {}
         self.emit, self.depth = emit, depth
         self.loop = 0
@@ -837,6 +1075,8 @@ class SAWalker:
                 while k < len(va.ops) and k < len(vb.ops) and va.ops[k] is vb.ops[k]:
                     k += 1
                 if k == 0:
+                    if not va.query:
+                        out[name] = AltV([va, vb])
                     continue
                 ops = va.ops[:k] + tuple(o.opt() for o in va.ops[k:]) + tuple(o.opt() for o in vb.ops[k:])
                 m = Sel(ops, va.roots | vb.roots, max(va.conf, vb.conf, MEDIUM), va.notes + tuple(n for n in vb.notes if n not in va.notes),
@@ -847,6 +1087,15 @@ class SAWalker:
                 continue
             if isinstance(va, InstV) and isinstance(vb, InstV) and va.table is vb.table:
                 out[name] = va
+                continue
+            if isinstance(va, ResV) and isinstance(vb, ResV) and isinstance(va.elem, InstV) and isinstance(vb.elem, InstV) \
+                    and va.elem.table is vb.elem.table:
+                out[name] = va          # the same rows fetched again on one path (a second page): what they are does not change
+                continue
+            if isinstance(va, (Sel, AltV)) and isinstance(vb, (Sel, AltV)) and (isinstance(va, AltV) or isinstance(vb, AltV) or
+                                                                             (va.kind == vb.kind == "select" and not va.query and not vb.query)):
+                items = [x for v in (va, vb) for x in (v.items if isinstance(v, AltV) else [v])]
+                out[name] = AltV([x for i, x in enumerate(items) if not any(x is y for y in items[:i])])
                 continue
             if isinstance(va, CondL) and isinstance(vb, CondL):
                 # what both paths appended stays; what only one path appended is optional
@@ -902,6 +1151,21 @@ class SAWalker:
                 self.env = dict(a)
             else:
                 self.env = self._merge(a, b)
+        elif t in (ast.For, ast.AsyncFor) and isinstance(st.iter, (ast.Tuple, ast.List)) and isinstance(st.target, ast.Name) \
+                and st.iter.elts and all(isinstance(v, Ent) for v in (self.ev(e) for e in st.iter.elts)):
+            # `for model in (Article, Opinion): model.query...`: the body once per model the literal names
+            pre = self.env
+            outs = []           # not a loop over rows: each turn is a different statement, run once
+            for e in st.iter.elts:
+                self.env = dict(pre)
+                self.env[st.target.id] = self.ev(e)
+                self.run(st.body)
+                outs.append(self.env)
+            merged = pre
+            for env in outs:
+                merged = self._merge(env, merged)
+            self.env = merged
+            self.run(st.orelse)
         elif t in (ast.For, ast.AsyncFor):
             it = self.ev(st.iter)
             elem = self.iterate(st.iter, it)
@@ -942,6 +1206,8 @@ class SAWalker:
             self.run(st.finalbody)
         elif t in (ast.FunctionDef, ast.AsyncFunctionDef):
             self.nested.append(("func", st, self.cls if self.class_level else None))
+            if self.func is not None:
+                self.local_funcs[st.name] = st
         elif t is ast.ClassDef:
             owner = (self.cls.inner.get(st.name) if self.class_level else None) or \
                 (self.mod.classes.get(st.name) if self.func is None and self.cls is None else None)
@@ -983,11 +1249,17 @@ class SAWalker:
 
     def consume(self, node: ast.AST, v, how: str = "") -> None:
         """A 1.x Query that is iterated, returned or handed on runs; a 2.0 statement is only a value until executed."""
+        if isinstance(v, AltV):
+            for x in v.items:
+                self.consume(node, x, how)
+            return
         if isinstance(v, Sel) and v.query and v.kind == "select":
             note = ""
             conf = None
             if how == "returned":
-                note, conf = "Query returned to the caller, which may refine it before it runs", MEDIUM
+                note, conf = RETURNED, MEDIUM
+            elif how == "stored in a container":
+                note = HANDED_ON
             elif how.startswith("passed"):
                 note, conf = f"Query {how}, which may refine it before it runs", MEDIUM
             self.execute(node, v.add(Op("note"), conf, note) if note else v, share=v)
@@ -1087,6 +1359,12 @@ class SAWalker:
             for e, v in zip(node.elts, vals):
                 self.consume(e, v)
             return None
+        if t is ast.Dict:
+            for k in node.keys:
+                self.use(k)
+            for v in node.values:
+                self.use(v, "stored in a container")
+            return None
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.expr):
                 self.use(child)
@@ -1127,6 +1405,8 @@ class SAWalker:
     def ev_attr(self, node: ast.Attribute):
         attr = node.attr
         base = self.ev(node.value)
+        if base is None and attr in self.bound and isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"):
+            return Ent(self.bound[attr])
         if isinstance(base, Ent):
             t = base.table
             if attr in ("c", "columns", "__table__"):
@@ -1136,6 +1416,9 @@ class SAWalker:
             c = t.col(attr)
             if c is not None:
                 return Ex(f"{base.ref}.{c.name}", ((t, base.alias),))
+            if attr == "query" and t.cls is not None and isinstance(node.ctx, ast.Load) and self.cx.query_property():
+                # Flask-SQLAlchemy `Model.query` (or a base's `query = session.query_property()`): `session.query(Model)`
+                return Sel((Op("cols", self.cols_of(base)),), self.root(node), HIGH, (), True)
             return None
         if isinstance(base, Sub):
             if attr in ("c", "columns"):
@@ -1153,8 +1436,14 @@ class SAWalker:
             if base.kind == "sa" and attr in ("orm", "sql", "expression", "dialects", "postgresql", "mysql", "sqlite", "functions"):
                 return NS("sa")
             return None
+        if isinstance(base, ResV) and attr == "items" and base.sel is not None and base.sel.query:
+            return base         # Flask-SQLAlchemy `query.paginate(...).items`: the rows of the page
         if isinstance(base, InstV):
             t = base.table
+            if attr == "awaitable_attrs":
+                got = InstV(t, base.origin, base.per_iter, base.name, base.conf)
+                got.aw = True
+                return got
             if attr in t.rels and isinstance(node.ctx, ast.Load):
                 return self.lazy(node, base, t.rels[attr])
             return None
@@ -1316,10 +1605,16 @@ class SAWalker:
             recv = self.ev(fn.value)
             if isinstance(recv, CondL) and isinstance(fn.value, ast.Name):
                 return self.cond_list_call(call, fn.value.id, recv, method)
+            if recv is None and method in self.bound and isinstance(self.ev_attr(fn), Ent):
+                self.args_use(call)             # `self.model(**data)`: a new row of the bound model
+                t = self.bound[method]
+                return InstV(t, per_iter=self.loop) if t.cls is not None else None
             if recv is None and isinstance(fn.value, ast.Name) and fn.value.id in ("self", "cls") and self.cls is not None:
                 # a method of this class that is handed a statement and returns it refined (`stmt = self._filters(stmt, ...)`):
                 # read like a module-level helper, so the filters it adds under conditions stay as optional filters
                 fn_def = self.cls.methods.get(method)
+                if fn_def is not None and _runs_params(fn_def):
+                    return self.run_by_helper(call, fn_def)
                 if fn_def is not None and any(isinstance(a, ast.Name) and isinstance(self.env.get(a.id), Sel)
                                               for a in list(call.args) + [k.value for k in call.keywords]):
                     return self.call_function(call, self.cls.mod, fn_def, self.cls)
@@ -1329,6 +1624,13 @@ class SAWalker:
                 return self.sa_call(call, method)
             if isinstance(recv, Sel):
                 return self.sel_call(call, recv, method)
+            if isinstance(recv, tuple) and recv and recv[0] == "load" and (method in EAGER or method in OTHER_LOADS or method == "options"):
+                # `selectinload(A.b).selectinload(B.c)`, `.options(...)` on a loader: every link is its own load
+                more = [self.load_option(call, method)] if method != "options" else [self.ev(a) for a in call.args]
+                return ("load", recv[1], recv[2], (recv[3] if len(recv) > 3 else []) + [m for m in more if isinstance(m, tuple) and m[:1] == ("load",)])
+            if isinstance(recv, AltV):
+                got = [self.sel_call(call, x, method) for x in recv.items]
+                return AltV(got) if all(isinstance(x, Sel) for x in got) else next((x for x in got if x is not None), None)
             if isinstance(recv, Ex):
                 return self.ex_call(call, recv, method)
             if isinstance(recv, RelV):
@@ -1371,6 +1673,14 @@ class SAWalker:
                 ent = v if isinstance(v, Ent) else Ent(cx.index.entity(self.mod, nm))
                 self.args_use(call)
                 return InstV(ent.table, per_iter=self.loop) if ent.table.cls is not None else None
+            if nm == "getattr" and len(call.args) == 2 and nm not in self.env:
+                ent = self.ev(call.args[0])
+                if isinstance(ent, Ent):
+                    name = str_const(call.args[1])
+                    if name is not None:
+                        return self.ev_attr(ast.copy_location(ast.Attribute(value=call.args[0], attr=name, ctx=ast.Load()), call))
+                    self.use(call.args[1])      # a column chosen at run time
+                    return Ex(f"{ent.ref}.{marker(src(call.args[1]))}", ((ent.table, ent.alias),))
             if nm in ("list", "tuple", "set", "sorted", "iter", "reversed") and call.args:
                 first = self.ev(call.args[0])
                 if isinstance(first, Sel) and first.query:
@@ -1378,9 +1688,13 @@ class SAWalker:
                     ent = self.single_entity(first)
                     return ResV(InstV(ent.table, origin=first) if ent is not None else None)
                 return first if isinstance(first, ResV) else None
+            if nm not in self.env and nm in self.local_funcs:
+                return self.call_function(call, self.mod, self.local_funcs[nm], env=self.env)
             if nm not in self.env:
                 got = cx.project.resolve(self.mod, nm)
                 if got is not None and got[0] == "func":
+                    if _runs_params(got[2]):
+                        return self.run_by_helper(call, got[2], method=False)
                     return self.call_function(call, got[1], got[2])
             return self.args_use(call, f"passed to {nm}()")
         self.use(fn)
@@ -1421,11 +1735,35 @@ class SAWalker:
             self.consume(n, v, how)
         return refined
 
-    def call_function(self, call: ast.Call, mod: Mod, fn_def, cls: Cls | None = None):
+    def run_by_helper(self, call: ast.Call, fn_def, method: bool = True):
+        """A statement handed to a helper of the project that sends it (`self._fetch(stmt)`, `_execute_many(db, stmt,
+        rows)`): the site is the call, with what the helper may add said."""
+        names = [a.arg for a in list(fn_def.args.posonlyargs) + list(fn_def.args.args)][1 if method else 0:]
+        runs = _runs_params(fn_def)
+        given = [(names[i] if i < len(names) else "", a) for i, a in enumerate(call.args)] + [(k.arg or "", k.value) for k in call.keywords]
+        for name, node in given:
+            v = self.ev(node)
+            if isinstance(v, Sub):
+                v = v.sel
+            if isinstance(v, (Sel, AltV)) and name in runs:
+                for x in v.items if isinstance(v, AltV) else [v]:
+                    if not x.query and not x.state["emitted"]:
+                        note = f"statement passed to {fn_def.name}(), which runs it and may add options, filters or paging"
+                        self.execute(call, x.add(Op("note"), MEDIUM, note) if x.kind == "select" else x, share=x)
+            else:
+                self.consume(node, v, f"passed to {fn_def.name}()")
+        got = SAWalker(self.cx, self.mod, None, "", emit=False).ann(fn_def.returns) if fn_def.returns is not None else None
+        if isinstance(got, InstV):
+            got.per_iter = self.loop
+        return got
+
+    def call_function(self, call: ast.Call, mod: Mod, fn_def, cls: Cls | None = None, env: dict | None = None):
         """A helper of the project that builds and returns a statement: read once for what it returns."""
         cx = self.cx
         pos = [self.ev(a) for a in call.args]
         kws = {k.arg: self.ev(k.value) for k in call.keywords if k.arg}
+        if self.emit and self.loop and cls is None and SETTINGS["orm_lazy_loads"]:
+            self.note_row_call(call, mod, fn_def, pos, kws)
         typed = any(isinstance(v, (Sel, Ent, Sub)) for v in pos + list(kws.values()))
         if self.depth >= SETTINGS["orm_helper_depth"] or id(fn_def) in cx.stack:
             got = None
@@ -1441,7 +1779,8 @@ class SAWalker:
                 preset.update({k: v for k, v in kws.items() if v is not None})
                 cx.stack.append(id(fn_def))
                 try:
-                    w = SAWalker(cx, mod, cls, "", func=fn_def, emit=False, depth=self.depth + 1, preset=preset)
+                    w = SAWalker(cx, mod, cls, "", func=fn_def, env=dict(env) if env else None, emit=False, depth=self.depth + 1, preset=preset,
+                                 bound=self.bound if cls is self.cls else None)
                     try:
                         w.run(fn_def.body)
                     except RecursionError:
@@ -1475,6 +1814,19 @@ class SAWalker:
             if isinstance(got, InstV):
                 got.per_iter = self.loop
         return got
+
+    def note_row_call(self, call: ast.Call, mod: Mod, fn_def, pos: list, kws: dict) -> None:
+        """Remember a call that hands a module-level function the row of this function's loop itself (not an object
+        reached from it). One call is followed: the function's own calls are not."""
+        params = list(fn_def.args.posonlyargs) + list(fn_def.args.args)
+        names = [a.arg for a in params] + [a.arg for a in fn_def.args.kwonlyargs]
+        pairs = [(params[i].arg, v) for i, v in enumerate(pos) if i < len(params)] + [(k, v) for k, v in kws.items() if k in names]
+        for name, v in pairs:
+            if not isinstance(v, InstV) or v.per_call or "." in v.name or not (v.per_iter and self.loop >= v.per_iter):
+                continue
+            got = self.cx.row_calls.setdefault(id(fn_def), (mod, fn_def, {}))[2]
+            table, calls = got.setdefault(name, (v.table, []))
+            calls.append((v.origin if table is v.table else False, f"{self.mod.rel}:{call.lineno}"))
 
     # -- constructs -------------------------------------------------------------------------------------------
     def sa_call(self, call: ast.Call, name: str):
@@ -1878,9 +2230,7 @@ class SAWalker:
         if m == "options":
             loads = []
             for a in args:
-                v = self.ev(a)
-                if isinstance(v, tuple) and v and v[0] == "load":
-                    loads.append(v)
+                loads += _loads(self.ev(a))
             return sel.add(Op("options", loads)) if loads else sel
         if m in ("with_only_columns", "with_entities", "add_columns"):
             cols, conf, note = self.select_args(call)
@@ -1993,6 +2343,10 @@ class SAWalker:
             self.use(k.value)
         if isinstance(v, Sub):
             v = v.sel
+        if isinstance(v, AltV):
+            for x in v.items[:-1]:
+                self.execute(call, x, share=x, params=len(call.args) > 1)
+            v = v.items[-1]
         if isinstance(v, Sel):
             if v.kind == "exists":
                 v = Sel(v.ops, v.roots, v.conf, v.notes, v.query, "select", v.table)
@@ -2051,7 +2405,8 @@ class SAWalker:
         if m in ("all", "fetchall"):
             self.execute(call, sel, share=sel)
             return ResV(InstV(ent.table, origin=sel) if ent is not None else None, sel)
-        if m in ("first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none"):
+        if m in ("first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none", "first_or_404", "one_or_404"):
+            m = m.replace("_or_404", "")        # Flask-SQLAlchemy: the same statement, a 404 when it finds nothing
             q = sel.add(Op("limit", "1")) if m == "first" else sel
             self.execute(call, q, operation=m)
             return inst()
@@ -2059,7 +2414,7 @@ class SAWalker:
             sql, notes, conf = self.build(sel)
             self.site(call, sel, f"SELECT COUNT(*) AS count_1 FROM ({sql}) AS anon_1", "count", conf, notes)
             return None
-        if m == "get" and args and ent is not None and ent.table.pks():
+        if m in ("get", "get_or_404") and args and ent is not None and ent.table.pks():
             pk = ent.table.pks()[0]
             q = sel.add(Op("where", [Ex(f"{ent.ref}.{pk.name} = {self.pv(args[0])}", ())]))
             self.execute(call, q, operation="get")
@@ -2100,9 +2455,7 @@ class SAWalker:
             if k.arg == "options":
                 loads = []
                 for a in (k.value.elts if isinstance(k.value, (ast.List, ast.Tuple)) else []):
-                    lv = self.ev(a)
-                    if isinstance(lv, tuple) and lv and lv[0] == "load":
-                        loads.append(lv)
+                    loads += _loads(self.ev(a))
                 if loads:
                     sel = sel.add(Op("options", loads))
         self.execute(call, sel, operation="get", extra_notes=["session.get(): no statement is sent when the object is already in the session"])
@@ -2172,14 +2525,22 @@ class SAWalker:
     def lazy(self, node: ast.Attribute, inst: InstV, rel: SARel):
         cx = self.cx
         target = cx.index.rel_target(rel)
-        child = InstV(target, origin=None, per_iter=inst.per_iter, name=(inst.name + "." if inst.name else "") + rel.attr,
+        covered = self._covered(inst, rel)
+        child = InstV(target, origin=inst.origin if covered else None, per_iter=inst.per_iter, name=(inst.name + "." if inst.name else "") + rel.attr,
                       conf=max(inst.conf, MEDIUM)) if target is not None else None
         j = cx.index.rel_join(rel)
         many = j is not None and j[2] == "o2m"
         out = ResV(child) if many and child is not None else child
+        if inst.per_call:
+            self.lazy_per_call(node, inst, rel, j)
+            return out
         if not SETTINGS["orm_lazy_loads"] or not self.emit or not (inst.per_iter and self.loop >= inst.per_iter):
             return out
-        if self._covered(inst, rel) or j is None or inst.name == "self":
+        if covered or j is None or inst.name == "self":
+            return out
+        if cx.async_only() and not inst.aw:
+            # an AsyncSession cannot load on attribute access (it raises): code that runs was handed loaded rows
+            cx.stats.extra["lazy_loads_not_possible_async"] = cx.stats.extra.get("lazy_loads_not_possible_async", 0) + 1
             return out
         key = (inst.name.split(".")[0], rel.attr, id(inst.table))
         if key in self.lazy_seen:
@@ -2200,6 +2561,39 @@ class SAWalker:
         self.raw(node, tgt, f"SELECT {cols} FROM {tgt.name} WHERE {where}", "lazy_load", conf, [why], in_loop=True)
         cx.lazy += 1
         return out
+
+    def lazy_per_call(self, node: ast.Attribute, inst: InstV, rel: SARel, j) -> None:
+        """A lazy relationship read on a parameter callers fill with their loop's row. Not a site when the relationship
+        is eager, when a caller's statement loads it (joinedload / selectinload / ...), or under an asyncio-only project.
+        A caller whose rows came from something not read is an assumption: low confidence (guessed, never proven)."""
+        cx = self.cx
+        calls = inst.per_call or []
+        if not SETTINGS["orm_lazy_loads"] or j is None or any(o is False for o, _ in calls) or cx.async_only():
+            return
+        probe = InstV(inst.table)
+        for origin, _ in calls:
+            probe.origin = origin
+            if self._covered(probe, rel):
+                return
+        key = (inst.name.split(".")[0], rel.attr, id(inst.table))
+        if key in self.lazy_seen:
+            return
+        self.lazy_seen.add(key)
+        tgt, pairs, direction = j
+        who = unmark(inst.name or inst.table.name)
+        cols = ", ".join(f"{tgt.name}.{c.name}" for c in tgt.cols.values()) or f"{tgt.name}.*"
+        where = " AND ".join(f"{tgt.name}.{b} = {marker(f'{who}.{a}')}" for a, b in pairs)
+        at = ", ".join(dict.fromkeys(w for _, w in calls))
+        why = f"lazy load of relationship `{rel.attr}` on the row the caller passes in, once per call; the caller runs it for each row of a loop ({at})"
+        if any(o is None for o, _ in calls):
+            conf, why = LOW, why + "; assumed: the rows were loaded without an eager option for it"
+        else:
+            conf, why = MEDIUM, why + " and its statement has no joinedload/selectinload for it"
+        if direction == "m2o":
+            why += "; no statement is sent for a row whose related object is already in the session"
+        cx.out.emit(self.mod, node, self.symbol, f"SELECT {cols} FROM {tgt.name} WHERE {where}", sink=_sink(node), in_loop=False,
+                    model=tgt.name, operation="lazy_load", confidence=CONF[conf], notes=why)
+        cx.lazy += 1
 
     # ---- building SQL ------------------------------------------------------------------------------------------
     def build(self, sel: Sel) -> tuple[str, list[str], int]:
@@ -2517,12 +2911,47 @@ class SAWalker:
                     model=table.name, operation=operation, confidence=CONF[conf], notes="; ".join(notes))
 
 
+def _loads(v) -> list:
+    """A loader option and the ones chained on it, flat: [("load", name, relationships), ...]."""
+    if not (isinstance(v, tuple) and v and v[0] == "load"):
+        return []
+    out = [v[:3]]
+    for more in (v[3] if len(v) > 3 else []):
+        out += _loads(more)
+    return out
+
+
+_RUNS: dict = {}
+
+
+def _runs_params(fn_def) -> frozenset:
+    """The parameters of a function that it sends itself: named first in an execute()/scalars()/... call, bare
+    or with calls chained on (`session.execute(stmt.limit(n))`)."""
+    hit = _RUNS.get(id(fn_def))
+    if hit is not None and hit[0] is fn_def:
+        return hit[1]
+    params = {a.arg for a in list(fn_def.args.posonlyargs) + list(fn_def.args.args) + list(fn_def.args.kwonlyargs)}
+    out = set()
+    for node in ast.walk(fn_def):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in EXEC and node.args:
+            arg = node.args[0]
+            while isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute):
+                arg = arg.func.value
+            if isinstance(arg, ast.Name) and arg.id in params:
+                out.add(arg.id)
+    _RUNS[id(fn_def)] = (fn_def, frozenset(out))
+    return _RUNS[id(fn_def)][1]
+
+
 def _sink(node: ast.AST) -> str:
     return src(node.func) if isinstance(node, ast.Call) else src(node)
 
 
 # a statement is emitted only when a table is named after FROM or JOIN (a run-time part there names nothing)
 _TABLE_NAMED = re.compile(r"\b(?:FROM|JOIN)\s+\(?\s*(?!SELECT\b)[A-Za-z_][\w.]*")
+_SYNC_SESSION = re.compile(r"\bcreate_engine\(")       # a synchronous engine: its sessions do load lazily
+_SYNC_ENGINE_ATTR = re.compile(r"\b(?:sa|sqlalchemy|sqlmodel)\.create_engine\(")
+_MIGRATION_PATH = re.compile(r"(?:^|/)(?:migrations?|alembic|versions)/")
 _SESSIONISH = re.compile(r"session|conn|\bdb\b|engine|\bbind\b|cursor|\btx\b|transaction", re.I)
 
 
@@ -2536,6 +2965,7 @@ def _has_session(call: ast.Call) -> bool:
 
 
 def run(root: Path, project: Project):
+    _RUNS.clear()
     cx = Ctx(root, project)
     tables = cx.index.tables()
     if not cx.index.by_cls and not cx.index.table_vars:

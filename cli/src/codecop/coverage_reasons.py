@@ -62,7 +62,9 @@ def vocabulary() -> list[dict]:
 # obtained
 register("missed_by_discovery", "obtained", "Library discovery does not read", "add discovery for the library", "discover_library")
 register("no_statement_text", "obtained", "No statement text", "tag the query at the client helper", "add_query_tag")
-register("run_time_parts", "obtained", "Run-time parts not resolved", "ask the agent by heat · or allow builder evaluation", "resolve_run_time_parts")
+register("run_time_parts", "obtained", "Run-time parts not resolved", "ask the agent by heat (builder evaluation, on by default, ran TypeScript Drizzle and Prisma builders and did not resolve it)", "resolve_run_time_parts")
+register("sql_cut_off", "obtained", "Not measured: SQL cut off",
+         "raise part_text_chars under [discover] in codecop.toml: a run-time part's text was longer", "raise_part_text_chars")
 # plans
 register("does_not_parse", "plans", "Does not parse", "report the statement: CodeCop's parser does not read it", "report_parser_gap")
 register("does_not_plan", "plans", "Does not plan against the schema", "check the table definitions CodeCop built", "fix_definitions")
@@ -70,7 +72,7 @@ register("table_not_pulled", "plans", "Table in a database that was not pulled",
          "pull its database: codecop db pull --database <name> (repeatable; each database is kept)", "pull_database")
 register("reads_a_view", "plans", "Reads a view the repository defines", "views are not built in the sandbox yet", "build_views")
 register("piece_whole_not_found", "plans", "Piece of a longer statement whose whole was not found",
-         "tag the query at the client helper · or allow builder evaluation", "add_query_tag")
+         "tag the query at the client helper", "add_query_tag")
 # the baseline pass and its plan gate: a placeholder nothing types; the pass's own statement limit
 register("parameter_not_typed", "plans", "A parameter's type is not known", "add typed parameters for it", "typed_parameters")
 register("over_max_statements", "runs", "Over the baseline pass's statement limit", "raise [baseline] max_statements", "raise_baseline_limit")
@@ -85,7 +87,11 @@ register("asked_no_outcome", "runs", "Asked, no answer recorded", "rank again", 
 # runs: sent, and the run says why it did not run with rows (blockers.REASONS["not_judged"])
 register("parameters_match_no_rows", "runs", "Parameters match no rows", "pull value distributions · or mark the table empty", "pull_values")
 register("sandbox_table_not_loaded", "runs", "Table not built in the sandbox", "check the table definition and data profile", "fix_table_build")
+register("sandbox_out_of_resources", "runs", "Sandbox ran out of disk or memory (environment)",
+         "free disk or memory where the sandbox runs, then `codecop scan --continue`; the table is not the cause", "free_sandbox_space")
 register("definition_incomplete", "runs", "Table definition incomplete", "pull the real catalog", "pull_catalog")
+register("read_inside_its_window", "runs", "Read inside its own time window", "pull value distributions or production sizes", "pull_values")
+register("table_definition_inferred", "runs", "Table definition inferred", "add the table's definition or pull the real catalog", "pull_catalog")
 register("sandbox_could_not_run", "runs", "Reached the sandbox and failed there", "see the sandbox error on the query", "see_sandbox_error")
 register("internal_error", "runs", "Could not be judged: internal error", "see errors.log under its id", "see_errors_log")
 register("sandbox_lost", "runs", "Sandbox stopped during the run", "run bench again", "rerun_bench")
@@ -106,11 +112,12 @@ register("evidence_only", "runs", "Shown as evidence, not benchmarked", "run the
 # outcome: its baseline ran
 register("variants_not_asked", "outcome", "Baseline ran, no variant asked for", "ask the agent for variants", "ask_agent_for_variants")
 register("join_not_asked", "outcome", "Join flagged, no variant asked for", "ask the agent for join variants", "ask_agent_for_join_variants")
-register("variants_not_covered", "outcome", "Baseline ran, variants not covered", "longer production window · or allow builder evaluation",
+register("variants_not_covered", "outcome", "Baseline ran, variants not covered", "longer production window",
          "cover_variants")
 register("sameness_not_shown", "outcome", "Same result not shown", "see the comparison on the query", "see_comparison")
 register("sandbox_unlike_production", "outcome", "Measured on data unlike production", "pull value distributions", "pull_values")
 register("insert_cost_not_measured", "outcome", "Insert cost not measured", "run bench with inserts measured", "measure_inserts")
+register("depends_on_state_share", "outcome", "Gain depends on the share of rows in its states", "pull value distributions", "pull_values")
 
 # writes.py registers the reasons a write site stops at: loaded here so every reader of the vocabulary has them
 try:

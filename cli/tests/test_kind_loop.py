@@ -176,7 +176,7 @@ def test_scan_only_loop_sizes_by_default_code_and_note_and_lists_open_questions(
     up = found[("upload", "json.loads")]
     assert up["finding"].startswith("EL-") and up["proof"]["level"] == "replay"
     sb = up["proof"]["sized_by"]
-    assert sb["source"] == "default" and sb["judged_at"] == 200000 and sb["question"].startswith("Q-")
+    assert sb["source"] == "default" and sb["judged_at"] == 200000 and sb["question"].startswith("ASK-")
     assert up["severity"] != "high", "sized by assumption: never high"
     assert up["outcome"]["state"] in ("nothing_to_gain", "blocked", "fixed")
     notes = found[("notes", "json.loads")]

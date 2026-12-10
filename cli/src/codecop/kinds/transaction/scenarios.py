@@ -4,29 +4,33 @@ statements, bound to generated rows: `statements = extracted`) or, when they can
 shape's tables and columns (`statements = modelled`). Every scenario says what it compares.
 
 Scenario codes (the finding's `scenario`): queue_claim, poll_then_mark, fk_without_index, call_in_transaction,
-read_modify_write, lock_order, sqlite_deferred_begin, sqlite_no_wal_timeout.
+read_modify_write, lock_order, sqlite_deferred_begin, sqlite_no_wal_timeout, row_lock_order, check_then_insert.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 
 from .schedule import DbError, Program
 
 CODES = ("queue_claim", "poll_then_mark", "fk_without_index", "call_in_transaction", "read_modify_write", "lock_order",
-         "sqlite_deferred_begin", "sqlite_no_wal_timeout", "row_lock_order")
+         "sqlite_deferred_begin", "sqlite_no_wal_timeout", "row_lock_order", "check_then_insert", "next_number", "next_number_cliff")
 # the measure the verdict rests on, per scenario, and the harm the scenario can show
 VERDICT = {"queue_claim": "throughput", "poll_then_mark": "duplicates", "fk_without_index": "delete_ms",
            "call_in_transaction": "lock_hold_ms", "read_modify_write": "lost_updates", "lock_order": "deadlocks",
-           "sqlite_deferred_begin": "busy_errors", "sqlite_no_wal_timeout": "failed_writes", "row_lock_order": "deadlocks"}
+           "sqlite_deferred_begin": "busy_errors", "sqlite_no_wal_timeout": "failed_writes", "row_lock_order": "deadlocks",
+           "check_then_insert": "duplicates", "next_number": "failed_writes", "next_number_cliff": "failed_writes"}
 HARM = {"queue_claim": "speed", "poll_then_mark": "correctness", "fk_without_index": "speed", "call_in_transaction": "speed",
         "read_modify_write": "correctness", "lock_order": "both", "sqlite_deferred_begin": "correctness",
-        "sqlite_no_wal_timeout": "correctness", "row_lock_order": "both"}
+        "sqlite_no_wal_timeout": "correctness", "row_lock_order": "both", "check_then_insert": "correctness",
+        # the cliff: harm correctness, labelled "Fails at scale" by its rule (Transaction.rule_harm), never a correctness bug
+        "next_number": "correctness", "next_number_cliff": "correctness"}
 # a scenario whose wrong result needs two workers at once: measured at 1, 2 and k workers
 WORKER_SENSITIVE = {"poll_then_mark", "read_modify_write", "lock_order", "queue_claim", "sqlite_deferred_begin",
-                    "sqlite_no_wal_timeout", "call_in_transaction", "row_lock_order"}
+                    "sqlite_no_wal_timeout", "call_in_transaction", "row_lock_order", "check_then_insert", "next_number"}
 SKIP = re.compile(r"\bSKIP\s+LOCKED\b|\bNOWAIT\b", re.I)
 
 
@@ -348,6 +352,15 @@ def read_modify_write(f: dict) -> Scenario:
     think = float(f.get("think_ms") if f.get("think_ms") is not None else 1)
     sessions, ops = int(f.get("sessions") or 8), int(f.get("operations") or 50)
 
+    as_json = f.get("value") == "json"
+
+    def changed(v):
+        """The value computed from the one read: one more (a number), one more element (a JSON array)."""
+        if as_json:
+            got = json.loads(v) if isinstance(v, str) else v
+            return json.dumps((got if isinstance(got, list) else []) + [1])
+        return (v or 0) + 1
+
     def program(mode: str) -> Program:
         def step(s, i, k):
             ks = session_keys(s, f, keys)
@@ -355,7 +368,7 @@ def read_modify_write(f: dict) -> Scenario:
             if mode == "naive":
                 v = _first(s.q(read, {**params, "k": row}))
                 s.call(think)
-                s.q(write, {**params, "k": row, "v": (v or 0) + 1})
+                s.q(write, {**params, "k": row, "v": changed(v)})
             elif mode == "atomic":
                 s.call(think)
                 s.q(atomic, {**params, "k": row, "delta": 1})
@@ -363,7 +376,7 @@ def read_modify_write(f: dict) -> Scenario:
                 s.begin()
                 v = _first(s.q(read.rstrip().rstrip(";") + " FOR UPDATE", {**params, "k": row}))
                 s.call(think)
-                s.q(write, {**params, "k": row, "v": (v or 0) + 1})
+                s.q(write, {**params, "k": row, "v": changed(v)})
                 s.commit()
             return True
 
@@ -375,10 +388,14 @@ def read_modify_write(f: dict) -> Scenario:
     variants = {"before": program("naive"), "after": program("atomic")}
     if engine == "postgres":
         variants["after_lock"] = program("for_update")
+    lock_fix = "BEGIN\n-- read with FOR UPDATE, compute, write\nCOMMIT"
+    if as_json:         # no SQL form of what the application computes: the fix is the lock
+        variants = {"before": program("naive"), "after": program("for_update")}
     return Scenario("read_modify_write", engine, variants,
                     invariant="the sum of the values equals the updates made", statements="extracted" if f.get("read_sql") else "modelled",
                     sessions=sessions, operations=ops, think_ms=think, hot_rows=hot, of=sessions * ops,
-                    fix={"change": "atomic_update", "before": f"{read}\n-- compute in the application\n{write}", "after": atomic},
+                    fix={"change": "select_for_update" if as_json else "atomic_update", "before": f"{read}\n-- compute in the application\n{write}",
+                         "after": lock_fix if as_json else atomic},
                     tradeoff="The new value must be expressible in SQL (an increment, a capped sum); otherwise lock the row "
                              "(SELECT ... FOR UPDATE) or check a version column.",
                     compared="sum of the values against the number of updates")
@@ -519,6 +536,54 @@ def _row_lock_order(facts: dict) -> Scenario:
 
 
 BUILDERS["row_lock_order"] = _row_lock_order       # rows_order.py: many rows of one table locked in list order
+
+
+def _check_then_insert(facts: dict) -> Scenario:
+    from .check_insert import build_scenario
+    return build_scenario(facts)
+
+
+BUILDERS["check_then_insert"] = _check_then_insert  # check_insert.py: a keyed read, then an insert of the key, nothing unique
+
+
+def _next_number(facts: dict) -> Scenario:
+    from .next_number import build_scenario
+    return build_scenario(facts)
+
+
+def _next_number_cliff(facts: dict) -> Scenario:
+    from .next_number import build_scenario
+    return build_scenario(facts, cliff=True)
+
+
+BUILDERS["next_number"] = _next_number              # next_number.py: last number + 1, two creates at once
+BUILDERS["next_number_cliff"] = _next_number_cliff  # next_number.py: last number + 1 past the size where it breaks
+
+
+def _act_without_claim(facts: dict) -> Scenario:
+    from .claim import build_scenario
+    return build_scenario(facts)
+
+
+# claim.py: one row read by key, its status tested, acted on, the status set after (the one-row form of poll_then_mark)
+CODES = CODES + ("act_without_claim",)
+BUILDERS["act_without_claim"] = _act_without_claim
+VERDICT["act_without_claim"] = "duplicates"
+HARM["act_without_claim"] = "correctness"
+WORKER_SENSITIVE.add("act_without_claim")
+
+
+def _check_then_debit(facts: dict) -> Scenario:
+    from .checked_debit import build_scenario
+    return build_scenario(facts)
+
+
+# checked_debit.py: a value read, checked in the application, then debited by a write that does not check it again
+CODES = CODES + ("check_then_debit",)
+BUILDERS["check_then_debit"] = _check_then_debit
+VERDICT["check_then_debit"] = "over_limit"
+HARM["check_then_debit"] = "correctness"
+WORKER_SENSITIVE.add("check_then_debit")
 
 
 def build(code: str, facts: dict) -> Scenario:

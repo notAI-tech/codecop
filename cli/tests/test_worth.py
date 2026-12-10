@@ -26,10 +26,25 @@ def test_a_constant_factor_gain_and_a_rare_schedule_are_negligible():
     f = _finding("Q-3", "events", ["kind"], [(10000, 10.0, 7.0, 14000, 9400), (400000, 12.0, 9.0, 93000, 62000)])
     g = _finding("Q-4", "reports", ["created_at"], [(10000, 0.4, 0.1, 2000, 300), (30000, 3.0, 0.4, 20000, 400)],
                  freq={"trigger": "scheduled", "every_seconds": 300})
-    _apply([f, g], [{"events": 10000, "reports": 10000}, {"events": 400000, "reports": 30000}],
-           {"events": (400000, "profile estimate"), "reports": (30000, "profile estimate")})
+    # 5 ms saved only from a command-line program: a Low value fix on a rare path, never a fix
+    c = _finding("Q-5", "jobs", ["state"], [(10000, 2.0, 0.5, 9000, 10), (40000, 6.0, 1.0, 39000, 10)])
+    c["origin"]["entry_points"] = [{"kind": "cli", "name": "migration_preflight"}]
+    # a whole-table guess of 12 billion rows: carried no further than projection_max_factor times the rows measured
+    h = _finding("Q-6", "hits", ["site"], [(50000, 111.0, 6.0, 400000, 28000), (250000, 123.0, 6.0, 2000000, 28000)])
+    _apply([f, g, c, h], [{"events": 10000, "reports": 10000, "jobs": 10000, "hits": 50000},
+                          {"events": 400000, "reports": 30000, "jobs": 40000, "hits": 250000}],
+           {"events": (400000, "profile estimate"), "reports": (30000, "profile estimate"), "jobs": (40000, "profile estimate"),
+            "hits": (12_000_000_000, "profile estimate")})
     assert f["outcome"]["reason"] == "negligible_gain" and f["outcome"]["evidence"]["worth"]["why"] == "constant_factor"
     assert g["outcome"]["reason"] == "negligible_gain" and g["outcome"]["evidence"]["worth"]["why"] == "rare_schedule"
+    assert c["outcome"]["state"] == "nothing_to_gain" and c["outcome"]["reason"] == "rare_path"
+    assert fixgroups.proof_state(c) == "rare_path"
+    assert h["outcome"]["state"] == "fixed" and h["outcome"]["evidence"]["worth"]["projected_rows"] == 25_000_000
+    # a saving larger than its endpoint's whole estimated time: the share is not estimated (never over 100%), not decided
+    from codecop import endpointworth
+    r = endpointworth.judge({"origin": {"entry_points": [{"kind": "http", "name": "GET /x"}]}}, 500.0,
+                            {"endpoints": {"http GET /x": {"ms": 10.0, "basis": "est."}}, "by_finding": {}}, settings_of(None))
+    assert r["share"] is None and r["worth"] is None and "not estimated" in endpointworth.words(r)
 
 
 def test_an_index_the_repository_already_has_is_not_a_fix():
@@ -45,10 +60,10 @@ def test_a_prefix_index_is_the_same_fix_and_its_call_site_counts_under_the_longe
     short_ = _finding("Q-7", "runs", ["project_id", "kind"], [(10000, 0.13, 0.05, 700, 400), (200000, 2.7, 0.4, 6100, 4300)])
     _apply([long_, short_], [{"runs": 10000}, {"runs": 200000}], {"runs": (200000, "profile estimate")})
     assert short_["outcome"]["reason"] == "same_as_another" and short_["outcome"]["evidence"]["same_fix_as"] == "Q-6"
-    # the longer index is kept Fixed: it serves the other statement, whose saving is not negligible
-    assert long_["outcome"]["state"] == "fixed"
-    got = fixgroups.summary([long_, short_])
-    assert got["fixes"] == 1 and got["call_sites"] == 2
+    # the longer index is kept: it serves the other statement, whose saving is not negligible; an index to add, not a fix
+    assert long_["outcome"]["state"] == "fixed" and fixgroups.proof_state(long_) == "index"
+    assert [x["finding"] for x in long_["outcome"]["evidence"]["also_serves"]] == ["Q-7"]
+    assert fixgroups.summary([long_, short_])["fixes"] == 0
 
 
 def test_insert_limit_follows_how_busy_the_table_is():
@@ -79,11 +94,92 @@ def test_advisor_permutations_and_covering_twins_count_once_and_small_savings_ar
     b = _sugg("IX-2", ["status", "name", "trace_id"], (3.0, 0.1), insert=1.3)
     c = _sugg("IX-3", ["name", "status", "trace_id"], (3.0, 0.1), include=["created_at"], insert=1.4)
     d = {**_sugg("IX-4", ["org_id"], (0.15, 0.01)), "table": "members"}
-    doc = {"table_suggestions": [a, b, c, d]}
+    # an index blocked on its insert side alone is weighed as any: a low value fix when it saves next to nothing, else an
+    # index to add (never a trade-off, never a fix)
+    trade = {"state": "blocked", "reason": "insert_cost_near_limit", "evidence": {"trade_off": True}}
+    e = {**_sugg("IX-5", ["team_id"], (0.4, 0.01), insert=1.45), "table": "teams", "verdict": dict(trade)}
+    f = {**_sugg("IX-6", ["owner_id"], (4.0, 0.01), insert=1.45), "table": "teams", "verdict": dict(trade)}
+    # a partial index kept first (it won two statements) and a full one on the same key: the full one stands for both
+    g = {**_sugg("IX-7", ["email"], (3.0, 0.1)), "table": "users"}
+    g["key"]["where"], g["serves"] = "active", g["serves"] * 2
+    h = {**_sugg("IX-8", ["email"], (3.0, 0.1), include=["id"]), "table": "users"}
+    # a trade-off that slows other statements and saves next to nothing is a low value fix too, not "Problem found"
+    i = {**_sugg("IX-9", ["kind"], (0.4, 0.01)), "table": "jobs",
+         "verdict": {"state": "blocked", "reason": "fix_slows_other_statements", "evidence": {"trade_off": True, "slower": ["site:b"]}}}
+    doc = {"table_suggestions": [a, b, c, d, e, f, g, h, i]}
     got = advisor_worth.apply(doc)
+    assert i["verdict"]["reason"] == "negligible_gain" and i["verdict"]["evidence"]["was"] == "fix_slows_other_statements"
+    got.pop("cheap_at_stated_size")
+    got["negligible_gain"] -= 1
+    assert h["verdict"]["state"] == "fixed" and g["verdict"]["evidence"]["same_fix_as"] == "IX-8"
     assert a["verdict"]["state"] == "fixed" and [x["id"] for x in a["verdict"]["evidence"]["alternatives"]] == ["IX-2", "IX-3"]
     assert b["verdict"]["reason"] == c["verdict"]["reason"] == "same_as_another" and b["verdict"]["evidence"]["same_fix_as"] == "IX-1"
-    assert d["verdict"]["reason"] == "negligible_gain" and got == {"same_as_another": 2, "negligible_gain": 1, "already_indexed": 0, "kept": 1}
+    assert d["verdict"]["reason"] == "negligible_gain" and got == {"same_as_another": 3, "negligible_gain": 2, "already_indexed": 0, "kept": 3,
+                                                                   "index_suggestions": 3}
+    assert e["verdict"]["reason"] == "negligible_gain" and not fixgroups.is_trade_off({"outcome": e["verdict"]})
+    assert f["verdict"]["state"] == "fixed" and f["verdict"]["evidence"]["was"] == "insert_cost_near_limit"
+    assert fixgroups.display_state(f["verdict"]) == "index" and fixgroups.headline([], [{**f, "outcome": f["verdict"]}])["fixes"] == 0
+
+
+def test_problem_found_needs_a_problem_at_a_stated_size_never_at_a_guessed_one():
+    """A suggestion no index idea read less for, measured on 100,000 rows taking 5 ms: at a stated 1,000 rows it would take
+    0.05 ms, nothing to fix; at a profile estimate of 1,000, or a stated size at or over the measured one, it stays."""
+    for size, basis, want in [(1000, "stated size (codecop.toml [sizes])", "nothing_to_gain"), (1000, "real catalog", "nothing_to_gain"),
+                              (1000, "profile estimate", "blocked"), (100_000, "stated size (learning L-1)", "blocked"),
+                              (900_000, "stated size (learning L-1)", "blocked")]:
+        s = {**_sugg("IX-1", ["kind"], (5.0, 5.0)), "table": "events"}
+        s["serves"][0]["verdict"] = "no_change"
+        s["verdict"] = {"state": "blocked", "reason": "no_variant_reads_less", "evidence": {}}
+        advisor_worth.apply({"table_suggestions": [s]}, plausible={"events": (size, basis)}, measured_rows={"events": 100_000})
+        assert s["verdict"]["state"] == want, (size, basis)
+
+
+def test_an_index_is_an_index_to_add_by_its_read_time_whatever_its_insert_cost():
+    """Fixed is free wins only: an added index whose read time drops is an index to add (insert cost shown, a warning past
+    index_insert_warn_ratio), one whose rows drop and time does not is a low value fix, a rewrite stays Fixed."""
+    def ic(r):
+        return {"measured": True, "insert_time_ratio": r, "storage_ratio": 1.2, "within": r <= 1.5}
+    for name, scales, outcome, insert, kind, want, warn in [
+        ("faster, cheap inserts", (4.0, 1.0), "fixed", 1.2, "index", "index", False),
+        ("faster, inserts over the old limit", (4.0, 1.0), "fix_costs_inserts", 2.0, "index", "index", False),
+        ("faster, inserts past the warning", (4.0, 1.0), "insert_cost_near_limit", 4.0, "index", "index", True),
+        ("rows drop, time barely", (40.0, 32.0), "fix_costs_inserts", 1.2, "index", "negligible", None),
+        ("a rewrite", (4.0, 1.0), "fixed", None, "rewrite", "proven", None),
+    ]:
+        f = _finding("Q-1", "events", ["kind"], [(10000, scales[0] / 4, scales[1] / 4, 9000, 90), (400000, *scales, 360000, 3600)])
+        f["variants"][0]["kind"] = kind
+        if kind == "rewrite":
+            f["variants"][0].pop("new_index")
+        if outcome != "fixed":
+            f["outcome"] = {"state": "blocked", "reason": outcome, "from": "sandbox", "evidence": {"trade_off": True}}
+        if insert:
+            f["variants"][0]["insert_cost"] = f["outcome"]["evidence"]["insert_cost"] = ic(insert)
+        _apply([f], [{"events": 10000}, {"events": 400000}], {"events": (400000, "profile estimate")})
+        assert fixgroups.proof_state(f) == want, name
+        assert fixgroups.headline([f])["fixes"] == (want == "proven") and fixgroups.headline([f])["indexes"] == (want == "index"), name
+        if warn is not None:
+            assert f["outcome"]["evidence"]["index_suggestion"]["warn"] is warn, name
+
+
+def test_a_small_index_saving_is_fixed_only_when_it_grows_on_a_larger_table_the_code_never_caps():
+    insert = {"statement": "insert", "tables": ["scores"], "sql": "INSERT INTO scores (name) VALUES ($1)", "file": "a.py", "line": 1}
+    purge = {"statement": "delete", "tables": ["scores"], "sql": "DELETE FROM scores WHERE created_at < now() - interval '7 days'",
+             "file": "b.py", "line": 2}
+    rows = lambda b, a, rb, ab: {"statement": "site:a", "results_match": True,       # noqa: E731
+                                 "before": {"ok": True, "duration_ms": b, "read_bytes": rb}, "after": {"ok": True, "duration_ms": a, "read_bytes": ab}}
+    for growth, sites, want in [
+        ({"measured": True, "rows": [10_000, 100_000], "statements": [rows(3.5, 0.02, 9_000_000, 16_000)]}, [insert], "fixed"),
+        ({"measured": True, "rows": [10_000, 100_000], "statements": [rows(3.5, 0.02, 9_000_000, 16_000)]}, [insert, purge], "nothing_to_gain"),
+        ({"measured": True, "rows": [10_000, 100_000], "statements": [rows(0.36, 0.02, 950_000, 16_000)]}, [insert], "nothing_to_gain"),
+        ({"measured": True, "rows": [10_000, 100_000], "statements": [{**rows(3.5, 0.02, 9_000_000, 16_000), "results_match": None}]},
+         [insert], "nothing_to_gain"),
+    ]:
+        s = _sugg("IX-1", ["name"], (0.35, 0.01))
+        s["serves"][0].update(before={"ok": True, "duration_ms": 0.35, "read_bytes": 950_000}, after={"ok": True, "duration_ms": 0.01, "read_bytes": 16_000})
+        s["measured"] = {"growth": growth}
+        advisor_worth.apply({"table_suggestions": [s]}, inventory={"call_sites": sites})
+        assert s["verdict"]["state"] == want, (sites, growth)
+        assert s["verdict"]["evidence"]["grows"]["fix"] is (want == "fixed")
 
 
 def test_a_loop_that_does_more_than_the_read_is_not_fixed():
@@ -115,19 +211,19 @@ def _doc(m):
 def test_a_loop_with_no_known_item_count_is_sized_by_assumption_not_fixed_or_negligible():
     m = _member()
     doc = _doc(m)
-    counts = loopworth.apply(doc, {"patterns": [_pattern()]}, settings=None)
+    counts = loopworth.apply(doc, {"patterns": [_pattern()]}, settings={"loop_plausible_items": 0})       # 0: no plausible count, the question stays
     o = m["outcome"]
     assert (o["state"], o["reason"]) == ("not_judged", "loop_sized_by_assumption") and counts["loop_sized_by_assumption"] == 1
     w = o["evidence"]["worth"]
     assert w["items"] is None and w["sized_by_assumption"] and w["saved_ms_at"] == {"10": 0.34, "100": 3.4, "1000": 34.0}
     assert "sized by assumption" in o["evidence"]["words"] and "loop_sized_by_assumption" in loopbench.WORDS
     # the report recomputes: a second pass keeps the same verdict (and an old negligible-by-assumption is judged again)
-    loopworth.apply(doc, {"patterns": [_pattern()]}, settings=None)
+    loopworth.apply(doc, {"patterns": [_pattern()]}, settings={"loop_plausible_items": 0})
     assert m["outcome"]["reason"] == "loop_sized_by_assumption"
     old = _member()
     old["outcome"] = {"state": "nothing_to_gain", "reason": "negligible_gain", "next_step": "none",
                       "evidence": {"variant": 0, "verified": True, "worth": {"items": 5, "items_basis": "assumed (no measured driver)"}}}
-    loopworth.apply(_doc(old), {"patterns": [_pattern()]}, settings=None)
+    loopworth.apply(_doc(old), {"patterns": [_pattern()]}, settings={"loop_plausible_items": 0})
     assert old["outcome"]["reason"] == "loop_sized_by_assumption"
 
 
@@ -231,3 +327,18 @@ def test_matters_from_is_an_estimate_never_a_win_and_a_fixed_finding_is_never_fl
     item = flagged.of_finding({"finding": "Q-1", "outcome": {"state": "nothing_to_gain", "reason": "negligible_gain",
                                                               "evidence": {"matters_from": guessed}}})
     assert item["group"] == "low_value_fix" and " win" not in item["estimate"] and "fixed" not in item["estimate"]
+
+
+def test_a_loop_problem_the_code_bounds_small_is_low_value_and_a_capped_page_in_a_paging_loop_is_not(tmp_path):
+    from codecop import loopcount
+    (tmp_path / "job.py").write_text("ALL = [1, 2, 3]\n\ndef run(xs=None):\n    xs = sorted(set(xs or ALL))\n    for x in xs:\n"
+                                     "        db.execute('SELECT 1 WHERE id=%s', (x,))\n")
+    loop = {"file": "job.py", "line": 5, "function": "run", "over": "xs"}
+    p = {"loops": [loop], "members": [{"site_id": "m"}]}
+    inv = {"call_sites": [{"id": "m", "file": "job.py", "line": 6, "role": "job", "loop_context": [{**loop, "path": []}]}]}
+    e = {"outcome": {"state": "blocked", "reason": "loop_body_does_more"}}
+    assert loopcount.set_aside(e, p, tmp_path, None, inv) and e["outcome"]["reason"] == "loop_count_small" and e["outcome"]["evidence"]["items"] == 3
+    assert loopcount.set_aside(e, p, tmp_path, None, inv, {"loop_small_items": 2}) is False and e["outcome"]["state"] == "blocked"
+    # an outer loop nothing bounds (a paging loop) repeats it: never small
+    inv["call_sites"][0]["loop_context"].append({"file": "job.py", "line": 1, "over": "pages", "path": []})
+    assert loopcount.set_aside(e, p, tmp_path, None, inv) is False and e["outcome"]["state"] == "blocked"

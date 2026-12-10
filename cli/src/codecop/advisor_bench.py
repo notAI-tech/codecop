@@ -32,9 +32,15 @@ import time
 
 from . import advisor as A
 from . import bench as bench_mod
+from . import nomatch
 from .engines.base import Measurement, QueryError, SandboxError, outside_quotes
 
-MEASURED_KEYS = ("ok", "error", "read_rows", "read_bytes", "result_rows", "duration_ms", "shared_hit_blocks", "shared_read_blocks", "node_types")
+# finding -> the suggestions measured on it in this process: {id, name, table, ddl, verdict, reason} (the large-tenant
+# curve measures them again for its tenant, tenantcurve.py)
+SERVED: dict[str, list[dict]] = {}
+
+MEASURED_KEYS = ("ok", "error", "read_rows", "read_bytes", "result_rows", "duration_ms", "shared_hit_blocks", "shared_read_blocks", "node_types",
+                 "keys_examined")
 
 
 def _numbers(m: Measurement | None) -> dict | None:
@@ -42,7 +48,7 @@ def _numbers(m: Measurement | None) -> dict | None:
         return None
     d = m.to_dict()
     out = {k: d.get(k) for k in MEASURED_KEYS if k in d}
-    out["pages"] = int((d.get("read_bytes") or 0) // max(int(d.get("block_size") or 8192), 1))
+    out["pages"] = int((d.get("read_bytes") or 0) // max(int(d.get("block_size") or d.get("page_size") or 8192), 1))
     out["error"] = (out.get("error") or "")[:300]
     return out
 
@@ -119,7 +125,8 @@ def runnable_of(sb, info: dict, by_site: dict, by_hash: dict, profile: dict, loa
     if c is not None:
         if not {A.short(t) for t in c.get("tables") or []} <= loaded:
             return None, "table_not_loaded"
-        return {"sql": c["baseline_sql"], "params": fidelity.params_of(c, profile or {}), "how": "candidate", "finding": c["finding"]}, ""
+        return {"sql": c["baseline_sql"], "params": fidelity.params_of(c, profile or {}), "how": "candidate", "finding": c["finding"],
+                "param_ops": c.get("param_ops") or {}}, ""
     if not allow_bind:
         return None, "not_a_candidate"
     return bind(sb, info, loaded, cache)
@@ -168,6 +175,10 @@ def touch(sb, table: str, share: float) -> dict:
 def plan_shapes(sb, forms: list[dict]) -> list[str | None]:
     """The plan each runnable form gets now, without running it (EXPLAIN (COSTS OFF), one psql call for all): a stable
     text per form, None when it could not be planned. Two equal shapes are one plan: the same pages and rows are read."""
+    if forms and getattr(sb, "engine", "") in ("sqlite", "mongodb"):
+        from .advisor_mongo import plan_shape as mongo_shape
+        from .advisor_sqlite import plan_shape
+        return [(mongo_shape if sb.engine == "mongodb" else plan_shape)(sb, f) for f in forms]
     if not forms or not hasattr(sb, "_psql") or getattr(sb, "engine", "") != "postgres":
         return [None] * len(forms)
     from .engines.postgres import MARK, render_params
@@ -183,8 +194,10 @@ def plan_shapes(sb, forms: list[dict]) -> list[str | None]:
 
 
 def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict, by_hash: dict, profile: dict, loaded: set[str], runs: int,
-              cfg: dict, insert_settings: dict | None, log) -> dict[str, dict]:
-    """Every suggestion on one loaded table: {suggestion id: record}."""
+              cfg: dict, insert_settings: dict | None, log, growth_left: list[int] | None = None, gate=None) -> dict[str, dict]:
+    """Every suggestion on one loaded table: {suggestion id: record}. `growth_left`: how many suggestions of the run may
+    still be measured again on a larger table (advisor_growth.py). `gate(sb, table, s, {served: baseline})`: why a
+    suggestion is not built after all ('' to build it; advisor_sqlite.gate)."""
     from . import writecost
     infos = {i["ref"]: i for i in doc.get("statements") or []}
     trow = next((t for t in doc.get("tables") or [] if A.short(t["table"]) == table), {})
@@ -192,6 +205,7 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
     forms: dict[str, tuple[dict | None, str]] = {}
     bases: dict[str, Measurement] = {}
     compares: dict[str, bench_mod.Comparison] = {}
+    misses: dict[str, dict] = {}        # statement -> its run where nothing matches, when that reads more (nomatch.worse_run)
     out: dict[str, dict] = {}
 
     def form(ref: str) -> tuple[dict | None, str]:
@@ -206,7 +220,19 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             return None
         if ref not in bases:
             bases[ref] = sb.measure(f["sql"], f["params"], runs)
+            if bases[ref].ok and bases[ref].result_rows == 0 and f["params"]:
+                # the drawn values meet on no row: values from one row it returns, so the index's sameness can be shown
+                from . import matchrow
+                mp = matchrow.matched(sb, f["sql"], f["params"])
+                m = sb.measure(f["sql"], mp, runs) if mp else None
+                if m is not None and m.ok and m.result_rows > 0:
+                    f["params"], bases[ref] = mp, m
+                    f["values_from"] = "one row the statement returns (generated data)"
             compares[ref] = bench_mod.Comparison(sb, {"baseline_sql": f["sql"]}, bases[ref], f["params"])
+            # a lookup that stopped at an early seeded row: also measured where nothing matches (nomatch.py)
+            miss = nomatch.worse_run(sb, f["sql"], f["params"], f.get("param_ops") or {}, bases[ref], runs)
+            if miss:
+                misses[ref] = miss
         return bases[ref]
 
     base_shapes: dict[str, str | None] = {}       # the plan of each measured statement without any suggested index
@@ -230,6 +256,11 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
         unshaped = [r for r in measured_refs if r not in base_shapes]
         if unshaped and cfg["same_plan_reuse"]:
             base_shapes.update(zip(unshaped, plan_shapes(sb, [form(r)[0] for r in unshaped])))
+        if gate is not None:
+            why = gate(sb, table, s, {r: bases[r] for r in served if r in bases})
+            if why:
+                out[_key(s)] = {**_ident(s), "skip": why}
+                continue
         name = s["name"]
         variant = {"sql": "", "setup_sql": s["ddl"], "same_results": True}
         try:
@@ -242,10 +273,17 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             continue
         try:
             # a partitioned table's index is a parent (relkind I) over one index per partition: their sizes add up
-            size = sb.rows(f"SELECT coalesce(sum(pg_relation_size(x.oid)), 0) AS bytes FROM pg_class c, LATERAL (SELECT c.oid UNION "
-                           f"SELECT relid FROM pg_partition_tree(c.oid)) x WHERE c.relname = '{name.lower()}' AND c.relkind IN ('i', 'I')")
-            rec["index_bytes"] = int(size[0]["bytes"]) if size else None
-            afters, pending = {}, {}
+            if getattr(sb, "engine", "") == "sqlite":
+                from . import advisor_sqlite
+                rec["index_bytes"] = advisor_sqlite.index_bytes(sb, name)
+            elif getattr(sb, "engine", "") == "mongodb":
+                from . import advisor_mongo
+                rec["index_bytes"] = advisor_mongo.index_bytes(sb, s["table"], name)
+            else:
+                size = sb.rows(f"SELECT coalesce(sum(pg_relation_size(x.oid)), 0) AS bytes FROM pg_class c, LATERAL (SELECT c.oid UNION "
+                               f"SELECT relid FROM pg_partition_tree(c.oid)) x WHERE c.relname = '{name.lower()}' AND c.relkind IN ('i', 'I')")
+                rec["index_bytes"] = int(size[0]["bytes"]) if size else None
+            afters, pending, miss_afters = {}, {}, {}
             # a statement whose plan the index leaves as it was reads what its baseline read: its baseline stands for the
             # run with the index (`same_plan`), and only the statements whose plan changed are run again
             shaped = [r for r in measured_refs if base_shapes.get(r)]
@@ -256,6 +294,8 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
                 m = bases[ref] if ref in same_plan else sb.measure(f["sql"], f["params"], runs)
                 afters[ref] = m
                 pending[ref] = compares[ref].with_setup({**variant, "sql": f["sql"]}, m)
+                if ref in misses:
+                    miss_afters[ref] = misses[ref]["measurement"] if ref in same_plan else sb.measure(f["sql"], misses[ref]["params"], runs)
         finally:
             sb.undo_setup(s["ddl"])
         index_only_refs = []
@@ -264,13 +304,24 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             base, m = bases[ref], afters[ref]
             match, compared = compares[ref].settle({**variant, "sql": f["sql"]}, m, pending[ref])
             v, reason = _verdict(sb, base, m, match, compared, compares[ref].rows_only)
+            no_match = None
+            if ref in miss_afters:
+                # judged on the run where nothing matches as well; its sameness is the matched run's (bench.combined_verdict)
+                mb, mm = misses[ref]["measurement"], miss_afters[ref]
+                shown = match if mm.ok and mm.result_rows == mb.result_rows else False
+                said = bench_mod.verdict(mb, mm, True, compares[ref].rows_only, sb.floor_bytes, sb.floor_rows, match=shown,
+                                         why=compared.removeprefix("not compared: ") if shown is None else "", pages_decide=True,
+                                         empty_shown=shown is True, typical_empty=True)
+                v, reason = bench_mod.combined_verdict(said, (v, reason))
+                no_match = {**nomatch.evidence(misses[ref], base), "verdict": said[0], "matched_after": _numbers(m)}
+                base, m = mb, mm        # before and after are the run where nothing matches
             row = {"statement": ref, "serves": ref in served, "how": f["how"], **({"finding": f["finding"]} if f.get("finding") else {}),
                    **({"values_from": f["values_from"]} if f.get("values_from") else {}),
                    "before": _numbers(base), "after": _numbers(m), "verdict": v, "reason": reason, "results_match": match if m.ok else None,
                    "compared": compared, "uses_index": _uses(m, name), "index_only": _index_only(m, name),
-                   **({"same_plan": True} if ref in same_plan else {}),
+                   **({"same_plan": True} if ref in same_plan else {}), **({"no_match_run": no_match} if no_match else {}),
                    # local only: what `codecop apply` confirms the index with (never uploaded)
-                   "run_sql": f["sql"], "run_params": f["params"]}
+                   "run_sql": f["sql"], "run_params": misses[ref]["params"] if no_match else f["params"]}
             if ref not in served and m.ok and base.read_bytes > sb.floor_bytes and m.read_bytes > cfg["regression_ratio"] * base.read_bytes:
                 row["regressed"] = True
                 row["verdict"] = "slower"
@@ -281,7 +332,14 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             rec["statements"].append({"statement": ref, "serves": ref in served, "verdict": "failed", "how": form(ref)[0]["how"], "reason": bases[ref].error[:240],
                                       "before": _numbers(bases[ref])})
         if any(r.get("serves") and r.get("verdict") in ("win", "mixed") for r in rec["statements"]):
-            ic = writecost.measure_postgres(sb, sb._name(s["table"]), s["ddl"], insert_settings)
+            if getattr(sb, "engine", "") == "sqlite":
+                from . import advisor_sqlite
+                ic = advisor_sqlite.write_cost(sb, s["table"], s["ddl"], insert_settings)
+            elif getattr(sb, "engine", "") == "mongodb":
+                from . import advisor_mongo
+                ic = advisor_mongo.write_cost(sb, s["table"], s["ddl"], insert_settings)
+            else:
+                ic = writecost.measure_postgres(sb, sb._name(s["table"]), s["ddl"], insert_settings)
             rec["write_cost"] = ic
             if ic.get("measured"):
                 log(f"{s['id']} {name}: insert side x{ic.get('insert_time_ratio')} time, x{ic.get('wal_bytes_ratio')} WAL, "
@@ -295,6 +353,10 @@ def run_table(sb, table: str, suggestions: list[dict], doc: dict, by_site: dict,
             f"({len(rec['claimed_not_measured'])} claimed, not measured)")
     if vm_wanted:
         _visibility_pass(sb, table, vm_wanted, form, compares, runs, cfg, log)
+    if growth_left is not None and int(cfg.get("growth_checks") or 0) > 0:
+        # a verified index that saves little at this size: measured again on a larger table before it is called low value
+        from . import advisor_growth
+        advisor_growth.run(sb, table, suggestions, out, form, runs, cfg, growth_left, log)
     return out
 
 
@@ -310,16 +372,18 @@ def _visibility_pass(sb, table: str, wanted: list, form, compares, runs: int, cf
     try:
         touched_base: dict[str, Measurement] = {}
         for rec, refs, s in wanted:
+            # the run each statement was judged on: where nothing matches, when that run was measured (nomatch.py)
+            run_params = {row["statement"]: row.get("run_params") for row in rec["statements"] if row.get("no_match_run")}
             for ref in refs:
                 if ref not in touched_base:
                     f, _ = form(ref)
-                    touched_base[ref] = sb.measure(f["sql"], f["params"], runs)
+                    touched_base[ref] = sb.measure(f["sql"], run_params.get(ref) or f["params"], runs)
             afters = {}
             try:
                 sb.apply_setup(s["ddl"])
                 for ref in refs:
                     f, _ = form(ref)
-                    afters[ref] = sb.measure(f["sql"], f["params"], runs)
+                    afters[ref] = sb.measure(f["sql"], run_params.get(ref) or f["params"], runs)
             except QueryError as e:
                 rec["visibility"] = {"measured": False, "reason": "server_error", "error": str(e)[:200]}
                 continue
@@ -330,7 +394,13 @@ def _visibility_pass(sb, table: str, wanted: list, form, compares, runs: int, cf
                 if row["statement"] in afters:
                     base, m = touched_base[row["statement"]], afters[row["statement"]]
                     match = row.get("results_match")
-                    v, reason = _verdict(sb, base, m, match, row.get("compared") or "", compares[row["statement"]].rows_only)
+                    if row.get("no_match_run"):
+                        # nothing matches on this run: its sameness is the matched run's (shown in run_table)
+                        v, reason = bench_mod.verdict(base, m, True, compares[row["statement"]].rows_only, sb.floor_bytes, sb.floor_rows,
+                                                      match=match if m.result_rows == base.result_rows else False, pages_decide=True,
+                                                      empty_shown=match is True, typical_empty=True)
+                    else:
+                        v, reason = _verdict(sb, base, m, match, row.get("compared") or "", compares[row["statement"]].rows_only)
                     row["before_touched"], row["after_touched"] = _numbers(base), _numbers(m)
                     row["honest_verdict"], row["honest_reason"] = v, reason
                     row["fresh_verdict"] = row["verdict"]
@@ -357,7 +427,7 @@ def _ident(s: dict) -> dict:
 
 
 def after_scale(doc: dict, rank: dict, runs: int, largest: float, settings: dict | None = None, insert_settings: dict | None = None,
-                log=lambda m: None, on_record=None):
+                log=lambda m: None, on_record=None, engine: str = A.ENGINE, gate=None):
     """The hook bench.run calls per load group and scale; it runs at the largest scale only. Its results are in
     `hook.results` (suggestion fingerprint -> record) for `results_into`; `hook.loaded` the tables it saw built.
     `on_record(results)` is called after each table, so a caller can keep the records written while the bench runs."""
@@ -367,9 +437,10 @@ def after_scale(doc: dict, rank: dict, runs: int, largest: float, settings: dict
     seen_loaded: set[str] = set()
     budget = float(cfg.get("max_bench_seconds") or 0)
     spent = [0.0]
+    growth_left = [int(cfg.get("growth_checks") or 0)]      # suggestions measured again on a larger table (advisor_growth.py)
 
     def hook(sb, tables, profile, fraction, findings=None):
-        if fraction + 1e-9 < largest or getattr(sb, "engine", "") != "postgres":
+        if fraction + 1e-9 < largest or getattr(sb, "engine", "") != engine:
             return None
         loaded = {A.short(t["name"]) for t in tables if t.get("ok")}
         seen_loaded.update(loaded)
@@ -401,13 +472,20 @@ def after_scale(doc: dict, rank: dict, runs: int, largest: float, settings: dict
             log(f"advisor: {len(suggs)} index suggestion(s) on {t} built and measured as a set")
             began = time.monotonic()
             try:
-                results.update(run_table(sb, t, suggs, doc, by_site, by_hash, profile, loaded, runs, cfg, insert_settings, log))
+                results.update(run_table(sb, t, suggs, doc, by_site, by_hash, profile, loaded, runs, cfg, insert_settings, log,
+                                         growth_left=growth_left, gate=gate))
             except SandboxError as e:
                 why = sb.revive() if hasattr(sb, "revive") else ""
                 for s in suggs:
                     results.setdefault(_key(s), {**_ident(s), "skip": "sandbox_could_not_run", "error_class": "server_stopped",
                                                  "error": (why or str(e))[:200]})
             spent[0] += time.monotonic() - began
+            for s in suggs:
+                for row in (results.get(_key(s)) or {}).get("statements") or []:
+                    if row.get("serves") and row.get("finding") and row.get("verdict") not in (None, "failed"):
+                        SERVED.setdefault(row["finding"], []).append({**_ident(s), "ddl": s["ddl"], "verdict": row["verdict"],
+                                                                      "key": [k.get("column") for k in (s.get("key") or {}).get("columns") or []],
+                                                                      "reason": row.get("reason") or ""})
             if budget and spent[0] >= budget:
                 log(f"advisor: time budget of {budget:g} s spent ([advisor] max_bench_seconds); the other suggestions are listed, not measured")
             if on_record is not None:
@@ -511,7 +589,7 @@ def results_into(doc: dict, results: dict[str, dict], bench_ran: bool, insert_se
     from . import advisor_worth
     doc["worth"] = advisor_worth.apply(doc, (worth_inputs or {}).get("settings"), (worth_inputs or {}).get("plausible"),
                                        (worth_inputs or {}).get("measured_rows"), (worth_inputs or {}).get("frequency"),
-                                       (worth_inputs or {}).get("statement_indexes"))
+                                       (worth_inputs or {}).get("statement_indexes"), (worth_inputs or {}).get("inventory"))
     doc["summary"] = A.summarize(doc)
     doc["bench"] = {"ran": bench_ran}
     return doc

@@ -555,7 +555,7 @@ def documents(rel: str, text: str) -> list[tuple[int, str]]:
         if end < 0:
             continue
         body = re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", lambda s: " " * len(s.group(0)), text[start:end])
-        if re.match(r"\s*(?:query|mutation|subscription|fragment|\{)", body):
+        if re.match(r"(?:\s*#[^\n]*)*\s*(?:query|mutation|subscription|fragment|\{)", body):     # comment lines first
             out.append((start, body))
     return out
 

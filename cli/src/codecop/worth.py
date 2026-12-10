@@ -13,6 +13,9 @@ The sandbox verifies that a variant returns the same rows and reads less. That a
                    limit per caller (the agent's frequency note "rate limited N/hour"), and saves under
                    `negligible_scheduled_s_per_day` a day. State nothing_to_gain, reason `negligible_gain` ("Low value
                    fix"), with the numbers. Never counted as Fixed or in the headline wins.
+  rare path        ("Low value fix: rare path") every place it runs from is a rare path (rarepath.py: a command-line or
+                   startup entry point, migration or script code, an admin route, a cleanup or data-erasure job) and it
+                   saves under `rare_path_saved_ms` per run. State nothing_to_gain, reason `rare_path`.
   already indexed  ("Low value fix", reason already indexed) the proposed index is one the repository already defines:
                    the same table, and its key columns are the leading columns of an existing index of any name (INCLUDE
                    columns, a predicate and the direction aside); or it extends one (an existing index's key columns are
@@ -44,12 +47,13 @@ import re
 
 NEGLIGIBLE = "negligible_gain"
 ALREADY = "already_indexed"
+RARE = "rare_path"
 SAME = "same_as_another"
 SLOWER = "slower"
 SLOWER_TIME_RATIO = 1.2     # [blockers] slower_time_ratio: a "win" whose time at the largest scale is over this times the statement's is no gain
 DOUBTFUL = "index_ignores_other_filters"
 LOW_VALUE = "Low value fix"     # the one name of a verified fix not worth doing (report, bundle, console, API, MCP, CLI)
-WORDS = {NEGLIGIBLE: LOW_VALUE, ALREADY: f"{LOW_VALUE}: already indexed", SAME: "Same fix as another finding"}
+WORDS = {NEGLIGIBLE: LOW_VALUE, ALREADY: f"{LOW_VALUE}: already indexed", RARE: f"{LOW_VALUE}: rare path", SAME: "Same fix as another finding"}
 RATE_LIMIT = re.compile(r"rate[- ]?limit(?:ed)?\D{0,12}?(\d+)\s*(?:/|per|an?|every)\s*(s(?:ec(?:ond)?)?|m(?:in(?:ute)?)?|h(?:our)?|d(?:ay)?)\b", re.I)
 PER_DAY = {"s": 86400, "m": 1440, "h": 24, "d": 1}
 INDEX_KINDS = {"index", "btree_index", "covering_index", "partial_index", "expression_index"}
@@ -128,6 +132,11 @@ def existing_indexes(f: dict, inventory: dict | None = None) -> list[dict]:
             k = index_key({**ix, "table": t.get("name")})
             if k:
                 out.append({"name": ix.get("name"), "key": k, "from": "repository", "at": ix.get("at")})
+        pk = [c.strip().strip('"`') for c in str(t.get("primary_key") or "").split(",") if re.fullmatch(r"\s*[\"`]?\w+[\"`]?\s*", c)]
+        if len(pk) > 1 and not t.get("engine"):      # a composite primary key is an index the sandbox listing may not name
+            k = index_key({"columns": pk, "table": t.get("name")})
+            if k:
+                out.append({"name": f"{short(t.get('name'))}_pkey", "key": k, "from": "repository", "at": (t.get("defined_at") or [""])[0]})
     return out
 
 
@@ -234,18 +243,22 @@ def judge_statement(f: dict, table_rows: list[dict[str, int]], plausible: dict[s
     size, basis = plausible.get(biggest, (0, "")) if biggest else (0, "")
     projected = saved
     if size and rows_l and size > rows_l and e is not None:
-        factor = min((size / rows_l) ** e, float(settings.get("projection_max_factor", 1000)))
-        projected = saved * factor
-        out.update(plausible_rows=int(size), plausible_from=basis, projected_saved_ms=round(projected, 3))
+        # carried along the measured growth to the plausible size, never past `projection_max_factor` times the rows
+        # measured: a whole-table guess (billions of rows) is not the size one statement's read grows to
+        to = min(float(size), rows_l * float(settings.get("projection_max_factor", 100)))
+        projected = saved * (to / rows_l) ** e
+        out.update(plausible_rows=int(size), plausible_from=basis, projected_saved_ms=round(projected, 3), projected_rows=int(to))
+    elif size and rows_l and size < rows_l:
+        # measured larger than the table plausibly gets: the saving at that size (along the measured growth, else linear)
+        projected = saved * (size / rows_l) ** (e if e is not None else 1.0)
+        out.update(plausible_rows=int(size), plausible_from=basis, projected_saved_ms=round(projected, 3), projected_rows=int(size))
     elif size:
         out.update(plausible_rows=int(size), plausible_from=basis)
         if size > rows_l and e is None:
             out["projection"] = "one_size_measured"
-    elif size and rows_l and size < rows_l:
-        # measured larger than the table plausibly gets: the saving at that size (along the measured growth, else linear)
-        projected = saved * (size / rows_l) ** (e if e is not None else 1.0)
-        out.update(projected_saved_ms=round(projected, 3))
-    min_ms = float(settings.get("negligible_saved_ms", 0.5))
+    else:
+        out["size_assumed"] = True      # nobody gave the table's size: judged at the rows the sandbox loaded (statedsizes.py)
+    min_ms = float(settings.get("negligible_saved_ms", 1.0))
     kept = float(settings.get("negligible_kept_share", 0.6))
     per_day, per_basis = runs_per_day((f.get("origin") or {}).get("frequency"))
     if per_day:
@@ -254,10 +267,16 @@ def judge_statement(f: dict, table_rows: list[dict[str, int]], plausible: dict[s
     rel = endpointworth.judge(f, projected, endpoints, settings)
     if rel:
         out["endpoint"] = rel
+    from . import rarepath
+    rare = rarepath.of(f, settings)
+    if rare:
+        out["path"] = rare
     why = ""
     if projected < min_ms:
         why = "small_saving"
-    elif rel and not rel["worth"]:
+    elif rare and projected < float(settings.get("rare_path_saved_ms", 100)):
+        why = RARE
+    elif rel and rel["worth"] is False:
         why = "small_share_of_endpoint"
     elif per_day and projected * per_day / 1000 < float(settings.get("negligible_scheduled_s_per_day", 10)):
         why = "rare_schedule"
@@ -266,7 +285,9 @@ def judge_statement(f: dict, table_rows: list[dict[str, int]], plausible: dict[s
     out.update(negligible=bool(why), thresholds={"negligible_saved_ms": min_ms, "negligible_kept_share": kept,
                                                   "worth_endpoint_share": float(settings.get("worth_endpoint_share", 0.1)),
                                                   "worth_slowest_share": float(settings.get("worth_slowest_share", 0.1)),
-                                                  "negligible_scheduled_s_per_day": float(settings.get("negligible_scheduled_s_per_day", 10))})
+                                                  "negligible_scheduled_s_per_day": float(settings.get("negligible_scheduled_s_per_day", 10)),
+                                                  "rare_path_saved_ms": float(settings.get("rare_path_saved_ms", 100)),
+                                                  "projection_max_factor": float(settings.get("projection_max_factor", 100))})
     if why:
         out["why"] = why
     return out
@@ -306,16 +327,24 @@ def words(m: dict) -> str:
     g = m.get("growth") or {}
     if g.get("table_rows"):
         text += f"; from {g['table_rows'][0]:,} to {g['table_rows'][1]:,} rows the baseline went {g['baseline_ms'][0]:g} -> {g['baseline_ms'][1]:g} ms"
-    if m.get("projected_saved_ms") is not None:
+    if m.get("projected_saved_ms") is not None and m.get("projected_rows") and m["projected_rows"] < m.get("plausible_rows", 0):
+        text += (f"; about {m['projected_saved_ms']:.2f} ms at {m['projected_rows']:,} rows (carried no further than "
+                 f"{(m.get('thresholds') or {}).get('projection_max_factor', 100):g}x the rows measured; the {m.get('plausible_from') or 'estimated'} "
+                 f"size is {m['plausible_rows']:,} rows)")
+    elif m.get("projected_saved_ms") is not None:
         text += f"; about {m['projected_saved_ms']:.2f} ms at the {m.get('plausible_from') or 'estimated'} size of {m['plausible_rows']:,} rows"
     elif m.get("projection") == "one_size_measured":
         text += "; growth not measured (one size)"
+    if m.get("size_assumed"):
+        text += "; the table's real size was not given, so its worth assumes the size measured"
     if m.get("saved_s_per_day") is not None:
         how = "per caller at its rate limit" if m.get("runs_basis") == "rate limit per caller" else "on a schedule"
         text += f"; runs about {m['runs_per_day']:g} times a day {how}: {m['saved_s_per_day']:g} s a day"
     if m.get("endpoint"):
         from .endpointworth import words as endpoint_words
         text += "; " + endpoint_words(m["endpoint"])
+    if (m.get("path") or {}).get("words"):
+        text += "; " + m["path"]["words"]
     return text
 
 
@@ -393,11 +422,26 @@ def reweigh_insert(ic: dict | None, wc: dict, settings: dict, base_limit: float,
 
 # ---- the finding pass ------------------------------------------------------------------------------------------------
 
+NO_FIX_STATEMENT = ("no_variant_reads_less", "no_variant_proposed", "fix_not_asked", "fix_results_differ", "fix_changes_results", "write_state_differs")
+
+
+def _run_ms(f: dict) -> float | None:
+    """The statement's own measured time at the largest scale: a write's, else the baseline beside any variant."""
+    ev = (f.get("outcome") or {}).get("evidence") or {}
+    if isinstance(ev.get("duration_ms"), (int, float)):
+        return float(ev["duration_ms"])
+    got = [_num(((v.get("scales") or [{}])[-1].get("baseline") or {}).get("duration_ms")) for v in f.get("variants") or [] if v.get("scales")]
+    got = [x for x in got if x > 0]
+    return max(got) if got else None
+
+
 def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: dict[str, tuple[int, str]], settings: dict,
           inventory: dict | None = None, facts=None, engine: str = "", scales: list[dict] | None = None) -> dict:
     """Change, in place, the outcome of every Fixed statement finding that is already indexed, the same fix as another
     one, or negligible; add the saving that matters (`evidence.worth`) to every one. Returns counts per reason."""
-    counts = {ALREADY: 0, SAME: 0, NEGLIGIBLE: 0, SLOWER: 0, DOUBTFUL: 0, "kept": 0}
+    counts = {ALREADY: 0, SAME: 0, NEGLIGIBLE: 0, RARE: 0, SLOWER: 0, DOUBTFUL: 0, "kept": 0}
+    from . import indexadd      # an index that costs inserts is weighed like any fix: an index to add, never a trade-off for that
+    counts["index_promoted"] = indexadd.promote(findings)
     fixed = [f for f in findings if (f.get("outcome") or {}).get("state") == "fixed" and f.get("status") == "verified"]
     kept_share = float(settings.get("negligible_kept_share", 0.6))
     # 0. an index of range columns that leaves the statement's narrowing filter (on a joined table) out: doubtful
@@ -425,11 +469,28 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
         have = [x for x in existing_indexes(f, inventory) if x["key"]["table"] == key["table"]]
         hit = next((x for x in have if served_by(key, x["key"])), None)
         how = "serves"
+        if hit is not None and key["where"] and hit["key"]["where"] != key["where"]:
+            # a partial index proposed beside a full one on the same key: the predicate is the fix when the variant reads
+            # far fewer rows than the existing index made the statement read
+            kept = rows_kept(f)
+            if kept is None or kept < kept_share:
+                hit = None
         if hit is None:
             kept = rows_kept(f)
             ext = sorted((x for x in have if extends(key, x["key"])), key=lambda x: -len(x["key"]["columns"]))
             if ext and kept is not None and kept >= kept_share:
                 hit, how = ext[0], "extended"
+        if hit is None:
+            # a write's equality key in another column order is the same index; an index the application itself creates
+            # at run time (`CREATE INDEX IF NOT EXISTS` in code, not a migration) on columns of the proposed key may exist
+            eq = {str(c).lower() for c in ((f.get("write") or {}).get("key") or {}).get("eq") or []}
+            cols = {str(c).lower() for c in key["columns"]}
+            hit = next((x for x in have if cols and cols <= eq and {str(c).lower() for c in x["key"]["columns"]} == cols), None)
+            how = "same columns"
+            if hit is None:
+                hit = next((x for x in have if x.get("at") and not str(x["at"]).rsplit(":", 1)[0].lower().endswith(".sql")
+                            and x["key"]["columns"] and {str(c).lower() for c in x["key"]["columns"]} <= cols), None)
+                how = "may exist (created by the application)"
         if hit:
             o = f["outcome"]
             f["outcome"] = {"state": "nothing_to_gain", "reason": ALREADY, "from": "sandbox",
@@ -462,6 +523,31 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
         if m:
             f["outcome"].setdefault("evidence", {})["worth"] = {**m, "words": words(m)}
             worth[id(f)] = m
+    # 2b. "Problem found, no fix yet" needs a problem that matters: a statement no fix was found for whose whole run took under
+    # negligible_saved_ms with every table it reads loaded at its plausible size or more has none (no fix could save that)
+    min_ms = float(settings.get("negligible_saved_ms", 1.0))
+    last = table_rows[-1] if table_rows else {}
+    for f in findings:
+        o = f.get("outcome") or {}
+        ev = o.get("evidence") or {}
+        if o.get("state") != "blocked" or o.get("reason") not in NO_FIX_STATEMENT or ev.get("trade_off"):
+            continue
+        ms = _run_ms(f)
+        tables = [short(t) for t in f.get("tables") or []]
+        if ms is None or not tables or not all(plausible.get(t) for t in tables):
+            continue
+        # measured at the plausible size or more; or larger than a size a person gave or the real catalog read
+        # (statedsizes.KNOWN), the time carried down linearly to the largest table's share of it
+        from .statedsizes import known
+        if not all(last.get(t, 0) >= plausible[t][0] for t in tables):
+            continue
+        share = max(plausible[t][0] / last[t] if known(plausible[t][1]) else 1.0 for t in tables)
+        if ms * share >= min_ms:
+            continue
+        f["outcome"] = {"state": "nothing_to_gain", "reason": "already_cheap_measured", "from": "sandbox",
+                        "evidence": {**ev, "whole_run_ms": round(ms * share, 3), "negligible_saved_ms": min_ms, "at_plausible_size": True,
+                                     **({"measured_ms": round(ms, 3), "carried_to_stated_size": True} if share < 1 else {})},
+                        **({"sql_from": o["sql_from"]} if o.get("sql_from") else {})}
     # 3. one index, one fix: findings whose proposed indexes serve one another (the same key, a covering twin, a prefix of a
     # longer one) are one fix. The one kept is the index that serves the others (the longest key; of equal keys the
     # largest saving); the others are call sites of it. The fix is worth doing when it is for any of its findings.
@@ -501,9 +587,14 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
             continue
         served = [x for x in (o.get("evidence") or {}).get("also_serves") or [] if "negligible" in x]
         if m["negligible"] and not any(x["negligible"] is False for x in served):
-            f["outcome"] = {"state": "nothing_to_gain", "reason": NEGLIGIBLE, "from": "sandbox",
+            reason = RARE if m.get("why") == RARE else NEGLIGIBLE
+            f["outcome"] = {"state": "nothing_to_gain", "reason": reason, "from": "sandbox",
                             "evidence": {**(o.get("evidence") or {}), "verified": True}, **({"sql_from": o["sql_from"]} if o.get("sql_from") else {})}
-            counts[NEGLIGIBLE] += 1
+            counts[reason] += 1
         else:
             counts["kept"] += 1
+    from . import precision
+    counts["precision"] = precision.apply_queries(findings, settings)       # what a kept win must also be (precision.py)
+    ix = indexadd.mark(findings, settings, inventory)       # what is still Fixed and adds an index: an index to add
+    counts["index_suggestions"], counts[NEGLIGIBLE] = ix["indexes"], counts[NEGLIGIBLE] + ix["time_not_saved"]
     return counts

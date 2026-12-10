@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +33,15 @@ def _client():
     return api.Client(url, token), api.org_setting(api.load_settings())
 
 
+def _login():
+    """The client for a command: one line and exit 1 when not logged in."""
+    try:
+        return _client()
+    except RuntimeError:
+        console.print("Not logged in: run `codecop login`.", markup=False)
+        raise typer.Exit(1)
+
+
 def _name(root: Path, project: Optional[str]) -> str:
     return project or siblings.project_name(root, _config(root))
 
@@ -47,7 +57,7 @@ def local_view(root: Path) -> dict:
     """What this checkout knows without a server: [project] settings, sibling paths, the open schema question."""
     from . import expected
     cfg = _config(root)
-    out = root / ".codecop"
+    out = statedir.default_out(root)
     qs = [q for q in expected.load_questions(out) if q.get("key") == "schema_source"]
     return {"project": siblings.project_name(root, cfg), "repo": root.name,
             "sibling_paths": [str(p) for p in siblings.paths_of(root, cfg)],
@@ -81,7 +91,7 @@ def services(project: Optional[str] = typer.Option(None, "--project", help="One 
              as_json: bool = typer.Option(False, "--json")) -> None:
     """Which repository calls which, and calls to services no scanned repository serves (server)."""
     from urllib.parse import urlencode
-    c, org = _client()
+    c, org = _login()
     q = urlencode({k: v for k, v in (("project", project), ("from", frm), ("to", to)) if v})
     path = "/map/services/calls" if (frm or to) else "/map/services"
     _print(c.request("GET", f"/api/v1/orgs/{c.org_slug(org)}{path}{'?' + q if q else ''}", None), as_json)
@@ -91,7 +101,7 @@ def services(project: Optional[str] = typer.Option(None, "--project", help="One 
 def repos(path: Path = typer.Argument(Path(".")), project: Optional[str] = typer.Option(None, "--project"),
           as_json: bool = typer.Option(False, "--json")) -> None:
     """The repositories of the project (server)."""
-    c, org = _client()
+    c, org = _login()
     _print(c.project_call("GET", _name(path.resolve(), project), "/repos", org=org), as_json)
 
 
@@ -104,7 +114,7 @@ def add_repo(repo: str = typer.Argument(..., help="A connected repository's name
         rel = Path(repo).resolve()
         console.print(f'Add to codecop.toml of {root.name}:\n[project]\nrepos = ["{rel}"]', markup=False)
         return
-    c, org = _client()
+    c, org = _login()
     _print(c.project_call("POST", _name(root, project), "/repos", {"repo": repo}, org=org), False)
 
 
@@ -112,7 +122,7 @@ def add_repo(repo: str = typer.Argument(..., help="A connected repository's name
 def remove_repo(repo: str = typer.Argument(...), path: Path = typer.Option(Path("."), "--path"),
                 project: Optional[str] = typer.Option(None, "--project")) -> None:
     """Move a repository back to a project of its own (nothing is deleted)."""
-    c, org = _client()
+    c, org = _login()
     _print(c.project_call("DELETE", _name(path.resolve(), project), f"/repos/{repo}", org=org), False)
 
 
@@ -128,14 +138,14 @@ def schema(path: Path = typer.Argument(Path(".")), project: Optional[str] = type
 
 
 @project_app.command("answer")
-def answer(question: str = typer.Argument(..., help="Q- id of the schema question."),
+def answer(question: str = typer.Argument(..., help="ASK- id of the schema question."),
            repo: Optional[str] = typer.Option(None, "--repo"), dismiss: bool = typer.Option(False, "--dismiss"),
            why: str = typer.Option("", "--why"), path: Path = typer.Option(Path("."), "--path"),
            project: Optional[str] = typer.Option(None, "--project")) -> None:
     """Answer the schema question: the repository that defines the tables, or --dismiss --why."""
     if not repo and not dismiss:
         raise typer.BadParameter("Pass --repo NAME or --dismiss --why TEXT.")
-    c, org = _client()
+    c, org = _login()
     body = {"repo": repo} if repo else {"dismiss": True, "why": why}
     _print(c.project_call("POST", _name(path.resolve(), project), f"/questions/{question}/answer", body, org=org), False)
 
@@ -143,7 +153,7 @@ def answer(question: str = typer.Argument(..., help="Q- id of the schema questio
 @project_app.command("auto-link")
 def auto_link(mode: str = typer.Argument(..., help="on | off"), org: Optional[str] = typer.Option(None, "--org")) -> None:
     """Organisation setting: a repository that defines a project's missing tables joins it by itself (default on)."""
-    c, default_org = _client()
+    c, default_org = _login()
     from urllib.parse import quote
     _print(c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/hosted-settings",
                      {"projects.auto_link_schema_repos": mode == "on"}), False)
@@ -152,7 +162,7 @@ def auto_link(mode: str = typer.Argument(..., help="on | off"), org: Optional[st
 @repos_app.command("scan-unscanned")
 def scan_unscanned(org: Optional[str] = typer.Option(None, "--org")) -> None:
     """Free scan of every connected repository never scanned, to find table definitions."""
-    c, default_org = _client()
+    c, default_org = _login()
     from urllib.parse import quote
     _print(c.request("POST", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/repos/scan-unscanned", {}), False)
 
@@ -165,10 +175,33 @@ def watch(mode: str = typer.Argument(..., help="all | selected"), connection: in
     """all: every repository the connection can see is added (unassigned, indexed by a free scan); selected: only the picked ones."""
     if mode not in ("all", "selected"):
         raise typer.BadParameter("all or selected")
-    c, default_org = _client()
+    c, default_org = _login()
     from urllib.parse import quote
     body = {"watch": mode, **({"include": include} if include else {}), **({"exclude": exclude} if exclude else {})}
     _print(c.request("PATCH", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/repo-connections/{connection}", body), False)
+
+
+@repos_app.command("settings")
+def hosted_settings(key: Optional[str] = typer.Argument(None, help="One key, such as pr.fail_on (the pull-request gate). Default: every key."),
+                    value: Optional[str] = typer.Option(None, "--set", help="Change the key: a JSON value such as '\"new_code\"', true or 20; null clears it."),
+                    repo: Optional[int] = typer.Option(None, "--repo", help="A connected repository's id: its own values. Default: the organisation's."),
+                    org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """Hosted scan settings in effect (pull-request gate, comment, check, budgets, ...), each with where its value comes from."""
+    c, default_org = _login()
+    from urllib.parse import quote
+    url = f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/" + (f"repos/{repo}/settings" if repo is not None else "hosted-settings")
+    if value is not None:
+        if not key:
+            raise typer.BadParameter("--set needs the key to change.")
+        try:
+            new = json.loads(value)
+        except ValueError:
+            new = value         # a bare word, such as new_code
+        data = c.request("PATCH", url, {key: new})
+    else:
+        data = c.request("GET", url)
+    effect = (data or {}).get("in_effect") or {}
+    _print({key: effect.get(key)} if key else effect, True)
 
 
 # --- MCP ----------------------------------------------------------------------------------------------------------------

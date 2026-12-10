@@ -1,0 +1,185 @@
+# Bind-parameter ceilings per driver path: the most bound values one statement may carry. An id list sent as IN (...)
+# takes one value per id, so a list built from a read with no limit fails once the read returns more rows than this.
+#
+# `ceiling`: the largest number of bound values the driver accepted when measured; it refuses ceiling + 1. Every
+# finding runs the kind's own program (kinds/scale/runners) through the driver at ceiling - k and ceiling - k + 1 values
+# (k: the statement's other values), so a row that is wrong for the version in use shows as "not refused", never as a
+# failure. `program`: the construct the program runs; a row without one is listed and never used for a finding until a
+# program confirms it. `ceiling = 0`: no ceiling (the values are written into the text on the client): never a site.
+# `fixes`: the fixed forms the program measures, the first one proposed.
+
+[[driver]]
+id = "asyncpg"
+runtime = "python"
+packages = ["asyncpg"]
+library = "asyncpg"
+words = "asyncpg"
+ceiling = 32767
+error = "the number of query arguments cannot exceed 32767"
+measured = "asyncpg 0.32"
+program = "asyncpg"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "sqlalchemy_asyncpg"
+runtime = "python"
+packages = ["sqlalchemy[asyncio]", "asyncpg"]
+library = "sqlalchemy"
+words = "SQLAlchemy on asyncpg"
+ceiling = 32767
+error = "the number of query arguments cannot exceed 32767"
+measured = "SQLAlchemy 2.0.52 and 2.1.9, asyncpg 0.32"
+program = "sqlalchemy_asyncpg"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "tortoise_asyncpg"
+runtime = "python"
+packages = ["tortoise-orm", "asyncpg"]
+library = "tortoise"
+words = "Tortoise ORM on asyncpg"
+ceiling = 32767
+error = "the number of query arguments cannot exceed 32767"
+measured = "Tortoise 1.1.7 and 1.1.9, asyncpg 0.32"
+program = "tortoise_asyncpg"
+fixes = ["subquery"]
+
+[[driver]]
+id = "psycopg"
+runtime = "python"
+packages = ["psycopg[binary]"]
+library = "psycopg"
+words = "psycopg 3"
+ceiling = 65535
+error = "number of parameters must be between 0 and 65535"
+measured = "psycopg 3.3.9"
+program = "psycopg"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "sqlalchemy_psycopg"
+runtime = "python"
+packages = ["sqlalchemy", "psycopg[binary]"]
+library = "sqlalchemy"
+words = "SQLAlchemy on psycopg 3"
+ceiling = 65535
+error = "number of parameters must be between 0 and 65535"
+measured = "SQLAlchemy 2.0.52, psycopg 3.3.9 (sync and async)"
+program = "sqlalchemy_psycopg"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "psycopg2"
+runtime = "python"
+library = "sqlalchemy"
+words = "psycopg2"
+ceiling = 0
+measured = "psycopg2 2.9.13 (binds on the client: 100,000 values ran)"
+
+[[driver]]
+id = "django"
+runtime = "python"
+library = "django"
+words = "Django"
+ceiling = 0
+measured = "Django binds on the client with psycopg2 and psycopg 3 by default"
+
+[[driver]]
+id = "node_postgres"
+runtime = "node"
+packages = ["pg"]
+library = "pg"
+words = "node-postgres"
+ceiling = 65535
+error = "bind message supplies 0 parameters, but prepared statement \"\" requires 65536"
+measured = "pg 8.23.1"
+program = "node_postgres"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "drizzle_node_postgres"
+runtime = "node"
+packages = ["drizzle-orm", "pg"]
+library = "drizzle"
+words = "Drizzle on node-postgres"
+ceiling = 65535
+error = "bind message supplies 0 parameters, but prepared statement \"\" requires 65536"
+measured = "drizzle-orm 0.45.4, pg 8.23.1"
+program = "drizzle_node_postgres"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "postgres_js"
+runtime = "node"
+packages = ["postgres"]
+library = "postgres"
+words = "postgres.js"
+ceiling = 65534
+error = "MAX_PARAMETERS_EXCEEDED: Max number of parameters (65534) exceeded"
+measured = "postgres 4.2"
+program = "postgres_js"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "drizzle_postgres_js"
+runtime = "node"
+packages = ["drizzle-orm", "postgres"]
+library = "drizzle"
+words = "Drizzle on postgres.js"
+ceiling = 65534
+error = "MAX_PARAMETERS_EXCEEDED: Max number of parameters (65534) exceeded"
+measured = "drizzle-orm 0.45.4, postgres 4.2"
+program = "drizzle_postgres_js"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "neon_http"
+runtime = "node"
+packages = ["@neondatabase/serverless"]
+library = "neon"
+words = "Neon HTTP"
+ceiling = 32767
+error = "error serializing parameter 0: value too large to transmit"
+measured = "@neondatabase/serverless 1.2.2 through Neon's open-source proxy (half the protocol's 65,535)"
+program = "neon_http"
+fixes = ["array", "subquery"]
+
+[[driver]]
+id = "drizzle_neon_http"
+runtime = "node"
+packages = ["drizzle-orm", "@neondatabase/serverless"]
+library = "drizzle"
+words = "Drizzle on Neon HTTP"
+ceiling = 32767
+error = "error serializing parameter 0: value too large to transmit"
+measured = "drizzle-orm 0.45.4, @neondatabase/serverless 1.2.2 through Neon's open-source proxy"
+program = "drizzle_neon_http"
+fixes = ["array", "subquery"]
+
+# Measured by hand, no program yet: listed, never used for a finding until a program confirms them.
+[[driver]]
+id = "prisma_count_in"
+runtime = "node"
+library = "prisma"
+words = "Prisma (count with in, or in with orderBy/take)"
+ceiling = 32767
+error = "too many bind variables in prepared statement, expected maximum of 32767"
+measured = "Prisma 6.19 and 7.10.1: count with in fails at 32,767 ids, in with orderBy/take at 32,766 (take is one more value); a plain findMany/deleteMany with in is split by the engine and has no ceiling"
+
+[[driver]]
+id = "better_sqlite3"
+runtime = "node"
+library = "sqlite"
+words = "better-sqlite3 (and Drizzle on it)"
+ceiling = 32766
+error = "too many SQL variables"
+measured = "better-sqlite3 13.2 (SQLite 3.54.1)"
+
+[[driver]]
+id = "libsql"
+runtime = "node"
+library = "sqlite"
+words = "libsql"
+ceiling = 32766
+error = "too many SQL variables"
+measured = "@libsql/client 0.18 (SQLite 3.45.1)"

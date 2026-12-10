@@ -19,6 +19,7 @@ import re
 
 from . import candidates_by_site, done, site_plan
 from .common import add_where, bare, definitions, number, primary_key
+from ..sqlcut import for_display
 
 RANGE_OPS = ("lt", "le", "lte", "gt", "ge", "gte", "<", "<=", ">", ">=", "range")
 # a table that grows with time per parent (one row per event, check, score, span, ...): a parent's rows can be a large
@@ -205,7 +206,7 @@ def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
            "single": one, "batched": {"ms_total": round(sum(x["ms"] for x in many), 3), "ms_longest": max(x["ms"] for x in many) if many else None,
                                       "wal_bytes": sum(x["wal_bytes"] for x in many)},
            "same_final_state": s1 == s2, "state": {"single": s1, "batched": s2}, "forced_columns": sorted(eq.values()),
-           "batched_sql": (batches[0] if batches else "")[:1500]}
+           "batched_sql": for_display(batches[0] if batches else "", 1500)}
     out["summary"] = (f"{matched:,} of {n_rows:,} rows: one statement {one['ms']} ms (WAL {one['wal_bytes']:,} B); {len(batches)} batches, longest "
                       f"{out['batched']['ms_longest']} ms, total {out['batched']['ms_total']} ms")
     return out
@@ -222,4 +223,9 @@ def outcome(plan: dict, r: dict) -> dict:
         return done("bulk_write_short", **ev)
     if many.get("ms_longest") is None or many["ms_longest"] * 2 > one["ms"]:
         return done("batched_write_no_shorter", **ev)
+    from ..precision import TIME_MOVED
+    if many.get("ms_total") is not None and many["ms_total"] > TIME_MOVED * one["ms"]:
+        # the longest statement alone is not the gain: slower in total is a trade-off, never a win. Each side is timed
+        # once, so a total within a tenth of the single statement's time is not shown faster (it flips with machine load)
+        return done("batched_write_slower_total", trade_off=True, **ev)
     return done("batched_write_verified", **ev)

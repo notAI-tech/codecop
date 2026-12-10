@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 from pathlib import Path
 from typing import Optional
 
@@ -52,10 +53,10 @@ def doctor(path: Path = typer.Option(Path("."), "--path", "-C")) -> None:
 
 @exec_app.command("selftest")
 def selftest(path: Path = typer.Option(Path("."), "--path", "-C"),
-             out: Optional[Path] = typer.Option(None, "--out", help="Where exec_audit.jsonl goes. Default: <path>/.codecop")) -> None:
+             out: Optional[Path] = typer.Option(None, "--out", help="Where exec_audit.jsonl goes. Default: its out dir in CodeCop's state dir, outside the repository")) -> None:
     """Runs CodeCop's own probe snippets in the exec container: one ordinary, one that tries the network (must be refused)."""
     root = path.resolve()
-    rows = X.selftest(root, out or root / ".codecop")
+    rows = X.selftest(root, out or statedir.default_out(root))
     for ok, name, detail in rows:
         console.print(f"{'[green]ok[/green]' if ok else '[red]no[/red]'}  {name}: {detail}", highlight=False)
     if not all(r[0] for r in rows):

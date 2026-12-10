@@ -14,6 +14,8 @@ change is proven better. Use its MCP tools (server `codecop`) instead of guessin
   `learnings {about: "file:<path>"}`, then `check_query` (or `plan_query` for a new one).
 - When asked why something is slow or what to fix first: `priorities` locally, `console_overview` hosted.
 - Before merging: `check_query` on each changed statement, `findings` for the files you touched.
+- Before you edit files and again when you finish: `checks files=[...]` (local) or `console_checks` (hosted). They are
+  what CodeCop could not settle. Answer what you can verify in the code with `check_answer` / `console_check_answer`.
 
 ## The core loop
 
@@ -30,11 +32,13 @@ change is proven better. Use its MCP tools (server `codecop`) instead of guessin
 
 | Verdict | Meaning | What you do |
 |---|---|---|
-| Fixed / Verified better | Measured in the sandbox, same output, reads less. The only win. | Apply it. |
-| Trade-off | Reads less but costs inserts, memory or CPU over a limit. **Never a win.** | Do not call it an improvement; ask the user. |
-| Nothing to gain | Today's form is already fine. | Leave it. |
-| Needs another fix | The problem is real but no measured candidate solved it. | Not fixed; try a different change and `check_query` it. |
-| Could not be judged / Not judged | Not measured (unknown table, no sameness check, sandbox too unlike production). | No claim either way; say so. |
+| Fixed (older: Verified better, Verified win) | Measured in the sandbox, same output, reads less. The only win. | Apply it. |
+| Faster here, slower elsewhere (older: Trade-off) | Reads less but costs inserts, memory or CPU over a limit. **Never a win.** | Do not call it an improvement; ask the user. |
+| Nothing to fix; by reason: Already fast, Rarely runs, Too small to matter, Covered by the same fix, Already has an index (older: Nothing to gain, Low value fix) | Today's form is already fine, or the saving is not worth a change. | Leave it. |
+| Problem found, no fix yet (older: Needs another fix) | The problem is real but no measured candidate solved it. | Not fixed; try a different change and `check_query` it. |
+| Couldn't test (older: Could not be judged, Not judged) | Not measured (unknown table, no sameness check, sandbox too unlike production). | No claim either way; say so. |
+
+Tool answers may still print the older words; they mean the same. With the user, use the first words of each row.
 
 - Each line has a basis: `[production]`, `[sandbox]` or `[claimed]`. A `[claimed]` rule or an instant answer is never
   proof. Repeat ratios as given; sandbox figures are not production milliseconds. Cost is always an estimate.
@@ -69,6 +73,7 @@ what the last budget left out. `plan_query writer="codecop"` spends too; the def
 | Evidence | `priorities`, `statement`, `table`, `call_patterns`, `findings`, `not_asked`, `project` | `console_overview`, `console_findings`, `console_finding`, `console_queries`, `console_patterns`, `console_table`, `console_map`, `console_search`, `console_runs` |
 | Measure a change | `check_query`, `plan_query`, `result`, `sandbox` | none (use the local CLI) |
 | Learnings | `learnings`, `learn` | `console_learnings`, `console_learn`, `console_questions`, `console_answer` |
+| Checks | `checks`, `check_answer` | `console_checks`, `console_check_answer` |
 | Act | `project_update` | `console_set_status`, `console_scan`, `console_jobs`, `console_job_action` |
 | Tickets | (through `console_*` when signed in) | `console_ticket_create`, `console_ticket_list`, `console_ticket_get`, `console_ticket_reply` |
 

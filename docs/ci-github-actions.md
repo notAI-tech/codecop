@@ -41,6 +41,33 @@ place that shows it says so: the CLI prints `cost $1.14 (billed to the API key)`
 record `agent.billing: "api_key"`, the console's run page reads "Agent cost · Billed to API key", and the
 pull-request comment ends with "Agent cost $1.14, billed to the API key". Set `max-budget-usd`.
 
+#### Providers and models
+
+The agent can run on three providers. Choose one with `--agent`, the variable `CODECOP_AGENT`, or `provider` in the
+`[agent]` table of `codecop.toml` (in that order; the default is `claude`). `codecop doctor` shows the provider and model
+a scan would use and whether its CLI and credentials are there.
+
+| Provider | `--agent` | Runs | Credentials |
+|---|---|---|---|
+| Anthropic | `claude` (or `anthropic`) | Claude Code | `ANTHROPIC_API_KEY`, or the logged-in Claude plan |
+| Amazon Bedrock | `bedrock` | Claude Code in its Bedrock mode | the AWS credentials and `AWS_REGION` of the environment |
+| OpenAI | `codex` (or `openai`) | the Codex CLI (`codex exec`) | `OPENAI_API_KEY` (or `CODEX_API_KEY`), or the logged-in Codex CLI |
+
+Choose the model with `--model`, `CODECOP_MODEL` or `model` in `[agent]`: a tier, or a model id of the provider. The
+default is `best`. `opus`, `sonnet` and `haiku` mean the same three tiers on any provider.
+
+| Tier | Anthropic | Amazon Bedrock (`us`; `eu` or `global` by region) | OpenAI |
+|---|---|---|---|
+| `best` | `claude-opus-5-5` | `us.anthropic.claude-opus-5-5` | `gpt-6.2-astra` |
+| `balanced` | `claude-sonnet-5-5` | `us.anthropic.claude-sonnet-5-5` | `gpt-6.2-sol` |
+| `fast` | `claude-haiku-5-5` | `us.anthropic.claude-haiku-5-5` | `gpt-6-luna` |
+
+Every provider's agent is read-only: it can read, search and list files of the repository and nothing else. The Codex
+CLI's shell is turned off; it gets three read-only file tools instead. The Codex CLI reports token counts and no
+price, so with OpenAI every cost figure is an estimate from those counts at list prices, and a single call cannot be
+stopped at a dollar amount: the run budget holds between calls. With a logged-in Codex account, a tier the account's
+plan does not include falls to the next one down; the stage file names the model that answered.
+
 ### 3. Permissions and checkout
 
 ```yaml
@@ -99,10 +126,14 @@ These are sandbox measurements on generated data. They compare one run with anot
 | `fail-on` | The job fails when |
 |---|---|
 | `never` (default) | never: the action only comments |
-| `new` | a finding is new |
-| `worse` | a query got worse |
+| `new_code` | the New code gate: a problem this change adds was run against the original, returned the same results and has a fix |
+| `new` | a finding this change adds is new |
+| `worse` | a query this change touches got worse |
 | `any` | either |
 | `low`, `medium`, `high`, `critical` | a new or worse finding has that severity or above |
+
+Every word counts only what the change introduced: a finding the base run already has, or one on lines the change did
+not add or change, is counted in one line ("already in the code this change touches") and never fails the job. The base run decides first (a matching fingerprint: the statement, its file and its function), the changed lines second.
 
 To block merges, make the job a required status check. Exit codes of `codecop ci compare`: 0 nothing over the threshold,
 1 the command failed (no findings to read, console unreachable, token without `runs:read`), 2 wrong usage,
@@ -138,6 +169,7 @@ The action is four small scripts around three commands, usable in any CI system:
 ```sh
 export CODECOP_SERVER=https://app.codecop.dev CODECOP_TOKEN=… ANTHROPIC_API_KEY=…
 codecop scan . --out "$OUT" --engine auto --yes --changed-since origin/main --no-upload
+codecop ci questions . --out "$OUT" --changed-since origin/main      # optional: asks when a changed function gives a different result
 codecop ci compare . --out "$OUT" --base-branch main --fail-on high --markdown "$OUT/comment.md" --json "$OUT/compare.json"
 GITHUB_TOKEN=… codecop ci comment --file "$OUT/comment.md" --repo owner/name --pr 123
 ```

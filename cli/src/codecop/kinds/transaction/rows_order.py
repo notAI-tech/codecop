@@ -3,7 +3,8 @@
 Two shapes, PostgreSQL:
   list    `UPDATE / DELETE ... WHERE key IN (<list>)` or `= ANY(<array>)`. PostgreSQL locks the rows in the order its plan
           reaches them (an index scan sorts the array's keys; a sequential scan goes in heap order), not in the list's
-          order: two such statements usually agree. Measured, not assumed.
+          order: two such statements agree. No longer a candidate (its deadlocks in the sandbox came from small
+          seq-scanned copies); the replay below is kept for saved candidates.
   rows    an upsert (`INSERT ... ON CONFLICT`) of many rows in one transaction: a multi-row VALUES, `unnest(<arrays>)`, or
           one upsert per item of a loop inside a transaction. Rows are inserted, and their conflicts locked, in list order:
           two transactions with the same keys in other orders can wait on each other (a deadlock; one is rolled back).
@@ -28,9 +29,52 @@ UPSERT = re.compile(r"^\s*INSERT\b.*\bON\s+CONFLICT\b", re.I | re.S)
 ONE_OFF = re.compile(r"/(?:migrations?|alembic|scripts?|seeds?|fixtures|examples?|tests?)/", re.I)
 
 
-def candidates(sites: list[dict], make) -> list[dict]:
-    """Rule candidates over the query call sites (`make` is rules.candidate)."""
+def _loop_in_transaction(q: dict, blocks: list[dict] | None) -> bool:
+    """Whether a transaction block encloses a loop the upsert runs in: one transaction then writes many rows. Without
+    one, each upsert commits on its own and holds one row's lock: no other order can wait on it. Without the kind's
+    blocks (an older caller), the loop alone counts, as before."""
+    if blocks is None:
+        return True
+    for lc in q.get("loop_context") or []:
+        if not isinstance(lc, dict) or not lc.get("line"):
+            continue
+        for b in blocks:
+            if b.get("file") == lc.get("file") and int(b.get("line") or 0) <= int(lc["line"]) <= int(b.get("end_line") or 0):
+                return True
+    return False
+
+
+SORTS = re.compile(r"\bsort\.\w+\s*\(|\bslices\.Sort\w*\s*\(|\bsorted\s*\(|\.sort\s*\(|\.sorted\s*\(|\bCollections\.sort\s*\(|"
+                   r"\.sort_by\w*\s*\(|\.sort_unstable\w*\s*\(", re.I)
+
+
+def _sorted_before(src, q: dict) -> bool:
+    """A value the statement is sent with was sorted before it: in the function (`sort.Strings(keys)`, `sorted(keys)`,
+    `keys.sort()`), or it was returned by a function of the repository whose body sorts (`days := uniqueDays(..)`).
+    Two transactions then lock their rows in the same order."""
+    lines = src.lines(q["file"])
+    start = src.start_of(q) - 1
+    end = int(q.get("end_line") or q["line"])
+    call = "\n".join(lines[int(q["line"]) - 1:end])
+    call = re.sub(r'"""[\s\S]*?"""|`[^`]*`|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'', " ", call)
+    names = set(re.findall(r"(?<![\w$.])([A-Za-z_]\w*)\b(?!\s*\()", call)) - {"ctx", "tx", "conn", "err", "nil", "None", "self", "s", "q"}
+    before = lines[start:int(q["line"]) - 1]
+    for n in names:
+        e = re.escape(n)
+        for ln in before:
+            if SORTS.search(ln) and re.search(rf"(?<![\w$]){e}\b", ln) and not re.search(rf"(?<![\w$]){e}\s*(?::=|=(?!=))", ln.split("sort", 1)[-1]):
+                return True             # sort.Strings(keys) / sorted(keys) / keys.sort()
+            m = re.match(rf"\s*(?:\w+\s*,\s*)?(?:var\s+|const\s+|let\s+)?{e}\s*(?:,\s*\w+\s*)?(?::=|=(?!=))\s*(?:\w+\.)?(\w+)\s*\(", ln)
+            if m and src.body_sorts(q, m.group(1)):
+                return True             # keys := uniqueSorted(items)
+    return False
+
+
+def candidates(sites: list[dict], make, blocks: list[dict] | None = None, src=None, counts: dict | None = None) -> list[dict]:
+    """Rule candidates over the query call sites (`make` is rules.candidate; `blocks` the kind's transaction blocks;
+    `src` the repository's source, for the locks and sorts before the statement)."""
     out = []
+    counts = counts if counts is not None else {}
     for q in sites:
         eng = q.get("engine") or ""
         if eng not in ("postgres", "") or q.get("is_test") or q.get("role") in ("migration", "test", "script") or ONE_OFF.search("/" + (q.get("file") or "")):
@@ -41,14 +85,25 @@ def candidates(sites: list[dict], make) -> list[dict]:
         stmt = q.get("statement") or ""
         shape = None
         if stmt in ("update", "delete") and LIST.search(sql):
-            shape = "list"
-        elif stmt == "insert" and UPSERT.search(sql):
+            # one statement locks its rows in its plan's order (an index scan sorts the array's keys), not the list's:
+            # two such statements agree. The sandbox showed deadlocks only on small seq-scanned copies whose updated
+            # rows moved in the heap, a fact of the copy, not of production; not claimed
+            counts["row_lock_order.one_statement_plan_order"] = counts.get("row_lock_order.one_statement_plan_order", 0) + 1
+            continue
+        if stmt == "insert" and UPSERT.search(sql):
             multi = re.search(r"\bunnest\s*\(", sql, re.I) or len(re.findall(r"\)\s*,\s*\(", sql.split("VALUES", 1)[-1] if "VALUES" in sql.upper() else "")) > 0
-            in_tx_loop = bool(q.get("in_loop") or q.get("loop_context"))
+            in_tx_loop = bool(q.get("in_loop") or q.get("loop_context")) and _loop_in_transaction(q, blocks)
             if multi or in_tx_loop:
                 shape = "rows"
         if not shape:
             continue
+        if src is not None:
+            if src.serialised(q, q["line"]):
+                counts["already_safe.row_lock_order_locked_first"] = counts.get("already_safe.row_lock_order_locked_first", 0) + 1
+                continue        # a lease row, a parent row or an advisory lock taken first: one writer of these rows at a time
+            if _sorted_before(src, q):
+                counts["already_safe.row_lock_order_sorted"] = counts.get("already_safe.row_lock_order_sorted", 0) + 1
+                continue
         t = (q.get("writes") or q.get("tables") or [""])[0]
         out.append(make("row_lock_order", file=q["file"], line=q["line"], symbol=q.get("symbol") or "", text=f"rows:{sql[:300]}",
                         engine=eng or "postgres", why=("locks the rows of a list" if shape == "list" else "upserts many rows in list order")
@@ -122,9 +177,21 @@ def facts(cand: dict, inventory: dict, catalog: dict | None, engine: str, settin
     first = keyp[0][1:]
     params = {}
     for c, e in zip(cols, exprs):
-        if re.fullmatch(r":\w+", e) and e[1:] != first:
-            params[e[1:]] = seeder.const(T, c)
-    setup = seeder.setup([T]) + [_seed_table(seeder, T, rows, [], unique={keys[0].lower()}, extra_consts={k.lower(): params.get(by_col[k.lower()][1:])
+        for n in re.findall(r"(?<!:):(\w+)", e):          # `:p`, and `CAST(:p AS ...)`: the value of its column
+            if n != first:
+                params.setdefault(n, seeder.const(T, c))
+    # placeholders outside VALUES (`DO UPDATE SET col = :p`, `WHERE col = :p`): every one is bound, or the statement is
+    # not replayed; one left unbound fails in the driver on every operation (CodeCop's error, not the database's)
+    for n, p in a["params"].items():
+        if n == first or n in params:
+            continue
+        if not p.get("column"):
+            raise Unbound(f"placeholder :{n} is not bound")
+        params[n] = seeder.const(T, p["column"])
+    # the primary key keeps a value per seeded row even when the statement binds it (`id` in VALUES): the upserts all meet
+    # their conflict on the seeded keys, so the bound value is never inserted; one value in every row fails the load
+    pk = {c["name"].lower() for c in seeder.d(T)["columns"] if c.get("pk")} - {k.lower() for k in keys[1:]}
+    setup = seeder.setup([T]) + [_seed_table(seeder, T, rows, [], unique={keys[0].lower()} | pk, extra_consts={k.lower(): params.get(by_col[k.lower()][1:])
                                                                                                         for k in keys[1:] if by_col[k.lower()][1:] in params})]
     return {"_extracted": True, "table": T, "key": keys[0], "write_sql": usql, "key_param": first, "params": params, "setup": setup, "rows": rows,
             "list_size": size, "shape": "rows", "keys_sql": f'SELECT "{keys[0]}" FROM {_q(T)} ORDER BY 1', "count_sql": f"SELECT count(*) FROM {_q(T)}"}
@@ -151,7 +218,8 @@ def build_scenario(f: dict):
 
     def program(ordered: bool) -> Program:
         def step(s, i, k):
-            keys = s.rng.sample(session_keys(s, f, list(range(1, rows + 1))), min(size, rows))
+            pool = session_keys(s, f, list(range(1, rows + 1)))      # the seeded keys (fewer when a unique index dropped some)
+            keys = s.rng.sample(pool, min(size, len(pool)))
             if ordered:
                 keys = sorted(keys)
             s.begin()

@@ -206,6 +206,7 @@ def test_yes_no_variants():
     v, _ = yesno.variant("SELECT id, name FROM t WHERE a = {p1:int} ORDER BY id", "postgres", 2)
     assert v["sql"].endswith("FROM t WHERE a = {p1:int} LIMIT 2) codecop_t") and v["form"] == "rows"
     assert yesno.variant("SELECT a, count(*) FROM t GROUP BY a", "postgres", 1)[0] is None
+    assert yesno.variant("SELECT id FROM t WHERE a = {p1:int} FOR UPDATE", "postgres", 1)[0] is None      # never drop a row lock
     assert yesno.answer([{"count": 3}], "count", 1, False) is True
     assert yesno.answer([{"codecop_exists": False}], "count", 1, True) is False
     assert yesno.answer([], "rows", 1, False) is False

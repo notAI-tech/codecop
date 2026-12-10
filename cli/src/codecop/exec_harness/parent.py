@@ -4,7 +4,8 @@ It makes itself non-dumpable (a child running as the same user cannot read its m
 reads and deletes the nonce file, starts child.py in its own process group with stdout and stderr on /dev/null, sends it
 the plan, reads its answer from a pipe (size-capped), kills the group, compares the outputs (equal.py) and prints the one
 result line: `@@CODECOP_RESULT@@ <nonce> <base64 of the result JSON>`. Only this line is read by CodeCop; the result is
-numbers, hashes and codes from fixed lists, and is checked again against a schema on the other side.
+numbers, hashes and codes from fixed lists (for `diff_pair` also a short text of each output that differs), and is checked
+again against a schema on the other side.
 """
 
 import base64
@@ -139,6 +140,48 @@ def summarise_setup(ans, eq):
             "ok_share": _num(ans.get("ok_share"))}, [check]
 
 
+def summarise_diff(ans, eq, plan):
+    """The inputs on which the two versions differ (the same-output rule, one input at a time): counts, and the shortest
+    few with a short text of each output. An input marked a guess (a value of a type nothing declares) counts only when
+    both versions returned."""
+    inputs = plan.get("inputs") or []
+    keep = max(1, int(_num(plan.get("examples")) or 3))
+    cap = int(_num(plan.get("text_chars")) or 160) + 2
+    differed = dropped = 0
+    found = []
+    for row in (ans.get("rows") or []):
+        i = int(_num(row.get("i")) or 0)
+        if compare([row.get("old")], [row.get("new")], **eq)["held"]:
+            continue
+        both = bool(row.get("old_ok")) and bool(row.get("new_ok"))
+        guess = bool(inputs[i].get("g")) if i < len(inputs) else True
+        if not both and guess:
+            dropped += 1
+            continue
+        differed += 1
+        found.append((not both, guess, len(json.dumps(inputs[i].get("a"))), i, row))
+    found.sort(key=lambda x: x[:4])
+    # the shortest first, and not three times the same pair of outputs when the differences are of several kinds
+    seen, first, rest = set(), [], []
+    for f in found:
+        pair = (f[4].get("old_text"), f[4].get("new_text"))
+        (rest if pair in seen else first).append(f)
+        seen.add(pair)
+    shown = (first + rest)[:keep]
+
+    def text(row, side):
+        t = str(row.get(side + "_text") or "")
+        if row.get(side + "_ok"):
+            return t[:cap]
+        return t if t in EXC_ALLOW else "Exception"
+    examples = [{"i": i, "old_raised": not row.get("old_ok"), "new_raised": not row.get("new_ok"),
+                 "old": {"text": text(row, "old")}, "new": {"text": text(row, "new")},
+                 "old_chars": int(_num(row.get("old_chars")) or 0), "new_chars": int(_num(row.get("new_chars")) or 0)}
+                for _, _, _, i, row in shown]
+    return {"compared": int(_num(ans.get("compared")) or 0), "differed": differed, "dropped": dropped,
+            "errors_only": differed > 0 and all(x[0] for x in found), "examples": examples}
+
+
 def merge(checks):
     if not checks:
         return {"held": None, "mode": "exact", "compared": 0, "differed": 0, "max_diff": 0.0}
@@ -160,7 +203,7 @@ def main():
     began = time.monotonic()
     eq = {"rtol": float(plan.get("rtol") or 0.0), "atol": float(plan.get("atol") or 0.0), "exact_only": bool(plan.get("exact_only"))}
     ans = run_child(plan, float(plan.get("timeout_s") or 300), int(plan.get("max_answer_bytes") or 64 << 20))
-    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "probe") else "other",
+    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "diff_pair", "probe") else "other",
               "ok": False, "code": "", "exc": "", "audit": audit_of(ans), "seconds": round(time.monotonic() - began, 3)}
     if ans.get("error"):
         code = ans["error"] if ans["error"] in CODES else "other"
@@ -173,6 +216,11 @@ def main():
             data, checks = (summarise_loop if plan["op"] == "loop_helper" else summarise_setup)(ans, eq)
             result.update(ok=True, data=data, same=merge(checks))
         except Exception:       # noqa: BLE001 -- an answer of the wrong shape
+            result.update(code="other")
+    elif plan.get("op") == "diff_pair":
+        try:
+            result.update(ok=True, data=summarise_diff(ans, eq, plan))
+        except Exception:       # noqa: BLE001
             result.update(code="other")
     else:
         result.update(ok=True, data={})

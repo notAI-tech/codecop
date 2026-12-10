@@ -21,6 +21,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ... import precision
 from .. import Kind, clientcode, finding, measure as kmeasure, negligible_ms, outcome, proof, register, sameness
 from . import extract, harness, inputs, measure as M, shapes, syntax
 
@@ -129,6 +130,8 @@ class Regex(Kind):
             return client
         if clientcode.FRONT_END_TREE.search(f) and not SERVER_FILE.search(f):
             return "browser only"       # a front-end tree: an entry point traced into it is a guess across the network
+        if inputs.own_content(root, f, s.get("pattern") or ""):
+            return "the repository's own content (a content pipeline), not outside text"
         if s.get("flows") == "browser" and not any((o or {}).get("kind") in ("http", "job", "workflow", "activity", "consumer")
                                                     for o in s.get("origins") or []):
             return "browser only"
@@ -1113,7 +1116,8 @@ class Regex(Kind):
             state = o["state"]
             eng_label = harness.ENGINES.get(c.get("engine"), {}).get("label", c.get("engine"))
             order = j.get('order') or ''
-            title = {"backtracking": (f"{order.capitalize()} backtracking" if order in M.SUPER else "No growth faster than linear" if order in ('linear', 'flat') else "Backtracking"),
+            what = "search restart" if j.get("issue") == "search_restart" else "backtracking"
+            title = {"backtracking": (f"{order.capitalize()} {what}" if order in M.SUPER else "No growth faster than linear" if order in ('linear', 'flat') else "Backtracking"),
                      "bounded_count": "A match count scans to the end for every match",
                      "compile_per_call": "Pattern compiled on every call",
                      "unicode_boundary": f"Unicode word boundary in {c.get('members', 0)} pattern{'' if c.get('members') == 1 else 's'} of {c.get('def_file')}",
@@ -1127,6 +1131,8 @@ class Regex(Kind):
                 title += f": {_short(' '.join(c['pattern'].split()), 32)}"
             sev = "high" if state == "fixed" and (j.get("before_ms") or 0) >= 1000 or j.get("order") == "exponential" and j.get("slow") else \
                 "medium" if j.get("slow") else "low"
+            if sev == "high" and (j.get("input") or {}).get("sized_by") == "default":
+                sev = "medium"          # a size nobody stated never makes it high
             extra = {"regex": {k: v for k, v in {
                 "check": c["check"], "engine": c.get("engine"), "engine_label": eng_label, "api": c.get("api"), "mode": c.get("mode"),
                 "compiled": c.get("compiled"), "flags": c.get("flags"), "pattern": (c.get("pattern") or "")[:300] if c["check"] not in ("unicode_boundary", "table", "word_loop") else None,
@@ -1146,6 +1152,11 @@ class Regex(Kind):
             out.append(finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=j.get("proof"), severity=sev,
                                confidence="high" if j.get("proof") and state in ("fixed", "nothing_to_gain") else "medium",
                                summary=str(j.get("why") or "")[:300], fix=j.get("fix"), extra=extra))
+            if state == "fixed":
+                held = precision.kind_outcome(out[-1], {"negligible_saved_ms": limit})
+                if held:        # a shape rule's gain at its own test sizes: the text's real length is the open question
+                    out[-1].update(outcome=held, severity="low", status="unverified", confidence="medium")
+        out = one_per_pattern(out)
         resolver.save(self.name)
         # what was set aside, for the report and the summary
         aside: dict = {}
@@ -1192,6 +1203,9 @@ class Regex(Kind):
         if size["source"] == "default" and cls in own:
             size = {"key": "text_chars", "typical": own[cls], "max": own[cls], "source": "code", "ref": src["basis"][:80], "about": chain[0]}
         n = int(size["typical"] or 0)
+        top = inputs.measured_to(j["curve"])
+        if top and n > top:         # never a saving carried past the largest size measured
+            n = int(top)
         saved = inputs.saved_at(j["curve"], j.get("after_curve"), n)
         mf = inputs.matters_from(j["curve"], j.get("after_curve"), limit, max(n, 1))
         info = {"source": cls, "basis": src["basis"], "judged_at_chars": n, "sized_by": size["source"],
@@ -1230,6 +1244,24 @@ class Regex(Kind):
             resolver.depends(size, c["id"])
         o = dict(j["outcome"])
         o["evidence"] = {**(o.get("evidence") or {}), "input": cls, "at_chars": n, "saved_ms": info["saved_ms"]}
+        from ...winrules import kind_outcome
+        held = kind_outcome({"kind": self.name, "outcome": o, "proof": pr})
+        if held:        # request or file text at a length nobody stated: where it starts to matter is said, the length is asked
+            first = inputs.matters_from(j["curve"], j.get("after_curve"), limit, 1)
+            info["matters_from_chars"] = first
+            held["evidence"] = {**held["evidence"], "verified": True, "question": size.get("question"), "matters_from": {
+                "state": "estimate", "unit": "characters", "chars": first, "now_ms": info["saved_ms"], "measured_at": n,
+                "words": f"matters from ~{inputs.human(first)} characters (est.)"} if first else mf_ev}
+            why = (f"{j.get('why') or ''} Saves {info['saved_ms']:.0f} ms at {inputs.human(n)} characters, a length nobody stated"
+                   + (f"; it reaches {limit:g} ms from ~{inputs.human(first)} characters" if first else "") + ".").strip()
+            stall = inputs.stall_from(j, st)        # the measured threshold, in the kind's own words (a "Possible fix")
+            if stall:
+                info["stalls"] = stall
+                held["evidence"]["possible"] = {**stall, "words": f"stalls about {inputs.ms_words(stall['ms'])} from about "
+                                                f"{inputs.human(stall['from_chars'])} characters; the real size is not known"}
+            elif first:
+                held["evidence"]["possible"] = {"words": f"saves {limit:g} ms from about {inputs.human(first)} characters; the real size is not known"}
+            return {**j, "outcome": held, "why": why}
         return {**j, "outcome": o}
 
     def handoff(self, f):
@@ -1247,3 +1279,25 @@ class Regex(Kind):
 
     def doctor(self) -> list:
         return harness.doctor()
+
+
+def one_per_pattern(found: list[dict]) -> list[dict]:
+    """One finding per pattern: the same pattern (text, flags, check, engine) with the same outcome in several places is one
+    finding at its first site, the others listed (`regex.sites`). A shared constant used in N functions is one fix."""
+    out, by = [], {}
+    for f in found:
+        rx, o, site = f.get("regex") or {}, f.get("outcome") or {}, f.get("site") or {}
+        key = (rx.get("pattern"), rx.get("flags"), rx.get("check"), rx.get("engine"), o.get("state"), o.get("reason")) if rx.get("pattern") else None
+        if key is None or key not in by:
+            if key is not None:
+                by[key] = f
+            out.append(f)
+            continue
+        first = by[key]
+        sites = first["regex"].setdefault("sites", [{"file": first["site"].get("file"), "line": first["site"].get("line")}])
+        sites.append({"file": site.get("file"), "line": site.get("line")})
+    for f in out:
+        n = len((f.get("regex") or {}).get("sites") or [])
+        if n > 1:
+            f["title"] = f"{f['title']} ({n} places)"[:200]
+    return out

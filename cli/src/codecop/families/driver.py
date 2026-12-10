@@ -21,6 +21,7 @@ import json
 import re
 from pathlib import Path
 
+from ..sqlcut import for_prompt
 from . import isolate, model
 
 PROMPT_VERSION = "families-driver-1"
@@ -45,13 +46,13 @@ SCHEMA = {
     },
     "required": ["language", "program"],
 }
-DEFAULTS = {"max_sql_chars": 6000, "model": "sonnet", "max_call_usd": 1.0, "max_statements": 50, "cost_low": 0.20, "cost_high": 0.40}
+DEFAULTS = {"max_sql_chars": 60_000, "model": "sonnet", "max_call_usd": 1.0, "max_statements": 50, "cost_low": 0.20, "cost_high": 0.40}
 
 
 def prompt(site: dict, lang: str, sql_chars: int) -> str:
-    sql = (site.get("sql") or "")[:sql_chars] or "(no text: the statement is passed in or assembled elsewhere)"
+    sql = for_prompt(site.get("sql") or "", sql_chars, "families.driver.max_sql_chars") or "(no text: the statement is passed in or assembled elsewhere)"
     return f"""You are resolving a database statement that code builds at run time. The repository root is the current directory; use Read, Grep and Glob only.
-Call site: {site['file']}:{site['line']} (function {site.get('symbol') or '?'}), engine {site.get('engine') or '?'}. The SQL as far as a static tool resolved it («expr» marks a part only known at run time; the text may be cut):
+Call site: {site['file']}:{site['line']} (function {site.get('symbol') or '?'}), engine {site.get('engine') or '?'}. The SQL as far as a static tool resolved it («expr» marks a part only known at run time):
 ```
 {sql}
 ```

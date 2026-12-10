@@ -2,6 +2,7 @@
 for every scenario SQLite can run (in-process, no container), the verdicts, and the contract. The PostgreSQL scenarios
 run in the sandbox tests at the end (marker `sandbox`)."""
 
+import pytest
 
 from codecop import kinds
 from codecop.kinds.transaction import bind, measure as M, rules, scenarios as S, shapes
@@ -137,6 +138,40 @@ def test_fk_without_index_from_the_repository_ddl(tmp_path):
     assert len(fk) == 1 and fk[0]["fk"]["child"] == "child" and fk[0]["fk"]["on_delete"] == "CASCADE"
 
 
+CHECKED = '''export async function POST(userId: string) {
+  const open = await db.visit.findFirst({ where: { userId, endedAt: null } });
+  if (open) return open;
+  {lock}
+  return db.visit.create({ data: { userId, note: 'x' } });
+}
+'''
+
+
+@pytest.mark.parametrize("read, insert, uniques, lock, candidate", [
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1', None, [], "", True),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1', None, [["userId"]], "", False),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1', None, [["userId", "note"]], "", False),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1',
+     'INSERT INTO "Visit" ("userId", "note", "id") VALUES («userId», «x», «generated») ON CONFLICT DO NOTHING', [], "", True),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1',
+     'INSERT INTO "Visit" ("userId", "note", "id") VALUES («userId», «x», «generated») ON CONFLICT DO NOTHING', [["userId"]], "", False),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» AND "endedAt" IS NULL LIMIT 1', None, [], "await advisoryLock(tx, userId);", False),
+    ('SELECT "id" FROM "Visit" WHERE "userId" = «userId» LIMIT 1 FOR UPDATE', None, [], "", False),
+    ('SELECT COUNT(*) FROM "Visit" WHERE "userId" = «userId»', None, [], "", False),
+])
+def test_check_then_insert_is_a_candidate_only_with_nothing_that_makes_the_key_unique(tmp_path, read, insert, uniques, lock, candidate):
+    (tmp_path / "r.ts").write_text(CHECKED.replace("{lock}", lock))
+    insert = insert or 'INSERT INTO "Visit" ("userId", "note", "id") VALUES («userId», «x», «generated») RETURNING "id"'
+    inv = {"tables": [{"name": "Visit", "primary_key": "id", "columns": [{"name": c, "type": "String"} for c in ("id", "userId", "note", "endedAt")],
+                       "indexes": [{"columns": u, "unique": True} for u in uniques], "defined_at": ["schema.prisma:1"]}],
+           "call_sites": [site(1, "r.ts", 2, read, "select", ["Visit"], symbol="POST"),
+                          site(2, "r.ts", 5, insert, "insert", ["Visit"], ["Visit"], symbol="POST")]}
+    got = [c for c in rules.classify([], inv, tmp_path)[0] if c["scenario"] == "check_then_insert"]
+    assert bool(got) == candidate
+    if candidate:
+        assert got[0]["key_columns"] == ["userId"] and S.HARM["check_then_insert"] == "correctness"
+
+
 # ---- the binder ----------------------------------------------------------------------------------------------------------
 
 def test_placeholders_are_named_and_analysed():
@@ -234,7 +269,7 @@ def test_scan_only_transaction_on_a_sqlite_store(tmp_path):
     (root / "app").mkdir(parents=True)
     (root / "app" / "store.py").write_text(STORE)
     (root / "schema.sql").write_text(SCHEMA)
-    (root / "codecop.toml").write_text('[kinds.transaction]\nruns = 2\nworkers = [1]\nitems = 30\nthink_ms = 5\n')
+    (root / "codecop.toml").write_text('[kinds.transaction]\nruns = 2\nworkers = [1]\nitems = 30\nthink_ms = 5\n[review]\nenabled = false\n')
     out = tmp_path / "out"
     got = CliRunner().invoke(cli.app, ["scan", str(root), "--out", str(out), "--no-upload", "--only", "transaction", "--no-agent"],
                              env={"COLUMNS": "200"})
@@ -278,13 +313,17 @@ def test_schedules_stop_at_the_kinds_time_bound(tmp_path):
     assert all(f["outcome"]["evidence"].get("time_bound") == "reached" for f in tx)
 
 
-def test_a_broken_schedule_stops_after_its_first_failing_run():
-    # every operation failing on an error no contention explains: no more runs (the caller says it could not replay)
+@pytest.mark.parametrize("own_error", [False, True])
+def test_a_broken_schedule_stops_after_its_first_failing_run(own_error):
+    # every operation failing on an error no contention explains: no more runs (the caller says it could not replay).
+    # CodeCop's own error (a placeholder left unbound) stops the session and is counted, never read as no collision
     from codecop.kinds.transaction.schedule import Program
     calls = []
 
     def step(s, i, k):
         calls.append(k)
+        if own_error:
+            raise KeyError("placeholder 'codecop_v4' has no matching keyword argument")
         s.q("SELECT * FROM no_such_table")
         return True
     prog = Program(setup=["CREATE TABLE t (id INTEGER PRIMARY KEY)"], step=step, check=lambda c, s: ({}, 0, None))
@@ -292,3 +331,4 @@ def test_a_broken_schedule_stops_after_its_first_failing_run():
                      sessions=2, operations=3, think_ms=0.0, hot_rows=1, of=6, fix={}, tradeoff="", compared="")
     m = M.measure(scn, lambda st: SqliteDb(**(st or {"journal_mode": "wal", "busy_timeout_ms": 5000})), {"runs": 3, "workers": [1]})
     assert len(m["results"]["before"]) == 1 and m["results"]["after"] == [] and m["workers"] == []
+    assert bool(m["results"]["before"][0].errors.get("internal")) == own_error

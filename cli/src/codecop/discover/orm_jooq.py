@@ -17,7 +17,7 @@ import re
 
 from tree_sitter import Node
 
-from .base import RawSite, is_test_path, trim
+from .base import RawSite, is_test_path, part_text, trim
 
 STARTERS = {"select", "selectDistinct", "selectFrom", "selectCount", "selectOne", "selectZero", "insertInto", "update",
             "deleteFrom", "delete", "mergeInto"}
@@ -47,6 +47,7 @@ JOINS = {"join": "JOIN", "innerJoin": "JOIN", "leftJoin": "LEFT JOIN", "leftOute
          "rightJoin": "RIGHT JOIN", "rightOuterJoin": "RIGHT JOIN", "fullJoin": "FULL JOIN", "fullOuterJoin": "FULL JOIN",
          "crossJoin": "CROSS JOIN", "naturalJoin": "NATURAL JOIN", "straightJoin": "JOIN"}
 UPPER = re.compile(r"^[A-Z][A-Z0-9_]*$")
+GENERATED_HOLDERS = ("Tables", "references")      # where jOOQ's code generator puts the table constants (Java, Kotlin)
 RECEIVER = re.compile(r"(dsl|ctx|context|create|jooq|db|database|sql|query|tx|trx|configuration|using)", re.I)
 TEST_FILE = re.compile(r"(^|/)src/(test|it|integration-?test)/|(Test|Tests|IT|TestCase)\.java$")
 
@@ -66,7 +67,7 @@ def _args(node: Node | None) -> list[Node]:
 
 def _ph(node: Node | str) -> str:
     text = node if isinstance(node, str) else _txt(node)
-    return "«" + trim(text, 80).replace("»", ">").replace("«", "<") + "»"
+    return "«" + part_text(text).replace("»", ">").replace("«", "<") + "»"
 
 
 def _ident(name: str) -> str:
@@ -245,6 +246,9 @@ class Jooq:
                 if d is not None and d.id != node.id:
                     return self.name(d, table)
                 far = self._elsewhere(_txt(node), table)
+                if far is None and table and UPPER.match(_txt(node)) and self.jf.static_imports.get(_txt(node)) in GENERATED_HOLDERS:
+                    self.generated = True          # a generated table imported by name (Tables.X; Kotlin: tables.references.X)
+                    return _txt(node).lower()
                 return far if far is not None else self._runtime(node, table)
             if t == "field_access":
                 obj, fld = node.child_by_field_name("object"), _txt(node.child_by_field_name("field"))
@@ -596,7 +600,7 @@ class Jooq:
         elif nm == "columns":
             c.columns = [self.name(a) for a in args]
         elif nm == "values":
-            c.values = [self.value(a) for a in args] if len(args) > 1 or (args and args[0].type != "identifier") else ["«" + trim(_txt(args[0]), 60) + "»"]
+            c.values = [self.value(a) for a in args] if len(args) > 1 or (args and args[0].type != "identifier") else ["«" + part_text(_txt(args[0])).replace("»", ">") + "»"]
         elif nm in ("update", "mergeInto"):
             c.kind = "update" if nm == "update" else "insert"
             c.table = self.name(args[0], True) if args else "«table»"

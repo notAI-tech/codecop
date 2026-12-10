@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import html
 
+from .fixgroups import plural
+
 SIGNAL_LABEL = {
     "joined_side_unbounded": "A side read without the other side's bound",
     "filter_after_join": "Filter applies after the join",
@@ -119,7 +121,7 @@ def section(data: dict, state_tag, next_chips) -> str:
         rows.append(f"<div class=finding><header><h3><code>{e(where)}</code>{link}</h3>{state_tag(st)}</header>"
                     + drawing_html(st.get("drawing") or [], st.get("signals"))
                     + "<div class=chips>" + "".join(next_chips(o.get("evidence") or {})) + "</div></div>")
-    dims = "".join(tag(f"{d['table']} · joined by {d['statements']} statements · {_rows(d.get('rows'))}") for d in jb.get("dimension_tables") or [])
+    dims = "".join(tag(f"{d['table']} · joined by {plural(d['statements'], 'statement')} · {_rows(d.get('rows'))}") for d in jb.get("dimension_tables") or [])
     return ("<h2>Joins that may do more work than the page needs</h2>"
             "<p class=muted>Found from the parsed statements, not measured. A variant CodeCop could prove from the keys is benchmarked "
             "like any other; the rest need a judgement and go to the agent.</p>"

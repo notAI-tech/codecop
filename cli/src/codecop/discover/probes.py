@@ -86,6 +86,8 @@ PROBES = [
       need=r"java\.sql|JdbcTemplate|jdbc|r2dbc", rule="JdbcTemplate.query*/update/batchUpdate/execute, JDBC prepareStatement/createStatement/executeQuery/executeUpdate, or R2DBC connection.createStatement."),
     P("jooq", JV, r"\b\w*(?:dsl|DSL|ctx|create|context|jooq|Context|db|tx|configuration\.dsl\(\)|using\([^)]*\))\w*\s*\.\s*(?:selectFrom|select|selectDistinct|selectCount|selectOne|insertInto|update|deleteFrom|mergeInto|fetchCount|fetchExists|batch|batchInsert|batchUpdate|with|withRecursive|fetch|fetchOne|execute|truncate|resultQuery|query)\(",
       need=r"org\.jooq", rule="DSLContext .select*/.insertInto/.update/.deleteFrom/.mergeInto/.fetch*/.batch*/.with( in a file importing org.jooq."),
+    P("querydsl", JV, r"\.\s*(?:fetch|fetchOne|fetchFirst|fetchCount|fetchResults|execute)\(\s*\)",
+      need=r"import\s+(?:static\s+)?com\.querydsl\.", rule="a QueryDSL terminal call .fetch()/.fetchOne()/.fetchFirst()/.fetchCount()/.fetchResults()/.execute() in a file importing com.querydsl."),
     P("mybatis_xml", (".xml",), r"<(?:select|insert|update|delete)\s+id=", need=r"<mapper\b|mybatis", rule="one <select|insert|update|delete id=…> statement in a MyBatis mapper XML."),
     P("mybatis_java", JV, r"@(?:Select|Insert|Update|Delete)\s*\(\s*(?:\{|\"|value\s*=)|@(?:SelectProvider|InsertProvider|UpdateProvider|DeleteProvider)\s*\(|\bnew\s+(?:Lambda)?(?:Query|Update)Wrapper\b|\b\w*(?:Mapper|mapper)\s*\.\s*(?:select\w*|insert\w*|update\w*|delete\w*|query\w*|count\w*|batch\w*)\(",
       need=r"org\.apache\.ibatis|baomidou|mybatis|Mapper", rule="@Select/@Insert/@Update/@Delete, MyBatis-Plus QueryWrapper/UpdateWrapper, or a call mapper.select*/insert*/update*/delete*( on a *Mapper/*Dao."),
@@ -128,7 +130,7 @@ DEP = {"django": r"(?i)\bdjango\b", "sqlalchemy": r"(?i)sqlalchemy|sqlmodel", "p
        "prisma_ts": r"prisma", "drizzle": r"drizzle-orm", "typeorm": r"\"typeorm\"|@nestjs/typeorm|@n8n/typeorm", "sequelize": r"\"sequelize(?:-typescript)?\"",
        "knex": r"\"knex\"", "bookshelf_objection": r"\"bookshelf\"|\"objection\"", "kysely": r"\"kysely\"", "gorm": r"gorm\.io/gorm|jinzhu/gorm",
        "squirrel": r"squirrel", "goqu": r"doug-martin/goqu", "bun": r"uptrace/bun|go-pg/pg", "xorm": r"xorm", "ent": r"entgo\.io|/ent\b",
-       "diesel": r"\bdiesel", "seaorm": r"sea-orm|sea_orm", "sqlx_rust": r"\bsqlx\b", "jooq": r"jooq", "mybatis_xml": r"(?i)mybatis",
+       "diesel": r"\bdiesel", "seaorm": r"sea-orm|sea_orm", "sqlx_rust": r"\bsqlx\b", "jooq": r"jooq", "querydsl": r"querydsl", "mybatis_xml": r"(?i)mybatis",
        "mybatis_java": r"(?i)mybatis", "jdbi": r"jdbi", "jpa_spring": r"(?i)hibernate|spring-data|jakarta\.persistence|javax\.persistence|spring-boot-starter-data-jpa|quarkus-hibernate|eclipselink|datanucleus", "ecto": r"\becto\b", "dbt": None}
 
 

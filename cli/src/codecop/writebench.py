@@ -29,14 +29,18 @@ from datetime import datetime, timezone
 
 from .engines.base import Measurement, QueryError, SandboxError
 from . import writes as W
+from .sqlcut import for_display
 
 PG_VOLATILE_DEFAULT = re.compile(r"nextval|now\(|clock_timestamp|statement_timestamp|transaction_timestamp|current_timestamp|"
                                  r"localtimestamp|current_date|random|uuid|gen_random", re.I)
 MARK = "@@codecopw@@"
+ZERO_ROWS_COMPARED = "not compared: the write changed no row on the sandbox's data, so the final states compare nothing"
 
 
 def bench_write(sb, cand: dict, runs: int, log=lambda msg: None, on_event=lambda name, label, counts: None,
-                settings: dict | None = None, floors: tuple[int, int] = (0, 0)) -> dict:
+                settings: dict | None = None, floors: tuple[int, int] = (0, 0), pinned: dict | None = None) -> dict:
+    """`pinned`: column -> value the write's rows must hold (the large tenant's owner value, tenantcurve.py): its WHERE values
+    come from rows holding it, and a value for that column is that value."""
     engine = getattr(sb, "engine", "") or ("postgres" if hasattr(sb, "_psql") else "")
     cfg = W.settings_of(settings)
     impl = {"postgres": PgWrites, "sqlite": SqliteWrites, "clickhouse": ChWrites}.get(engine)
@@ -45,6 +49,7 @@ def bench_write(sb, cand: dict, runs: int, log=lambda msg: None, on_event=lambda
         out["baseline"]["error"] = f"writes are not benchmarked on {engine or 'this engine'}"
         return out
     w = impl(sb, cand, cfg, log)
+    w.pinned = {str(k).lower(): v for k, v in (pinned or {}).items()}
     try:
         base = w.baseline(runs)
     except QueryError as e:         # anything the server refused before a measurement (QueryError is a SandboxError: first)
@@ -61,14 +66,20 @@ def bench_write(sb, cand: dict, runs: int, log=lambda msg: None, on_event=lambda
         f"{base.get('read_bytes', 0) // 1024} kB of pages" + (f", WAL {wd['wal_bytes']:,} B" if wd.get("wal_bytes") is not None else ""))
     from .bench import verdict
     bm = _as_measurement(base)
+    changed = int(wd.get("affected_rows") or 0)
     for i, v in enumerate(cand.get("variants") or []):
-        rec = {"index": i, "kind": v.get("kind"), "setup_error": "", "storage_delta_bytes": 0, "setup_s": 0.0, "rule": v.get("rule")}
+        rec = {"index": i, "kind": v.get("kind"), "setup_error": "", "storage_delta_bytes": 0, "setup_s": 0.0, "rule": v.get("rule"),
+               "changed_rows": changed}
         try:
             m, same, compared = w.variant(v, runs)
         except QueryError as e:
             rec.update(verdict="failed", reason=f"setup failed: {str(e)[:240]}", measurement=None, setup_error=str(e)[:500])
             out["variants"].append(rec)
             continue
+        if not changed and same is True:
+            # a write that changed no row: both final states are the untouched table, so the check compared nothing, and
+            # the plan of a write with nothing to do is not the plan of one that does (winrules.ZERO_ROW_WRITE)
+            same, compared = None, ZERO_ROWS_COMPARED
         vm = _as_measurement(m)
         rec["verdict"], rec["reason"] = verdict(bm, vm, v.get("same_results", True), False, floors[0], floors[1], match=same,
                                                 why=compared if same is None else "", pages_decide=getattr(sb, "pages_decide", False),
@@ -96,6 +107,10 @@ def _fresh(value, typ: str, k: int):
         return str(uuid.UUID(int=(0xF0F0 << 112) + k))
     if re.match(r"^(?:small|big)?int|^integer|^numeric|^decimal|^serial|^bigserial|^int\d|^u?int", t) or isinstance(value, int) and not isinstance(value, bool):
         return 900_000_000 + k
+    if t.startswith("bytea"):
+        # a binary value stays one: PostgreSQL reads a bytea from text as `\x` hex, so the suffix is hex too
+        head = value[2:] if isinstance(value, str) and re.fullmatch(r"\\x(?:[0-9a-fA-F]{2})*", value) else b"codecop".hex()
+        return "\\x" + head + f"{k:08x}"
     if value is None:
         return f"codecop-new-{k}"
     return f"{value}-codecop{k}"
@@ -122,7 +137,7 @@ def _default(typ: str, clock: str):
 
 
 def choose_values(cand: dict, types: dict[str, str], rows_of, fresh_base: dict[str, int], clock: str, cfg: dict,
-                  probe_rows: list[dict] | None = None, probe_index: int = 0) -> tuple[dict, dict]:
+                  probe_rows: list[dict] | None = None, probe_index: int = 0, pinned: dict | None = None) -> tuple[dict, dict]:
     """$n -> value, and how each was chosen. `rows_of(table) -> list of rows`; `probe_rows`: rows meeting the write's other
     conditions (its target's WHERE values come from row `probe_index` of them)."""
     wd = cand["write"]
@@ -136,6 +151,9 @@ def choose_values(cand: dict, types: dict[str, str], rows_of, fresh_base: dict[s
         role, col, table = s.get("role"), (s.get("column") or "").lower(), W.bare(s.get("table") or "")
         if role == "limit":
             values[pname], how[pname] = int(cfg["limit_value"]), "limit"
+            continue
+        if pinned and col in pinned and role in ("where", "insert", "set") and not s.get("array"):
+            values[pname], how[pname] = pinned[col], f"the large tenant's {col}"
             continue
         if role == "where" and col:
             src = probe_rows if (table == target and probe_rows) else rows_of(table)
@@ -160,6 +178,26 @@ def choose_values(cand: dict, types: dict[str, str], rows_of, fresh_base: dict[s
                 continue
         values[pname], how[pname] = _default(typ, clock), f"a value of type {typ}"
     return values, how
+
+
+def _pinned_rows(rows: list[dict] | None, pinned: dict | None) -> list[dict] | None:
+    """The probe's rows that hold the pinned values (None when there are none: the values then come from rows_of)."""
+    if not pinned or rows is None:
+        return rows
+    keep = [r for r in rows if all(str(_get(r, c)) == str(v) for c, v in pinned.items() if _has(r, c))]
+    return keep or None
+
+
+def _pin_where(sb, table: str, pinned: dict | None, as_text) -> str:
+    """`col = value` for the pinned columns this table has ('' when none)."""
+    if not pinned:
+        return ""
+    try:
+        cols = {c.lower(): c for c in sb.column_types(table)}
+    except Exception:       # noqa: BLE001 -- the table's columns unknown: nothing pinned
+        return ""
+    parts = [f"{as_text(cols[c])} = '{str(v).replace(chr(39), chr(39) * 2)}'" for c, v in pinned.items() if c in cols]
+    return " AND ".join(parts)
 
 
 def _has(row: dict, col: str) -> bool:
@@ -271,8 +309,10 @@ class PgWrites:
         name = next((t for t in self.cand.get("tables") or [] if W.bare(t) == key), table)
         try:
             q = self.sb._q(name) if hasattr(self.sb, "_q") else name
-            got = self.sb.rows(f"SELECT * FROM {q} OFFSET (SELECT count(*) / 3 FROM {q}) LIMIT 40")
-            if not got:
+            pin = _pin_where(self.sb, name, getattr(self, "pinned", None), lambda c: f'"{c}"::text')
+            got = self.sb.rows(f"SELECT * FROM {q} WHERE {pin} LIMIT 40") if pin else \
+                self.sb.rows(f"SELECT * FROM {q} OFFSET (SELECT count(*) / 3 FROM {q}) LIMIT 40")
+            if not got and not pin:
                 got = self.sb.rows(f"SELECT * FROM {q} LIMIT 40")
         except QueryError:
             got = []
@@ -373,7 +413,8 @@ class PgWrites:
         chosen = None
         self.stage = "baseline"
         for i in range(tries):
-            values, how = choose_values(self.cand, self.types, self.rows_of, fresh, clock, self.cfg, probe, i)
+            values, how = choose_values(self.cand, self.types, self.rows_of, fresh, clock, self.cfg, _pinned_rows(probe, getattr(self, "pinned", None)), i,
+                                         getattr(self, "pinned", None))
             text = self.sb.frozen(render(self.sql, values, self.types))
             try:
                 got = self.read(self.explain(text, 1))
@@ -383,7 +424,8 @@ class PgWrites:
                 # the sandbox built the table's unique key as a plain index (its generated rows repeat values): inside the
                 # rolled-back transaction, one row per conflict key is kept and the key made unique, as production has it
                 t = self.sb._q(wd["target"])
-                cols = ", ".join('"' + c.replace('"', '""') + '"' for c in wd["conflict"])
+                # (a key that is an expression, `sha256(url::bytea)`, goes in as it is, in parentheses)
+                cols = ", ".join(('"' + c.replace('"', '""') + '"') if re.fullmatch(r"\w+", c) else f"({c})" for c in wd["conflict"])
                 # one pass with a window (a self-join on IS NOT DISTINCT FROM is a nested loop: minutes on 200,000 rows)
                 self.prelude = (f"DELETE FROM {t} WHERE ctid IN (SELECT ctid FROM (SELECT ctid, row_number() OVER (PARTITION BY {cols}) "
                                 f"AS codecop_rn FROM {t}) codecop_d WHERE codecop_rn > 1);\n"
@@ -424,7 +466,7 @@ class PgWrites:
         self.base_hash = h
         m["result_hash"] = h or ""
         m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, tried=self.tried,
-                          predicate_params=has_where, state_hash=h, state_compared=compared, sql_run=text[:4000])
+                          predicate_params=has_where, state_hash=h, state_compared=compared, sql_run=for_display(text, 4000))
         return m
 
     def variant(self, v: dict, runs: int) -> tuple[dict, bool | None, str]:
@@ -573,7 +615,8 @@ class SqliteWrites:
         self.stage = "baseline"
         tries = max(1, min(int(self.cfg["probe_rows"]), len(probe) if probe else (int(self.cfg["probe_rows"]) if has_where else 1)))
         for i in range(tries):
-            values, how = choose_values(self.cand, self.types, self.rows_of, {p: 0 for p in self.types}, "", self.cfg, probe, i)
+            values, how = choose_values(self.cand, self.types, self.rows_of, {p: 0 for p in self.types}, "", self.cfg,
+                                         _pinned_rows(probe, getattr(self, "pinned", None)), i, getattr(self, "pinned", None))
             text = self.sb.frozen(render(self.sql, values, self.types, sqlite_literal))
             got = self.run_once(text, False)
             if got["write"]["affected_rows"] > 0 or not has_where:
@@ -586,7 +629,7 @@ class SqliteWrites:
         # the final state only when a variant is compared with it (it reads the whole target table)
         m["result_hash"] = self.run_once(text, True)["result_hash"] if self.cand.get("variants") else ""
         m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, tried=i + 1, predicate_params=has_where,
-                          state_hash=m["result_hash"], state_compared=f"final rows of {W.bare(wd.get('target') or '')}", sql_run=text[:4000])
+                          state_hash=m["result_hash"], state_compared=f"final rows of {W.bare(wd.get('target') or '')}", sql_run=for_display(text, 4000))
         return m
 
     def variant(self, v: dict, runs: int) -> tuple[dict, bool | None, str]:
@@ -631,7 +674,8 @@ class ChWrites:
 
     def rows_of(self, table: str) -> list[dict]:
         try:
-            return self.sb.rows(f"SELECT * FROM {table} LIMIT 40")
+            pin = _pin_where(self.sb, table, getattr(self, "pinned", None), lambda c: f"toString(`{c}`)")
+            return self.sb.rows(f"SELECT * FROM {table}" + (f" WHERE {pin}" if pin else "") + " LIMIT 40")
         except QueryError:
             return []
 
@@ -691,7 +735,8 @@ class ChWrites:
 
     def baseline(self, runs: int) -> dict:
         self.types = self._types()
-        values, how = choose_values(self.cand, self.types, self.rows_of, {p: 0 for p in self.types}, "", self.cfg, None, 0)
+        values, how = choose_values(self.cand, self.types, self.rows_of, {p: 0 for p in self.types}, "", self.cfg, None, 0,
+                                     getattr(self, "pinned", None))
         self.values, self.how = values, how
         self.stage = "baseline"
         text = render(self.sql, values, self.types, ch_literal)
@@ -711,7 +756,7 @@ class ChWrites:
         m = self._run(self.text, runs)
         if m.get("ok"):
             m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, predicate_params=False,
-                              state_compared="rows written to the copy", sql_run=self.text[:4000])
+                              state_compared="rows written to the copy", sql_run=for_display(self.text, 4000))
         return m
 
     def variant(self, v: dict, runs: int) -> tuple[dict, bool | None, str]:

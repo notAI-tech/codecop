@@ -50,9 +50,12 @@ WRITE_TOOL = {
         "supersedes": {"type": "string", "description": "Replace this note with the new one."},
         "rows": {"type": "integer", "minimum": 0, "description": "Expected rows of the `about` table (kind expect; short for value {rows: N})."},
         "value": {"type": "object", "description": "kind expect: one number, {<key>: n} with key one of rows, calls_per_day, body_bytes, "
-                  "text_chars, file_bytes, items, concurrency, workers, load_ms; optional max (the largest, at least n). About an "
+                  "text_chars, file_bytes, items, concurrency, workers, load_ms, image_pixels, batch_hours (0: a person waits), batch_gateway (1 or 0); optional max (the largest, at least n). Or "
+                  "{model: <model id>}, the model a request sends to when the code does not name it. About an "
                   "entry:<route>, symbol:<file>#<name>, file:<path> or none (the repository).",
-                  "properties": {"max": {"type": "number", "minimum": 0}}, "additionalProperties": {"type": "number", "minimum": 0}},
+                  "properties": {"max": {"type": "number", "minimum": 0},
+                                 "model": {"type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"}},
+                  "additionalProperties": {"type": "number", "minimum": 0}},
         "ask": {"type": "string", "description": "The open question (Q- and 4 hex) this expect answers; `learnings {questions: true}` lists them."},
         "id": {"type": "string", "description": "Edit this note (a revision)."},
         "replaces": {"type": "string", "description": "Supersede this note with the new text."},
@@ -156,19 +159,21 @@ def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
     if isinstance(args.get("value"), dict):
         value = L.clean_value(args["value"])
         if value is None:
-            raise L.Refused("value: one key of " + ", ".join(L.VALUE_KEYS) + " with a number of 0 or more, and optionally max")
+            raise L.Refused("value: one key of " + ", ".join(k for k in L.VALUE_KEYS if k not in L.TEXT_KEYS) + " with a number of 0 or "
+                            "more, and optionally max; or model with a model id")
     commit = str(args.get("commit") or "").strip()
     src = {"commit": commit[:40]} if re.match(r"^[0-9a-f]{7,40}$", commit) else {}
     if args.get("ask"):
-        if not re.fullmatch(r"Q-[0-9a-f]{4}", str(args["ask"])):
-            raise L.Refused("ask: an open question's id (Q- and 4 hex)")
+        if not re.fullmatch(r"(?:ASK|Q)-[0-9a-f]{4}", str(args["ask"])):
+            raise L.Refused("ask: an open question's id (ASK- and 4 hex)")
         src["ask"] = str(args["ask"])
     extra = {"title": args.get("title"), "scope": args.get("scope"), "source": src}
     kind = str(args.get("kind") or ("expect" if value else "caveat"))
     text = args.get("text")
     if value and not text:
         k = L.value_key(value)
-        text = f"{value[k]:,} {L.VALUE_WORDS.get(k, k)}" + (f", largest {value['max']:,}" if "max" in value else "") + " (said by a coding agent)."
+        text = (f"Model: {value[k]}" if k in L.TEXT_KEYS else f"{value[k]:,} {L.VALUE_WORDS.get(k, k)}") + \
+            (f", largest {value['max']:,}" if "max" in value else "") + " (said by a coding agent)."
     if args.get("id"):
         guard(str(args["id"]))
         e = st.revise(str(args["id"]), by=by, why=why, text=text, title=args.get("title"), about=args.get("about"), kind=args.get("kind"),

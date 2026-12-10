@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from . import statedir
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -289,7 +290,7 @@ def check(
     engine: Optional[str] = typer.Option(None, "--engine", help="Only connections of this engine: clickhouse or postgres."),
     connection: list[str] = typer.Option([], "--connection", help="Only this connection (as named in the table). Repeatable."),
     maps: list[str] = typer.Option([], "--map", help=MAP_HELP),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory for the audit file. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory for the audit file. Default: its out dir in CodeCop's state dir, outside the repository"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the statements and stop, without connecting."),
     tls_no_verify: bool = typer.Option(False, "--tls-no-verify", help=TLS_NO_VERIFY_HELP),
     tls_ca_file: Optional[Path] = typer.Option(None, "--tls-ca-file", help=TLS_CA_HELP),
@@ -299,7 +300,7 @@ def check(
     """Connect, verify that read-only is enforced by the server, and show what the account can see. The TLS column says how
     the server's certificate was checked; db_audit.jsonl says it on every line (`tls`)."""
     root = path.resolve()
-    out_dir = out or (root / ".codecop")
+    out_dir = out or (statedir.default_out(root))
     conns = connections(root, env_file, maps, engine, connection, tls_no_verify=tls_no_verify, tls_ca_file=tls_ca_file)
     if dry_run:
         for conn in conns:
@@ -613,7 +614,7 @@ def _locality_only(out_dir: Path, conns: list[realdb.Connection], settings: dict
 def pull(
     path: Path = typer.Argument(Path("."), help="Repository that was (or will be) scanned."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help=ENV_HELP),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory for db_catalog.json and db_workload.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory for db_catalog.json and db_workload.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     engine: Optional[str] = typer.Option(None, "--engine", help="Only connections of this engine."),
     connection: list[str] = typer.Option([], "--connection", help="Only this connection. Repeatable."),
     maps: list[str] = typer.Option([], "--map", help=MAP_HELP),
@@ -635,6 +636,7 @@ def pull(
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the statements and stop, without connecting."),
     tls_no_verify: bool = typer.Option(False, "--tls-no-verify", help=TLS_NO_VERIFY_HELP),
     tls_ca_file: Optional[Path] = typer.Option(None, "--tls-ca-file", help=TLS_CA_HELP),
+    max_tables: int = typer.Option(0, "--max-tables", help="Keep only the N largest tables of each connection (by rows). 0: all."),
     watch_locks: bool = typer.Option(False, "--watch-locks", help="Also gather lock and contention evidence into db_locks.json: "
                                      "PostgreSQL, a sampled watch of pg_stat_activity and pg_locks (db_pull.watch_samples x "
                                      "db_pull.watch_interval_ms, default 60 x 2 s) plus deadlock counters, settings and foreign keys "
@@ -668,7 +670,7 @@ def pull(
     locality_window_hours (168), locality_cpu_ns_per_row (1000, for the planned cost), locality_max_parts (2000),
     locality_parts_per_statement (256), locality_log_wait_s (10)."""
     root = path.resolve()
-    out_dir = out or (root / ".codecop")
+    out_dir = out or (statedir.default_out(root))
     conns = connections(root, env_file, maps, engine, connection, tls_no_verify=tls_no_verify, tls_ca_file=tls_ca_file)
     conns = every_database(conns, database)
     try:
@@ -718,6 +720,11 @@ def pull(
                 if cap["catalog"]:
                     err.print(f"[dim]  {conn.label}: catalog[/dim]")
                     cat = reader.catalog(databases=database or None)
+                    if isinstance(max_tables, int) and 0 < max_tables < len(cat.get("tables") or []):
+                        cat["tables_left_out"] = len(cat["tables"]) - max_tables
+                        cat["tables"] = sorted(cat["tables"], key=lambda t: -(t.get("rows") or 0))[:max_tables]
+                        err.print(f"[yellow]{conn.label}: kept the {max_tables} largest tables, {cat['tables_left_out']} left out "
+                                  "(the allowance for a stored connection).[/yellow]")
                     catalog["connections"][conn.name] = {**meta, **cat}
                 if workload and cap["workload"]:
                     err.print(f"[dim]  {conn.label}: workload[/dim]")
@@ -807,14 +814,14 @@ def pull(
 @db_app.command()
 def match(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json and db_workload.json. Default: <path>/.codecop"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json and db_workload.json. Default: its out dir in CodeCop's state dir, outside the repository"),
     limit: int = typer.Option(20, "--limit", help="Heaviest real queries to list."),
     inventory: list[Path] = typer.Option([], "--inventory", help="Match the same workload against another repository too: its out dir "
                                          "(or its inventory.json). Repeatable. A database is usually shared by several repositories."),
 ) -> None:
     """Match the pulled workload to the repo's call sites (local: no database is contacted)."""
     root = path.resolve()
-    out_dir = out or (root / ".codecop")
+    out_dir = out or (statedir.default_out(root))
     if inventory:
         return match_all(out_dir, inventory, limit)
     result = run_match(out_dir)

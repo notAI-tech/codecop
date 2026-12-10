@@ -1,0 +1,37 @@
+# In-code steps reduced to clauses (archmap/slice.py, reduce.py, cite.py). General idioms only.
+#
+# [seed]: a function is a value to work out when its text matches one of these (a sum, a count, a tally, a ratio over
+# rows) and it returns something.
+# [ops.<clause>]: a clause is supported by its lines only when the lines hold one of these operations (and its names and
+# literals, checked apart). `measure` is keyed by aggregate.
+
+[seed]
+ts = ['\.reduce\s*\(', '[\w\]\)]\s*(\+|-)=\s*[^=]', '(?m)^\s*[\w$.\[\]]+(\+\+|--)\s*;?\s*$', '\.filter\s*\([^)]*\)[\s\S]{0,40}\.length', '\bMath\.(round|floor|ceil)\s*\(']
+python = ['\bsum\s*\(', '[\w\]\)]\s*(\+|-)=\s*[^=]', '\bCounter\s*\(', '\blen\s*\(\s*\[', '\blen\s*\(\s*\{', '\bround\s*\(']
+# Java and Go: a sum or count kept in a local (not a string being built), a stream sum or count, a rounding; a yes/no
+# set to a literal behind a comparison with a limit (`if amount <= limit { ok = true }`)
+java = ['[\w\]\)]\s*(\+|-)=\s*[^="\s]', '(?m)^\s*[\w.\[\]]+(\+\+|--)\s*;\s*$', '\.(sum|count|average)\s*\(\s*\)', 'Collectors\.(summing|counting|averaging|groupingBy)', '\bMath\.(round|floor|ceil)\s*\(', '\.(add|multiply|subtract)\s*\([^)]*\)\s*\.setScale\s*\(', '(?s)\bif\s*\([^)]*[<>]=?[^)]*\)\s*\{\s*\w+\s*=\s*(true|false)\s*;']
+go = ['[\w\]\)]\s*(\+|-)=\s*[^="`\s]', '(?m)^\s*[\w.\[\]]+(\+\+|--)\s*$', '\bmath\.(Round|Floor|Ceil)\s*\(', '(?s)\bif\s+[^{]*[<>]=?[^{]*\{\s*\w+\s*=\s*(true|false)\s*\n']
+# Rust: a sum or count kept in a local, an iterator sum or count or fold, a rounding, a product of a quantity and a rate
+rust = ['[\w\]\)]\s*(\+|-)=\s*[^="\s]', '\.(sum|product)\s*(::<[^>]*>)?\s*\(\s*\)', '\.count\s*\(\s*\)', '\.fold\s*\(', '\.(round|floor|ceil)\s*\(\s*\)', '\.(checked|saturating)_(add|mul|sub)\s*\(', '\w\s*\*\s*\w[\w.]*\s*/\s*[\d_.]+']
+# code that is not the product: benchmarks, end-to-end drivers, scripts, examples
+not_product = '(?:^|/)(?:e2e|perf|bench|benchmarks?|scripts?|tools?|examples?|fixtures?|stories|storybook|cypress|playwright)/'
+
+[ops.measure]
+sum = ['\+=', '\+\s*[\w$(]', '\bsum\s*\(', '\.reduce\s*\(', '-=', '\-\s*[\w$(]']
+count = ['\.length\b', '\blen\s*\(', '\+\+', '\+=\s*1\b', '\.size\b', '\.count\s*\(', 'Counter\s*\(']
+count_distinct = ['new\s+Set\s*\(', '\bset\s*\(', '\{[^}]*\bfor\b', '\.size\b']
+avg = ['/', '\bmean\s*\(']
+min = ['\bmin\s*\(', 'Math\.min', '<', 'sort']
+max = ['\bmax\s*\(', 'Math\.max', '>', 'sort']
+expr = ['[-+*/%]', '\bround\s*\(', 'Math\.\w+\s*\(', '\babs\s*\(', '\?\?', '\bor\b', '\|\|', '\?', '[\w$]\s*\(', '[\w$\]]\s*\[', '=\s*[\w$.]+', '[<>]=?|[!=]==?|\bnot\b|\bin\b']
+
+[ops]
+when = ['\bif\b', '\belif\b', '\?', '\belse\b', '\bswitch\b', '\bcase\b', '&&', '\|\|', '\band\b', '\bor\b']
+where = ['\.filter\s*\(', '\bif\b', '\bcontinue\b', '\?', '&&', '\band\b', '\bwhere\b', '\bfor\b.*\bif\b', '\breturn\b', '!==?|===?|==|!=|<|>|\bnot\b|!']
+per = ['\[[^\]]+\]\s*(\+|-)?=', '\.set\s*\(', '\.get\s*\(', 'groupby|group_by|groupBy', '\[[^\]]+\]\s*\+\+', 'defaultdict', '\.setdefault\s*\(']
+from = ['\bfor\b', '\.forEach\s*\(', '\.map\s*\(', '\.flatMap\s*\(', '\.reduce\s*\(', '\.filter\s*\(', '\bin\b', '\bof\b', '\.all\s*\(', 'findMany|query|select|get']
+limit = ['\.slice\s*\(', '\[:\s*\w+\]', '\.take\s*\(', '\blimit\b', '\bmin\s*\(', 'Math\.min', '\[0\]', '\.first\s*\(']
+order = ['\.sort\s*\(', '\bsorted\s*\(', 'order_by|orderBy', '\.reverse\s*\(', '\bsortBy\s*\(']
+round = ['\bround\s*\(', 'Math\.round', 'Math\.floor', 'Math\.ceil', '\btoFixed\s*\(', '\bfloor\s*\(', '\bceil\s*\(']
+default = ['\?\?', '\|\|', '\bor\b', '\?', 'get\s*\([^,]+,', '\bif\b', 'else']

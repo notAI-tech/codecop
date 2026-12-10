@@ -25,9 +25,13 @@ def facts_for(cand: dict, inventory: dict, catalog: dict | None, settings: dict)
         for key in ("items", "batch"):
             if settings.get(key):
                 base[key] = settings[key]
+    if code == "act_without_claim":
+        base = {"engine": engine}
     fn = {"poll_then_mark": _poll, "queue_claim": _queue, "read_modify_write": _rmw, "call_in_transaction": _call,
           "fk_without_index": _fk, "lock_order": _order, "sqlite_deferred_begin": _sqlite_begin,
-          "sqlite_no_wal_timeout": _sqlite_open, "row_lock_order": _rows_order}[code]
+          "sqlite_no_wal_timeout": _sqlite_open, "row_lock_order": _rows_order, "check_then_insert": _check_insert,
+          "next_number": _next_number, "next_number_cliff": _next_number,
+          "act_without_claim": _claim, "check_then_debit": _debit}[code]
     try:
         got = fn(cand, inventory, catalog, engine, settings)
         kind = "extracted" if got.get("_extracted") else "schema" if got.get("_schema") else "modelled"
@@ -101,6 +105,8 @@ def _param_values(a: dict, seeder: Seeder, skip: set[str], batch: int) -> dict:
             out[name] = batch
         elif p.get("table") and p.get("column"):
             out[name] = seeder.const(p["table"], p["column"])
+            if p.get("op") in ("gt", "gte", "lt", "lte"):
+                out[name] = _beyond(seeder.col(p["table"], p["column"])["family"], out[name], p["op"])
         else:
             got = _by_context(a.get("sql") or "", name)
             if got is _NONE:
@@ -110,6 +116,16 @@ def _param_values(a: dict, seeder: Seeder, skip: set[str], batch: int) -> dict:
 
 
 _NONE = object()
+
+
+def _beyond(fam: str, v, op: str):
+    """A bound for `column < :p` (or >, >=, <=) that the generated rows (the column's constant, a recent time) pass."""
+    low = op in ("gt", "gte")
+    if fam == "int" and isinstance(v, int):
+        return v - 1_000_000 if low else v + 1_000_000
+    if fam == "time":
+        return "2000-01-01T00:00:00Z" if low else "2100-01-01T00:00:00Z"
+    return v
 
 
 def _by_context(sql: str, name: str):
@@ -169,8 +185,10 @@ def _join_consts(seeder: Seeder, analyses: list[dict], skip_tables: set[str]) ->
 # --- poll, act, mark -------------------------------------------------------------------------------------------------------
 
 def _poll(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
-    sel_sql, sel_names = named(cand["select_sql"])
-    mark_sql, mark_names = named(cand["mark_sql"])
+    from .check_insert import values_named
+    names: dict[str, str] = {}          # an ORM's «value» parts: one name per text across the poll and the mark
+    sel_sql, sel_names = named(values_named(cand["select_sql"], names))
+    mark_sql, mark_names = named(values_named(cand["mark_sql"], names))
     sel, mark = analyze(sel_sql, engine), analyze(mark_sql, engine)
     T = sel["main"]
     if not T:
@@ -214,7 +232,11 @@ def _poll(cand: dict, inventory: dict, catalog: dict | None, engine: str, settin
     batch = int(settings.get("batch") or 20)
     _join_consts(seeder, [sel, mark], {marker.lower()} if marker != T else set())
     sel_params = _param_values(sel, seeder, set(), batch)
-    mark_params = _param_values(mark, seeder, {item_param}, batch)
+    # what the mark writes from a value (`SET processed_at = «now»`): one after which the poll's condition no longer holds
+    set_params = {s["param"]: s["column"] for s in mark["set"] if s.get("param") and s["param"] != item_param}
+    mark_params = _param_values(mark, seeder, {item_param} | set(set_params), batch)
+    for p, col in set_params.items():
+        mark_params[p] = _marked_value(seeder, mark["main"] or T, col, sel)
     tables = [t for t in dict.fromkeys(sel["tables"] + mark["tables"])]
     setup = seeder.setup(tables)
     unique = {item_col.lower()} | {k.lower() for k in keycols}
@@ -237,7 +259,20 @@ def _poll(cand: dict, inventory: dict, catalog: dict | None, engine: str, settin
     claim = _claim_of(mark_sql, mark, sel, T, engine)
     return {"_extracted": True, "select_sql": sel_sql, "select_params": sel_params, "item_index": idx, "mark_sql": mark_sql.replace(f":{item_param}", ":item"),
             "claim_sql": claim.replace(f":{item_param}", ":item"), "mark_params": mark_params, "count_marked_sql": count, "setup": setup,
-            "items": items, "batch": batch, "table": T, "sessions": int(settings.get("poll_sessions") or 2)}
+            "items": items, "batch": batch, "table": T, "sessions": int(settings.get("poll_sessions") or 2),
+            "value_texts": {n: t for t, n in names.items()}}
+
+
+def _marked_value(seeder: Seeder, table: str, column: str, sel: dict):
+    """A value for a column the mark sets: not NULL where the poll asks for NULL, another value where it asks for one."""
+    fam = seeder.col(table, column)["family"]
+    flt = next((f for f in sel["filters"] if f["table"].lower() == table.lower() and f["column"].lower() == column.lower()), None)
+    if flt and flt["op"] in ("eq", "in"):
+        if fam == "bool":
+            return str(flt["value"]).lower() not in ("true", "t", "1")
+        if fam == "int":
+            return int(flt["value"]) + 1 if str(flt["value"]).lstrip("-").isdigit() else 1
+    return {"time": "2026-01-01T00:00:00Z", "int": 1, "bool": True, "uuid": bind.CONST_UUID.format(88), "json": "{}"}.get(fam, "codecop_done")
 
 
 def _claim_of(mark_sql: str, mark: dict, sel: dict, T: str, engine: str) -> str:
@@ -335,8 +370,10 @@ def _pending_sql(a: dict, T: str, engine: str) -> str:
 def _rmw(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
     if not cand.get("read_sql") or not cand.get("write_sql"):
         raise Unbound("the read and the write are not both SQL the repository wrote")
-    rsql, _ = named(cand["read_sql"])
-    wsql, _ = named(cand["write_sql"])
+    from .check_insert import values_named
+    names: dict[str, str] = {}          # an ORM's «value» parts: one name per text across the read and the write
+    rsql, _ = named(values_named(cand["read_sql"], names))
+    wsql, _ = named(values_named(cand["write_sql"], names))
     r, w = analyze(rsql, engine), analyze(wsql, engine)
     T = w["main"]
     seeder = Seeder(inventory, catalog, engine)
@@ -344,28 +381,42 @@ def _rmw(cand: dict, inventory: dict, catalog: dict | None, engine: str, setting
     if not col:
         raise Unbound("the write does not set a column from a value")
     c = seeder.col(T, col)
-    if c["family"] != "int":
-        raise Unbound(f"{T}.{col} is not a number: lost updates cannot be counted on it")
+    # a number counts updates by its sum; a JSON array (PostgreSQL) by its length, each update appending one element
+    value = "int" if c["family"] == "int" else "json" if c["family"] == "json" and engine == "postgres" else ""
+    if not value:
+        raise Unbound(f"{T}.{col} is not a number or a JSON value: lost updates cannot be counted on it")
     setp = next(s["param"] for s in w["set"] if s["column"] == col)
-    kp = next((n for n, p in w["params"].items() if p.get("column") and n != setp), None)
+    # the row's key: a placeholder of the WHERE, not one of the other columns the write sets (`updated_at = :p`)
+    set_cols = {s["column"].lower() for s in w["set"]}
+    kp = next((n for n, p in w["params"].items() if p.get("column") and n != setp and p["column"].lower() not in set_cols), None) \
+        or next((n for n, p in w["params"].items() if p.get("column") and n != setp), None)
     rk = next((n for n, p in r["params"].items() if p.get("column")), None)
     if not kp or not rk:
         raise Unbound("the row's key placeholder was not found")
     key = w["params"][kp]["column"]
+    if any(n != rk and n not in w["params"] for n in r["params"]):
+        raise Unbound("the read finds the row by other columns than the write's key")
     idx = next((i for i, x in enumerate(r["select_columns"]) if x["column"].lower() == col.lower()), None)
     if idx is None:
         raise Unbound(f"the read does not return {col}")
     hot = int(settings.get("hot_rows") or 2)
-    seeder.consts[(T.lower(), col.lower())] = 0
+    if value == "int":
+        seeder.consts[(T.lower(), col.lower())] = 0
     others = {n: seeder.const(p["table"], p["column"]) for n, p in w["params"].items() if n not in (kp, setp) and p.get("column")}
     setup = seeder.setup([T]) + [_seed_table(seeder, T, hot, [], unique={key.lower()})]
+    if value == "json":
+        setup.append(f"UPDATE {quote(T)} SET \"{col}\" = '[]'")
     keys_sql = f'SELECT "{key}" FROM {quote(T)} ORDER BY 1'
     read = rsql.replace(f":{rk}", ":k")
     if idx:
         read = f'SELECT "{col}" FROM ({rsql.replace(f":{rk}", ":k")}) q'
-    return {"_extracted": True, "table": T, "key": key, "col": col, "read_sql": read, "write_sql": wsql.replace(f":{kp}", ":k").replace(f":{setp}", ":v"),
-            "atomic_sql": re.sub(rf'(\bSET\b.*?"?{re.escape(col)}"?\s*=\s*):{setp}\b', rf'\1"{col}" + :delta', wsql, flags=re.I | re.S).replace(f":{kp}", ":k"),
-            "sum_sql": f'SELECT coalesce(sum("{col}"), 0) FROM {quote(T)}', "setup": setup, "keys_sql": keys_sql, "params": others, "hot_rows": hot}
+    out = {"_extracted": True, "table": T, "key": key, "col": col, "value": value, "read_sql": read,
+           "write_sql": wsql.replace(f":{kp}", ":k").replace(f":{setp}", ":v"), "setup": setup, "keys_sql": keys_sql, "params": others,
+           "hot_rows": hot, "value_texts": {n: t for t, n in names.items()}}
+    if value == "json":
+        return {**out, "sum_sql": f'SELECT coalesce(sum(jsonb_array_length("{col}"::jsonb)), 0) FROM {quote(T)}'}
+    return {**out, "sum_sql": f'SELECT coalesce(sum("{col}"), 0) FROM {quote(T)}',
+            "atomic_sql": re.sub(rf'(\bSET\b.*?"?{re.escape(col)}"?\s*=\s*):{setp}\b', rf'\1"{col}" + :delta', wsql, flags=re.I | re.S).replace(f":{kp}", ":k")}
 
 
 # --- a transaction held open across a call ----------------------------------------------------------------------------------
@@ -453,6 +504,26 @@ def _order(cand: dict, inventory: dict, catalog: dict | None, engine: str, setti
 
 def _rows_order(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
     from .rows_order import facts
+    return facts(cand, inventory, catalog, engine, settings)
+
+
+def _check_insert(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
+    from .check_insert import facts
+    return facts(cand, inventory, catalog, engine, settings)
+
+
+def _debit(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
+    from .checked_debit import facts
+    return facts(cand, inventory, catalog, engine, settings)
+
+
+def _next_number(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
+    from .next_number import facts
+    return facts(cand, inventory, catalog, engine, settings)
+
+
+def _claim(cand: dict, inventory: dict, catalog: dict | None, engine: str, settings: dict) -> dict:
+    from .claim import facts
     return facts(cand, inventory, catalog, engine, settings)
 
 

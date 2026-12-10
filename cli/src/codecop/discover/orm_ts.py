@@ -24,7 +24,7 @@ from .base import RawSite, trim
 
 # ---- settings (`[discover]` in codecop.toml, applied by `configure`) ---------------------------------------------
 DEFAULTS = {
-    "orm_marker_chars": 80,             # longest source expression kept inside one «run-time part»
+    "orm_marker_chars": 2000,           # longest source expression kept inside one «run-time part»
     "orm_max_relation_depth": 12,       # nesting of include / relations followed from one call
     "orm_max_statements_per_call": 200,  # statements one call may yield (eager loading: one per relation level)
     "orm_max_object_depth": 6,          # variables / spreads followed while resolving one argument object
@@ -476,7 +476,7 @@ class Scan:
         self.wanted: dict[str, set[str]] = {}
         self.libs = []
         self.errors = 0
-        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex", "supabase"):
+        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex", "supabase", "mongoose"):
             try:
                 mod = importlib.import_module(f"{__package__}.orm_ts_{name}")
                 lib = mod.Library(ctx, root, files, self.stats)

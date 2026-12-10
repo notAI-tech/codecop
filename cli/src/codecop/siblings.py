@@ -73,7 +73,10 @@ def _from_path(path: Path, out_dir: Path | None = None) -> tuple[list[dict], str
     head = _head(path)
     if (str(path), head) in _SEEN:
         return _SEEN[(str(path), head)], head
-    saved = path / ".codecop" / "inventory.json"
+    from . import statedir
+    saved = statedir.out_dir(path, migrate=False) / "inventory.json"
+    if not saved.exists():
+        saved = statedir.legacy(path) / "inventory.json"     # an earlier version's in-repository out dir: read only
     try:
         inv = json.loads(saved.read_text()) if saved.exists() else None
     except (OSError, ValueError):

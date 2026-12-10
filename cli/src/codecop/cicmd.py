@@ -8,6 +8,10 @@
 Credentials come from the environment and are never printed: CODECOP_TOKEN (an organisation token with
 `runs:read`) for the console, GITHUB_TOKEN for the comment.
 
+What counts as the change's own (`compare`): a pull request is judged on the problems it adds or touches, never on what
+was in the repository before it. `--fail-on new_code` is the "New code" gate: it fails only on such a problem that was
+measured against the original, returned the same results and has a fix.
+
 Exit codes: 0 nothing over the threshold (or `--fail-on never`), 1 the command itself failed
 (no findings to read, console or GitHub unreachable), 2 wrong usage, 3 the threshold was crossed.
 """
@@ -15,6 +19,7 @@ Exit codes: 0 nothing over the threshold (or `--fail-on never`), 1 the command i
 from __future__ import annotations
 
 import json
+from . import statedir
 import os
 import re
 import subprocess
@@ -37,7 +42,10 @@ err = Console(stderr=True)
 MARKER = "<!-- codecop-scan -->"
 EXIT_THRESHOLD = 3
 SEVERITIES = ("low", "medium", "high", "critical")
-FAIL_ON = ("never", "new", "worse", "any") + SEVERITIES
+FAIL_ON = ("never", "new_code", "new", "worse", "any") + SEVERITIES
+GATE_WORDS = {"new_code": "New code"}       # the named gate; the other words are plain thresholds
+# proof states (fixgroups.proof_state) that are not a problem: nothing to fix, or nothing that could be tested
+NOT_A_PROBLEM = ("negligible", "already_indexed", "rare_path", "same_fix", "nothing_to_gain", "not_judged")
 WORSE_RATIO = 1.15          # the benchmark's own rule: reading more than 115% of before is worse
 MAX_COMMENT_CHARS = 60000   # GitHub refuses a comment body over 65,536 characters
 MAX_ROWS = 25               # findings listed per table; the rest are counted
@@ -50,15 +58,28 @@ def head_runs(out_dir: Path) -> list[dict]:
     dirs = [out_dir]
     index = out_dir / "engines.json"
     if index.exists():
-        dirs = [out_dir / e["dir"] for e in json.loads(index.read_text()).get("engines") or []]
+        named = {e["dir"]: e.get("engine") or "" for e in json.loads(index.read_text()).get("engines") or []}
+        dirs = [out_dir / d for d in named]
+    else:
+        named = {}
     runs = []
     for d in dirs:
         path = d / "findings.json"
         if not path.exists():
             continue
         data = json.loads(path.read_text())
-        runs.append({"engine": data.get("engine") or "", "dir": d, "findings": data})
+        # an engine whose scan had nothing to measure writes findings.json without its engine: engines.json names it
+        runs.append({"engine": data.get("engine") or named.get(d.name) or "", "dir": d, "findings": data})
     return runs
+
+
+def _site_ids(out_dir: Path) -> set | None:
+    """The call-site fingerprints of an out dir's inventory (None without one)."""
+    try:
+        inv = json.loads((Path(out_dir) / "inventory.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    return {str(s["id"]) for s in inv.get("call_sites") or [] if isinstance(s, dict) and s.get("id")}
 
 
 def _num(value) -> float | None:
@@ -83,11 +104,32 @@ def _row(f: dict, engine: str) -> dict:
             # the fix it shares with other findings, if any (fixgroups.py); only a proven finding is a verified fix (a
             # trade-off, or reads verified with the insert side not measured, is not)
             "fix": {k: fix[k] for k in ("key", "label", "text")} if fix else None, "trade_off": fixgroups.is_trade_off(f),
-            "proof": fixgroups.proof_state(f)}
+            "proof": fixgroups.proof_state(f), "kind": f.get("kind") or "query", "harm": f.get("harm") or "speed", "rule": f.get("rule") or f.get("scenario") or "",
+            "state": (f.get("outcome") or {}).get("state") if isinstance(f.get("outcome"), dict) else "",
+            "lead": f.get("hunt") if isinstance(f.get("hunt"), str) else "",
+            # the event-loop flags of one file are one finding: its sites, listed beneath it (kinds/loop/wide.py)
+            **({"sites": f["loop"]["sites"], "sites_total": f["loop"].get("sites_total")}
+               if isinstance(f.get("loop"), dict) and f["loop"].get("sites") else {})}
+
+
+def on_lines(file: str, first: int, last: int, lines: dict) -> bool:
+    """Whether lines first..last of `file` hold a line the change added or changed (`lines`: {file: [(first, last)]})."""
+    for f, ranges in lines.items():
+        if f == file or file.endswith("/" + f) or f.endswith("/" + file):
+            return any(a <= last and b >= first for a, b in ranges)
+    return False
+
+
+def site_span(f: dict, spans: dict | None) -> tuple[str, int, int]:
+    """(file, first line, last line) of a finding's call site; the last line from the inventory (`spans`: {id: end_line})."""
+    site = f.get("site") if isinstance(f.get("site"), dict) else {}
+    line = site.get("line") if isinstance(site.get("line"), int) else 0
+    return str(site.get("file") or ""), line, max(line, int((spans or {}).get(f.get("id")) or 0))
 
 
 def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_ids: set[str] | None = None,
-            tables_changed: set[str] | None = None) -> dict:
+            tables_changed: set[str] | None = None, lines: dict | None = None, spans: dict | None = None,
+            counted: set | None = None, owner: dict | None = None, head_sites: set | None = None) -> dict:
     """New findings and queries that got worse, for one engine. Findings are matched by `id`: the call site's
     fingerprint (its SQL, file and function), which does not move when lines above it do.
 
@@ -97,9 +139,42 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
     both know the table's size the comparison is of the share of the table read.
     `tables_changed` (a --changed-since scan: the tables whose definition the change touched): a query whose SQL is the
     same, on tables the change did not touch, measured on tables built at another size, is not called worse. Nothing in
-    the change can make it read more; the share of a small table read does not scale (ClickHouse reads whole granules)."""
+    the change can make it read more; the share of a small table read does not scale (ClickHouse reads whole granules).
+
+    What the change introduced (`new` and `worse` hold nothing else). The base run and the fingerprints decide first, the
+    changed lines second (`lines`: the lines the change added or changed, {file: [(first, last)]}; None: no diff to read,
+    so the fingerprints alone decide, as a compare outside a checkout always did):
+      - a finding whose fingerprint the base run has is not the change's, whatever lines moved around it; it is `worse`
+        only when its query was edited in place, a table it reads had its definition changed, or its own lines changed;
+      - ... unless the change gave it a new way in: a call on its cited path is changed code and the base finding's path
+        has no such entry point or file (prowner.new_way_in): then it is new;
+      - a finding the base run does not have is the change's only when a line on its cited path is changed code
+        (prowner.why: its call site, first to last line (`spans`), its hunt lead's lines (`owner["head"]`), or a call on
+        its path from an entry point). Otherwise it was there before and the base scan had not listed it (not reached
+        within its budget, or the base run is older than the branch point); when only other lines of the function
+        holding it changed (`owner["scope"]`), it is an older problem in a touched function, said as that;
+      - a new finding that is not a problem (already fast, too small to matter, could not be tested) is counted in
+        `new_fine`, not listed.
+    `already_there` counts the problems of this scan that are not the change's (`already`: their rows). They are never
+    listed in a pull request as new; the comment names the top two.
+    `counted`: one set for every engine of a scan, so a finding two engines both report (a client, a call) is counted once.
+    `head_sites`: the call-site fingerprints of the head's inventory. A base finding whose site is still there (moved lines
+    keep the fingerprint) and that this run did not judge again is not "no longer reported" (`not_judged_again`); a
+    statement gone from the head's code is, when it sat in a file the change touched."""
+    from . import prowner
     touched = {str(t).replace('"', "").split(".")[-1].lower() for t in tables_changed or ()}
-    result = {"engine": engine, "compared": base is not None, "new": [], "worse": [], "gone": [], "unchanged": 0}
+    result = {"engine": engine, "compared": base is not None, "new": [], "worse": [], "gone": [], "unchanged": 0,
+              "already_there": 0, "new_fine": 0, "already": [], "not_judged_again": 0}
+    counted = counted if counted is not None else set()
+    sc = None if lines is None else {**((owner or {}).get("scope") or {"functions": {}}), "lines": lines}
+    head_leads, base_leads = (owner or {}).get("head") or {}, (owner or {}).get("base") or {}
+
+    def was_there(f: dict, problem: bool, touched: bool = False) -> None:
+        key = (f.get("id"), f.get("scenario") or f.get("title"))
+        if problem and key not in counted:
+            counted.add(key)
+            result["already_there"] += 1
+            result["already"].append({**_row(f, engine), **({"in_touched_function": True} if touched else {})})
     if base is None:
         return result
     before = {f.get("id"): f for f in base if f.get("id")}
@@ -128,8 +203,18 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
         if old is None and loose_head.get(place(f)) == 1 and len(loose_base.get(place(f), [])) == 1:
             old, edited = loose_base[place(f)][0], True
             seen.add(old.get("id"))
+        row = _row(f, engine)
+        problem = row["proof"] not in NOT_A_PROBLEM
+        touched_lines = lines is None or on_lines(*site_span(f, spans), lines)
         if old is None:
-            result["new"].append(_row(f, engine))
+            own = "not_in_base" if sc is None else prowner.why(f, sc, head_leads, site_span(f, spans)[2])
+            if not prowner.blames(own):
+                # nothing it cites is changed code (at most other lines of its function): it was there before
+                was_there(f, problem, touched=own == "changed_function")
+            elif problem:
+                result["new"].append({**row, "introduced": own})
+            else:
+                result["new_fine"] += 1
             continue
         now_cost, old_cost = _cost(f), _cost(old)
         ratio, metric = None, ""
@@ -138,6 +223,7 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
         if tables_changed is not None and not edited and resized \
                 and not touched & {str(t).replace('"', "").split(".")[-1].lower() for t in f.get("tables") or []}:
             result["unchanged"] += 1
+            was_there(f, problem)
             continue
         if now_cost and old_cost:
             scale = 1.0
@@ -150,15 +236,37 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
                 r = a * scale / b
                 if ratio is None or r > ratio:
                     ratio, metric = r, name
-        if ratio is not None and ratio > WORSE_RATIO:
-            result["worse"].append({**_row(f, engine), "metric": metric, "ratio": round(ratio, 3), "before": old_cost, "after": now_cost,
-                                    "query_edited": edited})
+        table_changed = bool(touched & {str(t).replace('"', "").split(".")[-1].lower() for t in f.get("tables") or []})
+        # the same fingerprint reading more is the change's only when it edited the query, a table it reads, or its lines
+        if ratio is not None and ratio > WORSE_RATIO and (edited or table_changed or touched_lines):
+            result["worse"].append({**row, "metric": metric, "ratio": round(ratio, 3), "before": old_cost, "after": now_cost,
+                                    "query_edited": edited,
+                                    "introduced": "query_edited" if edited else "table_definition_changed" if table_changed
+                                    else "changed_lines" if lines is not None else "not_in_base"})
+        elif edited and ratio is None and problem and lines is not None:
+            # edited in place and the two runs cannot be compared (one of them did not measure it): the change touched it
+            result["new"].append({**row, "introduced": "query_edited"})
+        elif problem and prowner.new_way_in(f, old, sc, head_leads, base_leads):
+            # there before, but the change added the caller or entry point that reaches it
+            result["new"].append({**row, "introduced": "new_way_in"})
         else:
             result["unchanged"] += 1
+            was_there(f, problem)
+    result["new"] = prowner.one_per_bug(result["new"], head_leads)     # one bug two hunt passes read: one row
     # A base finding the scan could have reported again and did not. In a --changed-since scan only the
     # call sites in scope count: the rest were not looked at.
+    # With a diff and no recorded scope, only what was in a file the change touched.
     for fid, f in before.items():
-        if fid not in seen and (scope_ids is None or fid in scope_ids):
+        if fid in seen or (head_sites is not None and _row(f, engine)["proof"] in NOT_A_PROBLEM):
+            continue        # (with the head's sites known, a base item that was no problem is not "no longer reported")
+        if head_sites is not None and fid in head_sites:
+            result["not_judged_again"] += 1     # still in the code, at whatever lines: this run did not judge it again
+            continue
+        if head_sites is not None and scope_ids is not None and (f.get("kind") or "query") == "query":
+            if lines is None or on_lines(site_span(f, None)[0], 0, 10 ** 9, lines):
+                result["gone"].append(_row(f, engine))      # the statement left the code in a file the change touched
+            continue
+        if (fid in scope_ids) if scope_ids is not None else (lines is None or on_lines(site_span(f, None)[0], 0, 10 ** 9, lines)):
             result["gone"].append(_row(f, engine))
     return result
 
@@ -168,6 +276,11 @@ def threshold(results: list[dict], fail_on: str) -> list[str]:
     new = [f for r in results for f in r["new"]]
     worse = [f for r in results for f in r["worse"]]
     reasons = []
+    if fail_on == "new_code":
+        # the New code gate: a problem the change introduced, measured against the original with the same results, with a fix
+        proven = [f for f in new + worse if f.get("proof") == "proven"]
+        if proven:
+            reasons.append(f"{len(proven)} problem{'s' if len(proven) != 1 else ''} added by this change with a tested fix")
     if fail_on in ("new", "any") and new:
         reasons.append(f"{len(new)} new finding{'s' if len(new) != 1 else ''}")
     if fail_on in ("worse", "any") and worse:
@@ -289,8 +402,19 @@ def _reads(c: dict) -> str:
     return rows + (f", {_human(c['read_bytes'])} bytes" if c.get("read_bytes") is not None else "")
 
 
-STATUS_WORDS = {"verified": "Verified win", "unverified": "Unverified", "no_change": "No change", "rejected": "Rejected",
-                "failed": "Not benchmarked"}
+STATUS_WORDS = {"verified": "Fixed", "unverified": "Not confirmed", "no_change": "No difference", "rejected": "Slower or wrong results",
+                "failed": "Couldn't test"}
+
+
+# fixgroups.proof_state values of a finding that was checked and needs no fix
+SMALL_PROOFS = ("nothing_to_gain", "negligible", "already_indexed", "rare_path", "same_fix")
+
+
+def _kind_label(kind: str, n: int) -> str:
+    if kind == "query":
+        return "query" if n == 1 else "queries"
+    from . import kinds
+    return (getattr(kinds.get(kind), "label", "") or kind.replace("_", " ")).lower()
 
 
 def _fix_groups(results: list[dict]) -> dict[str, dict]:
@@ -322,18 +446,35 @@ def verified_sites(results: list[dict]) -> int:
     return len({s for g in _fix_groups(results).values() for s in g["sites"]})
 
 
-def headline(results: list[dict], flagged: int = 0) -> str:
+def headline(results: list[dict], flagged: int = 0, nothing_in_scope: bool = False, questions: int = 0) -> str:
     """The comment's heading, counts first: `### CodeCop · 2 flagged · 2 new · 1 worse · 1 verified fix · 2 call sites`, or
-    `· No new findings`. Flagged (prflags.py): new-code problems with evidence, not sandbox-verified."""
-    new = sum(len(r["new"]) for r in results)
+    `· No new findings`, or `· Nothing in scope`. Only what the change introduced is counted. Flagged (prflags.py): new-code
+    problems with evidence, not measured. Questions (changequestions.py) are counted last and are never a finding."""
+    new = sum(1 for r in results for f in r["new"] if f.get("proof") not in SMALL_PROOFS)
     worse = sum(len(r["worse"]) for r in results)
     fixes = verified_fixes(results)
     parts = ([f"{flagged} flagged"] if flagged else []) + ([f"{new} new"] if new else []) + ([f"{worse} worse"] if worse else [])
     if not parts:
-        parts = ["No new findings"]
-    if fixes:
+        parts = ["Nothing in scope" if nothing_in_scope else "No new findings"]
+    possible = sum(1 for r in results for f in r["new"] + r["worse"] if f.get("proof") == "possible")
+    good = sum(1 for r in results for f in r["new"] + r["worse"] if f.get("proof") == "good_practice")
+    minor = sum(1 for r in results for f in r["new"] if f.get("proof") in fixgroups.MINOR)
+    if possible or good or minor:   # beside the proven count, never a fix: a size nobody stated, right at any size, too small
+        parts.append(f"{fixes} proven" + (f" · {possible} possible" if possible else "")
+                     + (f" · {good} {fixgroups.GOOD_PRACTICE.lower()}" if good else "") + (f" · {minor} minor" if minor else ""))
+    elif fixes:
         sites = verified_sites(results)
         parts.append(f"{fixes} verified fix{'es' if fixes != 1 else ''} · {sites} call site{'s' if sites != 1 else ''}")
+    from .kinds import is_bug      # a wrong result measured: its own figure, never inside the proven count
+    bugs = sum(1 for r in results for f in r["new"] + r["worse"] if is_bug(f))
+    if bugs:
+        parts.append(f"{bugs} correctness bug{'s' if bugs != 1 else ''}")
+    from .kinds import is_scale
+    scale = sum(1 for r in results for f in r["new"] + r["worse"] if is_scale(f))
+    if scale:
+        parts.append(f"{scale} fail{'' if scale != 1 else 's'} at scale")
+    if questions:
+        parts.append(f"{questions} question{'s' if questions != 1 else ''}")
     return "### CodeCop · " + " · ".join(parts)
 
 
@@ -364,9 +505,12 @@ def context_line(head_commit: str, base_branch: str, behind: dict | None, scope:
 
 def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | None], scope: dict | None, agent: dict,
            fail_on: str, reasons: list[str], project: str, head_commit: str = "", behind: dict | None = None,
-           flags: list[dict] | None = None) -> str:
+           flags: list[dict] | None = None, nothing_in_scope: bool = False, questions: list[dict] | None = None,
+           questions_shown: int = 10, questions_more: int = 0, likely: list[dict] | None = None, left=None,
+           cover: str = "", mostly_unread: bool = False, frontend: list[str] | None = None) -> str:
     """The pull-request comment. Its first line is the marker `codecop ci comment` finds it again by; the second the counts
-    (new, worse, verified fixes), the third what was compared with what. `behind`: {commit, commits} of the base run."""
+    (new, worse, verified fixes), the third what was compared with what. `behind`: {commit, commits} of the base run.
+    It leads with what the change introduced; what was there before is one line with a count (`already_line`), never a list."""
     new = [f for r in results for f in r["new"]]
     worse = [f for r in results for f in r["worse"]]
     gone = [f for r in results for f in r["gone"]]
@@ -380,8 +524,18 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         lines.append(f"The console has no completed run of `{base_branch}` for `{project}` yet, so nothing can be called new. "
                      f"This scan reported {total} finding{'s' if total != 1 else ''}. A scheduled scan of `{base_branch}` creates the base.")
     else:
-        lines.append(headline(results, len(flags or [])))
+        head = headline(results, len(flags or []), nothing_in_scope, len(questions or []))
+        if likely:
+            word = f"{len(likely)} likely issue{'s' if len(likely) != 1 else ''}"
+            head = head.replace("No new findings", word) if head.endswith("No new findings") else f"{head} · {word}"
+        if mostly_unread and head.endswith("No new findings"):     # never "nothing" for what was not looked at
+            head = head.replace("No new findings", "Nothing found in the part read; most of the change was not read")
+        lines.append(head)
         lines.append(context_line(head_commit, base_branch, behind, scope, agent))
+        if nothing_in_scope:
+            lines.append(f"This change touches no database, regular expression or call code that CodeCop checks: none of the "
+                         f"{(scope or {}).get('sites_total', 0):,} call sites is in a changed file, is reached from a changed "
+                         f"function or reads a table whose definition changed, and no finding sits on a changed line.")
         against = []
         for r in compared:
             run = bases.get(r["engine"]) or {}
@@ -393,7 +547,7 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         missing = [r["engine"] for r in results if not r["compared"]]
         if missing:
             lines.append(f"No run of `{base_branch}` for {', '.join(missing)}: not compared.")
-    if scope:
+    if scope and not nothing_in_scope:
         by = scope.get("by_reason") or {}
         tables = scope.get("tables_changed") or []
         lines.append(f"Scanned what this change touches: {scope.get('sites', 0):,} of {scope.get('sites_total', 0):,} call sites "
@@ -402,17 +556,44 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
                      + (f", {by.get('table_definition_changed', 0):,} reading {len(tables):,} table{'s' if len(tables) != 1 else ''} "
                         f"whose definition changed" if tables else "")
                      + "). The rest of the repository was not ranked.")
+    if cover:
+        lines.append(cover)
     from . import prflags        # new-code problems first: flagged with evidence, apart from what the sandbox verified
     lines += prflags.lines(flags or [], several, _cell, _where, MAX_ROWS)
+    from . import prcomment
+    lines += prcomment.likely_lines(likely or [], _cell, _code)
+    if frontend:        # the frontend part's own section (kinds/ui/show.py): its findings are not rows of the table below
+        lines += frontend
+        new = [f for f in new if f.get("kind") != "ui"]
+    # checked and nothing to fix: one count line per kind, not a row each (the console lists them on demand)
+    small: dict[str, int] = {}
+    minor = [f for f in new if f.get("proof") in fixgroups.MINOR]
+    for f in new:
+        if f.get("proof") in SMALL_PROOFS and f.get("proof") not in fixgroups.MINOR:
+            small[f.get("kind") or "query"] = small.get(f.get("kind") or "query", 0) + 1
+    new = [f for f in new if f.get("proof") not in SMALL_PROOFS]
     if new:
-        lines += ["", "#### New findings", "", "| Finding | Severity | Where | What | Sandbox result |", "|---|---|---|---|---|"]
+        lines += ["", "#### New findings", "", "| Finding | Severity | Where | What | Result |", "|---|---|---|---|---|"]
         for f in new[:MAX_ROWS]:
-            verdict = (fixgroups.PROOF_WORDS.get(f.get("proof") or "", "") if f["status"] == "verified" and f.get("proof") not in (None, "proven")
+            verdict = (fixgroups.PROOF_WORDS.get(f.get("proof") or "", "") if f.get("proof") in ("possible", "good_practice")
+                       or (f["status"] == "verified" and f.get("proof") not in (None, "proven"))
                        else STATUS_WORDS.get(f["status"], f["status"])) + (f": {f['summary'][:110]}" if f.get("summary") else "")
-            label = f["finding"] + (f" ({f['engine']})" if several and f["engine"] else "")
+            label = f["finding"] + (f" ({f['engine']})" if several and f["engine"] else "") + (f", also {', '.join(f['also'])}" if f.get("also") else "")
             lines.append(f"| {_cell(label)} | {_cell(f['severity'])} | {_where(f)} | {_cell(f['title'])} | {_cell(verdict)} |")
         if len(new) > MAX_ROWS:
             lines.append(f"\nand {len(new) - MAX_ROWS} more.")
+        from .kinds.loop import wide
+        for f in new[:MAX_ROWS]:        # a finding that lists its sites (the event-loop flags of one file): one entry, sites beneath
+            listed = wide.site_lines({"loop": f}, code=_code) if f.get("sites") else []
+            if listed:
+                lines += ["", f"{_cell(f['finding'])} {_where(f)} {_cell(f['title'])}:"] + listed
+    if minor:
+        at = ", ".join(f"{_cell(f['finding'])} {_where(f)}" for f in minor[:8]) + (f" and {len(minor) - 8} more" if len(minor) > 8 else "")
+        lines += ["", f"{len(minor):,} minor fix{'es' if len(minor) != 1 else ''} (same results, a small saving; worth doing only "
+                      f"if you are already editing this code): {at}."]
+    if small:
+        lines += ["", "Checked, nothing to fix (already fast or too small to matter; listed in the console): "
+                  + " · ".join(f"{n:,} {_kind_label(k, n)}" for k, n in sorted(small.items(), key=lambda kv: -kv[1])) + "."]
     shared = sorted((g for g in _fix_groups(results).values() if len(g["sites"]) > 1), key=lambda g: -len(g["sites"]))
     if shared:
         lines += ["", "#### One fix, several call sites", "", "| Fix | Verified at |", "|---|---|"]
@@ -431,13 +612,19 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
                          f"{', query edited' if f.get('query_edited') else ''} |")
         if len(worse) > MAX_ROWS:
             lines.append(f"\nand {len(worse) - MAX_ROWS} more.")
+    if questions:
+        from . import changequestions
+        lines += changequestions.lines(questions, questions_shown, questions_more)
+    lines += already_line(results, base_branch, bases)
+    lines += prcomment.left_line(left or {})
     if gone:
         lines += ["", f"<details><summary>No longer reported: {len(gone)}</summary>", ""]
         lines += [f"- {_cell(f['finding'])} {_where(f)} {_cell(f['title'])}" for f in gone[:MAX_ROWS]]
         lines += ["", "Not reported again means fixed, or not picked by this run's agent.", "</details>"]
     lines += _not_asked_lines(agent)
     lines.append("")
-    notes = ["Sandbox figures are measured on generated data: they compare runs, they are not production numbers."]
+    notes = ["Each fix was run against the original on generated data and counts only if the results are identical. "
+             "The figures compare runs: they are not production numbers."]
     if agent.get("cost_usd") is not None:
         amount = f"${agent['cost_usd']:.2f}"
         key_of = agent.get("key_of") or ""
@@ -448,7 +635,8 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         else:
             notes.append(f"Agent est. cost {amount} at API rates (not billed per token).")
     if fail_on != "never":
-        notes.append(f"`--fail-on {fail_on}`: " + ("**failed** (" + "; ".join(reasons) + ")." if reasons else "passed."))
+        gate = f"Gate {GATE_WORDS[fail_on]}" if fail_on in GATE_WORDS else f"`--fail-on {fail_on}`"
+        notes.append(f"{gate}: " + ("**failed** (" + "; ".join(reasons) + ")." if reasons else "passed."))
     if head_commit:
         notes.append(f"Commit {_code(head_commit[:10])}.")
     lines.append("<sub>" + " ".join(notes) + "</sub>")
@@ -456,6 +644,29 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n(cut: the comment was too long)\n"
     return body
+
+
+def already_line(results: list[dict], base_branch: str, bases: dict[str, dict | None]) -> list[str]:
+    """The one line about what was there before the change: a count and the base run, never a list. Also how many
+    statements the change added that need nothing."""
+    touched = [f for r in results for f in r.get("already") or [] if f.get("in_touched_function")]
+    old = len(touched)      # only older problems inside functions this change edits: the rest is not this change's code
+    fine = sum(int(r.get("new_fine") or 0) for r in results)
+    bits = []
+    if old:
+        link = next(((b.get("links") or {}).get("console") for b in bases.values() if b and (b.get("links") or {}).get("console")), None)
+        scan = f"[the scan of `{base_branch}`]({link})" if link else f"the scan of `{base_branch}`"
+        rank = {"proven": 0, "blocked": 1}
+        top = sorted(touched,
+                     key=lambda f: (rank.get(f.get("proof") or "", 2), -SEVERITIES.index(f["severity"]) if f.get("severity") in SEVERITIES else 0))
+        named = "; ".join(f"{_cell(f['finding'])} {_where(f)} {_cell(str(f.get('title') or '')[:90])}"
+                          + (" (older, in a function this change edits)" if f.get("in_touched_function") else "") for f in top[:2])
+        bits.append(f"{old:,} problem{'s were' if old != 1 else ' was'} already in the code this change touches: not this change's, "
+                    f"never counted against it" + (f" ({'' if old == 1 else 'top: '}{named})" if named else "") + f". See {scan}.")
+    if fine:
+        bits.append(f"{fine:,} statement{'s' if fine != 1 else ''} this change adds {'are' if fine != 1 else 'is'} not listed: "
+                    f"already fast, too small to matter, or could not be tested.")
+    return ["", " ".join(bits)] if bits else []
 
 
 # a hosted job's billing source -> whose key paid ("qopt" is the stored code of CodeCop's own key)
@@ -551,18 +762,22 @@ def _ci_settings(root: Path) -> dict:
 @ci_app.command("compare")
 def compare_cmd(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out_dir: Optional[Path] = typer.Option(None, "--out", help="Directory holding the scan. Default: <path>/.codecop"),
+    out_dir: Optional[Path] = typer.Option(None, "--out", help="Directory holding the scan. Default: its out dir in CodeCop's state dir, outside the repository"),
     base_branch: str = typer.Option("main", "--base-branch", help="The branch to compare with: its latest completed run on the console."),
     base_out: Optional[Path] = typer.Option(None, "--base-out", help="Compare with a scan in a local out dir instead of asking the console."),
     server: Optional[str] = typer.Option(None, "--server", help="Console URL. Default: CODECOP_SERVER or the saved one."),
     org: Optional[str] = typer.Option(None, "--org", help="Organisation slug. Default: the token's organisation."),
     project: Optional[str] = typer.Option(None, "--project", help="Project name on the console. Default: the repository's directory name."),
-    fail_on: str = typer.Option("never", "--fail-on", help="Exit 3 when: `new` a finding is new; `worse` a query reads more than on the base; "
+    fail_on: str = typer.Option("never", "--fail-on", help="Exit 3 when: `new_code` (the New code gate) a problem this change adds was "
+                                "measured against the original, returned the same results and has a fix; "
+                                "`new` a finding is new; `worse` a query reads more than on the base; "
                                 "`any` either; `low`, `medium`, `high`, `critical` a new or worse finding has that severity or above. "
                                 "`never` only reports."),
     markdown: Optional[Path] = typer.Option(None, "--markdown", help="Write the pull-request comment to this file."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write the comparison as JSON to this file."),
     quiet: bool = typer.Option(False, "--quiet", help="Do not print the comment to stdout."),
+    intended: list[str] = typer.Option([], "--intended", metavar="FUNCTION", help="A function whose result this change alters on "
+                                       "purpose: no question is asked about it. Repeat for several."),
 ) -> None:
     """Compare the scan in the out dir with the base branch: new findings, and queries whose cost got worse."""
     from . import changed
@@ -573,7 +788,7 @@ def compare_cmd(
         err.print(f"[red]--fail-on must be one of {', '.join(FAIL_ON)}.[/red]")
         raise typer.Exit(2)
     root = path.resolve()
-    scan_dir = out_dir or (root / ".codecop")
+    scan_dir = out_dir or (statedir.default_out(root))
     runs = head_runs(scan_dir)
     if not runs:
         err.print(f"[red]No findings.json in {scan_dir}.[/red] Run `codecop scan` first; a scan that stopped early has nothing to compare.")
@@ -616,27 +831,67 @@ def compare_cmd(
             err.print(f"[red]Could not read the base run from {url}:[/red] {e}.{hint}")
             raise typer.Exit(1)
 
+    from . import scanparts     # `--parts`: a part this scan did not run is not compared (never "no longer reported")
+    head_parts = next((r["findings"].get("parts") for r in runs if isinstance(r["findings"].get("parts"), dict)), None)
+    shown = scanparts.shown_of(head_parts)
+    if shown is not None:
+        base_findings = {e: None if fs is None else [f for f in fs if scanparts.part_of_finding(f) in shown]
+                         for e, fs in base_findings.items()}
+    # the lines the change added or changed, exactly (no context): a finding beside a changed line is not the change's
+    try:
+        ref = (scope.get("base") or scope.get("ref")) if scope else base_ref_of(root, base_branch)
+        lines = pr_hunks(root, ref, context=0) if ref else None
+    except Exception:       # noqa: BLE001 -- no diff to read (not a git checkout): the fingerprints alone decide
+        lines = None
+    if lines:
+        # a sparse checkout (a scan of some folders): a changed file it left out was not read, so nothing in it is gone
+        out = left_out_of_checkout(root)
+        lines = {f: v for f, v in lines.items() if f not in out}
+    spans = site_spans(scan_dir)
     results = []
+    counted: set = set()
+    from . import prowner
     for r in runs:
+        # whose each finding is: its cited path against the diff, the functions holding changed lines, the hunts' leads
+        base_dir = (local.get(r["engine"]) or {}).get("dir") if base_out is not None else None
+        owner = {"scope": prowner.scope(r["dir"]) or prowner.scope(scan_dir), "head": prowner.leads(r["dir"]) or prowner.leads(scan_dir),
+                 "base": prowner.leads(base_dir) if base_dir else {}}
         res = compare(r["findings"].get("findings") or [], base_findings[r["engine"]], r["engine"], scope_ids,
-                      set(scope.get("tables_changed") or ()) if scope else None)
+                      set(scope.get("tables_changed") or ()) if scope else None, lines, spans, counted, owner, _site_ids(r["dir"]))
         res["head_findings"] = len(r["findings"].get("findings") or [])
         res["base_run"] = (bases[r["engine"]] or {}).get("id")
         results.append(res)
     reasons = threshold(results, fail_on)
     head_commit = (runs[0]["findings"].get("repo") or {}).get("commit", "")
     behind = behind_of(root, bases, scope)
-    from . import prflags
-    try:
-        ref = (scope.get("base") or scope.get("ref")) if scope else base_ref_of(root, base_branch)
-        hunks = pr_hunks(root, ref) if ref else None
-    except Exception:       # noqa: BLE001 -- no diff to read (not a git checkout): compare's new findings only
-        hunks = None
-    flags = prflags.collect(runs, hunks, {f.get("id") for r in results for f in r["new"]}, _ci_settings(root))
-    body = render(results, base_branch=base_branch, bases=bases, scope=scope, agent=_agent(runs), fail_on=fail_on, reasons=reasons,
-                  project=name, head_commit=head_commit, behind=behind, flags=flags)
+    from . import changequestions, prflags
+    base_ids = {f.get("id") for found in base_findings.values() for f in found or [] if f.get("id")}
+    flags = prflags.collect(runs, lines, {f.get("id") for r in results for f in r["new"]}, _ci_settings(root),
+                            skip_ids=base_ids, spans=spans)
+    # nothing in scope: a scan scoped to the change (rank.json or scope.json `scope`) put no call site in scope, and no
+    # finding of any kind (statements, calls, regular expressions, loops, clients) sits on a changed line
+    on_changed = lines is not None and any(on_lines(*site_span(f, spans), lines)
+                                           for r in runs for f in r["findings"].get("findings") or [])
+    nothing_in_scope = bool(scope) and not scope.get("sites") and lines is not None and not on_changed and not flags \
+        and not any(r["new"] or r["worse"] for r in results)
+    # questions on the change: never a finding, never part of --fail-on (reasons is settled above)
+    asked = changequestions.for_compare(root, scan_dir, _ci_settings(root), list(intended) + _intended_env(), head_commit)
+    from . import prcomment
+    import copy
+    shown = copy.deepcopy(results)     # the comment's rows; the counts and the gate stay on every finding
+    shown_flags, left = prcomment.fold(shown, flags)
+    likely = prcomment.likely_rows(scan_dir, lines, on_lines, left)
+    cov = prcomment.coverage(scan_dir, lines, scope) if scope else None
+    short = bool(_agent(runs).get("not_asked") or _agent(runs).get("stopped_by_budget"))
+    body = render(shown, base_branch=base_branch, bases=bases, scope=scope, agent=_agent(runs), fail_on=fail_on, reasons=reasons,
+                  project=name, head_commit=head_commit, behind=behind, flags=shown_flags, nothing_in_scope=nothing_in_scope,
+                  questions=asked["ask"], questions_shown=changequestions.settings_of(_ci_settings(root))["questions_max_shown"],
+                  questions_more=asked["more"], likely=likely, left=left, cover=prcomment.coverage_text(cov, short),
+                  mostly_unread=prcomment.mostly_unread(cov), frontend=_frontend_lines(runs, scan_dir))
+    body = add_to_comment(body, scanparts.pr_line(head_parts)) if scanparts.pr_line(head_parts) else body
+    body = add_to_comment(body, prcomment.budget_line(runs)) if prcomment.budget_line(runs) else body
     head_cov = coverage_mod.from_out_dir(scan_dir)
-    if head_cov:
+    if head_cov and not (scope and cov):     # a pull request says its own coverage of the change (prcomment.coverage_text)
         # a scan scoped to the change judges only what it touches: its share is not comparable with the base's full scan,
         # so no "-25.0" on a pull request that changed no query
         comparable = base_share is not None and not scope
@@ -644,8 +899,12 @@ def compare_cmd(
     summary = {"schema_version": 1, "tool_version": __version__, "project": name, "base_branch": base_branch, "fail_on": fail_on,
                "failed": bool(reasons), "reasons": reasons, "exit_code": EXIT_THRESHOLD if reasons else 0,
                "new": sum(len(r["new"]) for r in results), "worse": sum(len(r["worse"]) for r in results), "flagged": flags,
+               "likely": likely, "comment_left_out": dict(left), "change_coverage": cov,
+               "questions": asked["ask"], "questions_not_asked": asked["quiet"],
                "verified_fixes": verified_fixes(results), "verified_call_sites": verified_sites(results),
-               "head_commit": head_commit, "base": behind,
+               "already_there": sum(r["already_there"] for r in results), "new_fine": sum(r["new_fine"] for r in results),
+               "nothing_in_scope": nothing_in_scope, "introduced_by": "base_run_and_changed_lines" if lines is not None else "base_run",
+               "head_commit": head_commit, "base": behind, "parts": head_parts,
                "gone": sum(len(r["gone"]) for r in results), "compared": any(r["compared"] for r in results),
                "scope": {k: v for k, v in scope.items() if k != "site_ids"} if scope else None, "agent": _agent(runs), "engines": results,
                "coverage": {"judged_share": head_cov["judged_share"], "judged_measured_share": head_cov["judged_measured_share"],
@@ -663,6 +922,61 @@ def compare_cmd(
         raise typer.Exit(EXIT_THRESHOLD)
 
 
+def _intended_env() -> list[str]:
+    return [x.strip() for x in (os.environ.get("CODECOP_INTENDED") or "").split(",") if x.strip()]
+
+
+@ci_app.command("questions")
+def questions_cmd(
+    path: Path = typer.Argument(Path("."), help="Repository to check."),
+    changed_since: str = typer.Option(..., "--changed-since", metavar="REF", help="The base of the change, such as origin/main."),
+    out_dir: Optional[Path] = typer.Option(None, "--out", help="Out dir: change_questions.json is written there. Default: its out dir in CodeCop's state dir, outside the repository"),
+    intended: list[str] = typer.Option([], "--intended", metavar="FUNCTION", help="A function whose result changes on purpose. Repeat for several."),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write the questions as JSON to this file."),
+) -> None:
+    """Questions on a change: functions that give a different result than before for some inputs. Each changed Python
+    function that can be run on its own is run as it was and as it is, in the isolated container, on generated inputs.
+    Prints only differences; a function with none found is not mentioned. Exit code 0 always: a question is not a failure."""
+    from . import changed, changequestions
+    root = path.resolve()
+    scan_dir = out_dir or (statedir.default_out(root))
+    try:
+        doc = changequestions.run(root, scan_dir, changed_since, _ci_settings(root))
+    except changed.ChangedError as e:
+        err.print(f"[red]--changed-since {changed_since}:[/red] {e}")
+        raise typer.Exit(2)
+    text = changequestions.change_text(root, doc.get("base") or "")
+    ask, quiet = changequestions.to_ask(doc, text, list(intended) + _intended_env(), listing=True)
+    on_pr = changequestions.to_ask(doc, text, list(intended) + _intended_env(), _ci_settings(root))[0]
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps({"schema_version": 1, "questions": [changequestions.public(q) for q in ask],
+                                        "questions_not_asked": quiet}, indent=1, ensure_ascii=False))
+    c = doc["counts"]
+    print(f"{c['changed']} changed function{'s' if c['changed'] != 1 else ''} with the same signature, {c['ran']} run on generated inputs"
+          + (f" (execution level {doc['exec_level']})" if doc.get("exec_level") and doc["exec_level"] == "replay" else "") + ".")
+    print("\n".join(changequestions.lines(ask, max(len(ask), 1))).strip() or "No question to ask.")
+    if ask and not on_pr:
+        print("None of these is asked on the pull request: its title, description and commit messages do not say it keeps "
+              "behaviour (a refactor, a cleanup, a rename; `[ci] questions_when = \"always\"` asks on every pull request).")
+    elif len(on_pr) < len(ask):
+        print(f"The pull request is asked about {len(on_pr)} of them ([ci] questions_asked).")
+    for q in quiet:
+        print(f"Not asked: {q['function']} ({'marked intended' if q['why'] == 'intended' else 'the change names it'}).")
+
+
+def site_spans(out_dir: Path) -> dict[str, int]:
+    """{call site id: its last line} from the scan's inventory: a statement spans lines, and a change to any of them is a
+    change to it."""
+    for path in [out_dir / "inventory.json", *sorted(out_dir.glob("*/inventory.json"))]:
+        try:
+            sites = json.loads(path.read_text()).get("call_sites") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        return {s["id"]: int(s["end_line"]) for s in sites if s.get("id") and isinstance(s.get("end_line"), int)}
+    return {}
+
+
 def coverage_line(body: str, line: str) -> str:
     """The repository coverage line ("coverage 60.0% of 1,000 query and write sites (… measured), -0.4") above the comment's
     closing notes (`<sub>`)."""
@@ -676,6 +990,15 @@ def coverage_line(body: str, line: str) -> str:
 
 SUGGEST_FILE = "suggestions.json"
 DIFF_CONTEXT = 3            # GitHub's pull-request diff: a review comment may sit on a changed line or its 3 lines of context
+
+
+def left_out_of_checkout(root: Path) -> set[str]:
+    """Tracked files a sparse checkout left out of the working tree (git's skip-worktree bit); empty otherwise."""
+    try:
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-t", "-z"], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    return {e[2:] for e in out.decode("utf-8", "replace").split("\0") if e.startswith("S ")}
 
 
 def pr_hunks(root: Path, ref: str, context: int = DIFF_CONTEXT) -> dict[str, list[tuple[int, int]]]:
@@ -895,6 +1218,14 @@ def suggest_line(doc: dict) -> str:
     return " · ".join(bits)
 
 
+def _frontend_lines(runs: list[dict], scan_dir: Path) -> list[str]:
+    """The frontend part's section of the comment (kinds/ui/show.py): shown problems ranked, the rest behind "more",
+    predictions no probe showed under "not proven"."""
+    from .kinds.ui import show, states as ui_states
+    found = [f for r in runs for f in r["findings"].get("findings") or [] if f.get("kind") == "ui"]
+    return show.comment_lines(found, ui_states.load(scan_dir), _cell, _code)
+
+
 def add_to_comment(body: str, line: str) -> str:
     """`line` placed above the comment's closing notes (`<sub>`), replacing a line written there before."""
     rows = [r for r in body.split("\n") if not r.startswith("Suggested on the diff:")]
@@ -906,7 +1237,7 @@ def add_to_comment(body: str, line: str) -> str:
 @ci_app.command("suggest")
 def suggest_cmd(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned, checked out at the pull request's head."),
-    out_dir: Optional[Path] = typer.Option(None, "--out", help="Directory holding the scan and `codecop apply`'s plans. Default: <path>/.codecop"),
+    out_dir: Optional[Path] = typer.Option(None, "--out", help="Directory holding the scan and `codecop apply`'s plans. Default: its out dir in CodeCop's state dir, outside the repository"),
     changed_since: str = typer.Option(..., "--changed-since", help="The base the pull request is compared with, e.g. origin/main."),
     json_out: Optional[Path] = typer.Option(None, "--json", help=f"Write the suggestions here. Default: <out>/{SUGGEST_FILE}"),
     markdown: Optional[Path] = typer.Option(None, "--markdown", help="Add the 'Suggested on the diff' line to this comment "
@@ -917,7 +1248,7 @@ def suggest_cmd(
     Reads `codecop apply`'s code.diff files; writes suggestions.json. Posting them is the console's job (or a later step)."""
     from . import changed
     root = path.resolve()
-    scan_dir = out_dir or (root / ".codecop")
+    scan_dir = out_dir or (statedir.default_out(root))
     if not head_runs(scan_dir):
         err.print(f"[red]No findings.json in {scan_dir}.[/red] Run `codecop scan` and `codecop apply` first.")
         raise typer.Exit(1)

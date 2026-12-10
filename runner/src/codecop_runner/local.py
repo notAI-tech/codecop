@@ -47,7 +47,8 @@ def build_prove_doc(bundle: bytes, command: list[str], engine: str, limits: Limi
 
 
 def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget: float | None, engine: str,
-              git_token: str = "", agent_key: str = "", limits: Limits | None = None) -> tuple[dict, str]:
+              git_token: str = "", agent_key: str = "", limits: Limits | None = None, paths: list[str] | None = None,
+              map_steps: str | None = None) -> tuple[dict, str]:
     """(job document, local source path or "")."""
     local_source = ""
     upstream = ""
@@ -60,7 +61,7 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
             raise SystemExit(f"{repo} is not a git repository")
         full_name = "local/" + repo_name(repo)
     name = repo_name(repo)
-    kind = "pr_scan" if pr else "scan"
+    kind = "map" if map_steps is not None else "pr_scan" if pr else "scan"
     job_id = "job_local_" + pysecrets.token_hex(6)
     # the same shape as a claimed job (schemas/runner_job.schema.json); base_ref "@default": fetch resolves the
     # remote's default branch
@@ -77,6 +78,8 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
         # the execution level (docs/kinds.md section 11): the console's default unless CODECOP_EXEC_LEVEL says otherwise
         "exec": {"level": os.environ.get("CODECOP_EXEC_LEVEL") if os.environ.get("CODECOP_EXEC_LEVEL") in ("replay", "snippets", "functions")
                  else "snippets", "fork": False},
+        "scope": {"parts": [], "paths": list(paths or [])} if paths else None,
+        "map": {"steps": [x for x in (map_steps or "").split(",") if x], "mode": "free"} if map_steps is not None else None,
     }
     sec: dict = {"git": None, "agent": None, "console": {"token": ""}, "db": []}
     if upstream:
@@ -93,7 +96,8 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
 def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None = None, free: bool = False,
               budget: float | None = None, engine: str = "auto", out: str | None = None, audit_exec: bool = False,
               git_credential_stdin: bool = False, agent_key_env: str = "ANTHROPIC_API_KEY",
-              prove_bundle: str | None = None, prove_command: list[str] | None = None) -> int:
+              prove_bundle: str | None = None, prove_command: list[str] | None = None, paths: list[str] | None = None,
+              map_steps: str | None = None) -> int:
     git_token = sys.stdin.readline().strip() if git_credential_stdin else ""
     agent_key = "" if free else os.environ.get(cfg.agent_key_env or agent_key_env, "")
     if not free and not agent_key:
@@ -107,7 +111,7 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
         doc, local_source = build_prove_doc(bundle, prove_command or ["codecop", "bench", "/work", "--out", "/out"], engine, limits), ""
     else:
         doc, local_source = build_doc(repo, pr=pr, ref=ref, free=free, budget=budget, engine=engine,
-                                      git_token=git_token, agent_key=agent_key, limits=limits)
+                                      git_token=git_token, agent_key=agent_key, limits=limits, paths=paths, map_steps=map_steps)
     del git_token, agent_key
     jid = doc["job"]["id"]
     out_dir = Path(out or (cfg.work_path / "local" / jid)).expanduser().resolve()
@@ -120,6 +124,7 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
                       sandbox_allow=cfg.sandbox_allow, sandbox_max_containers=cfg.sandbox_max_containers,
                       pids_limit=cfg.pids_limit, stop_grace_seconds=cfg.stop_grace_seconds, audit_exec=audit_exec,
                       local_source=local_source, artifacts_dir=out_dir, gateway_networks=cfg.gateway_networks,
+                      gateway_security_opts=cfg.gateway_security_opts,
                       # saved test data as the worker keeps it (runner.toml testdata), so a second local job reuses it
                       testdata_dir=str(cfg.work_path) if cfg.testdata else "",
                       testdata_budget_bytes=int(cfg.testdata_budget_gb * 2**30),
@@ -142,5 +147,7 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
         sink.close()
     for name, data in job.artifacts.items():
         (out_dir / name).write_bytes(data)
-    print(json.dumps({k: summary[k] for k in ("state", "state_reason", "spent_usd", "exit_code", "steps")}, indent=1))
+    print(json.dumps({k: summary.get(k) for k in ("state", "state_reason", "spent_usd", "exit_code", "steps", "map")}, indent=1))
+    if (summary.get("fetched") or {}).get("scope"):
+        print(json.dumps({"scope": summary["fetched"]["scope"]}, indent=1))
     return 0 if summary["state"] == "succeeded" else 1

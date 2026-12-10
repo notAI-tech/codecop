@@ -16,6 +16,7 @@ import copy
 import re
 
 from .base import Measurement, QueryError, SandboxError, find_runtime, image_ready, list_sandboxes  # noqa: F401
+from ..sqlinfo import CH_FINAL
 
 # Cause codes every engine shares. Each engine adds its own.
 COMMON_CAUSES = ("wide_read", "heavy_columns", "per_row_function", "full_sort", "offset_paging", "leading_wildcard", "in_loop",
@@ -209,7 +210,7 @@ class Postgres(Engine):
     evidence = "rows scanned and buffers touched are the evidence"
     # tokens that only ClickHouse SQL has: discover labels a few such files postgres when the driver cannot be told apart
     _NOT_POSTGRES = re.compile(
-        r"\bFINAL\b|\bPREWHERE\b|\bFORMAT\s+(?:JSON\w*|TSV\w*|CSV\w*|Null)\b|\b(?:toUInt\d+|toInt\d+|toDate(?:Time(?:64)?)?|toStartOf\w+|"
+        CH_FINAL + r"|\bPREWHERE\b|\bFORMAT\s+(?:JSON\w*|TSV\w*|CSV\w*|Null)\b|\b(?:toUInt\d+|toInt\d+|toDate(?:Time(?:64)?)?|toStartOf\w+|"
         r"arrayJoin|countIf|sumIf|uniq(?:Exact)?|argMax|argMin|JSONExtract\w*|toString|notEmpty|multiIf|groupArray)\s*\(|"
         r"\{\w+:(?:U?Int\d+|String|DateTime\w*|Array\(|UUID|Date)\b|"
         # and SQLite's own: its catalog, pragmas, conflict clauses and autoincrement keyword
@@ -375,7 +376,7 @@ class Sqlite(Engine):
     tested_version = ()
     work_dir: str | None = None            # where the sandbox's database file is made; cli bench sets the run's out dir
     _NOT_SQLITE = re.compile(
-        r"\bFINAL\b|\bPREWHERE\b|\{\w+:(?:U?Int\d+|String|DateTime\w*|Array\(|UUID|Date)\b|\b(?:toUInt\d+|toDateTime|arrayJoin|countIf|argMax)\s*\(|"
+        CH_FINAL + r"|\bPREWHERE\b|\{\w+:(?:U?Int\d+|String|DateTime\w*|Array\(|UUID|Date)\b|\b(?:toUInt\d+|toDateTime|arrayJoin|countIf|argMax)\s*\(|"
         r"\bILIKE\b|::\s*[a-z]|\bpg_catalog\.|\bjsonb_\w+\s*\(|\bDISTINCT\s+ON\b|\bFOR\s+(?:NO\s+KEY\s+)?(?:UPDATE|SHARE)\b", re.I)
     _CATALOG = re.compile(r"\bsqlite_(?:master|schema|sequence|stat\d)\b|^\s*PRAGMA\b", re.I)
 
@@ -452,6 +453,45 @@ class Sqlite(Engine):
         return index_hints(root, names) if root else "(repository root unknown: search for CREATE INDEX yourself)"
 
 
+class Mongo(Engine):
+    """MongoDB: one standalone mongod in a container (engines/mongodb.py). A statement is the database command the code
+    sends, as JSON, never SQL; documents and index keys examined decide."""
+    name = "mongodb"
+    label = "MongoDB"
+    auto = False              # `--engine mongodb` only, until a hand audit
+    variant_kinds = ("index",)
+    cause_codes = ("collection_scan", "blocking_sort", "no_usable_index") + COMMON_CAUSES
+    delivery = {"index": "schema index"}
+    limits = (
+        "One standalone mongod with a small cache: no replica set, no sharding, no transactions; a hosted cluster's network "
+        "distance, working set and replica lag are not in the sandbox.",
+        "Documents and index keys examined (explain, executionStats) decide; time in the sandbox is supporting evidence only.",
+        "Indexes are those declared in the code CodeCop read; one made by hand or by another application is not seen. TTL "
+        "indexes are built and delete nothing while the sandbox lives.",
+        "Documents are generated from the profile; array lengths and field sizes the profile does not state are assumed.",
+    )
+    evidence = "documents and index keys examined are the evidence"
+    default_version = "8.0"
+    min_version = (6, 0)
+    tested_version = (8, 0)
+    min_reason = "the harness's explain and aggregate forms are those of 6.0 and newer"
+
+    @property
+    def image(self) -> str:
+        import os
+        return os.environ.get("CODECOP_MONGO_IMAGE") or "docker.io/library/mongo"
+
+    def sandbox(self, version: str, runtime: str | None = None):
+        from .mongodb import MongoSandbox
+        return MongoSandbox(version, runtime=runtime, image=self.image_for(version))
+
+    def skip_reason(self, sql: str) -> str:
+        return "" if (sql or "").lstrip().startswith("{") else "other_engine"
+
+    def table_access(self, create_sql, name, baseline_sql, rows_estimate=None):
+        return {"table": name, "engine": "mongodb", "order_by": [], "partition_by": "", "rows_estimate": rows_estimate, "filters": []}
+
+
 def sql_dialect(engine: str) -> str:
     """The sqlglot dialect CodeCop reads an engine's statements with (ClickHouse when nothing better is known)."""
     return engine if engine in ("clickhouse", "postgres", "sqlite") else "clickhouse"
@@ -486,8 +526,8 @@ def sandbox_plan(engine_name: str, requested: str | None, source: str = "", *, r
     return {**plan, "image_ok": ok, "image_state": state, "runtime": rt}
 
 
-ENGINES: dict[str, Engine] = {"clickhouse": ClickHouse(), "postgres": Postgres(), "sqlite": Sqlite()}
-ALIASES = {"postgresql": "postgres", "pg": "postgres", "ch": "clickhouse", "sqlite3": "sqlite"}
+ENGINES: dict[str, Engine] = {"clickhouse": ClickHouse(), "postgres": Postgres(), "sqlite": Sqlite(), "mongodb": Mongo()}
+ALIASES = {"postgresql": "postgres", "pg": "postgres", "ch": "clickhouse", "sqlite3": "sqlite", "mongo": "mongodb"}
 
 
 class Unsupported(Engine):

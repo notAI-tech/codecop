@@ -491,13 +491,15 @@ def _without_real_definitions(findings: dict) -> dict:
 
 
 OBSERVED_TEXT_KEPT = "-- the statement production ran stays on the machine that ran the scan ([push] observed_text = false)"
-PUSH_DEFAULTS = {"observed_text": True, "observed_text_max_chars": 20_000, "learnings": True}
+PUSH_DEFAULTS = {"observed_text": True, "observed_text_max_chars": 20_000, "learnings": True, "artifacts": True,
+                 "max_artifact_bytes": 20 * 1024 * 1024}
 
 
 def push_settings(config: dict | None) -> dict:
     """The `[push]` table of codecop.toml: observed_text (upload the normalized text of the statements production ran, default
     true), observed_text_max_chars (each text is cut at this many characters in the upload, default 20000), learnings (upload
-    the repository's learnings, .codecop-learnings/, default true)."""
+    the repository's learnings, .codecop-learnings/, default true), artifacts (upload the evidence files findings name, such
+    as the frontend part's screenshots and probes, default true), max_artifact_bytes (a larger file stays local, default 20 MB)."""
     out = dict(PUSH_DEFAULTS)
     for key, default in PUSH_DEFAULTS.items():
         value = (config or {}).get(key)
@@ -531,7 +533,7 @@ def _without_observed_text(findings: dict) -> dict:
 BUDGET_KEYS = ("billing", "cost_basis", "budget_usd", "budget_basis", "spent_usd", "calls", "calls_failed", "stopped_by_budget",
                "spent_by_step", "planned", "judged_items", "reused_items", "verified_fixes", "cost_per_verified_fix_usd",
                "cost_per_verified_fix_basis", "cost_per_judged_item_usd", "reads_covered_by_verified_fixes", "not_asked", "no_agent", "ledger_total_usd",
-               "verified_by_kind", "stopped_first", "usage_limits")
+               "verified_by_kind", "stopped_first", "usage_limits", "bump")
 LIMIT_KEYS = ("kind", "at", "resets_at", "limit_type")     # stopped_by_usage_limit: the event, never the CLI's message text
 BUDGET_ITEM_KEYS = ("kind", "step", "ref", "label", "file", "line", "share", "path", "units", "est_low_usd", "est_high_usd", "why", "next_step")
 
@@ -552,6 +554,9 @@ def _agent_budget(out_dir: Path, findings: dict | None) -> dict | None:
     return out
 
 
+COVERAGE_UPLOAD_BYTES = 240_000      # under the server's limit for a coverage object (it drops a larger one whole)
+
+
 def _with_repository(cov: dict | None, out_dir: Path) -> dict | None:
     """The coverage object with `repository`: the judged share of every query and write site of the whole repository
     (coverage.repository; for one engine of an `--engine auto` scan, the whole). Counts only: no site rows, no text."""
@@ -566,11 +571,44 @@ def _with_repository(cov: dict | None, out_dir: Path) -> dict | None:
         stored = (((_read(out_dir, "findings") or {}).get("coverage") or {}).get("repository") or {})
         repo_cov["previous_judged_share"] = stored.get("previous_judged_share")
         cov = {**cov, "repository": repo_cov}
+        from .coverage_checked import fit
+        cov = fit(cov, COVERAGE_UPLOAD_BYTES)
     return cov
 
 
+ARTIFACT_TYPES = {"image/png", "image/jpeg", "image/webp", "application/json"}
+
+
+def artifacts_for_upload(out_dir: Path, findings: list, max_bytes: int) -> dict:
+    """The bundle's `artifacts`: each file a finding names in `evidence.artifacts` (inside the out dir, the SHA-256 it was
+    recorded with, at most `max_bytes`), keyed by its SHA-256. A file left out keeps its entry on the finding with
+    `uploaded: false`, so the console says it stayed local."""
+    import base64
+    import hashlib
+    root = Path(out_dir).resolve()
+    out: dict = {}
+    for f in findings or []:
+        for a in ((f.get("evidence") or {}).get("artifacts") or []) if isinstance(f, dict) and isinstance(f.get("evidence"), dict) else []:
+            if not isinstance(a, dict) or not isinstance(a.get("sha256"), str) or not isinstance(a.get("path"), str):
+                continue
+            sha = a["sha256"].lower()
+            if sha in out:
+                continue
+            p = (root / a["path"]).resolve()
+            ctype = a.get("content_type") or ("application/json" if p.suffix == ".json" else "image/png")
+            ok = p.is_relative_to(root) and p.is_file() and ctype in ARTIFACT_TYPES and p.stat().st_size <= max_bytes
+            data = p.read_bytes() if ok else b""
+            if not ok or hashlib.sha256(data).hexdigest() != sha:
+                a["uploaded"] = False
+                continue
+            out[sha] = {"kind": a.get("kind") if a.get("kind") in ("screenshot", "probe") else "probe", "content_type": ctype,
+                        "bytes": len(data), "data_b64": base64.b64encode(data).decode("ascii")}
+    return out
+
+
 def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observed_text: bool = True,
-                 observed_text_max_chars: int = 20_000, learnings_root: Path | None = None) -> tuple[dict, list[dict]]:
+                 observed_text_max_chars: int = 20_000, learnings_root: Path | None = None, artifacts: bool = True,
+                 max_artifact_bytes: int = PUSH_DEFAULTS["max_artifact_bytes"]) -> tuple[dict, list[dict]]:
     """The run bundle and the stage events, from the files a run left on disk.
 
     From a real database (`codecop db pull`) the bundle carries counts and sizes, the call-site tags, and (unless
@@ -685,6 +723,10 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
                     if v.get("basis") == "production":
                         v["sql"] = ""
         bundle["families"] = families
+    from .generalhunt import for_upload as hunt_for_upload     # the hunt's leads (both passes) and what became of each
+    leads = crashlog.guard("bundle: hunt", lambda: hunt_for_upload(out_dir), None, out_dir)
+    if leads:
+        bundle["hunt"] = leads
     # the access-path advisors, both engines, in the one shape (advisors.py; run_bundle.schema.json $defs.table_suggestion)
     from . import advisors
     stage = advisors.wrap(_read(out_dir, "advisor") or (_read(out_dir.parent, "advisor") if not (out_dir / "inventory.json").exists() else None))
@@ -718,6 +760,10 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
                                                                # schema_source: the table names and their statement counts
                                                                **{k: q[k] for k in ("tables", "table_statements") if k in q}}
                                                              for q in asked][:200]}
+    from . import checks
+    asked = crashlog.guard("bundle: checks", lambda: checks.bundle_section(out_dir), None, out_dir)    # what the scan could not settle
+    if asked:
+        bundle["checks"] = asked
     from . import testdata
     if testdata.mode() == "local":
         # this machine's saved test data, as metadata (names, counts, sizes; never rows): the console lists it as laptop only
@@ -727,6 +773,11 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
     for k in ("patterns", "groups"):
         if k in bundle and bundle[k] is None:
             del bundle[k]
+    if artifacts and bundle.get("findings"):      # the evidence files findings name (the frontend part's screenshots, probes)
+        files = crashlog.guard("bundle: artifacts", lambda: artifacts_for_upload(out_dir, bundle["findings"].get("findings") or [],
+                                                                               max_artifact_bytes), None, out_dir)
+        if files:
+            bundle["artifacts"] = files
     if bundle.get("findings") and crashlog.lines(out_dir):
         bundle["findings"]["could_not_finish"] = crashlog.lines(out_dir)     # what was left out above is named too
     return bundle, events
@@ -746,6 +797,10 @@ def describe_upload(bundle: dict, packed: "Packed | None" = None) -> list[str]:
         f = bundle["findings"]
         lines.append(f"{len(f['findings'])} findings: the agent's explanation, the benchmarked SQL, setup statements, plans and measurements")
         lines.append(f"The data profile for {len(f.get('profile', []))} tables (estimated sizes and value distributions, no rows)")
+    if bundle.get("artifacts"):
+        n = sum(int(a.get("bytes") or 0) for a in bundle["artifacts"].values())
+        lines.append(f"{len(bundle['artifacts'])} evidence file(s), {n:,} bytes: screenshots of the rendered interface and JSON probes "
+                     "([push] artifacts = false keeps them local)")
     if bundle.get("test_data"):
         lines.append(f"Saved test data on this machine: {len(bundle['test_data'])} record(s) of generated data (table names, row "
                      "counts, sizes, when made; no rows)")

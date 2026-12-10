@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import docker as dk
+from . import agentenv, docker as dk
 from .events import EventsTail, Sink, now
 from .phases import PhaseResult, load_phases
 from .redact import Redactor, secret_values
@@ -195,6 +195,7 @@ class JobOptions:
     sandbox_allow: list[str] = field(default_factory=lambda: ["clickhouse/clickhouse-server", "postgres"])
     sandbox_max_containers: int = 4
     gateway_networks: list[str] = field(default_factory=list)
+    gateway_security_opts: list[str] = field(default_factory=list)
     io_device: str = ""
     io_write_bps: int = 0
     io_read_bps: int = 0
@@ -231,13 +232,14 @@ class JobContext:
         self.seed_from = ""
         self.base_out = ""
         self.fetched: dict = {}
+        self.package_sources: list = []          # the frontend part's package sources cloned by fetch (phases/fetch.py)
         self.audit_exec = opts.audit_exec
         # the console the gateway's /codecop route forwards to: the runner's override (a console on this host, as a
         # container reaches it), else the job document's console.url
         self.console_url = opts.console_url or (self.job.get("console") or {}).get("url") or ""
         self.console = bool(self.console_url and (self.secrets.get("console") or {}).get("token"))
         self.image = (doc.get("images") or {}).get("job") or opts.job_image
-        has_key = bool((self.secrets.get("agent") or {}).get("key"))
+        has_key = agentenv.has_credentials(self.job, self.secrets.get("agent"))
         self.agent_mode = "agent" if self.job.get("agent_mode", "agent") == "agent" and has_key else "free"
         self.phase = "prepare"
         self.cancel_reason = ""
@@ -246,6 +248,7 @@ class JobContext:
         self.deadline = time.monotonic() + limits.timeout_seconds
         self.containers: list[str] = []
         self.step_exits: dict = {}
+        self.map_report: dict | None = None     # a map job: its mode, steps and spend per step (phases/archmap.py)
         self.oom_roles: list[str] = []      # phase containers the kernel stopped for memory (State.OOMKilled)
         self.out_is_state = False           # /out is the repository's state volume: it outlives the job
         self.input_bundle = None            # prove: a callable returning input.tar.gz (the worker downloads it)
@@ -301,11 +304,13 @@ class JobContext:
         name = self.cname(role)
         self.docker.run("rm", "-f", "-v", name, check=False)
         lim = self.limits
+        # the tmpfs owner: Docker takes uid=, Podman refuses it and chowns to the container's user with U
+        own = ",U" if os.path.basename(self.docker.bin).startswith("podman") else ",uid=" + user.split(":")[0]
         args = ["create", "--name", name, "--user", user, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--pids-limit", str(self.opts.pids_limit), *self.io_args(),
                 "--cpus", f"{lim.job_cpus:g}", "--memory", str(lim.job_memory_bytes), "--memory-swap", str(lim.job_memory_bytes),
-                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=2g", "--tmpfs", "/home/codecop:rw,nosuid,nodev,size=1g,uid=" + user.split(":")[0],
-                "--tmpfs", "/work:rw,noexec,nosuid,nodev,size=64m,uid=" + user.split(":")[0], "-w", "/work",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=2g", "--tmpfs", "/home/codecop:rw,nosuid,nodev,size=1g" + own,
+                "--tmpfs", "/work:rw,noexec,nosuid,nodev,size=64m" + own, "-w", "/work",
                 "--label", f"{dk.ROLE_LABEL}={role}"]
         for k, v in self.labels.items():
             args += ["--label", f"{k}={v}"]
@@ -399,6 +404,12 @@ class JobContext:
             # of the job with a way out besides the gateway; the run container itself has no network
             self.networks["pip"] = f"qj-{jid}-pip"
             self.docker.network_create(self.networks["pip"], labels, internal=False)
+        if (self.secrets.get("npmrc") or {}).get("text") and self.job.get("kind") in ("scan", "pr_scan") \
+                and not (self.job.get("pr") or {}).get("fork"):
+            # a private registry's .npmrc (the frontend part's Node install): an internal network whose only way out is
+            # the gateway's proxy to the registry hosts the file names (gateway.py); the Docker filter adds the file
+            self.networks["npm"] = f"qj-{jid}-npm"
+            self.docker.network_create(self.networks["npm"], labels, internal=True)
         vlabels = {**self.labels}
         self.volumes["src"] = f"qj-{jid}-src"
         self.docker.volume_create(self.volumes["src"], {**vlabels, dk.ROLE_LABEL: "src"})
@@ -411,6 +422,10 @@ class JobContext:
         default_branch = repo.get("default_branch") or ""
         ref = self.job.get("ref") or ""
         on_default = ref in ("", "HEAD", default_branch, f"refs/heads/{default_branch}")
+        # a scoped job (some folders only) never shares the repository's state: its stages would pass for the whole one's
+        scoped = bool((self.job.get("scope") or {}).get("paths"))
+        if scoped:
+            state = ""
         if state and self.opts.use_state_volume and self.job.get("kind") == "scan" and on_default:
             if not self.docker.exists("volume", state):
                 self.docker.volume_create(state, {dk.LABEL: "1", dk.RUNNER_LABEL: self.opts.runner_id,
@@ -421,7 +436,10 @@ class JobContext:
         else:
             self.volumes["out"] = f"qj-{jid}-out"
             self.docker.volume_create(self.volumes["out"], {**vlabels, dk.ROLE_LABEL: "out"})
-            if state and self.opts.use_state_volume and self.docker.exists("volume", state):
+            # a scan of a branch or pull request reuses the default branch's state; a build or proof job never reads it
+            # (and a seeded agent_ledger.json would hide its own spend)
+            if state and self.opts.use_state_volume and self.job.get("kind") in ("scan", "pr_scan") \
+                    and self.docker.exists("volume", state):
                 self.seed_from = state
                 if not self.console:
                     self.base_out = state       # no console to ask for the base run: the default branch's last local scan
@@ -439,6 +457,8 @@ class JobContext:
                 "--pids-limit", "512", "--cpus", "1", "--memory", "512m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
                 "--add-host", "host.docker.internal:host-gateway",
                 "-v", f"{sock}:/var/run/docker.sock", "--label", f"{dk.ROLE_LABEL}=gateway"]
+        for opt in self.opts.gateway_security_opts:
+            args += ["--security-opt", opt]
         for k, v in self.labels.items():
             args += ["--label", f"{k}={v}"]
         args += [self.opts.runner_image, "codecop-runner", "gateway"]
@@ -446,6 +466,8 @@ class JobContext:
         self.docker.run("network", "connect", "--alias", "gateway", self.networks["ctl"], name)
         if "db" in self.networks:
             self.docker.run("network", "connect", "--alias", "gateway", self.networks["db"], name)
+        if "npm" in self.networks:
+            self.docker.run("network", "connect", "--alias", "gateway", self.networks["npm"], name)
         for net in self.opts.gateway_networks:
             self.docker.run("network", "connect", net, name)
         self.containers.append(name)
@@ -453,7 +475,12 @@ class JobContext:
         config = {
             "self": name, "ctl_network": self.networks["ctl"], "console_url": self.console_url if self.console else "",
             "secrets": {"git": self.secrets.get("git") or {}, "agent": agent if self.agent_mode == "agent" else {},
-                        "console": self.secrets.get("console") or {}},
+                        "console": self.secrets.get("console") or {},
+                        "npmrc": self.secrets.get("npmrc") or {} if "npm" in self.networks else {},
+                        "git_sources": self.secrets.get("git_sources") or []},
+            "npm_proxy": {"network": self.networks["npm"], "port": 3128,
+                          "hosts": list((((self.job.get("frontend") or {}).get("npmrc") or {}).get("hosts") or []))}
+            if "npm" in self.networks else {},
             "routes": [],
             "docker": {"job_id": self.job["id"], "runner_id": self.opts.runner_id, "org_id": str(self.job.get("org_id", "")),
                        "network": self.networks["sbx"], "install_network": self.networks.get("pip", ""),
@@ -528,6 +555,36 @@ def ledger_spend(files: dict[str, bytes], before: dict[str, int]) -> float:
         for r in runs[before.get(path, 0):]:
             total += sum(float(c.get("cost_usd") or 0) for c in r.get("calls") or [])
     return round(total, 4)
+
+
+def ledger_bump(files: dict[str, bytes], before: dict[str, int]) -> dict | None:
+    """What this job's runs spent past their budget by the CLI's bump (calls' past_budget_usd), and for which issues
+    (the leads and findings those calls worked on): {used_usd, for}. None when nothing passed the budget."""
+    used, refs = 0.0, []
+    for path, raw in files.items():
+        if not path.endswith("agent_ledger.json"):
+            continue
+        try:
+            runs = json.loads(raw).get("runs") or []
+        except (ValueError, AttributeError):
+            continue
+        for r in runs[before.get(path, 0):]:
+            for c in r.get("calls") or []:
+                past = c.get("past_budget_usd")
+                if isinstance(past, (int, float)) and not isinstance(past, bool) and past > 0:
+                    used += float(past)
+                    refs += [x for x in str(c.get("about") or "").split(", ") if x and x not in refs]
+    return {"used_usd": round(used, 4), "for": [x[:40] for x in refs[:50]]} if used > 0 else None
+
+
+def budget_short(files: dict[str, bytes]) -> dict | None:
+    """What the scan left because money ran out (the CLI's top-level budget_short.json: parts with their estimate), or None."""
+    raw = files.get("budget_short.json")
+    try:
+        doc = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get("parts"), list) and doc["parts"] else None
 
 
 def warning_count(files: dict) -> int:
@@ -619,6 +676,8 @@ class Job:
                     reason = ctx.cancel_reason
             res = self._phase("publish", self.publish)
             spent = ledger_spend(self.out_files, before)
+            self.bump = ledger_bump(self.out_files, before)
+            self.short = budget_short(self.out_files) if state == "succeeded" else None
             warnings = warning_count(getattr(self, "out_files", None) or {})
             if state == "succeeded" and warnings:
                 reason = f"{warnings} warning(s): internal errors"[:40]     # the items in incomplete.json, tracebacks in errors.log
@@ -666,11 +725,14 @@ class Job:
 
     def _finish(self, state: str, reason: str, exit_code, spent: float) -> dict:
         summary = {"state": state, "state_reason": reason, "phases": self.phases, "spent_usd": spent,
+                   **({"bump": self.bump} if getattr(self, "bump", None) else {}),
+                   **({"budget_short": self.short} if getattr(self, "short", None) else {}),
                    **({"retry": True} if getattr(self, "retry", False) and state == "failed" else {}),
                    "exit_code": exit_code, "fetched": self.ctx.fetched, "agent_mode": self.ctx.agent_mode,
                    "limits": self.ctx.limits.to_dict(), "steps": self.ctx.step_exits,
                    "warnings": warning_count(getattr(self, "out_files", None) or {}),
                    **({"test_data": self.ctx.testdata.report} if self.ctx.testdata and self.ctx.testdata.report else {}),
+                   **({"map": self.ctx.map_report} if self.ctx.map_report else {}),
                    "gateway": (self.ctx.gateway.stats if self.ctx.gateway else {})}
         self.artifacts["summary.json"] = json.dumps(summary, indent=1).encode()
         self.sink.event("publish", f"job.{state}", message=reason)

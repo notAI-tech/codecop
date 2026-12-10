@@ -65,6 +65,30 @@ def test_level_precedence(tmp_path, monkeypatch, env, repo_level, user_level, wa
         assert pol["settings"]["timeout_s"] == 5                                    # a lower limit is taken
 
 
+def test_every_language_gets_the_same_isolation(tmp_path, monkeypatch):
+    """The Node and Go containers are started with exactly the Python container's flags: only the image, the input and PID 1's
+    command differ."""
+    started = {}
+
+    def fake(rt, args, name, timeout_s):
+        cut = next(i for i, a in enumerate(args) if a in images)
+        started[args[cut]] = [a for i, a in enumerate(args[:cut]) if not a.startswith("CODECOP_IN_") and not (a == "-e" and args[i + 1].startswith("CODECOP_IN_"))]
+        return 0, b"", False
+    monkeypatch.setattr(X, "_detached", fake)
+    monkeypatch.setattr(X, "runtime", lambda: "docker")
+    monkeypatch.setenv("CODECOP_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("CODECOP_CONFIG", raising=False)
+    monkeypatch.setattr(X.Exec, "go_cache", lambda self: "")
+    ex = X.Exec(tmp_path, None)
+    images = {ex.st[lang["image"]] for lang in X.LANGS.values()}
+    for lang in X.LANGS:
+        ex.run(op="probe", plan={}, snippet="", imports=[], lang=lang)
+    assert started[ex.st["image"]] == started[ex.st["node_image"]] == started[ex.st["go_image"]] == X.isolation_args(ex.st, "exec")
+    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges", "65534:65534"):
+        assert flag in started[ex.st["node_image"]]
+
+
 @pytest.mark.parametrize("path", [".env", "app/.env.local", "envs/prod.txt", "certs/server.key", "a.pem", ".git/config"])
 def test_input_refuses_env_and_key_files(path):
     with pytest.raises(IsolationError):
@@ -130,3 +154,20 @@ def test_hostile_snippets_in_the_exec_container(tmp_path, monkeypatch, name):
         assert r["code"] == want_code, (name, r)
     texts = "".join(p.read_text(errors="replace") for p in (tmp_path / "out").rglob("*") if p.is_file())
     assert "ignore previous instructions" not in texts and "codecop-fixture-secret" not in texts
+
+
+def test_render_stage_copies_no_secret_and_renders_isolated(tmp_path):
+    """The frontend part's render sandbox (codecop/uirender): the copy into the volume leaves out env and key files, the
+    package manager's config and other checkouts' outputs; the render container has no network, a read-only root, no
+    capabilities and is not root."""
+    from codecop.uirender import settings
+    from codecop.uirender.run import container_args
+    from codecop.uirender.stage import files
+    for rel in ("package.json", "pnpm-lock.yaml", "src/App.tsx", ".env", "app/.env.local", "certs/server.key", ".npmrc",
+                ".yarnrc.yml", ".pnpmfile.cjs", "node_modules/x/index.js", ".next/cache/a", ".git/config"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x")
+    keep, _, _ = files(tmp_path, settings())
+    assert sorted(map(str, keep)) == ["package.json", "pnpm-lock.yaml", "src/App.tsx"]
+    args = " ".join(container_args("docker", settings(), "v"))
+    assert all(a in args for a in ("--network none", "--read-only", "--cap-drop ALL", "--user 1000:1000", "no-new-privileges"))

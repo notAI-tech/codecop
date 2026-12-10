@@ -14,13 +14,15 @@
   sample     rows fetched and then sampled by the code (`random.sample(rows, k)`, result_use `sample`): the same-size
              uniform sample drawn in the database (row_number() OVER (ORDER BY random())), every row one of the
              statement's, only the sample sent.
+  distinct / tally   rows the code only reduces to a distinct count or to counts and sums (result_use `distinct` /
+             `tally`): the aggregate in the database (reduce.py).
 """
 
 from __future__ import annotations
 
 import re
 
-from . import candidate_for, candidates_by_site, done, site_plan, unbound
+from . import candidate_for, candidates_by_site, done, mongocount, reduce, site_plan, unbound
 from .common import faster, find_top, less, number, reads, split_select
 
 COUNT_ONLY = re.compile(r"^\s*count\s*\(\s*(?:\*|1)?\s*\)(?:\s*(?:::\s*\w+))?(?:\s+AS\s+[\w\"`]+)?\s*$", re.I)
@@ -59,6 +61,19 @@ def _code_use(s: dict) -> str | None:
     return None
 
 
+def unique_filter(sql: str, defs: dict) -> str:
+    """The columns of a primary or unique key of its table that a statement compares, every one, for equality with a
+    parameter or a literal ('' when none): the statement returns at most one row."""
+    from ..writes import unique_keys
+    if re.search(r"\bJOIN\b", sql, re.I):
+        return ""
+    for d in (defs or {}).values():
+        for key in sorted(unique_keys(d), key=lambda k: (len(k), k)):
+            if all(re.search(rf"(?<![\w$]){re.escape(col)}[\"`\]]?\s*=\s*(?:\{{|\$\d|\?|:\w|%s|'|\d)", sql, re.I) for col in key):
+                return ", ".join(key)
+    return ""
+
+
 def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
     engine = rank.get("engine") or ""
     sites = [s for s in inventory.get("call_sites") or [] if not s.get("is_test") and s.get("statement") == "select"]
@@ -70,9 +85,12 @@ def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
         sql = s.get("sql") or ""
         head = sql[:find_top(sql, "FROM")] if find_top(sql, "FROM") > 0 else sql[:200]
         use = _code_use(s)
+        red = reduce.code_use(s) if not use else None
         shape = None
         if use:
             shape = use
+        elif red:
+            shape = red[0]
         elif re.search(r"^\s*SELECT\s+count\s*\(\s*DISTINCT\b", sql, re.I) and (s.get("engine") or engine) == "postgres":
             shape = "distinct"
         elif (s.get("engine") or engine) == "clickhouse" and CH_EXACT.search(head):
@@ -87,14 +105,17 @@ def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
         if shape == "total":
             plan["beside"] = _page_beside(s, sites) or {}
             plan["told"] = _total_use(s) or {}
-        if shape in ("length", "sample"):
+        if red:
+            plan["library"] = (s.get("orm") or {}).get("library") or ""
+        if shape in ("length", "sample") + tuple(reduce.SHAPES):
             plan["uses"] = [{k: u.get(k) for k in ("hop", "file", "line", "function", "use", "test")}
                             for u in (s.get("result_use") or {}).get("callers") or []][:6]
         if s.get("engine") and engine and s["engine"] != engine:
             plan["skip"] = "other_engine_run"
             out.append(plan)
             continue
-        cand, synth = candidate_for(s, rank, inventory, by_site)
+        mongo = (s.get("engine") or engine) == "mongodb"
+        cand, synth = (mongocount.candidate(s, rank), False) if mongo else candidate_for(s, rank, inventory, by_site)
         if cand is None:
             plan["skip"] = "statement_known_at_run_time" if s.get("obtained") == "partial" or "«" in sql else "no_candidate"
             out.append(plan)
@@ -102,10 +123,22 @@ def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
         plan["cand"], plan["synthesized"] = cand, synth
         plan["tables"] = sorted({t.split(".")[-1].lower().replace('"', "") for t in cand.get("tables") or []}) or plan["tables"]
         plan["defs"] = {t: d for t, d in defs.items() if t in plan["tables"]}
-        v, why = variant(cand["baseline_sql"], engine, shape, cfg)
-        if v is None:
+        if red:
+            from .keyset import _walk
+            v, why = reduce.variant(cand["baseline_sql"], red[0], red[1], reduce.client_cap(s), bool(_walk(s)), s.get("engine") or engine)
+        elif mongo:
+            v, why = mongocount.count_variant(cand["baseline_sql"]) if shape == "length" else (None, f"no {shape} form written for mongodb")
+        else:
+            v, why = variant(cand["baseline_sql"], engine, shape, cfg)
+        if mongo and v:
+            v["model"] = str(s.get("sink") or "").rsplit(".", 1)[0] or (s.get("orm") or {}).get("model_or_table") or ""
+        one = ((mongocount.unique_filter if mongo else unique_filter)(cand["baseline_sql"], plan["defs"])
+               if shape in ("length",) + tuple(reduce.SHAPES) else "")
+        if one:     # a filter on a unique column returns at most one row: nothing to count, and duplicates cannot be generated
+            plan["skip"], plan["why"] = "no_candidate", f"filters on the unique column {one}: at most one row"
+        elif v is None:
             plan["skip"], plan["why"] = "no_candidate", why
-        elif unbound(cand):
+        elif not mongo and unbound(cand):       # a MongoDB command's run-time values are bound in the sandbox
             plan["skip"] = "statement_known_at_run_time"
         else:
             plan["variant"] = v
@@ -163,12 +196,14 @@ def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
     if plan.get("variant") is None:
         return {"skip": plan.get("skip") or "no_candidate"}
     cand, v = plan["cand"], plan["variant"]
-    params = params_for(sb, cand, profile)
+    params = params_for(sb, cand, profile, plan.get("defs"))
     if params is None:
         return {"skip": "sandbox_could_not_run", "error": "no value for a parameter in the sandbox's rows"}
     froz = getattr(sb, "frozen", lambda x: x)
     runs = max(int(cfg["runs"]), 1)
     pg = getattr(sb, "engine", "") == "postgres"
+    if v["form"] in reduce.FORMS:
+        return reduce.run(sb, plan, cfg, params, runs)
     if pg and hasattr(sb, "_psql"):
         return _run_pg(sb, plan, cfg, params, runs)
     out: dict = {}
@@ -187,7 +222,8 @@ def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
     elif v["form"] == "uniq":
         out["compare"] = _uniq_error(base_rows, var_rows)
     elif v["form"] == "count_in_database":
-        out["statement_rows"], out["variant_number"] = len(base_rows), number(var_rows)
+        # (a MongoDB $group returns no document when nothing matches)
+        out["statement_rows"], out["variant_number"] = len(base_rows), number(var_rows) if var_rows else 0
     elif v["form"] == "sample_in_database":
         bag = {}
         for r in base_rows:
@@ -206,6 +242,8 @@ def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
                                  "after": number(sb.rows(froz(q.format(render_params(v["sql"], params)))))}
         except Exception:       # noqa: BLE001
             pass
+    elif b.result_bytes is not None and a.result_bytes is not None:       # the bytes of the result, where the server counts them
+        out["bytes_sent"] = {"before": int(b.result_bytes), "after": int(a.result_bytes)}
     out["pages"] = bool(getattr(sb, "pages_decide", pg))
     out["summary"] = _summary(v, out)
     return out
@@ -270,17 +308,25 @@ def _uniq_error(base: list[dict], var: list[dict]) -> dict:
 
 def _summary(v: dict, r: dict) -> str:
     b, a = r.get("before") or {}, r.get("after") or {}
+    if "keys_examined" in b:
+        sent = r.get("bytes_sent") or {}
+        return (f"{v['form']}: documents examined {b.get('read_rows', 0):,} -> {a.get('read_rows', 0):,}, index keys examined "
+                f"{b['keys_examined']:,} -> {a.get('keys_examined', 0):,}, bytes sent {sent.get('before', 0):,} -> {sent.get('after', 0):,}, "
+                f"{b.get('duration_ms', 0)} -> {a.get('duration_ms', 0)} ms")
     return (f"{v['form']}: read {b.get('read_bytes', 0):,} -> {a.get('read_bytes', 0):,} B, rows {b.get('read_rows', 0):,} -> "
             f"{a.get('read_rows', 0):,}, {b.get('duration_ms', 0)} -> {a.get('duration_ms', 0)} ms")
 
 
 def outcome(plan: dict, r: dict) -> dict:
     v = plan["variant"]
+    if v["form"] in reduce.FORMS:
+        return reduce.outcome(plan, r)
     b, a = r.get("before") or {}, r.get("after") or {}
     if not b.get("ok") or not a.get("ok"):
         return done("sandbox_could_not_run", error=(b.get("error") or a.get("error") or "")[:200])
     gain = {"read_bytes": [b.get("read_bytes"), a.get("read_bytes")], "read_rows": [b.get("read_rows"), a.get("read_rows")],
-            "duration_ms": [b.get("duration_ms"), a.get("duration_ms")]}
+            "duration_ms": [b.get("duration_ms"), a.get("duration_ms")],
+            **({"keys_examined": [b["keys_examined"], a.get("keys_examined")]} if "keys_examined" in b else {})}
     if v["form"] == "capped":
         n = r.get("statement_number")
         ev = dict(total=n, cap=v["cap"], shown=r.get("variant_number"), **gain,

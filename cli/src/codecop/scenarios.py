@@ -161,6 +161,9 @@ def statements(inventory: dict | None, facts=None, engine: str | None = None) ->
     for s in (inventory or {}).get("call_sites") or []:
         if s.get("is_test") or s.get("statement") != "select" or not (s.get("sql") or "").strip():
             continue
+        if s.get("engine") == "mongodb":
+            continue            # a MongoDB command (JSON), not SQL: the scenario rules read SQL
+
         out.append({"ref": f"site:{s.get('id')}", "sql_from": "orm" if s.get("resolution") == "orm" else "code", "located": "site",
                     "engine": s.get("engine") or "", "text": s["sql"], "site_ids": [s.get("id")], "hash": None,
                     "file": s.get("file"), "line": s.get("line"), "symbol": s.get("symbol"), "role": s.get("role"),

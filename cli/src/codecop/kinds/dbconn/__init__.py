@@ -16,7 +16,8 @@ session: `statement_timeout` (or a driver's own: asyncpg `command_timeout`, node
   connection_per_task    a SQLAlchemy `NullPool` engine (or a driver `connect` inside a function) on a job, consumer or
                          request path: a new connection, its handshake and its server process, for every task. harm:
                          speed. The only one measured: N statements each on a new connection against N on one connection,
-                         in a PostgreSQL sandbox (the transaction kind's), per-call time beyond the spread.
+                         in a PostgreSQL sandbox (the transaction kind's), per-call time beyond the spread. Also a
+                         Django settings module with no CONN_MAX_AGE (django.py): a connection per request.
 
 The first three are risk findings ("Needs another fix", nothing measured: the fix is a setting); they are never wins.
 SQLite's busy timeout and WAL are the transaction kind's (`sqlite_no_wal_timeout`).
@@ -31,7 +32,7 @@ from pathlib import Path
 
 from .. import Kind, finding, measure, outcome, proof, register, sameness
 
-SCENARIOS = ("no_statement_timeout", "no_max_execution_time", "unbounded_pool", "connection_per_task")
+SCENARIOS = ("no_statement_timeout", "no_max_execution_time", "unbounded_pool", "connection_per_task", "no_pool_wait_timeout")
 DEFAULTS = {"calls": 40, "runs": 5, "min_gain": 1.3, "max_sites": 2000, "max_call_lines": 40}
 CLIENTS = [
     # (language, regex of the call, client, engine)
@@ -41,6 +42,7 @@ CLIENTS = [
     ("go", re.compile(r"\bpgxpool\.(New|NewWithConfig)\s*\("), "pgxpool", "postgres"),
     ("go", re.compile(r"\bpgx\.Connect(?:Config)?\s*\("), "pgx", "postgres"),
     ("go", re.compile(r"\bsql\.Open(?:DB)?\s*\("), "database/sql", "sql"),
+    ("go", re.compile(r"\bgorm\.Open\s*\("), "gorm", "sql"),       # GORM keeps a database/sql pool underneath
     ("typescript", re.compile(r"\bnew\s+(?:pg\.)?(Pool|Client)\s*\("), "node-postgres", "postgres"),
     ("typescript", re.compile(r"\bnew\s+PrismaClient\s*\("), "prisma", "sql"),
     ("typescript", re.compile(r"\bcreateClient\s*\("), "clickhouse-js", "clickhouse"),
@@ -51,8 +53,11 @@ TIMEOUT_WORDS = {"postgres": re.compile(r"statement_timeout|command_timeout|quer
                  "clickhouse": re.compile(r"max_execution_time")}
 OTHER_WORDS = {"lock_timeout": re.compile(r"lock_timeout"), "idle_in_transaction_session_timeout": re.compile(r"idle_in_transaction_session_timeout")}
 CONFIG_EXT = (".sql", ".yaml", ".yml", ".toml", ".ini", ".conf", ".json", ".prisma")
-ONE_OFF_PATH = re.compile(r"/(?:migrations?|scripts?|seeds?|seeders?|tools?|bin|examples?|benchmarks?|health-?checks?)/|/cmd/(?!server|api|app|web)[\w-]+/", re.I)
+ONE_OFF_PATH = re.compile(r"/(?:migrations?|scripts?|seeds?|seeders?|tools?|bin|examples?|benchmarks?|health-?checks?)/|/cmd/(?!server|api|app|web)[\w-]+/"
+                          r"|/(?:seeds?|seeders?|seed[_-][\w-]*|fixtures?)\.(?:[cm]?[jt]s|py|rb)$", re.I)
 SKIP_DIRS = {"node_modules", "vendor", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next"}
+TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|testdata|fixtures|e2e|examples?|scripts?|testservice|testutils?|testing|testhelpers?|mocks?)(/|$)"
+                       r"|_test\.go$|\.(test|spec)\.[jt]sx?$|(^|/)test_[^/]*\.py$|(^|/)conftest\.py$")
 
 
 def settings_of(cfg: dict | None) -> dict:
@@ -81,6 +86,9 @@ def _call_text(lines: list[str], i: int, max_lines: int) -> str:
 
 
 def _engine_of(client: str, text: str, file_text: str) -> str:
+    if client == "gorm":
+        # the dialector is often chosen above the call (`dialector = postgres.Open(dsn)`): the file's PostgreSQL driver says so
+        return "postgres" if re.search(r"gorm\.io/driver/postgres|\bpostgres\.(?:Open|New)\(", file_text) else "other"
     if client == "database/sql":
         # the driver named in the call decides; the file's other drivers do not (one file often opens several)
         if re.search(r"sql\.Open\(\s*\"(?:mysql|sqlite3?|sqlserver|mssql|clickhouse)\"", text) or re.search(r"sqlite|mysql", text, re.I):
@@ -105,8 +113,7 @@ def discover_sites(root: Path, by_lang: dict, cfg: dict) -> list[dict]:
         if not lk:
             continue
         for rel in files:
-            if re.search(r"(^|/)(tests?|__tests__|testdata|fixtures|e2e|examples?|scripts?|testservice|testutils?|testing|testhelpers?|mocks?)(/|$)"
-                         r"|_test\.go$|\.(test|spec)\.[jt]sx?$|(^|/)test_[^/]*\.py$|(^|/)conftest\.py$", rel):
+            if TEST_PATH.search(rel):
                 continue
             try:
                 text = (Path(root) / rel).read_text(errors="replace")
@@ -145,6 +152,11 @@ def discover_sites(root: Path, by_lang: dict, cfg: dict) -> list[dict]:
                                 "file_has_tasks": bool(re.search(r"@(?:\w+\.)?(?:task|shared_task)\b|\bcelery\b|@router\.|@app\.(?:get|post)", text)),
                                 "indented": fn_level, "pool_guard": pool_guard(text, client, call)})
                     break
+    # Java and Rust: a module per language (java.py: HikariCP, Spring datasource config, JDBC; rust.py: sqlx, deadpool, bb8)
+    from . import django, java, rust
+    out += java.sites(Path(root), by_lang, cfg, TEST_PATH, pool_guard, SKIP_DIRS)
+    out += rust.sites(Path(root), by_lang, cfg, TEST_PATH, pool_guard)
+    out += django.sites(Path(root), by_lang, cfg, TEST_PATH)      # django.py: DATABASES with no connection kept between requests
     return out[: int(cfg["max_sites"])]
 
 
@@ -215,7 +227,9 @@ def evidence(root: Path, by_lang: dict) -> dict:
     found: dict[str, list[str]] = {"postgres": [], "clickhouse": [], **{k: [] for k in OTHER_WORDS}}
     files = [f for fs in (by_lang or {}).values() for f in fs]
     root = Path(root)
-    for p in _config_files(root):
+    from . import java
+    has_java = bool((by_lang or {}).get("java"))
+    for p in _config_files(root, CONFIG_EXT + java.CONFIG_EXT if has_java else CONFIG_EXT):
         files.append(str(p.relative_to(root)))
     for rel in dict.fromkeys(files):
         if "/.env" in "/" + rel or rel.startswith(".env"):
@@ -230,15 +244,18 @@ def evidence(root: Path, by_lang: dict) -> dict:
             for key, rx in list(TIMEOUT_WORDS.items()) + list(OTHER_WORDS.items()):
                 if rx.search(line) and len(found[key]) < 20:
                     found[key].append(f"{rel}:{i + 1}")
+            if has_java and rel.endswith(java.TIMEOUT_FILES) and java.TIMEOUT_WORDS.search(line) and len(found["postgres"]) < 20 \
+                    and f"{rel}:{i + 1}" not in found["postgres"]:
+                found["postgres"].append(f"{rel}:{i + 1}")       # setQueryTimeout, socketTimeout, a JPA or Spring timeout
     return found
 
 
-def _config_files(root: Path):
+def _config_files(root: Path, exts=CONFIG_EXT):
     import os
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
         for f in files:
-            if f.endswith(CONFIG_EXT) and not f.startswith(".env"):
+            if f.endswith(exts) and not f.startswith(".env"):
                 p = Path(dirpath) / f
                 try:
                     if p.stat().st_size <= 2_000_000:
@@ -252,17 +269,21 @@ def classify(sites: list[dict], ev: dict) -> list[dict]:
     for s in sites:
         call = s.get("call") or ""
         if s["engine"] == "postgres":
-            own = bool(TIMEOUT_WORDS["postgres"].search(call))
-            if not own and not ev.get("postgres"):
+            own = bool(TIMEOUT_WORDS["postgres"].search(call)) or bool(s.get("own_timeout"))
+            if not own and not ev.get("postgres") and not s.get("per_request"):
                 missing = ["statement_timeout"] + [k for k in OTHER_WORDS if not ev.get(k)]
                 out.append({**s, "scenario": "no_statement_timeout", "missing": missing})
-            if s["client"] == "database/sql" and not s.get("file_sets_max_open"):
+            if s["client"] in ("database/sql", "gorm") and not s.get("file_sets_max_open"):
                 out.append({**s, "scenario": "unbounded_pool"})
             per_task = (s["client"] == "sqlalchemy" and s.get("nullpool") and s.get("file_has_tasks")) or \
                        (s["client"] in ("asyncpg", "psycopg", "pgx", "node-postgres") and s.get("in_function")
-                        and not re.search(r"pool", call, re.I) and s.get("on_path"))
+                        and not re.search(r"pool", call, re.I) and s.get("on_path")) or \
+                       bool(s.get("per_call") and s.get("on_path")) or \
+                       bool(s.get("per_request"))      # java.py, rust.py: built in a function that runs per task; django.py: per request
             if per_task:
                 out.append({**s, "scenario": "connection_per_task"})
+            if s.get("pool_wait") == "forever":
+                out.append({**s, "scenario": "no_pool_wait_timeout"})
         elif s["engine"] == "clickhouse":
             if not TIMEOUT_WORDS["clickhouse"].search(call) and not ev.get("clickhouse"):
                 out.append({**s, "scenario": "no_max_execution_time",
@@ -279,11 +300,14 @@ class DbConn(Kind):
     items_per_call = 6
     # one harm for every scenario of the kind: the finding's reason says which bound is missing (a statement timeout, a
     # pool limit, a connection per task); a bounded pool is never called unbounded here
+    harm_is_bug = False
     harm_words = {"correctness": "can hang or run out of connections: a statement, the pool or a connection per task is not bounded (the reason says which)"}
     reasons = {
-        "dbconn.no_statement_timeout": ("blocked", "can hang: no statement timeout is set in the code, the connection options or the SQL"),
-        "dbconn.no_max_execution_time": ("blocked", "can hang: no max_execution_time; a client timeout leaves the server running"),
-        "dbconn.unbounded_pool": ("blocked", "no limit on open connections (database/sql's default)"),
+        # read from the code, never measured: worth a look (flagged as a risk), not "Problem found, no fix yet"
+        "dbconn.no_statement_timeout": ("not_judged", "can hang: no statement timeout is set in the code, the connection options or the SQL"),
+        "dbconn.no_max_execution_time": ("not_judged", "can hang: no max_execution_time; a client timeout leaves the server running"),
+        "dbconn.unbounded_pool": ("not_judged", "no limit on open connections (database/sql's default)"),
+        "dbconn.no_pool_wait_timeout": ("not_judged", "can hang: a task waits for a free pooled connection with no time limit"),
         "dbconn.connection_measured": ("not_judged", "connection cost measured; the sandbox could not show a gain beyond the spread"),
         "dbconn.pool_breaks_task": ("blocked", "a new connection per task costs time, and a shared pool is the wrong fix here: "
                                               "the task's event loop or process does not outlive it, or the code states why it has none"),
@@ -338,33 +362,38 @@ class DbConn(Kind):
         for c in cands:
             sc = c["scenario"]
             site = {"file": c["file"], "line": c["line"], "symbol": c.get("client")}
-            fid = c["id"] if sc != "unbounded_pool" else c["id"] + "p"
+            fid = c["id"] + {"unbounded_pool": "p", "no_pool_wait_timeout": "w"}.get(sc, "c" if sc == "connection_per_task" and c.get("per_call") else "")
             if sc == "connection_per_task":
                 found.append(self._per_task(c, measured, cfg, site, fid))
                 continue
             reason = f"dbconn.{sc}"
             title = {"no_statement_timeout": f"Can hang: no statement timeout ({c['client']})",
                      "no_max_execution_time": "Can hang: no max_execution_time (ClickHouse client)",
-                     "unbounded_pool": "No limit on open database connections (database/sql)"}[sc]
+                     "unbounded_pool": "No limit on open database connections (database/sql)",
+                     "no_pool_wait_timeout": f"Can hang: no time limit on waiting for a pooled connection ({c['client']})"}[sc]
             ev = {"client": c["client"], **({"missing": c["missing"]} if c.get("missing") else {}),
                   **({"client_timeout_only": True} if c.get("client_timeout") else {}),
                   "searched": "code, connection options, SQL, YAML/TOML (no .env)"}
             fix = {"no_statement_timeout": "statement_timeout (and lock_timeout, idle_in_transaction_session_timeout) on the connection or the role",
                    "no_max_execution_time": "clickhouse_settings: { max_execution_time: <seconds> }",
-                   "unbounded_pool": "db.SetMaxOpenConns(n); db.SetMaxIdleConns(n)"}[sc]
+                   "unbounded_pool": "db.SetMaxOpenConns(n); db.SetMaxIdleConns(n)",
+                   "no_pool_wait_timeout": ("a positive connectionTimeout (HikariCP's default is 30 s; 0 waits forever)" if c.get("language") == "java"
+                                            else "Pool::builder(..).wait_timeout(Some(..)).runtime(..) (deadpool sets no timeout by default)")}[sc]
             found.append(finding(self.name, id=fid, title=title, site=site,
-                                 outcome=outcome(self.name, "blocked", reason, source="claimed", evidence=ev, next_step="set_connection_limit"),
+                                 outcome=outcome(self.name, "not_judged", reason, source="claimed", evidence=ev, next_step="set_connection_limit"),
                                  harm="correctness", severity="medium", confidence="medium",
                                  summary=self.reasons[reason][1], fix={"change": sc, "before": c["call"][:600], "after": fix},
-                                 extra={"scenario": sc, "client": c["client"], "engine": c["engine"]}))
+                                 extra={"scenario": sc, "client": c["client"], "engine": c["engine"],
+                                        **({"settings": c["settings"]} if c.get("settings") else {})}))
         return found
 
     def _per_task(self, c, m, cfg, site, fid):
         guard = c.get("pool_guard")
         if guard and (not m or m.get("error")):
             # not measured, and the fix would be wrong anyway: said as the risk it is, with the reason
-            oc = outcome(self.name, "blocked", "dbconn.pool_breaks_task", source="claimed",
-                         evidence={"pool_guard": guard, "why": pool_guard_words(guard)}, next_step="read_the_code_choice")
+            oc = outcome(self.name, "not_judged", "sandbox_could_not_run", source="claimed",
+                         evidence={"pool_guard": guard, "why": pool_guard_words(guard), "error": (m or {}).get("error", "")[:200]},
+                         next_step="read_the_code_choice")
             return finding(self.name, id=fid, title="A new database connection per task", site=site, outcome=oc, harm="speed",
                            severity="low", confidence="medium", summary=self.reasons["dbconn.pool_breaks_task"][1],
                            fix={"change": "reuse_a_pool", "before": c["call"][:600], "after": "not a shared pool: " + pool_guard_words(guard)},
@@ -377,7 +406,9 @@ class DbConn(Kind):
         gain = statistics.median(b) / max(statistics.median(a), 1e-6)
         win = min(b) > max(a) and gain >= float(cfg["min_gain"])
         ev = {"calls": m["calls"], "median_ms": [round(statistics.median(b), 3), round(statistics.median(a), 3)]}
-        if guard:
+        if guard and not win:
+            oc = outcome(self.name, "not_judged", "dbconn.connection_measured", source="sandbox", evidence={**ev, "pool_guard": guard})
+        elif guard:
             # measured, and the fix it measures (one pool per worker) would break this code: a risk, never Fixed
             oc = outcome(self.name, "blocked", "dbconn.pool_breaks_task", source="sandbox",
                          evidence={**ev, "pool_guard": guard, "why": pool_guard_words(guard)},
@@ -395,11 +426,11 @@ class DbConn(Kind):
                                                                                       "network": m.get("network") or "loopback"}})
         return finding(self.name, id=fid, title="A new database connection per task", site=site, outcome=oc, proof=p, harm="speed",
                        severity="medium" if win else "low", confidence="medium",
-                       summary=f"each task opens its own connection ({c['client']}, NullPool or connect in the function): "
+                       summary=f"each task opens its own connection ({c['client']}, {c.get('per_call_how') or 'NullPool or connect in the function'}): "
                                f"{statistics.median(b):.2f} ms per statement against {statistics.median(a):.2f} ms on a reused connection"
                                + (f"; a shared pool is the wrong fix here: {pool_guard_words(guard)}" if guard else ""),
                        fix={"change": "reuse_a_pool", "before": c["call"][:600],
-                            "after": ("not a shared pool: " + pool_guard_words(guard)) if guard else "one engine with a bounded pool per worker process"},
+                            "after": ("not a shared pool: " + pool_guard_words(guard)) if guard else c.get("fix_after") or "one engine with a bounded pool per worker process"},
                        extra={"scenario": "connection_per_task", "client": c["client"], **({"pool_guard": guard} if guard else {})})
 
 

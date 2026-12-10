@@ -31,7 +31,7 @@ PostgreSQL. The report is `report.html` in the out dir (`.codecop/` by default).
 - **Regular expressions**: patterns that backtrack on hostile or long input.
 - **Outbound calls**: a client made per call, blocking calls in async code, calls with no timeout.
 
-Each finding ends in one of four states: Fixed, Needs another fix, Could not be judged, Nothing to gain.
+Each finding ends in one of four states: Fixed, Problem found, no fix yet, Couldn't test, Nothing to fix.
 
 ## With a coding agent
 

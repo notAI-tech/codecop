@@ -19,8 +19,8 @@ codecop scan                         # with a pull (codecop db pull) for product
 codecop mcp --print-config           # the JSON to paste
 ```
 
-In Claude Code, one line adds it (run inside the repository; `codecop mcp` with no arguments serves `./.codecop` over
-stdio):
+In Claude Code, one line adds it (run inside the repository; `codecop mcp` with no arguments serves the repository's
+out dir, kept in CodeCop's state dir outside the repository, over stdio):
 
 ```sh
 claude mcp add codecop -- codecop mcp
@@ -62,15 +62,17 @@ checkout, every answer says how many commits HEAD moved since the scan.
 
 | Tool | Arguments | Answers |
 |---|---|---|
-| `priorities` | `limit`, `state` | Statements ranked by their measured share of all bytes production read, with file:line and state. Without a pull it says so and ranks nothing by cost. |
+| `priorities` | `limit`, `state`, `all` | Statements ranked by their measured share of all bytes production read, with file:line and state. Without a pull it says so and ranks nothing by cost. Then the Flagged possible fixes; the rest is one line of counts with reasons (`all=true` lists every item). |
 | `statement` | `at`: file:line, finding id (`Q-011`, `O-002`) or call-site id | Today's production load; every change measured in the sandbox (rows, bytes, CPU, memory as ratios of today; same rows; insert cost); how like production the sandbox was; the verdict, the next step, a hand-off line. |
 | `table` | `name` | Real rows and size, indexes, the definition in code, the statements that read it by measured load with their state, the table changes proposed with their read gain, insert cost and state. |
 | `call_patterns` | `at`: file or function | Loops that query per item and queries that fire together: the loop, members, measured load, the batched form's state, what is not known. |
 | `not_asked` | `limit` | What the run's budget did not ask the agent, the statements waiting for a variant, and the command that asks them (`codecop scan --budget N`). |
-| `findings` | `kind`, `state`, `limit` | Findings of every kind (query, regex, transaction, …) or one: place, state, whether the harm is a wrong result under concurrency, the best measure before → after. `statement` with a finding id of any kind gives its proof and hand-off (docs/kinds.md). |
+| `findings` | `kind`, `state`, `limit`, `all` | By default only what was proven on trustworthy ground: fixes measured with the same output, measured problems with no fix yet, possible fixes; the rest is one line of counts with reasons (`all=true`, or a `state`, lists them). Findings of every kind (query, regex, transaction, …) or one: place, state, whether it is a correctness bug (a wrong result measured) or fails at scale (an error past a size the sandbox reached, the size stated), "For high throughput" on a Good practice row, the best measure before → after. `statement` with a finding id of any kind gives its proof and hand-off (docs/kinds.md). |
 | `learnings` | `scope`, `kind`, `about`, `q`, `state`, `id`, `limit` | Read first, and before editing a file `learnings {about: <path>}`: data and code notes from earlier scans, people and agents, each with its basis. Titles, newest first; full texts when few match; `id` gives one with its history (docs/learnings.md). `table` and `statement` end with up to 3 matching notes. |
 | `project` | `project` | The project this repository belongs to (it may hold several repositories): its repositories, the sibling paths read, the tables no repository defines with how many statements use each (from the server when logged in). |
 | `project_update` | `add_repo`, `remove_repo`, `question` with `repo` or `dismiss` + `why`, or `connection_id` with `watch: all\|selected` | Puts a repository in the project (it is scanned next), takes one out, answers the tables question, or sets what a connection adds by itself. Needs a login. |
+| `checks` | `files`, `limit`, `all` | What the last scan could not settle, as short messages: where to look, what was measured, what is not known, how to answer. Call it with the files you are about to edit and again when you finish (docs/learnings.md, Checks). |
+| `check_answer` | `id`, and one of `size`, `no_limit`, `yes`, `intended`, `not_a_problem` with `reason`; `evidence`, `commit` | Answers one check. A line reference is read at once (refused when it does not show it); a size or a reason is written as a `[claimed]` note, which the next scan reads. |
 | `learn` | `kind`, `about`, `title`, `text`, `commit`, `rows`; or `id` / `supersedes` / `retire` / `restore` / `keep` with `why` | Writes one note to `.codecop-learnings/`, basis `[claimed]`: people and agents see it at once, CodeCop's own agent only after a person accepts it (`codecop learn accept`). Refused, with the reason, when the text holds a secret, a connection string or rows. The only tool that writes a file. |
 
 `table` also gives column statistics (distinct values, null share, width, order correlation: from the warm sandbox's
@@ -105,6 +107,8 @@ fetches the id with `result` later.
 a limit), Nothing to gain, Needs another fix, Could not be judged. A candidate that was not measured, returns other rows,
 changes results by design, or whose sameness was not shown, is never called better. Evidence is rows and pages read as
 ratios of your statement's, never sandbox milliseconds. An instant answer is never better than "Could not be judged".
+These are the words a tool answer prints. People see them as: Fixed, "Faster here, slower elsewhere" (a trade-off),
+"Nothing to fix", "Problem found, no fix yet" and "Couldn't test"; use those words with a person.
 
 **plan_query writer.** `caller` (the default, `[assist] plan_writer`): the calling agent writes candidates and CodeCop's
 rules add theirs; nothing is spent on an agent. `codecop`: CodeCop's own agent (the agent runner and run budget of a
@@ -191,10 +195,39 @@ claude mcp add --transport http codecop https://<your server>/api/v1/mcp --heade
   The endpoint answers 401 with `WWW-Authenticate: Bearer resource_metadata=…`; the client finds the authorization server
   (`/.well-known/oauth-protected-resource/api/v1/mcp`, `/.well-known/oauth-authorization-server`), registers itself
   (`/oauth/register`, public client, PKCE S256), and opens `/oauth/authorize` in the browser. You sign in, pick the
-  organisation (or one project in it) and approve. The client gets an access token with the scopes of a `codecop login`
-  token, limited to that organisation, and a refresh token that rotates on every use (a reused one ends the grant).
-  Settings > General lists these clients and revokes them; so does `DELETE /api/v1/me/oauth-grants/{id}`. Server
-  settings: `CODECOP_OAUTH_ACCESS_MINUTES` (60), `CODECOP_OAUTH_REFRESH_DAYS` (90), `CODECOP_OAUTH_CODE_SECONDS` (300).
+  organisation (or one project in it) and approve. The client gets an access token limited to that organisation, and a
+  refresh token that rotates on every use (a reused one ends the grant). Its scopes are those of a `codecop login`: the
+  developer set, and the admin scopes only where you are an admin (the consent page says where); every call cuts them to
+  your role at that moment, so a person who is no longer an admin loses them at once. Over OAuth, secrets (credentials,
+  tokens, share links), people and deletes are refused with 403 `console_only` whatever the token carries: they stay in
+  the console. Settings > General lists these clients and revokes them; so does `DELETE /api/v1/me/oauth-grants/{id}`.
+  Server settings: `CODECOP_OAUTH_ACCESS_MINUTES` (60), `CODECOP_OAUTH_REFRESH_DAYS` (90), `CODECOP_OAUTH_CODE_SECONDS`
+  (300), `CODECOP_OAUTH_RATE_LIMIT` (600 requests a minute to `/oauth/*` per client id; per address for registration),
+  `CODECOP_OAUTH_MAX_REDIRECT_URIS` (20).
+
+Transport: one JSON-RPC message per POST (a batch answers the JSON-RPC error -32600, a body that is not JSON -32700);
+`GET` and `DELETE` on the endpoint answer 405 (no server-sent event stream, no sessions to end).
+
+### ChatGPT
+
+In ChatGPT, add a custom MCP server (Plugins, the plus button, "Add custom MCP server"): the URL is
+`https://<your server>/api/v1/mcp`, authentication OAuth. ChatGPT registers itself (`/oauth/register`) with the redirect
+`https://chatgpt.com/connector_platform_oauth_redirect` (CodeCop sends the `iss` parameter of RFC 9207, which this
+redirect needs), sends `resource` on authorize and token, and uses PKCE S256. You approve on the consent page as above.
+Besides the console tools the server lists `search` ({query} -> {results: [{id, title, url}]}) and `fetch`
+({id} -> {id, title, text, url, metadata}) in the shapes ChatGPT's deep research and company knowledge call, each answered
+as JSON text and as `structuredContent`; they wrap `/search` and the finding, table, run and overview tools. Tools that
+spend money (`console_scan` and `console_verify` in agent mode, `console_prove_lead`, `console_arch_map_start` with paid steps, `console_job_action`, `console_authorize_top_up`, a bump in
+`console_connection_set`) answer a preview with the estimated cost first and act only with `confirm: true`.
+Sources, read 2026-12-06: developers.openai.com/api/docs/mcp (search and fetch), developers.openai.com/plugins/deploy/connect-chatgpt
+(adding the server), developers.openai.com/plugins/build/auth (redirect URI, PKCE, `resource`).
+
+### Codex
+
+In `~/.codex/config.toml`: `[mcp_servers.codecop]` with `url = "https://<your server>/api/v1/mcp"`, then
+`codex mcp login codecop` signs in through the browser (`--no-browser` prints the link; paste the redirect URL back).
+Or skip OAuth with `bearer_token_env_var = "CODECOP_TOKEN"`. Codex waits 10 s for startup and 60 s per tool call by
+default (`startup_timeout_sec`, `tool_timeout_sec`). Source, read 2026-12-06: Codex's MCP page (learn.chatgpt.com/docs/extend/mcp).
 
 ### Clients
 
@@ -204,7 +237,7 @@ the HTTP endpoint with OAuth sign-in or a bearer token. `<url>` is `https://<you
 | Client | Local | Hosted |
 |---|---|---|
 | Claude Code | `claude mcp add codecop -- codecop mcp` | `claude mcp add --transport http codecop <url>` (OAuth in the browser), or add `--header "Authorization: Bearer <token>"` |
-| Codex CLI | `codex mcp add codecop -- codecop mcp` | in `~/.codex/config.toml`: `[mcp_servers.codecop]`, `url = "<url>"`, `bearer_token_env_var = "CODECOP_TOKEN"` (the token is read from that environment variable) |
+| Codex CLI | `codex mcp add codecop -- codecop mcp` | in `~/.codex/config.toml`: `[mcp_servers.codecop]`, `url = "<url>"`, then `codex mcp login codecop` (OAuth in the browser); or `bearer_token_env_var = "CODECOP_TOKEN"` (the token is read from that environment variable) |
 | Cursor | `.cursor/mcp.json`: what `codecop mcp --print-config` prints | `.cursor/mcp.json`: what `codecop mcp --print-config --http` prints |
 | VS Code | `code --add-mcp '{"name":"codecop","type":"stdio","command":"codecop","args":["mcp"]}'` | `code --add-mcp '{"name":"codecop","type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}'` |
 | Gemini CLI | `gemini mcp add codecop codecop mcp` | `gemini mcp add --transport http codecop <url> --header "Authorization: Bearer <token>"` |
@@ -214,11 +247,13 @@ Each form follows the client's own documentation (Claude Code `claude mcp add --
 "Configure with config.toml"; VS Code's MCP configuration reference; Gemini CLI `gemini mcp add`; Zed's MCP page). The
 Cursor row rests on `--print-config`, as above. A client not listed takes the JSON that `--print-config` prints.
 
-Roles are the API's. A `codecop login` token can do what your role allows: read, set statuses, add learnings (stored
-`claimed`; a person accepts them in the console), start and follow hosted scans, and for an admin placing repositories (`repos:setup`; the agent key, database connections and other settings need an organisation token).
-An organisation token with the "Coding agent (MCP)" access on Settings > Tokens carries the same set. Agent-mode scans
-need an explicit budget. Secrets, people, deletes and settings pages stay in the console; `console_api` reads any other
-GET of the management API.
+Roles are the API's. A `codecop login` or OAuth sign-in can do what your role allows, checked on every call: read, set
+statuses, add learnings (stored `claimed`; a person accepts them in the console), start and follow hosted scans, and for
+an admin placing repositories and the admin settings the tools offer (the bump, the model provider, database checks).
+An organisation token with the "Coding agent (MCP)" access on Settings > Tokens carries the developer set. Agent-mode
+scans need an explicit budget and `confirm`. Secrets, people and deletes stay in the console (the tools say so with the
+console link); `console_api` reads any other GET of the management API. State words are the ones people see
+(plain.py): Fixed, Problem found, no fix yet, Couldn't test, Nothing to fix, Faster here, slower elsewhere.
 
 `[mcp]` settings in codecop.toml: `remote` (true), `remote_timeout_s` (60), `remote_list_timeout_s` (5),
 `remote_refresh_s` (300). Server settings: `CODECOP_MCP` (on), `CODECOP_MCP_MAX_CHARS` (16000), `CODECOP_MCP_LIMIT`
@@ -230,26 +265,38 @@ For example, in project `shop-api`: `console_overview project="shop-api"`, then 
 | Tool | Writes | Needs | What |
 |---|---|---|---|
 | `console_whoami` |  | read scopes | Who the token is, its organisations with role, what this token may do, and the projects with their last scan. |
-| `console_overview` |  | read scopes | The project in fixed sections: latest scan, proven wins (Fixed), Needs another fix, trade-offs (never wins), could not be judged, coverage, open questions, not asked yet, jobs running, what changed. Each with the tool that lists the rest. |
+| `console_coverage` |  | read scopes | Of the latest scan per project: entry points by how many of their statements were judged (all, some, none) and how many a hunt read, with the strict count fully checked (all judged and read) as a detail; statements judged by measurement and server files read, each with its absolutes; what was not looked at, why and the next step; each pass (database hunt, general hunt, checklist, transactions and races, likely-issue reviews, proofs) covered of what it could cover; and the entry points not fully checked. |
+| `console_overview` |  | read scopes | The project in fixed sections, in the words people see: latest scan, Fixed (proven wins), Problem found, no fix yet, Faster here, slower elsewhere (trade-offs, never wins), Couldn't test, hunt leads, coverage, open questions, not asked yet, jobs running, what changed. Each with the tool that lists the rest. |
 | `console_findings` |  | read scopes | One line per finding: id, kind, state, place, production load share, best measured change with its basis, status, link. |
-| `console_finding` |  | read scopes | What it is, where, production load, every measured candidate (ratios, same-output check, insert cost), the verdict and why, the hand-off text for a coding agent, status history, link. |
+| `console_finding` |  | read scopes | What it is, where, production load, every measured candidate (ratios, same-output check, insert cost), the verdict and why, the hand-off text for a coding agent, status history, link. A frontend finding lists its screenshots (URLs) and its JSON probes. |
 | `console_queries` |  | read scopes | The Queries page as lines, or one query in full with its hand-off (`key`). |
 | `console_patterns` |  | read scopes | Loops that query per item and scan groups: members, measured load, the batched form's state. `fingerprint` for one, with its hand-off. |
 | `console_table` |  | read scopes | Who writes and reads the table, its definition, real size across scans, proposed changes with read gain, insert cost and state, the queries that wait on it. |
-| `console_map` |  | read scopes | What an entry point, a file or a path prefix reads and writes; or tables and entry points matching a text (`q`). |
+| `console_map` |  | read scopes | No arguments: a summary (counts and the most used tables). Else what an entry point, a file or a path prefix reads and writes; or tables and entry points matching a text (`q`). |
 | `console_search` |  | read scopes | The jump box: projects, findings, tables, entry points and runs matching a text, each with its link and the tool that opens it. |
-| `console_runs` |  | read scopes | Scans newest first; one run (`run_id`) with coverage and what changed against the scan before. |
+| `console_runs` |  | read scopes | Scans newest first; one run (`run_id`) with coverage, what changed against the scan before, and its measured flagged items with one line of counts for the rest (`all=true`: every flagged item and likely issue). |
+| `console_leads` |  | read scopes | What the agent's read-only hunt over the code proposed in a scan, and what became of each lead: measured by a verifier (with its finding), proven by a replica, or proposed, not measured. `tier=likely` lists the likely issues (two separate reviews call them real; reviewed, not run). A lead is never a fix. Default: the project's latest scan. |
+| `console_checks` |  | read scopes | What CodeCop could not settle and asks you to confirm: a size nobody stated, a yes or no the code answers, something that looks unintended. Call it with the `files` you are about to edit (or `pr_number`), and again when you finish. The most valuable open ones first, each as a short message: where to look, what was measured, what is not known, and the console_check_answer call. |
 | `console_learnings` |  | read scopes | A project's notes with basis and source, newest first; full text when few match; one (`id`) with its history. Ends with the count of open questions. |
 | `console_questions` |  | read scopes | Every open question the product is waiting on: id, what is asked, why it matters, and the console_answer call that answers it. Then the answers already stored. |
 | `console_jobs` |  | read scopes | Hosted jobs with phase, time, est. cost and link; one job (`id`) with phases, result and the last log lines (`log: true`; `after` for the next lines). Prove jobs show as kind prove. |
 | `console_repos` |  | read scopes | Connected repositories with triggers, last job and settings in effect; stored database connections by name, engine, read-only state and last check (never a host, user or database name). |
+| `console_connections` |  | read scopes | Which model provider hosted scans use (CodeCop's model, Anthropic, Amazon Bedrock, OpenAI), which have a stored credential (last four characters at most), the model in effect, what is left of the trial on CodeCop's model (an estimate) and the database allowance. |
 | `console_api` |  | read scopes | The escape hatch. `find`: the GET operations matching a text. `path`: one GET under /orgs/{org}/..., /me or /orgs, answered as compact JSON (reduced to `pick` dotted fields when given). |
 | `console_set_status` | yes | findings:write (developer) | Mark a finding, a loop pattern, a scan group or a query's waste as patched, dismissed or open again. Dismissed needs a reason. |
 | `console_learn` | yes | findings:write (developer) | Add a note to the project's learnings (stored as claimed: a person accepts it in the console), or change one by `id`: new `text`, `retire` (with `why`), `restore` or `keep`. |
 | `console_answer` | yes | findings:write (developer) | Answer one open question (`ask`, from console_questions) with a number, or mark how hot a finding or entry point is (`heat`). Stored as claimed; a person accepts it in the console. |
-| `console_scan` | yes | jobs:write (developer) | Start a hosted scan of a connected repository. Free by default; agent mode needs an explicit `budget_usd`. The organisation's policy may refuse a budget above its confirm-above figure. |
-| `console_job_action` | yes | jobs:write (developer) | Cancel, retry or approve a hosted job. |
-| `console_repo_setup` | yes | repos:setup (admin); disconnect, attach_db and check_db need repos:admin (an organisation token) | Connect, disconnect, enable or disable a repository, move it to a project, attach stored database connections, check a database connection, or list the repositories a connection can see. |
+| `console_check_answer` | yes | findings:write (developer) | Answer one check (`id` from console_checks) with what you can verify in the code. One of: `size` (a number in the check's unit), `no_limit`, `yes`, `intended` or `not_a_problem` with `reason`; `evidence` "path:line" that shows it; `commit` when you changed it. A size is measured by the next scan and a line reference is read; a reason is kept as claimed. |
+| `console_check_reopen` | yes | findings:write (developer) | Open a settled or answered check again (`id` from console_checks, state settled or answered), with `why`. Its thread stays; a note saved from a claimed answer is retired. |
+| `console_scan` | yes | jobs:write (developer) | Start a hosted scan of a connected repository. Free mode costs nothing and starts at once. Agent mode spends money: without `confirm` it answers a preview (what will run, the estimated cost, the policy's default budget, what is left of the trial and this month); with `confirm: true` and an explicit `budget_usd` it starts. A budget above the policy's confirm-above figure needs an admin. |
+| `console_frontend_profile` | yes | repos:read; answers jobs:write (developer); render_profile repos:admin | The frontend part's product profile of a connected repository (mobile, dark_mode, languages, rtl, keyboard_heavy, primary_widths: value, inferred or answered, confidence, signals) and its open questions: a field inferred with low confidence is asked once, and until it is answered its check is not run. `answers` {field: value} saves answers (kept with source user; yes/no, or a comma list for languages and primary_widths); `clear` [field] returns fields to inference. `render_profile` (an object, or null to clear) replaces how routes are rendered: an admin of the organisation only, checked at call time. |
+| `console_table_sizes` | yes | repos:read; text and clear repos:admin (an admin) | Real row counts of a connected repository's tables (setting database.table_sizes), so a scan judges each finding's worth at real rows instead of a guess. CodeCop connects to no database for this: without `text` the answer gives the read-only catalog query per engine (postgres, clickhouse) to run yourself, and what is stored. `text`: the query's output, or lines `table rows`, stored for the repository (an admin of the organisation, checked at call time); `clear` removes them. The next scan uses them. |
+| `console_connection_set` | yes | repos:admin (an admin of the organisation) | Choose which stored provider hosted scans use (`provider`: codecop, anthropic, bedrock, openai), the model (`model`: best, balanced, fast or a model id), or ask to talk about more of CodeCop's model (`talk_to_us`, with an optional short `message`). `bump` (true/false) and `bump_usd`: whether a job that reaches a money limit may go past it to finish proving and reviewing issues it already found, and by how much at most; a bump change spends money, so without `confirm` it answers a preview. A credential is never stored here: credentials stay in the console. |
+| `console_verify` | yes | jobs:write (developer) | After you changed the code for a finding and pushed it: queue a hosted check of that branch (`ref`) or pull request (`pr_number`) for the finding. Free by default; agent mode spends money: without `confirm` it answers a preview with the estimated cost, with `confirm: true` and `budget_usd` it starts. Call it again with only `finding` to read the answer: Fixed, Faster here, slower elsewhere, Slower or wrong results, or Couldn't test, with why. Today the hosted check can say Slower or wrong results or Couldn't test; `check_query` of the local `codecop mcp` proves one read query. The finding's repository must be connected. |
+| `console_prove_lead` | yes | jobs:write (developer) | A scan proves the leads its hunt rated worth doing (the `[hunt] prove_matters` setting); the others stay proposed, not measured. This queues a hosted scan in agent mode that also proves `lead` (an id from the run's leads, e.g. H5): a replica of the code path measured in the sandbox, checked against the inventory and reviewed by a separate agent. Stored results whose code did not change are reused, so it pays for that proof. It spends money: without `confirm` it answers a preview with the estimated cost; with `confirm: true` and `budget_usd` it starts. Lead ids: console_leads. Locally: `codecop prove --lead H5`. |
+| `console_job_action` | yes | jobs:write (developer) | Cancel, retry or approve a hosted job (ids: console_jobs). Without `confirm` it answers a preview: what happens and what it may spend; with `confirm: true` it acts. |
+| `console_authorize_top_up` | yes | repos:admin (admin) | A scan that money cut short offers a top-up: a job held as `needs_budget` that asks only what that scan left (entry points not read, statements not asked, leads not proven or reviewed, a skipped checklist pass), stored answers reused. Without `confirm` it answers a preview: the parts, the estimate and the amount; with `confirm: true` an admin authorizes it (optionally with another `budget_usd`). Ids: console_jobs (state held). |
+| `console_repo_setup` | yes | repos:setup (admin); attach_db and check_db need repos:admin (an admin) | Connect, enable or disable a repository, move it to a project, attach stored database connections, check a database connection, or list the repositories a connection can see (`visible`). Disconnecting is a delete: it stays in the console. |
 | `console_project_repos` | yes | repos:setup (admin) to change; projects:read to list | List a project's repositories (and the ones nobody placed yet), add one (`repo` id or name, or `connection_id` with `external_id`), remove one (it goes back to a project of its own; nothing is deleted), give one its own project, or start a free scan of every connected repository never scanned (`scan_unscanned`). |
 | `console_undefined_tables` |  | read scopes | Tables the project's repositories use but none defines, with how many statements use each and the question id console_answer_tables closes. `schema: true` lists the tables each repository defines instead. |
 | `console_answer_tables` | yes | repos:setup (admin) | Say which repository defines the project's undefined tables (it joins the project and the project is scanned again), or dismiss the question with `why` (kept as a decision learning). |
@@ -258,6 +305,12 @@ For example, in project `shop-api`: `console_overview project="shop-api"`, then 
 | `console_ticket_list` |  | tickets:read | The tickets sent to CodeCop and whether CodeCop answered. If a CodeCop finding looks wrong, a scan failed, or you have an idea to make CodeCop better for this repository, file it here; check back with console_ticket_get for our answer. |
 | `console_ticket_get` |  | tickets:read | One ticket and its whole thread. If a CodeCop finding looks wrong, a scan failed, or you have an idea to make CodeCop better for this repository, file it here; check back with console_ticket_get for our answer. |
 | `console_ticket_reply` | yes | tickets:write (developer) | Add to a ticket's thread (opens an answered one again), or `close` it when done. |
+| `console_arch_map` |  | read scopes | The latest whole-repository architecture map of a connected repository (counts, steps, spend per step, the coverage line), the newest map of each scoped set of folders, and the newest map job's state. Read the areas, entry lines and values with console_arch_map_read (`job` for a scoped map). |
+| `console_arch_map_read` |  | read scopes | The latest architecture map as text: `what` areas (purpose areas and what they say), lines (each area's entry points with the line each takes: what it reads, works out and where it goes), values (business values: what each is, whether worked out in code, where), or all. `area` keeps the areas whose name contains it. `job`: a scoped map (its id from console_arch_map) instead of the whole repository's. |
+| `console_arch_map_start` | yes | jobs:write (developer) | Start the architecture map of a connected repository. `steps` [] is the free map: it costs nothing and starts at once (the map is also rebuilt for free after each scan of the default branch). Paid steps (areas: purpose areas, lines: entry lines, values: values worked out in code; default all three) spend money: without `confirm` it answers a preview with the estimate per step and in total, and starts nothing; with `confirm: true` it starts. Answers a previous map stored are reused first. `scope` or `paths` limit what is read. A budget above the policy's confirm-above figure needs an admin. |
+| `console_repo_scope` | yes | repos:admin (an admin of the organisation) to save | The named parts of a connected repository (each a list of folders) a scan or a map can be limited to, with console_scan or console_arch_map_start `scope`. Until saved they are the top-level folders and submodules of the last full fetch. With `parts` ([{name, paths}]) and `confirm: true` it saves them; `reset: true` goes back to the suggestion. Submodules are never fetched by hosted jobs: a part in one is reported as left out. |
+| `search` |  | read scopes | Search the organisation's CodeCop results (projects, findings, tables, scans) for a text. Returns ids to pass to `fetch`, with a title and a console link each. |
+| `fetch` |  | read scopes | The full text of one result from `search` by its id (finding:12, table:<project>:<name>, run:<id>, project:<slug>). |
 
 ### Tickets: talking back to CodeCop
 
@@ -270,8 +323,8 @@ console_ticket_get id=7        # the thread, with CodeCop's answer
 console_ticket_reply id=7 body="Confirmed on the next scan." close=true
 ```
 
-States: `open` → `answered` → `planned` → `fixed`, or `declined`; `closed` when the asker is done (a reply opens it
-again). The same from a terminal: `codecop ticket new|list|show|reply`; from the API: `/api/v1/orgs/{org}/tickets`;
+States: `open` → `answered` → `planned` → `implemented` (set by CodeCop once the change is deployed and live) →
+`fixed`, or `review` or `declined`; `closed` when the asker is done (a reply opens it again). The same from a terminal: `codecop ticket new|list|show|reply`; from the API: `/api/v1/orgs/{org}/tickets`;
 in the console: Help > Tickets. Limits: `CODECOP_TICKETS_MAX_BODY_CHARS` (20000) and
 `CODECOP_TICKETS_PER_ORG_PER_DAY` (200). Never put secrets, connection strings or production rows in a ticket.
 
@@ -284,11 +337,12 @@ When the sandbox was graded off against production the answer says "not judged" 
 
 Every answer ends with the source (out dir, files, scan commit and age) and the standing rules: nothing is a win unless
 the sandbox verified it (same rows, reads less), a trade-off is not a win, an estimate is not a saving. States read
-Fixed, Needs another fix, Not judged, Nothing to gain, Not examined.
+Fixed, Needs another fix, Not judged, Nothing to gain, Not examined in a tool answer; a person sees the last three
+judged ones as "Problem found, no fix yet", "Couldn't test" and "Nothing to fix" (terminal, report and console).
 
 ## Not in scope
 
-No OAuth sign-in for connector directories (the console tools take a bearer token), no starting a prove job from MCP (`codecop scan --sandbox hosted`), no hosted warm sandbox, no management-API routes or console pages for asks yet, no thorough level (two
+No starting a prove job from MCP (`codecop scan --sandbox hosted`), no hosted warm sandbox, no management-API routes or console pages for asks yet, no thorough level (two
 sizes, CodeCop's agent at check time), no diff input, no writes in `check_query`, no code map or free-text "ask"
 (measured evidence changes an agent's verdict; a generic code map does not).
 

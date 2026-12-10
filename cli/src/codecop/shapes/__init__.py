@@ -4,15 +4,27 @@ the bench already loaded, with the same answer (rows, number, final state) or en
   count      a count beside a page over a large filtered set (a capped count: a trade-off with the measured total);
              count(DISTINCT x) on PostgreSQL (the DISTINCT subquery form: the same number); uniqExact / count(distinct)
              on ClickHouse (uniq: an estimate, a trade-off with the measured error); rows fetched only to be counted or
-             sampled in the code (`result_use` length / sample: count(*) or a random sample in the database)
+             sampled in the code (`result_use` length / sample: count(*) or a random sample in the database); rows the
+             code only reduces to a distinct count, counts or sums (`result_use` distinct / tally: the aggregate)
   substring  ILIKE / LIKE '%x%' / lower(col) LIKE on PostgreSQL: a trigram GIN index (pg_trgm), the same rows, fewer pages,
-             its insert side measured (a trade-off over the insert limit every index kind uses)
+             its insert side measured (a trade-off over the insert limit every index kind uses); instr / strpos / position /
+             GLOB substring tests flagged on every engine (no index answers them)
+  fulltext   to_tsvector(<cfg>, <expr>) @@ ... whose expression no GIN index or stored tsvector column of the table matches:
+             the index on the query's own expression (same rows, fewer pages, insert side) when it can be indexed, else a flag
+  together   two or more reads of one table with one filter on one path (one function and the functions it calls
+             directly) that differ only in the columns or in one count condition: one statement, the same values, fewer
+             round trips; fixed only on every request, in a per-item loop or on a schedule
   keyset     ORDER BY ... LIMIT ... OFFSET with a unique tiebreaker: the keyset form (WHERE (keys) > (last seen)), the same
              page at several depths; a walk over every page (a loop in the caller) as a whole walk; an API that takes a
              page number keeps its OFFSET ("Needs another fix" with that reason)
   bulkwrite  one DELETE / UPDATE over a range or a parent key (retention, cleanup, cascade): measured on a share of the
              table that matches (`bulk_share`), against the same work in batches; the same final state; the longest
              single statement (rows locked that long) and the WAL
+  capped     a read the client cuts at its row cap (Supabase max_rows) with no limit of the code's, or a LIMIT in the code
+             whose rows are then searched, totalled or written as the whole set: the rows the code gets against the rows
+             that match; never fixed (capped.py)
+  series     independent statements awaited one after another on a driver where each is a network request: Good
+             practice with round trips in series N -> M, never measured (series.py)
 
 Every plan ends in one of the four states (blockers' words) with a reason in REASONS. shapes.json (FILE) holds the plans,
 the measurements per scale and the outcomes; the `dbshape` kind (kinds/dbshape) turns them into findings. No agent.
@@ -43,11 +55,21 @@ DEFAULTS = {
     "trigram_max_insert_ratio": 0.0,
     "substring_max_match_share": 0.2,  # a needle that matches more of the searched rows than this proves nothing: not judged
     "substring_needles": 16,         # candidate needles counted, from several places in the column's values
+    "together_every_request_routes": 5,  # a function reached at hop 0 from this many HTTP routes runs on every request
     "trigram_insert_rows": 2000,     # rows inserted to measure the index's insert side
     "trigram_min_len": 3,            # a pattern shorter than this cannot use a trigram index
     "bulk_share": 0.25,              # the share of the table a bulk write is measured on
     "bulk_batch": 500,               # rows per batch of the batched form
     "bulk_min_ms": 5.0,              # a single statement shorter than this holds its locks too briefly to matter
+    "series_min_statements": 3,      # statements that can start together before a series is a finding (two on a route
+                                     # handler itself or on middleware)
+    "series_request_ms": 20.0,       # the per-request latency a series estimate assumes (said with it, never measured)
+    "job_runs": 10,                  # runs of a job's or a sync's capped read, counting rows never processed (capped.py)
+    "job_arrivals": 10,              # rows changed between two runs of a sync pull (its cursor column moved past the clock)
+    "tenancy_min_reads": 3,          # statements on a table before its account column is proposed
+    "tenancy_min_share": 0.6,        # the share of them that keep to one account for the column to be proposed
+    "tenancy_lookups": 50,           # rows of each account a statement is bound with in the two-account measurement
+    "tenancy_role_lines": 8,         # lines above a statement read for a staff or role branch (a set-aside proposal)
 }
 STATES = ("fixed", "blocked", "not_judged", "nothing_to_gain")
 # reason -> (state, words, next step). Shared by every rule; the dbshape kind prefixes them (`dbshape.<code>`).
@@ -63,16 +85,45 @@ REASONS = {
     "sample_in_database_verified": ("fixed", "the database draws the same-size random sample from the same rows and sends only it", "sample_in_database"),
     "sample_tradeoff": ("blocked", "a trade-off: the database sends only the sample, its random order costs server time", "weigh_server_time"),
     "result_not_larger": ("nothing_to_gain", "the statement returns at most the rows the code keeps", "none"),
+    "aggregate_in_database_verified": ("fixed", "the aggregate in the database gives the code's numbers and sends one row per key "
+                                       "instead of every row", "aggregate_in_database"),
+    "aggregate_client_cap_cuts_answer": ("blocked", "the client caps the rows the code reduces: above the cap the code's number is "
+                                         "short; the aggregate in the database gives the number over every row", "aggregate_in_database"),
+    "aggregate_cap_needs_rows_per_key": ("not_judged", "the client's cap cuts the code's number only when one value of the "
+                                         "statement's filter has more rows than the cap; that many were made to match here", "say_how_many_rows_per_key"),
+    "aggregate_cap_not_reached": ("not_judged", "the client caps the rows the code reduces; the rows measured did not show the cap "
+                                  "changing the number", "measure_above_the_cap"),
+    "aggregate_not_replayed": ("not_judged", "the code's reduction could not be replayed on the statement's rows (a column it "
+                               "reads is not in them, or a summed value is not a number)", "read_the_statement_by_hand"),
     # substring
     "trigram_index_verified": ("fixed", "a trigram index gives the same rows with fewer pages read; its insert side is measured", "add_trigram_index"),
     "trigram_costs_inserts": ("blocked", "a trade-off: the trigram index reads less, inserts cost more than the limit", "weigh_insert_cost"),
+    "trigram_or_other_columns": ("not_judged", "measured on one column; the statement ORs the search with other columns, which this "
+                                 "index does not serve: the statement's own plan was not measured", "measure_the_statement_plan"),
     "trigram_reads_no_less": ("nothing_to_gain", "the trigram index reads no less at this size", "none"),
     "trigram_rows_differ": ("blocked", "the indexed search returned other rows", "read_the_statement_by_hand"),
+    "trigram_index_exists": ("nothing_to_gain", "a trigram index on the searched column is already created in the repository", "none"),
     "substring_flag_only": ("not_judged", "substring search on an engine with no trigram proof here (flagged)", "measure_by_hand"),
     "substring_no_column": ("not_judged", "the searched column was not found in a loaded table", "fix_table_build"),
     "substring_no_needle": ("not_judged", "no value long enough to search for in the sandbox's rows", "measure_by_hand"),
     "substring_needle_not_selective": ("not_judged", "every needle taken from the column's values matches most of its rows: the search "
                                        "proves nothing at this data", "measure_by_hand"),
+    # full-text expression no index matches
+    "fulltext_index_verified": ("fixed", "a GIN index on the query's own full-text expression gives the same rows with fewer pages "
+                                "read; its insert side is measured", "add_expression_index"),
+    "fulltext_costs_inserts": ("blocked", "a trade-off: the index on the query's expression reads less, inserts cost more than the limit", "weigh_insert_cost"),
+    "fulltext_reads_no_less": ("nothing_to_gain", "the index on the query's expression reads no less at this size", "none"),
+    "fulltext_rows_differ": ("blocked", "the indexed search returned other rows", "read_the_statement_by_hand"),
+    "fulltext_or_other_arms": ("not_judged", "measured on this arm alone; the statement ORs it with other searches, so its own plan "
+                               "was not measured", "measure_the_statement_plan"),
+    "fulltext_flag_only": ("not_judged", "a full-text expression no index matches, which cannot be indexed as written (flagged)",
+                           "store_the_vector_in_a_column"),
+    # several reads of one table with one filter
+    "together_verified": ("fixed", "one statement returns what the separate reads returned, the same values: fewer round trips "
+                          "(the loopback sandbox's time saved is a lower bound)", "merge_the_reads"),
+    "together_values_differ": ("blocked", "the merged statement gave other values", "read_the_statement_by_hand"),
+    "together_write_between": ("not_judged", "the table is written between the reads: merged, the later reads would see "
+                               "another state", "read_the_path_by_hand"),
     # keyset
     "keyset_verified": ("fixed", "the keyset form returns the same pages and reads less at depth", "use_keyset_paging"),
     "keyset_page_number_api": ("blocked", "the keyset form reads less, but the API takes a page number or offset", "change_api_to_cursor"),
@@ -84,10 +135,35 @@ REASONS = {
     # bulk writes
     "batched_write_verified": ("fixed", "the batched form leaves the same final state and holds row locks far shorter", "batch_the_write"),
     "batched_write_state_differs": ("blocked", "the batched form left another final state", "read_the_statement_by_hand"),
+    "batched_write_slower_total": ("blocked", "a trade-off: the batches hold row locks shorter, but take longer in total", "weigh_total_time"),
     "batched_write_no_shorter": ("nothing_to_gain", "the batched form holds locks no shorter", "none"),
     "bulk_write_short": ("nothing_to_gain", "the single statement is short at the measured share", "none"),
     "bulk_flag_only": ("not_judged", "a bulk write on an engine with no batched proof here (flagged)", "measure_by_hand"),
     "bulk_no_share": ("not_judged", "no value makes a share of the rows match the write's predicate", "measure_by_hand"),
+    # a read cut at a row cap (the client's, or a LIMIT in the code), used as the whole set
+    "client_cap_not_reached": ("nothing_to_gain", "this read is capped (by the client or the code's LIMIT); the rows that match did not pass the cap here", "none"),
+    "client_cap_needs_table_size": ("not_judged", "a row cap (the client's or the code's LIMIT) cuts this read and the code takes what arrives as every "
+                                    "row: the sandbox's table passes the cap; whether the real one does is not known", "say_how_many_rows"),
+    "client_cap_cuts_rows": ("blocked", "a row cap (the client's or the code's LIMIT) cuts this read, and the table holds more rows (a stated size): the "
+                             "code works on part of the rows as if it were all of them", "read_every_row_or_compute_in_the_database"),
+    "client_cap_table_within": ("nothing_to_gain", "this read is capped; the table's stated size is within the cap", "none"),
+    "code_limit_over_sandbox": ("not_judged", "the code's LIMIT is not below the sandbox's rows, so the cut cannot show here, and the code takes "
+                                "what arrives as every row: whether the real table passes the LIMIT is not known", "say_how_many_rows"),
+    # independent statements in series on a remote driver
+    "good_practice": ("not_judged", "good practice: the same statements sent together cost fewer round trips; not measured "
+                      "(the loopback sandbox shows no time saved)", "send_the_statements_together"),
+    # the owner's tenancy rule (tenancy.py): a question before it is answered; after, another account's rows measured
+    "tenancy_rule_proposed": ("not_judged", "a column every statement on these tables may need to filter by: proposed from the code, "
+                              "not a finding until the owner confirms it (flagged)", "answer_the_tenancy_check"),
+    # never fixed: the fix changes the answer on purpose (as a capped read's), and a key is a schema decision
+    "tenancy_other_account_rows": ("blocked", "a request of one account reached another account's rows in the sandbox; with the "
+                                   "account column added: none, and the account's own rows unchanged", "add_the_account_column"),
+    "tenancy_fix_not_shown": ("blocked", "a request of one account reached another account's rows in the sandbox; adding the "
+                              "account column did not give exactly that account's rows", "read_the_statement_by_hand"),
+    "tenancy_no_other_account": ("nothing_to_gain", "bound as another account's request, the statement returned no other account's "
+                                 "rows in the sandbox", "none"),
+    "tenancy_one_account": ("not_judged", "the sandbox's rows hold one account only", "measure_by_hand"),
+    "tenancy_no_shared_values": ("not_judged", "no key column to share between two accounts", "measure_by_hand"),
     # shared
     "negligible_gain": ("nothing_to_gain", "Low value fix: verified, and it saves under [blockers] negligible_saved_ms per run", "none"),
     "no_caller": ("nothing_to_gain", "no code path reaches it (no caller and no entry point found)", "none"),
@@ -98,7 +174,7 @@ REASONS = {
     "other_engine_run": ("not_judged", "its engine is not this benchmark's", "run_codecop_bench_for_that_engine"),
     "bench_not_run": ("not_judged", "not measured: the bench did not reach it", "run_codecop_bench"),
 }
-RULES = ("count", "substring", "keyset", "bulkwrite")
+RULES = ("count", "substring", "fulltext", "together", "keyset", "bulkwrite", "capped", "series", "tenancy")
 
 
 def settings_of(config: dict | None) -> dict:
@@ -124,8 +200,9 @@ def done(reason: str, **evidence) -> dict:
 
 
 def _modules():
-    from . import bulkwrite, count, keyset, substring
-    return {"count": count, "substring": substring, "keyset": keyset, "bulkwrite": bulkwrite}
+    from . import bulkwrite, capped, count, fulltext, keyset, series, substring, tenancy, together
+    return {"count": count, "substring": substring, "fulltext": fulltext, "together": together, "keyset": keyset, "bulkwrite": bulkwrite,
+            "capped": capped, "series": series, "tenancy": tenancy}
 
 
 def prepare(inventory: dict, rank: dict | None, settings: dict | None = None, root=None) -> list[dict]:
@@ -147,7 +224,8 @@ def prepare(inventory: dict, rank: dict | None, settings: dict | None = None, ro
                 continue
             seen_plans.add(key)
             s = sites.get(str(p.get("site_id"))) if p.get("site_id") else None
-            if s is not None and not p.get("skip") and not s.get("origins") and not s.get("loop_context") and not int(s.get("origin_count") or 0):
+            # (a read the client cuts is no saving to weigh: a caller the trace missed, a page or an edge function, is kept)
+            if s is not None and not p.get("skip") and name not in ("capped", "tenancy") and not s.get("origins") and not s.get("loop_context") and not int(s.get("origin_count") or 0):
                 # dead code as far as the call graph can tell (a repository method nothing calls): nothing is measured and
                 # nothing is called a win; a gap in the trace shows here too, so the reason says what was not found
                 p["skip"] = "no_caller"
@@ -180,9 +258,11 @@ def run_plan(sb, plan: dict, cfg: dict, tables=None, profile=None, log=lambda ms
 
 def outcome(plan: dict, result: dict | None) -> dict:
     if plan.get("skip"):
-        return done(plan["skip"], **({"why": plan["why"]} if plan.get("why") else {}))
+        # a flag's own words: why, the fix in words, the question for the user's agent (checks.py), what else it found
+        return done(plan["skip"], **{k: plan[k] for k in ("why", "fix", "check", "notes", "proposal") if plan.get(k)})
     if result is None:
-        return done("bench_not_run")
+        mod = _modules().get(plan.get("rule"))
+        return mod.outcome(plan, {}) if getattr(mod, "NO_SANDBOX", False) else done("bench_not_run")
     if result.get("skip"):
         return done(result["skip"], **({"error": result["error"]} if result.get("error") else {}))
     return _modules()[plan["rule"]].outcome(plan, result)

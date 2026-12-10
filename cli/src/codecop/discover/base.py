@@ -136,6 +136,18 @@ def trim(text: str, n: int = 300) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+# The longest source text kept inside one «run-time part» of raw SQL (`[discover] part_text_chars`). Later stages read
+# that text as code: the filler resolves a literal or an optional arm from it, the agents read it. A part longer than
+# this ends in `…` (sqlcut.part_was_cut), and nothing writes a cut part into a statement that runs.
+DEFAULT_PART_TEXT_CHARS = 2000
+PART_TEXT_CHARS = DEFAULT_PART_TEXT_CHARS
+
+
+def part_text(text: str) -> str:
+    """The text of a run-time part: whitespace folded, comment markers broken so no SQL scan reads past the part."""
+    return trim(text, PART_TEXT_CHARS).replace("--", "- -").replace("/*", "/ *").replace("*/", "* /")
+
+
 # The largest file discovery reads, in bytes. A setting, not a constant: `[discover] max_file_bytes` in
 # codecop.toml or `codecop discover --max-file-bytes`. Generated query code (sqlc) runs to several megabytes, so the
 # default is generous; a file over the limit is never dropped silently, it is listed in the inventory.

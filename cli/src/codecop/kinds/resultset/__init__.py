@@ -3,8 +3,11 @@
 response (docs/kinds.md "the resultset kind").
 
   extract.py        discovery (Python ast, Prisma text): the fetch-all and what the same function does with the rows
+  node.py golang.py java.py rustlang.py   the same reads in Node, Go, Java and Rust (text, braces.py); words.py their fixes
   measure.py        sizes (note, catalog, profile, default), the sandbox, the child's measurements
   run_resultset.py  CodeCop's child: a generated table of the read's row shape, read as written and as the fix
+  gofollow.py handed.py   Go and TypeScript rows a function returns, read where they arrive (a response: handed.py)
+  bodies.py         a second family: an upload or download read whole and copied unchanged to a sink (run_bodies.py / .js)
 
 Proof level replay: the rows are generated (the table's column count and widths), never the repository's; what is compared
 is what the caller ends with (the count, the first row, the slice, the loop's running hash). A use that cannot be shown
@@ -21,8 +24,9 @@ from pathlib import Path
 
 from .. import Kind, finding, handoff_text, measure as kmeasure, outcome, proof, register, sameness
 from ... import expected
+from ...fixgroups import plural
 from ..calls import rules as crules
-from . import extract, measure as M
+from . import bodies, bounds, extract, gofollow, handed, measure as M, words
 
 FIX = {"count": ("count_in_database", "SELECT count(*) ... (session.scalar(select(func.count()).select_from(...)) / .count())"),
        "first": ("limit_1", "add LIMIT 1 (.limit(1), .first(), fetchone())"),
@@ -54,13 +58,20 @@ class ResultSet(Kind):
 
     def discover(self, ctx):
         st = M.settings_of(ctx.settings)
-        return extract.sites(ctx.root, ctx.by_lang, log=ctx.say)[: int(st["max_sites"])]
+        return (extract.sites(ctx.root, ctx.by_lang, log=ctx.say) + bodies.sites(ctx.root, ctx.by_lang, log=ctx.say))[: int(st["max_sites"])]
 
     def rules(self, ctx, sites):
         facts = M.Facts(Path(ctx.out_dir), ctx.inventory)
-        cands, aside = [], {}
-        for s in sites:
-            why = crules.set_aside({**s, "runtime": "python" if s.get("language") == "python" else "node", "scenario": "resultset"})
+        cands, aside, low = [], {}, {}
+        # a Go slice its function returns, and TypeScript rows a request responds with: read where they arrive
+        for s in handed.expand(ctx.root, gofollow.expand(ctx.root, sites), facts.statement_for):
+            why = crules.set_aside({**s, "runtime": words.runtime(s.get("language")), "scenario": "resultset"})
+            if s.get("family") == "body":       # an upload or download copied to a sink (bodies.py): no statement behind it
+                if why:
+                    aside[why] = aside.get(why, 0) + 1
+                else:
+                    cands.append(bodies.candidate(s))
+                continue
             use = s.get("use") or "value"
             http_here = any((o or {}).get("kind") == "http" and int((o or {}).get("hops") or 0) == 0 for o in s.get("origins") or [])
             if not why and s.get("bounded"):
@@ -79,15 +90,39 @@ class ResultSet(Kind):
             q = facts.statement_for(s) if not why else None
             if not why and q is None:
                 why = "no read statement linked (its table is not known)"
+            if not why and bounds.top_limit(str(q.get("sql") or "")):     # a subquery's LIMIT 1 is not the read's
+                why = "the statement already has a limit"     # (a query held in a constant: the text at the call has none)
+            if not why and bounds.one_row(str(q.get("sql") or "")):
+                why = "an aggregate with no GROUP BY: one row by the statement's shape"
             if not why and use == "export" and not http_here:
                 why = "exported outside a request (its caller decides)"
+            if not why and bounds.max_rows(ctx.root, facts.tables.get(M.short((q.get("tables") or [""])[0])), str(q.get("sql") or ""),
+                                           str(s.get("stmt") or "")):
+                why = "returns a few rows at most by the table's own unique key and CHECK constraints"
             if why:
                 aside[why] = aside.get(why, 0) + 1
                 continue
             cands.append({**{k: s.get(k) for k in ("id", "file", "line", "symbol", "function", "shape", "code", "var", "origins", "role",
-                                                   "stmt", "uses")},
+                                                   "stmt", "uses", "language", "via", "stmt_file", "stmt_line")},
                           "use": use, "statement": {k: q.get(k) for k in ("id", "sql", "tables", "engine", "line")}, "ask": False})
-        self._save(ctx, "resultset-rules.json", {"sites": len(sites), "candidates": len(cands), "set_aside": aside})
+            if use.split(":")[0] in RISK_USES and use.split(":")[0] != "filter":
+                # a whole result in one response is a risk only when nothing bounds it: one parent's rows, a reference
+                # table and an export are a low value fix (bounds.low_value), never "no fix yet"
+                small = bounds.low_value(str(q.get("sql") or ""), q.get("tables") or [], s, str(s.get("stmt") or "")) \
+                    or bounds.hand_filled(ctx.root, facts.inv, q.get("tables") or [])
+                paged = bounds.paged_sibling(ctx.root, str(s.get("stmt_file") or s.get("file") or ""),
+                                             [str(s.get("via") or ""), str(s.get("function") or "")])
+                if paged:
+                    cands[-1]["paged_sibling"] = paged
+                if small:
+                    cands[-1]["small"] = small
+                    low[small.split(":")[0].split(" (")[0]] = low.get(small.split(":")[0].split(" (")[0], 0) + 1
+        self._save(ctx, "resultset-rules.json", {"sites": len(sites), "candidates": len(cands), "set_aside": aside, "low_value": low,
+                                                 "risk": sum(1 for c in cands if c["use"].split(":")[0] in RISK_USES and not c.get("small")),
+                                                 "whole_results": [{"file": c.get("file"), "line": c.get("line"), "function": c.get("function"),
+                                                                    "tables": (c["statement"].get("tables") or [])[:2], "small": c.get("small") or "",
+                                                                    "paged_sibling": c.get("paged_sibling") or ""}
+                                                                   for c in cands if c["use"].split(":")[0] in RISK_USES][:500]})
         return cands
 
     def verify(self, ctx, cands):
@@ -101,11 +136,13 @@ class ResultSet(Kind):
         resolver = expected.Resolver(ctx.root, ctx.out_dir, cfg)
         sb = M.Sandbox(st, log=ctx.say)
         me = M.Measurer(st, Path(ctx.out_dir), sb)
+        bme = bodies.Measurer(st, Path(ctx.out_dir))
         out = []
         try:
             for c in cands:
                 try:
-                    out.append(self._finding(ctx, c, st, facts, resolver, me))
+                    out.append(bodies.judge(self.name, ctx, c, st, resolver, bme) if c.get("family") == "body"
+                               else self._finding(ctx, c, st, facts, resolver, me))
                 except Exception as e:      # noqa: BLE001 -- one read must not lose the others
                     ctx.say(f"resultset {c.get('file')}:{c.get('line')}: could not be measured ({type(e).__name__}: {str(e)[:120]})")
                     o = outcome(self.name, "not_judged", "sandbox_could_not_run", evidence={"error": f"{type(e).__name__}"[:80]})
@@ -122,6 +159,8 @@ class ResultSet(Kind):
 
     @staticmethod
     def _title(c):
+        if c.get("family") == "body":
+            return bodies.title(c)[:200]
         use = c["use"].split(":")[0]
         what = {"count": "all rows read to count them", "first": "all rows read for the first one", "slice": "all rows read for the first few",
                 "loop": "all rows held in memory for a loop that could stream", "filter": "all rows read, then filtered or cut short in the process",
@@ -138,7 +177,7 @@ class ResultSet(Kind):
             frac, how = share[0], f"the bench: {share[1]:,} of {share[2]:,} rows"
             res = {**trows, "typical": max(1, int(trows["typical"] * frac)), "max": max(1, int(trows["max"] * frac)), "share": round(frac, 6),
                    "share_from": how}
-        elif not re.search(r"\bWHERE\b", sql, re.I):
+        elif not re.search(r"\bWHERE\b", sql, re.I) and not bounds.NARROWED.search(str(c.get("stmt") or "")):
             res = {**trows, "share": 1.0, "share_from": "no WHERE: the whole table"}
         else:
             got = resolver.resolve("rows", [f"symbol:{c.get('file')}#{c.get('function')}"])
@@ -148,6 +187,13 @@ class ResultSet(Kind):
 
     def _finding(self, ctx, c, st, facts, resolver, me) -> dict:
         stmt = c["statement"]
+        if c.get("small"):
+            o = outcome(self.name, "nothing_to_gain", "resultset.saving_below_line", source="claimed",
+                        evidence={"flag": "low_value_fix", "bounded": c["small"]})
+            return finding(self.name, id=c["id"], title=self._title(c), site=self._site(c), outcome=o, severity="low", confidence="medium",
+                           summary=f"The whole result goes into one response, and it is small by what it reads: {c['small']}."[:300],
+                           extra={"resultset": {"use": c["use"], "shape": c.get("shape"), "statement": (stmt.get("sql") or "")[:300],
+                                                "bounded": c["small"]}})
         size = self._sizes(c, facts, resolver)
         if size.get("question"):
             resolver.depends(size, c["id"])
@@ -198,7 +244,8 @@ class ResultSet(Kind):
                    scale={"name": "result rows", "unit": "rows", "points": [r["rows"] for r in rows], "at": top},
                    series=[{"name": f"peak memory, {k}", "x_unit": "rows", "y_unit": "bytes", "points": [[r["rows"], r["modes"][k]["peak_bytes"]] for r in rows]}
                            for k in ("before", "after") if k in rows[0]["modes"]],
-                   inputs={"family": "a generated table of the read's row shape (column count and widths); raw rows: ORM objects hold more",
+                   inputs={"family": "a generated table of the read's row shape (column count and widths); raw rows: ORM objects hold more"
+                           + words.client_note(c.get("language")),
                            "typical": f"{rows_plausible:,} rows ({size.get('share_from')})"}, level="replay", sized_by=sb)
         title = self._title(c)
         site = self._site(c)
@@ -210,19 +257,23 @@ class ResultSet(Kind):
             state = "not_judged" if kind == "filter" else "blocked"
             step = "move the filter into the statement's WHERE and check the result by hand" if kind == "filter" else \
                 "page the endpoint (keyset or LIMIT/OFFSET) or stream the response"
+            if c.get("paged_sibling"):      # the paged form exists: which one the client calls decides whether this matters
+                step = f"a paged form exists ({c['paged_sibling']}): which one does the client call? If this one, move it to the paged form"
+            paged = f"; paged only when the caller asks ({c['paged_sibling']})" if c.get("paged_sibling") else ""
             o = outcome(self.name, state, reason, source="sandbox", evidence={"flag": "risk", "matters_from": {**(mf or {}), "words": mf_words},
                                                                                "ms_at_plausible": round(b["ms"] * scale, 2),
-                                                                               "peak_bytes": int(b["peak_bytes"] * scale), "assumed": assumed},
+                                                                               "peak_bytes": int(b["peak_bytes"] * scale), "assumed": assumed,
+                                                                               **({"paged_sibling": c["paged_sibling"]} if paged else {})},
                         next_step=step)
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, severity="low", confidence="medium",
-                           summary=(summary + (f"; {mf_words}" if mf_words else "") + ".")[:300], extra=extra)
+                           summary=(summary + (f"; {mf_words}" if mf_words else "") + paged + ".")[:300], extra=extra)
         if same is False:
             o = outcome(self.name, "blocked", "fix_results_differ")
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, severity="low", confidence="medium", extra=extra)
         worth = peak_saved >= st["min_saved_bytes"] or (ms_at >= st["min_saved_ms"] and b["spread"][0] > (a or {}).get("spread", [0, 0])[1])
-        fx, words = FIX[kind]
-        fix = {"change": fx, "before": c.get("code") or "", "after": words.format(n=n)}
-        summary += f"; the fix holds {M.mb(a['peak_bytes'])} and receives {int(a['rows'] * grow):,} rows"
+        fx, how = FIX[kind]
+        fix = {"change": fx, "before": c.get("code") or "", "after": (words.fix(c.get("language"), c.get("shape"), kind) or how).format(n=n)}
+        summary += f"; the fix holds {M.mb(a['peak_bytes'])} and receives {plural(int(a['rows'] * grow), 'row')}"
         if not worth:
             o = outcome(self.name, "nothing_to_gain", "resultset.saving_below_line",
                         evidence={"flag": "low_value_fix", "saved_bytes": int(peak_saved), "saved_ms": round(ms_at, 2),
@@ -230,14 +281,22 @@ class ResultSet(Kind):
             return finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, severity="low", confidence="medium",
                            summary=(summary + (f"; {mf_words}" if mf_words else "") + ".")[:300], fix=fix, extra=extra)
         o = outcome(self.name, "fixed", "verified", evidence={"saved_bytes": int(peak_saved), "saved_ms": round(ms_at, 2), "assumed": assumed})
-        sev = "medium" if assumed or peak_saved < 10 * st["min_saved_bytes"] else "high"
-        return finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, severity=sev,
-                       confidence="medium" if assumed else "high", summary=(summary + ".")[:300], fix=fix, extra=extra)
+        sev = "medium" if peak_saved < 10 * st["min_saved_bytes"] else "high"
+        f = finding(self.name, id=c["id"], title=title, site=site, outcome=o, proof=pr, severity=sev,
+                    confidence="high", summary=(summary + ".")[:300], fix=fix, extra=extra)
+        from ...winrules import kind_outcome
+        held = kind_outcome(f)          # a size nobody stated is never a win: the question is asked instead
+        if held:
+            f.update(outcome=held, severity="low", confidence="medium",
+                     summary=(summary + (f"; {mf_words}" if mf_words else "") + ". Not judged until the size is known.")[:300])
+        return f
 
     def handoff(self, f):
         text = handoff_text(f)
         rs = f.get("resultset") or {}
         add = [f"Rows: {rs.get('rows_plausible')} at the plausible size (table {rs.get('table')}); use: {rs.get('use')}"]
+        if rs.get("family") == "body":
+            add = [f"Body: {rs.get('bytes_plausible')} bytes at the plausible size; read whole, then copied to {rs.get('sink')}"]
         lines = text.split("\n")
         return "\n".join(lines[:3] + add + lines[3:])
 

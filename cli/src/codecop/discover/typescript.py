@@ -32,7 +32,7 @@ from pathlib import Path
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from .base import LangRules, RawSite, is_test_path, looks_like_sql, read_text, trim
+from .base import LangRules, RawSite, is_test_path, looks_like_sql, part_text, read_text, trim
 from .base import walk_tree
 from .tsresolve import Resolver
 
@@ -130,7 +130,7 @@ ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "`":
 TS_TEST_PATH = re.compile(
     r"\.(?:test|spec|e2e-spec|e2e|integration-test|int-spec|stories|story|cy|bench|test-d)\.[cm]?[jt]sx?$|"
     r"(?:^|/)(?:e2e|__mocks__|__fixtures__|cypress|playwright|test-utils|testing|mocks|__snapshots__|test-helpers)(?:/|$)")
-# Build output, bundles and generated code: skipped by path. `list_files` already drops node_modules, dist, build, .next.
+# Build output, bundles and generated code: skipped by path. `list_files` already drops node_modules, .next and build output folders.
 SKIP_PATH = re.compile(
     r"\.d\.[cm]?ts$|\.min\.[cm]?js$|[.-]bundle\.[cm]?js$|\.generated\.[cm]?[jt]sx?$|\.gen\.[cm]?[jt]sx?$|_pb\.[jt]s$|"
     r"(?:^|/)(?:out|coverage|\.turbo|\.output|\.nuxt|\.svelte-kit|\.vercel|\.cache|storybook-static|__generated__|"
@@ -238,7 +238,7 @@ def _txt(node: Node | None) -> str:
 
 def _ph_text(text: str) -> Res:
     # long enough that a later stage can read a short conditional arm (`c ? "INNER JOIN x USING (id)" : ""`)
-    return Res("«" + trim(text, 120).replace("»", ">") + "»", dynamic=True)
+    return Res("«" + part_text(text).replace("»", ">") + "»", dynamic=True)
 
 
 def _ph(node: Node) -> Res:

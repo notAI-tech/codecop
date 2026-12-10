@@ -16,7 +16,7 @@ import threading
 import traceback
 import time
 
-from . import docker as dk
+from . import agentenv, docker as dk
 from .client import ProtocolError, RunnerClient
 from .config import Config
 from .events import RemoteSink
@@ -212,7 +212,8 @@ class Worker:
                           console_url=self.cfg.gateway_console_url, docker_socket=self.cfg.docker_socket,
                           sandbox_runtime=self.cfg.sandbox_runtime, sandbox_allow=self.cfg.sandbox_allow,
                           sandbox_max_containers=self.cfg.sandbox_max_containers, pids_limit=self.cfg.pids_limit,
-                          gateway_networks=self.cfg.gateway_networks, sandbox_slots=self.sandbox_slots,
+                          gateway_networks=self.cfg.gateway_networks,
+                          gateway_security_opts=self.cfg.gateway_security_opts, sandbox_slots=self.sandbox_slots,
                           **self.io,
                           stop_grace_seconds=self.cfg.stop_grace_seconds, audit_exec=self.audit_exec,
                           testdata_dir=str(self.cfg.work_path) if self.cfg.testdata else "",
@@ -281,10 +282,11 @@ class Worker:
     def with_runner_key(self, doc: dict) -> dict:
         """billing_source runner_key: the job document carries no key; the runner's own (agent_key_env) is used."""
         job, sec = doc["job"], doc.setdefault("secrets", {})
-        if job.get("agent_mode") == "agent" and not sec.get("agent") and job.get("billing_source") == "runner_key":
+        if (job.get("agent_mode") == "agent" and not sec.get("agent") and job.get("billing_source") == "runner_key"
+                and agentenv.provider(job) == "anthropic"):       # the runner's own key is an Anthropic key
             key = os.environ.get(self.cfg.agent_key_env, "") if self.cfg.agent_key_env else ""
             if key:
-                sec["agent"] = {"source": "runner", "upstream": self.cfg.anthropic_upstream, "key": key}
+                sec["agent"] = {"source": "runner", "provider": "anthropic", "upstream": self.cfg.anthropic_upstream, "key": key}
         return doc
 
     def run_job(self, doc: dict, limits: Limits) -> None:
@@ -295,7 +297,7 @@ class Worker:
         sink = RemoteSink(redactor, self.client, jid).start()
         job = self.job_factory(doc, limits, self.options(), self.docker, sink, redactor)
         sink.on_lost = lambda: job.ctx.cancel("lease_lost")
-        if doc["job"].get("kind") in ("prove", "build"):
+        if doc["job"].get("kind") in ("prove", "build") or (doc["job"].get("kind") == "map" and doc["job"].get("input")):
             job.ctx.input_bundle = lambda: self.client.get_artifact(jid, "input.tar.gz")
         self.jobs[jid] = job
         hb = threading.Thread(target=self.job_heartbeat_loop, args=(job,), daemon=True)
@@ -330,6 +332,10 @@ class Worker:
         body = {k: summary.get(k) for k in ("state", "state_reason", "phases", "spent_usd", "exit_code")}
         if summary.get("test_data"):
             body["test_data"] = summary["test_data"]
+        if summary.get("bump"):
+            body["bump"] = summary["bump"]          # spent past the budget to finish found issues (job.ledger_bump)
+        if summary.get("budget_short"):
+            body["budget_short"] = summary["budget_short"]      # what money left undone, with its estimate (a top-up)
         if summary.get("retry"):
             body["retry"] = True
         try:

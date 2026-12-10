@@ -2,10 +2,12 @@
 
 import json
 
+import pytest
 from typer.testing import CliRunner
 
 from codecop import cli
 from codecop.agent import AgentResult
+from codecop.budget import AGENT_DEFAULTS
 
 from test_rank_batches import inventory, site
 
@@ -56,7 +58,8 @@ def test_profile_passes_the_spend_limit_to_the_agent(tmp_path, monkeypatch):
     monkeypatch.setattr("codecop.agent.get_runner", lambda name: runner)
     got = CliRunner().invoke(cli.app, ["profile", str(tmp_path), "--out", str(out), "--max-budget-usd", "1.5"], env={"COLUMNS": "250"})
     assert got.exit_code == 0, got.output
-    assert runner.calls == [1.5]
+    # the hold is the limit; the agent is told it less one turn, so the turn that may pass its cap stays inside the limit
+    assert runner.calls == [pytest.approx(1.5 - AGENT_DEFAULTS["turn_usd"])]
 
 
 def test_every_paid_variant_step_spends_nothing_on_a_dry_run(tmp_path, monkeypatch):

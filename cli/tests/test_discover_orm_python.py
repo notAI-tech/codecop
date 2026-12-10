@@ -470,6 +470,123 @@ def n_plus_one(session):
     assert lib(inv, "sqlalchemy")["details"]["lazy_load_sites"] == 1
 
 
+def test_sqlalchemy_async_stack_with_a_repository_layer(tmp_path):
+    inv = run(tmp_path, {"app/__init__.py": "", "app/db.py": '''
+from typing import Annotated, TypeVar
+from fastapi import Depends
+from sqlalchemy import ForeignKey, String
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, declared_attr, mapped_column
+
+T = TypeVar("T")
+PrimaryKey = Annotated[T, mapped_column(primary_key=True)]
+Indexed = Annotated[T, mapped_column(index=True)]
+str_50 = Annotated[str, mapped_column(String(50))]
+FKOwner = Annotated[int, mapped_column(ForeignKey("owner.id"))]
+maker = async_sessionmaker(create_async_engine("postgresql+asyncpg://x"))
+
+
+class Base(DeclarativeBase):
+    @declared_attr.directive
+    def __tablename__(cls) -> str:
+        return cls.__name__.lower()
+
+
+async def get_db():
+    async with maker() as session:
+        yield session
+
+
+DbSession = Annotated[AsyncSession, Depends(get_db)]
+''', "app/models.py": '''
+from sqlalchemy.orm import Mapped, relationship
+
+from .db import Base, FKOwner, Indexed, PrimaryKey, str_50
+
+
+class Owner(Base):
+    id: Mapped[PrimaryKey[int]]
+    email: Mapped[Indexed[str_50]]
+    pets: Mapped[list["Pet"]] = relationship(back_populates="owner")
+
+
+class Pet(Base):
+    id: Mapped[PrimaryKey[int]]
+    owner_id: Mapped[FKOwner]
+    owner: Mapped[Owner] = relationship(back_populates="pets")
+    toys: Mapped[list["Toy"]] = relationship()
+
+
+class Toy(Base):
+    id: Mapped[PrimaryKey[int]]
+    pet_id: Mapped[int] = mapped_column(ForeignKey("pet.id"))
+'''.replace("from sqlalchemy.orm import Mapped, relationship", "from sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import Mapped, mapped_column, relationship"),
+        "app/repos.py": '''
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from .models import Owner, Pet
+
+
+class Repo[M]:
+    def __init__(self, model: type[M]):
+        self.model = model
+
+    async def _one(self, db, stmt):
+        return (await db.execute(stmt.limit(1))).scalar_one_or_none()
+
+
+class OwnerRepo(Repo[Owner]):
+    def __init__(self):
+        super().__init__(Owner)
+
+    async def by_email(self, db, email, strict):
+        if strict:
+            stmt = select(self.model).where(self.model.email == email)
+        else:
+            stmt = select(self.model).where(getattr(self.model, "email").ilike(email))
+        return await self._one(db, stmt)
+
+    async def with_pets(self, db):
+        rows = await db.scalars(select(Owner).options(selectinload(Owner.pets).selectinload(Pet.toys)))
+        return [(o.email, [p.toys for p in o.pets]) for o in rows]
+
+
+def names(owners: list[Owner]):
+    return [p.id for o in owners for p in o.pets]
+''', "app/api.py": '''
+from fastapi import APIRouter
+
+from .db import DbSession
+from .repos import OwnerRepo
+
+router = APIRouter()
+
+
+@router.get("/owners")
+async def owners(db: DbSession, email: str):
+    return await OwnerRepo().by_email(db, email, True)
+'''})
+    tables = {t["name"]: t for t in inv["tables"]}
+    assert set(tables) == {"owner", "pet", "toy"}
+    assert tables["owner"]["primary_key"] == "id" and [c["type"] for c in tables["owner"]["columns"]] == ["int", "String"]
+    assert ("", ("email",), False) in {(i["name"], tuple(i["columns"]), i["unique"]) for i in tables["owner"]["indexes"]}
+    by = {}
+    for c in orm(inv):
+        by.setdefault(c["symbol"], []).append((c["orm"]["operation"], c["sql"]))
+    # both branches are statements of the helper call that sends them; the bound model names the table
+    assert by["OwnerRepo.by_email"] == [
+        ("select", "SELECT owner.id, owner.email FROM owner WHERE owner.email = «email»"),
+        ("select", "SELECT owner.id, owner.email FROM owner WHERE LOWER(owner.email) LIKE LOWER(«email»)")]
+    # each link of a chained loader option is one IN query, and nothing here can load lazily under asyncio
+    assert [op for op, _ in by["OwnerRepo.with_pets"]] == ["select", "eager_load", "eager_load"]
+    assert by["OwnerRepo.with_pets"][2][1] == "SELECT toy.id, toy.pet_id FROM toy WHERE toy.pet_id IN («pet.id of the rows above»)"
+    assert "names" not in by and lib(inv, "sqlalchemy")["details"]["lazy_load_sites"] == 0
+    # the route reaches the session dependency through the Annotated alias, and the repository through the call
+    assert {o["name"] for c in orm(inv) if c["symbol"] == "OwnerRepo.by_email" for o in c["origins"]} == {"GET /owners"}
+    assert any(e["name"] == "GET /owners" for e in inv["entry_points"])
+
+
 def test_django_engine_from_settings_abstract_models_and_queryset_constructors(tmp_path):
     inv = django(tmp_path, '''
 import clickhouse_connect

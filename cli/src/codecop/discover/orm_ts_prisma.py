@@ -36,7 +36,7 @@ _FIELD = re.compile(r"^\s*(\w+)\s+(Unsupported\(\"[^\"]*\"\)|\w+)(\[\])?(\?)?(.*
 
 
 class Field:
-    __slots__ = ("name", "type", "is_list", "column", "relation", "rel_name", "fk", "refs", "is_id", "unique")
+    __slots__ = ("name", "type", "is_list", "column", "relation", "rel_name", "fk", "refs", "is_id", "unique", "generated")
 
     def __init__(self, name, type_, is_list):
         self.name, self.type, self.is_list = name, type_, is_list
@@ -46,6 +46,7 @@ class Field:
         self.fk: list[str] = []         # this model's fields that hold the key (`fields: [...]`)
         self.refs: list[str] = []       # the other model's fields they point at
         self.is_id = self.unique = False
+        self.generated = False          # the client makes the value and sends it: @default(cuid()), @updatedAt
 
 
 class Model:
@@ -140,6 +141,7 @@ class Schema:
                         field.column = mapped.group(1)
                     field.is_id = bool(re.search(r"@id\b", rest))
                     field.unique = bool(re.search(r"@unique\b", rest))
+                    field.generated = bool(re.search(r"@default\(\s*(?:cuid|uuid|nanoid|ulid)\(|@updatedAt\b", rest))
                     if field.is_id:
                         model.pk = [fname]
                 model.fields[fname] = field
@@ -897,6 +899,13 @@ class Call:
             self.load(model, relations, 1, model.name)
         return " RETURNING " + ", ".join(cols)
 
+    @staticmethod
+    def with_generated(pairs: list[tuple[str, str]], model: Model) -> list[tuple[str, str]]:
+        """The INSERT's columns with those whose value the client makes itself (a cuid / uuid key, @updatedAt): Prisma
+        sends them in the statement though the code does not name them."""
+        have = {c for c, _ in pairs}
+        return pairs + [(f.column, mark("generated")) for f in model.scalars() if f.generated and f.column not in have]
+
     def insert(self, args, many: bool) -> str:
         model = self.model
         data = args.get("data") if args is not None else None
@@ -911,7 +920,7 @@ class Call:
         if got is None or not got[0]:
             sql = f"INSERT INTO {self.table(model)} ({mark('columns of ' + txt(ud))}) VALUES ({mark_node(ud)})"
         else:
-            pairs = got[0]
+            pairs = self.with_generated(got[0], model)
             sql = (f"INSERT INTO {self.table(model)} ({', '.join(self.q(c) for c, _ in pairs)}) "
                    f"VALUES ({', '.join(v for _, v in pairs)})")
             if many:
@@ -1028,7 +1037,8 @@ class Call:
             if got is None or not got[0]:
                 ins = f"INSERT INTO {tbl} ({mark('columns of create')}) VALUES ({mark_node(args.get('create') if args is not None else None)})"
             else:
-                ins = f"INSERT INTO {tbl} ({', '.join(self.q(c) for c, _ in got[0])}) VALUES ({', '.join(v for _, v in got[0])})"
+                rows = self.with_generated(got[0], model)
+                ins = f"INSERT INTO {tbl} ({', '.join(self.q(c) for c, _ in rows)}) VALUES ({', '.join(v for _, v in rows)})"
             sets = self.set_clause(args.get("update") if args is not None else None)
             conflict = ", ".join(self.q(k) for k in keys) or mark("unique key of where")
             if self.engine == "mysql":

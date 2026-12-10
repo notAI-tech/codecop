@@ -12,7 +12,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-from .orm_py import Cls, Mod, Project, dotted, kwarg, const, str_const
+from .orm_py import Cls, Mod, Project, dotted, kwarg, const, sql_literal, str_const
 from .schema import Table
 
 FIELD_NAME = re.compile(r"(Field|Key|ManyToMany\w*|OneToOne\w*|ForeignObject)$")
@@ -723,6 +723,62 @@ class DjangoIndex:
             out.append(f.column)
         return out
 
+    _Q_OPS = {"exact": "=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+
+    def _q_value(self, m: Model, node: ast.AST):
+        """(True, SQL literal) for a constant or a project constant such as a choices member (`Status.VOIDED`)."""
+        ok, v = const(node)
+        if not ok and m.cls is not None and dotted(node):
+            name = dotted(node)
+            head, _, attr = name.rpartition(".")
+            got = self.project.resolve(m.cls.mod, head) if head else self.project.resolve(m.cls.mod, name)
+            if head and got is not None and got[0] == "class" and attr in got[1].assigns:
+                ok, v = const(got[1].assigns[attr])
+            elif not head and got is not None and got[0] == "value":
+                ok, v = const(got[2])
+            if ok and isinstance(v, list):          # `VOIDED = "voided", "Voided"`: the stored value is the first
+                ok, v = (True, v[0]) if v else (False, None)
+        if not ok:
+            return False, ""
+        if isinstance(v, list):
+            lits = [sql_literal(x) for x in v]
+            return (True, "(" + ", ".join(lits) + ")") if lits and None not in lits else (False, "")
+        lit = sql_literal(v)
+        return (lit is not None), lit or ""
+
+    def _q_sql(self, m: Model, node: ast.AST) -> str:
+        """A `condition=Q(..)` as a SQL predicate when it is plain column comparisons joined by `&`, `|`, `~`; else ""."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            inner = self._q_sql(m, node.operand)
+            return f"NOT ({inner})" if inner else ""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr)):
+            a, b = self._q_sql(m, node.left), self._q_sql(m, node.right)
+            return f"({a}) {'AND' if isinstance(node.op, ast.BitAnd) else 'OR'} ({b})" if a and b else ""
+        if not (isinstance(node, ast.Call) and (dotted(node.func) or "").split(".")[-1] == "Q") or node.args:
+            return ""
+        parts = []
+        for k in node.keywords:
+            if not k.arg:
+                return ""
+            name, _, op = k.arg.partition("__")
+            op = op or "exact"
+            cols = self._cols(m, [name])
+            ok, lit = self._q_value(m, k.value)
+            if not cols or "__" in op or not ok:
+                return ""
+            col = cols[0]
+            if op == "isnull" and lit in ("TRUE", "FALSE"):
+                parts.append(f"{col} IS {'NOT ' if lit == 'FALSE' else ''}NULL")
+            elif op == "exact" and lit == "NULL":
+                parts.append(f"{col} IS NULL")
+            elif op == "in" and lit.startswith("("):
+                parts.append(f"{col} IN {lit}")
+            elif op in self._Q_OPS and not lit.startswith("("):
+                parts.append(f"{col} {self._Q_OPS[op]} {lit}")
+            else:
+                return ""
+        return " AND ".join(parts)
+
     def _indexes(self, m: Model) -> None:
         if m.cls is None or m.proxy:
             return
@@ -768,8 +824,12 @@ class DjangoIndex:
                     continue
                 entry = {"name": str_const(kwarg(el, "name")) or "", "columns": cols,
                          "unique": key == "constraints" or kind == "UniqueConstraint"}
-                if kwarg(el, "condition") is not None:
+                cond = kwarg(el, "condition")
+                if cond is not None:
                     entry["partial"] = True
+                    where = self._q_sql(m, cond)
+                    if where:
+                        entry["where"] = where
                 if kind not in ("Index", "UniqueConstraint"):
                     entry["method"] = kind
                 idx.append(entry)

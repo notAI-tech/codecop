@@ -26,7 +26,10 @@ from .. import Kind, finding, measure, negligible_ms, outcome, proof, register, 
 from ...discover.supabase_sql import norm
 
 DEFAULTS = {"sizes": [10000, 100000], "users": 100, "other_share": 0.1, "runs": 5, "max_tables": 30, "max_statements": 4,
-            "max_tables_per_env": 12, "max_rows": 1000, "min_gain": 0.8, "pg_version": "17", "memory": "1g", "shared_buffers": "128MB"}
+            "max_tables_per_env": 12, "max_rows": 1000, "min_gain": 0.8, "pg_version": "17", "memory": "1g", "shared_buffers": "128MB",
+            # the stage's sandbox time (0: no bound): past it no statement starts, and the fixes not measured at every size
+            # are not run; and each statement run as the user is stopped past statement_timeout_s (0: none)
+            "max_seconds": 1800, "statement_timeout_s": 60}
 MEASURED = ("initplan", "function_initplan", "subquery_index", "owner_index")
 TITLES = {"initplan": "Policy calls the auth function on every row", "function_initplan": "Policy calls a function on every row",
           "subquery_index": "Policy subquery reads a table with no index on its filter", "owner_index": "Policy filters on an unindexed column",
@@ -59,6 +62,10 @@ class Rls(Kind):
         "rls.permissive_flag_only": ("not_judged", "noticed: several permissive policies are each evaluated per row (not measured)"),
         "rls.duplicate_index_flag_only": ("not_judged", "noticed: two identical indexes (not measured)"),
         "rls.over_cap": ("not_judged", "past max_tables: not built this run"),
+        "rls.not_run": ("not_judged", "not run: the kind's sandbox time (max_seconds) ran out before it was measured at every size"),
+        "rls.policy_not_built": ("not_judged", "this policy could not be created from the repository's SQL (a function or table it "
+                                 "reads is defined nowhere); the table's other policies were measured"),
+        "rls.table_unknown": ("not_judged", "no SQL file creates the table and no policy, function or statement names its columns"),
         "rls.modelled_flag_only": ("not_judged", "measured on the modelled list read only: the application never sends it here"),
         "rls.recursion": ("not_judged", "the policy reads its own table: PostgreSQL stops statements on it (infinite recursion)"),
     }
@@ -109,13 +116,16 @@ class Rls(Kind):
                 found.append(self._noticed(c))
         self.recursion_seen: dict[str, str] = {}
         if not measured:
-            return found + [self._recursion(c) for c in later]
+            return grouped(found + [self._recursion(c) for c in later])
         from ...discover import supabase_sql
-        project = supabase_sql.load(ctx.root)
+        from .sandbox import with_inferred
+        project, _inferred = with_inferred(supabase_sql.load(ctx.root), ctx.inventory or {})
         by_table: dict[str, list] = {}
         for c in measured:
             by_table.setdefault(norm(c["table"]), []).append(c)
-        order = sorted(by_table, key=lambda t: (-len(by_table[t]), t))
+        stmts = statements_by_table(ctx.inventory or {})
+        # the tables the application reads most first: under the cap, those are the ones whose policies cost the most
+        order = sorted(by_table, key=lambda t: (-len(stmts.get(t.split(".")[-1], [])), -len(by_table[t]), t))
         keep, over = order[: int(st["max_tables"])], order[int(st["max_tables"]):]
         for t in over:
             for c in by_table[t]:
@@ -127,16 +137,24 @@ class Rls(Kind):
             sb.start()
         except (SandboxError, Exception) as e:      # noqa: BLE001
             ctx.say(f"rls: the sandbox could not start: {str(e)[:200]}")
-            return found + [self._state(c, "not_judged", "sandbox_could_not_run", source="claimed") for t in keep for c in by_table[t]]
+            return grouped(found + [self._state(c, "not_judged", "sandbox_could_not_run", source="claimed") for t in keep for c in by_table[t]])
+        import time
+        deadline = time.monotonic() + float(st["max_seconds"]) if float(st["max_seconds"] or 0) > 0 else None
         try:
-            stmts = statements_by_table(ctx.inventory or {})
             limit = negligible_ms(ctx.root)
             for t in keep:
+                if deadline is not None and time.monotonic() > deadline:
+                    found += [self._not_run(c, st, []) for c in by_table[t]]
+                    continue
                 ctx.say(f"rls: {t}: {len(by_table[t])} fix(es) to measure")
-                found += self._table(sb, project, t, by_table[t], stmts.get(t.split(".")[-1], []), st, limit, ctx)
+                found += self._table(sb, project, t, by_table[t], stmts.get(t.split(".")[-1], []), st, limit, ctx, deadline)
         finally:
             sb.stop()
-        return found + [self._recursion(c) for c in later]
+        late = sum(1 for f in found if f["outcome"]["reason"] == "rls.not_run")
+        if late:
+            ctx.say(f"rls: the sandbox time (max_seconds {float(st['max_seconds']):g} s) ran out: "
+                    f"{sum(len(by_table[t]) for t in keep) - late} fix(es) reached before it, {late} not run")
+        return grouped(found + [self._recursion(c) for c in later])
 
     def _recursion(self, c) -> dict:
         seen = self.recursion_seen.get(norm(c["table"]))
@@ -149,8 +167,10 @@ class Rls(Kind):
         return f
 
     # -- one table -------------------------------------------------------------------------------------------------
-    def _table(self, sb, project, table, cands, app_stmts, st, limit, ctx) -> list[dict]:
+    def _table(self, sb, project, table, cands, app_stmts, st, limit, ctx, deadline=None) -> list[dict]:
         from . import sandbox as S
+        if project.table(table) is None:
+            return [self._state(c, "not_judged", "rls.table_unknown", source="claimed") for c in cands]
         extra = {m.group(1) + "." + m.group(2) for s in app_stmts[: int(st["max_statements"]) * 3]
                  # every schema-qualified name that is not a column's prefix: also a FROM list's later tables (a, b)
                  for m in re.finditer(r'"(\w+)"\."(\w+)"(?!\s*\.)', s["sql"])}
@@ -159,10 +179,14 @@ class Rls(Kind):
         notes: list[str] = []
         used_statements: dict[int, list] = {}
         modelled = False
-        for size in sorted(int(x) for x in st["sizes"]):
-            env = S.Env(sb, plan, size, log=ctx.say)
+        sizes = sorted(int(x) for x in st["sizes"])
+        for size in sizes:
+            env = S.Env(sb, plan, size, log=ctx.say, deadline=deadline, timeout_s=float(st["statement_timeout_s"] or 0))
             try:
                 env.build()
+            except S.OverTime:
+                env.drop()
+                break
             except Exception as e:      # noqa: BLE001
                 ctx.say(f"rls: {table}: build failed: {str(e)[:200]}")
                 env.drop()
@@ -170,6 +194,7 @@ class Rls(Kind):
             try:
                 notes = env.notes
                 good: dict[str, list] = {}
+                timed_out: dict[str, int] = {}
                 for kind in sorted({stmt_kind(c) for c in cands} - {""}):
                     bound = []
                     for s in app_stmts:
@@ -183,29 +208,52 @@ class Rls(Kind):
                     if not bound and kind == "select":
                         modelled = True
                         bound = [{"file": "", "line": 0, "sql": "", "statement": "select", "modelled": True,
-                                  "bound": f"SELECT {S.q(table)}.* FROM {S.q(table)} LIMIT {int(st['max_rows'])}"}]
+                                  "bound": f"SELECT {plan.sql_name(table)}.* FROM {plan.sql_name(table)} LIMIT {int(st['max_rows'])}"}]
                     good[kind] = []
                     for s in bound:
                         try:
                             env.measure(s["bound"], 1, compare_sql(s["bound"]))
                             good[kind].append(s)
+                        except S.OverTime:
+                            raise
                         except Exception as e:      # noqa: BLE001 -- a statement that does not run on the built tables
                             msg = str(e)
                             rec = re.search(r"infinite recursion detected in policy for relation \"(\w+)\"", msg)
                             if rec:
                                 self.recursion_seen.setdefault(norm(rec.group(1)), "42P17 infinite recursion detected in policy")
+                            if "statement timeout" in msg:
+                                timed_out[kind] = timed_out.get(kind, 0) + 1
                             ctx.say(f"rls: {table}: statement {s.get('file')}:{s.get('line')} did not run: {msg[:120]}")
                 for c in cands:
+                    if c.get("policy") in env.left_out:
+                        results[id(c)].append({"size": size, "rows": [], "error": "policy not built: " + env.left_out[c["policy"]]})
+                        continue
                     mine = good.get(stmt_kind(c), [])
                     used_statements[id(c)] = mine
+                    if not mine and timed_out.get(stmt_kind(c)):
+                        results[id(c)].append({"size": size, "rows": [], "error": f"every statement ran past statement_timeout_s "
+                                                                                  f"({float(st['statement_timeout_s']):g} s)"})
+                        continue
                     results[id(c)].append(self._measure(env, c, mine, int(st["runs"]), size))
+            except S.OverTime:
+                ctx.say(f"rls: {table}: the sandbox time (max_seconds) ran out at {size:,} rows; "
+                        "only what was measured at every size is judged")
+                break
             finally:
                 env.drop()
         out = []
         for c in cands:
+            if len(results[id(c)]) < len(sizes):
+                out.append(self._not_run(c, st, results[id(c)]))
+                continue
             out.append(self._judge(c, results[id(c)], used_statements.get(id(c), []),
                                    modelled and stmt_kind(c) == "select", notes, st, limit))
         return out
+
+    def _not_run(self, c, st, per_size) -> dict:
+        ev = {"max_seconds": float(st["max_seconds"]), "time_bound": "reached",
+              "measured_sizes": [r["size"] for r in per_size if r.get("rows") and not r.get("error")]}
+        return self._state(c, "not_judged", "rls.not_run", source="claimed", evidence=ev)
 
     def _measure(self, env, c, stmts, runs, size) -> dict:
         from . import sandbox as S
@@ -217,7 +265,7 @@ class Rls(Kind):
                 else [f'DROP INDEX IF EXISTS "{c["index_table"].split(".")[0]}".codecop_rls_fix']
         else:
             pol = next((p for p in env.plan.policies(c["table"]) if p.name == c["policy"]), None)
-            undo = [f'DROP POLICY IF EXISTS "{c["policy"]}" ON {S.q(norm(c["table"]))}', pol.sql] if pol else []
+            undo = [f'DROP POLICY IF EXISTS "{c["policy"]}" ON {env.plan.sql_name(norm(c["table"]))}', pol.sql] if pol else []
         rows = []
         if not stmts:
             return {"size": size, "rows": [], "error": "no statement ran"}
@@ -230,6 +278,8 @@ class Rls(Kind):
                 finally:
                     env.run_admin(undo)
                 rows.append({"statement": s, "before": before, "after": after})
+        except S.OverTime:
+            raise
         except Exception as e:      # noqa: BLE001
             return {"size": size, "rows": rows, "error": str(e)[:200]}
         return {"size": size, "rows": rows, "table_rows": env.plan.rows(norm(c["table"]), size)}
@@ -238,6 +288,8 @@ class Rls(Kind):
         ok = [r for r in per_size if r.get("rows") and not r.get("error")]
         if not ok:
             err = next((r.get("error") for r in per_size if r.get("error")), "") or ""
+            if err.startswith("policy not built"):
+                return self._state(c, "not_judged", "rls.policy_not_built", source="claimed", evidence={"error": err[:160]})
             return self._state(c, "not_judged", "rls.no_statement" if "no statement" in err or not err else "sandbox_could_not_run",
                                source="claimed", evidence={"error": err[:160]})
         last = ok[-1]
@@ -287,6 +339,8 @@ class Rls(Kind):
               "ms": [round(b["ms_median"], 3), round(a["ms_median"], 3)]}
         if notes:
             ev["notes"] = "; ".join(notes)[:300]
+            ev["inferred_tables"] = [n.split(":")[0] for n in notes if "no CREATE TABLE" in n]
+            ev["left_out_policies"] = [n.split(" of ")[0][len("policy "):] for n in notes if n.startswith("policy ")][:20]
         if not same:
             return self._state(c, "blocked", "fix_results_differ", evidence=ev, pr=pr, best=best)
         if not gained:
@@ -310,7 +364,7 @@ class Rls(Kind):
         oc = outcome(self.name, state, reason, source=source, evidence=_clean(evidence or {}),
                      next_step={"fixed": "apply_the_fix", "blocked": "read_by_hand"}.get(state, ""))
         extra = {"rule": rule, "table": c.get("table"), "policy": c.get("policy"), "lint": c.get("lint") or "",
-                 "command": c.get("command") or ""}
+                 "command": c.get("command") or "", "calls": c.get("calls") or []}
         if c.get("also_policies"):
             extra["also_policies"] = c["also_policies"][:20]
         if best is not None and best["statement"].get("file"):
@@ -324,6 +378,51 @@ class Rls(Kind):
         rule = c["rule"]
         ev = {k: c[k] for k in ("calls", "policies", "role", "command", "indexes", "lint") if c.get(k)}
         return self._state(c, "not_judged", f"rls.{rule}_flag_only", source="claimed", evidence=ev)
+
+
+GROUPED = ("initplan", "function_initplan", "per_row_function")
+RANK = {"fixed": 0, "blocked": 1, "nothing_to_gain": 2, "not_judged": 3}
+
+
+def grouped(found: list[dict]) -> list[dict]:
+    """One finding per rule and helper (the calls it wraps), every policy and table it was found on listed: the fix is
+    the same edit each time, and one helper behind fifty policies is one thing to change. The finding carries the
+    outcome of its most telling member (a measured win first, then a measured difference in results, then a measured
+    no gain), and each member's outcome in `members`."""
+    groups: dict[tuple, list[dict]] = {}
+    out = []
+    for f in found:
+        if f.get("rule") in GROUPED and f.get("calls"):
+            groups.setdefault((f["rule"], tuple(sorted({re.sub(r"^public\.", "", c.lower()) for c in f["calls"]}))), []).append(f)
+        else:
+            out.append(f)
+    for (rule, calls), fs in groups.items():
+        if len(fs) == 1:
+            out.append(fs[0])
+            continue
+
+        def rank(f):
+            o = f["outcome"]
+            saved = ((o.get("evidence") or {}).get("ms") or [0, 0])
+            # a gain seen on the modelled read only is not judged, but says more than a measured no gain
+            r = 1.5 if o["reason"] == "rls.modelled_flag_only" else RANK.get(o["state"], 9)
+            return (r, o["reason"] != "negligible_gain",-(saved[0] - saved[1]) if len(saved) == 2 else 0)
+        fs.sort(key=rank)
+        top = dict(fs[0])
+        members = [{"table": m.get("table"), "policy": m.get("policy"),
+                    "file": (m.get("site") or {}).get("file"), "line": (m.get("site") or {}).get("line"),
+                    "state": m["outcome"]["state"], "reason": m["outcome"]["reason"],
+                    "ms": ((m["outcome"].get("evidence") or {}).get("ms"))} for m in fs]
+        oc = dict(top["outcome"])
+        oc["evidence"] = {**(oc.get("evidence") or {}), "members": members[:200], "policies": len(fs),
+                          "tables": len({m["table"] for m in members}),
+                          "measured": sum(1 for m in members if m["state"] != "not_judged")}
+        top["outcome"] = oc
+        top["id"] = site_id("rls", "", "", f"{rule}:{','.join(calls)}")
+        top["title"] = f"{TITLES.get(rule, rule)}: {', '.join(calls)[:80]} in {len(fs)} policies on {oc['evidence']['tables']} tables"[:200]
+        top["policies"] = [f"{m['policy']} on {m['table']}" for m in members][:200]
+        out.append(top)
+    return out
 
 
 def _summary(c, state, ev) -> str:

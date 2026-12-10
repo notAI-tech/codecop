@@ -2,8 +2,8 @@
 
 The repository's own modules are indexed first: aliases, functions, module attributes, `schema "table" do ... end`
 blocks (fields, belongs_to / has_many / has_one / many_to_many, timestamps, embeds) and `use Ecto.Repo, adapter: ...`
-(which engine a repo talks to). Migrations (`create table(:t) do add :c, :type end`, `alter table`) give the tables
-too, so the sandbox can build them.
+(which engine a repo talks to). Migrations (`create table(:t) do add :c, :type end`, `alter table`, `create index` /
+`unique_index`, `drop index`; a `def down` is skipped) give the tables and their indexes too, so the sandbox can build them.
 
 A call such as
 
@@ -30,7 +30,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from .base import RawSite, trim
+from .base import RawSite, part_text, trim
 from .orm_stats import Stats
 from .schema import Table
 
@@ -177,12 +177,12 @@ def string_text(n: Node | None) -> tuple[str, bool] | None:
             out.append({"\\n": "\n", "\\t": "\t", '\\"': '"', "\\\\": "\\"}.get(e, e[1:]))
         elif c.type == "interpolation":
             interp = True
-            out.append("«" + trim(t(c)[2:-1], 80).replace("»", ">") + "»")
+            out.append("«" + part_text(t(c)[2:-1]).replace("»", ">") + "»")
     return "".join(out), interp
 
 
 def mark(text: str) -> str:
-    return "«" + trim(" ".join(text.split()), 80).replace("»", ">").replace("«", "<") + "»"
+    return "«" + part_text(text).replace("»", ">").replace("«", "<") + "»"
 
 
 def q_ident(name: str) -> str:
@@ -446,6 +446,28 @@ class Index:
         for m in self.mods.values():
             for a in m.assocs.values():
                 self.assoc_by_name.setdefault(a.name, []).append((m, a))
+        self._wrappers()
+
+    def _wrappers(self) -> None:
+        """A project's own repo module that calls through to an `Ecto.Repo` module (a scoping or logging wrapper whose
+        functions delegate, `defdelegate ..., to:` or generated in a `for`) is a repo of that engine: its callers' Repo.all
+        and Repo.insert are statements. Named ...Repo, or defining a repo function itself."""
+        for m in list(self.mods.values()):
+            if m.repo_engine is not None or not (m.name.endswith("Repo") or REPO_FUNCS & set(m.fns)):
+                continue
+            for n in walk(m.node):
+                target = None
+                if n.type == "call":
+                    mn, fn = call_target(n)
+                    if fn == "defdelegate":
+                        to = call_args(n)[1].get("to")
+                        target = t(to) if to is not None else None
+                    elif mn:
+                        target = mn
+                rm = self.mods.get(self.resolve(m, target)) if target else None
+                if rm is not None and rm is not m and rm.repo_engine is not None:
+                    m.repo_engine = rm.repo_engine
+                    break
 
     # -- lookup
     def resolve(self, m: Mod | None, name: str) -> str:
@@ -1974,19 +1996,90 @@ class Run:
 MIGRATION_DIR = re.compile(r"(^|/)priv/[^/]*repo[^/]*/migrations/|(^|/)migrations/")
 
 
+def _down_spans(root: Node) -> list[tuple[int, int]]:
+    """Byte spans of the `def down` clauses of a migration: what they create or drop undoes the migration."""
+    out = []
+    for n in walk(root):
+        if n.type == "call" and call_target(n) == ("", "def"):
+            pos, _kw, _do = call_args(n)
+            head = pos[0] if pos else None
+            name = call_target(head)[1] if head is not None and head.type == "call" else t(head)
+            if name == "down":
+                out.append((n.start_byte, n.end_byte))
+    return out
+
+
+def _index_entry(tbl_name: str, call: Node, rel: str) -> dict | None:
+    """{name, columns, unique, where?, partial?, method?, include?, expr?, at} of `index(:t, [:a, :b], ...)` /
+    `unique_index(...)`, or None. A column written as an expression keeps its text in `expr` and no columns."""
+    fn = call_target(call)[1]
+    tp, tkw, _ = call_args(call)
+    if len(tp) < 2:
+        return None
+    items = kids(tp[1]) if tp[1].type == "list" else [tp[1]]
+    cols, exprs = [], []
+    for x in items:
+        st = string_text(x)
+        name = t(x)[1:] if x.type == "atom" else (st[0] if st and not st[1] else "")
+        (cols if re.fullmatch(r"\w+", name or "") else exprs).append(name or t(x))
+    if not cols and not exprs:
+        return None
+    nm = tkw.get("name")
+    name = (t(nm)[1:] if nm is not None and nm.type == "atom" else (string_text(nm) or ("",))[0]) if nm is not None else ""
+    entry = {"name": name or f"{tbl_name.rsplit('.', 1)[-1]}_{'_'.join(cols + ['expr'] * bool(exprs))}_index",
+             "columns": [] if exprs else cols, "unique": fn == "unique_index" or t(tkw.get("unique")) == "true",
+             "at": f"{rel}:{call.start_point[0] + 1}"}
+    if exprs:
+        entry["expr"] = ", ".join(exprs)
+    where = string_text(tkw.get("where")) if "where" in tkw else None
+    if "where" in tkw:
+        entry["partial"] = True
+        if where and not where[1]:
+            entry["where"] = where[0]
+    if "using" in tkw:
+        entry["method"] = t(tkw["using"]).lstrip(":").strip('"')
+    if "include" in tkw:
+        entry["include"] = [t(x)[1:] for x in kids(tkw["include"]) if x.type == "atom"]
+    return entry
+
+
 def migration_tables(files: list, schema_tables: dict[str, Table]) -> dict[str, Table]:
     out: dict[str, Table] = {}
     for f in sorted(files, key=lambda f: f.rel):
-        if not MIGRATION_DIR.search(f.rel) or b"table(" not in f.src:
+        if not MIGRATION_DIR.search(f.rel) or (b"table(" not in f.src and b"index(" not in f.src):
             continue
+        down = _down_spans(f.root)
         for n in walk(f.root):
             if n.type != "call":
                 continue
             mn, fn = call_target(n)
-            if mn or fn not in ("create", "create_if_not_exists", "alter"):
+            if mn or fn not in ("create", "create_if_not_exists", "alter", "drop", "drop_if_exists"):
                 continue
             pos, _kw, do = call_args(n)
-            if not pos or pos[0].type != "call" or call_target(pos[0])[1] != "table":
+            if pos and pos[0].type == "call" and call_target(pos[0])[1] in ("index", "unique_index"):
+                # `create index(:t, [:c])`, `create unique_index(...)`, `drop index(...)`: the indexes the sandbox builds too
+                if any(a <= n.start_byte < b for a, b in down):
+                    continue
+                ip, ikw, _ = call_args(pos[0])
+                if not ip:
+                    continue
+                iname = t(ip[0]).lstrip(":").strip('"')
+                if not re.fullmatch(r"\w+", iname):
+                    continue
+                prefix = string_text(ikw["prefix"])[0] if "prefix" in ikw and string_text(ikw["prefix"]) else ""
+                full = (prefix + "." if prefix else "") + iname
+                entry = _index_entry(full, pos[0], f.rel)
+                if entry is None:
+                    continue
+                tbl = out.setdefault(full, Table(name=full, defined_at=[]))
+                same = [i for i in tbl.indexes if i["name"] == entry["name"] or (i["columns"] and i["columns"] == entry["columns"]
+                                                                                 and i.get("where") == entry.get("where"))]
+                if fn.startswith("drop"):
+                    tbl.indexes = [i for i in tbl.indexes if i not in same]
+                elif not same:
+                    tbl.indexes.append(entry)
+                continue
+            if fn.startswith("drop") or not pos or pos[0].type != "call" or call_target(pos[0])[1] != "table":
                 continue
             tp, tkw, _ = call_args(pos[0])
             if not tp:
@@ -1997,15 +2090,20 @@ def migration_tables(files: list, schema_tables: dict[str, Table]) -> dict[str, 
             prefix = string_text(tkw["prefix"])[0] if "prefix" in tkw and string_text(tkw["prefix"]) else ""
             full = (prefix + "." if prefix else "") + name
             tbl = out.get(full)
-            if tbl is None:
-                if fn == "alter" and full not in out:
-                    tbl = Table(name=full, defined_at=[])
-                else:
-                    tbl = Table(name=full, defined_at=[])
+            if tbl is None or (not tbl.columns and fn != "alter"):     # an index seen first (its table made by raw SQL)
+                tbl = tbl or Table(name=full, defined_at=[])
                 out[full] = tbl
                 if fn != "alter" and t(tkw.get("primary_key")) != "false":
-                    tbl.columns.append({"name": "id", "type": "bigserial"})
-                    tbl.primary_key = "id"
+                    # the key Ecto adds: `id bigserial`, or `primary_key: [name: :uuid, type: :binary_id]` (a uuid Ecto
+                    # generates on insert, so a statement read from the code leaves it to the database here)
+                    pkn, pkt = "id", "bigserial"
+                    pko = tkw.get("primary_key")
+                    if pko is not None and pko.type in ("list", "keywords"):
+                        found = re.findall(r"(name|type):\s*:?\"?(\w+)", t(pko))
+                        pkn = dict(found).get("name", pkn)
+                        pkt = ECTO_TYPES.get(dict(found).get("type", ""), pkt) if "type" in dict(found) else pkt
+                    tbl.columns.append({"name": pkn, "type": pkt, "default": True})
+                    tbl.primary_key = pkn
             tbl.defined_at.append(f"{f.rel}:{n.start_point[0] + 1}")
             if do is None:
                 continue
@@ -2042,7 +2140,8 @@ def migration_tables(files: list, schema_tables: dict[str, Table]) -> dict[str, 
                         else:
                             st = string_text(tyn)
                             ty = st[0] if st else "text"
-                    if t(skw.get("primary_key")) == "true":
+                    key = t(skw.get("primary_key")) == "true"
+                    if key:
                         tbl.primary_key = col
                         tbl.columns = [c for c in tbl.columns if c["name"] != "id" or col == "id"]
                     existing = [c for c in tbl.columns if c["name"] == col]
@@ -2050,6 +2149,9 @@ def migration_tables(files: list, schema_tables: dict[str, Table]) -> dict[str, 
                         existing[0]["type"] = ty or existing[0]["type"]
                     else:
                         tbl.columns.append({"name": col, "type": ty})
+                    if key and (ty == "uuid" or ty.endswith("serial")):
+                        # `add :id, :binary_id, primary_key: true`: Ecto's schema generates the uuid on insert
+                        next(c for c in tbl.columns if c["name"] == col)["default"] = True
                 elif sfn == "remove":
                     tbl.columns = [c for c in tbl.columns if c["name"] != col]
     return out
@@ -2078,6 +2180,8 @@ def build_tables(ix: Index, files: list) -> list[Table]:
             if col == "id" and base in ("id", "") and m.pk == ["id"]:
                 sqlty = "bigserial"
             cols.append({"name": col, "type": sqlty})
+            if m.pk == [fname] and sqlty in ("bigserial", "uuid"):
+                cols[-1]["default"] = True      # `@primary_key {:id, :binary_id, autogenerate: true}`: filled on insert
         by_name[name] = Table(name=name, columns=cols, primary_key=", ".join(m.pk),
                               defined_at=[f"{m.f.rel}:{m.schema_line}"], test_only=m.f.test)
     mig = migration_tables(files, by_name)
@@ -2089,9 +2193,12 @@ def build_tables(ix: Index, files: list) -> list[Table]:
                 if c["name"] in have:
                     if c["type"]:
                         have[c["name"]]["type"] = c["type"]
+                    if c.get("default"):
+                        have[c["name"]]["default"] = True
                 else:
                     by_name[name].columns.append(dict(c))
             by_name[name].defined_at.extend(tbl.defined_at[:3])
+            by_name[name].indexes.extend(i for i in tbl.indexes if i not in by_name[name].indexes)
         elif tbl.columns:
             by_name[name] = tbl
     return list(by_name.values())

@@ -85,6 +85,20 @@ def test_a_call_waits_for_budget_held_beside_it_instead_of_being_refused(tmp_pat
     _call(run, slow, "kind_heat", done, errors)        # 0.8 left: runs
     _call(run, slow, "kind_heat", done, errors)        # 0.2 left: budget reached
     assert len(errors) == 1 and "budget reached" in errors[0] and run.stopped_by_budget and run.spent <= 2.0
+    # a step with no cap of its own waits for its low estimate (40 tables), not only the floor: it never starts short
+    run = budget.Run(tmp_path / "b", 1.6, settings=settings(concurrency=4, min_call_usd=0.5, max_call_usd=5.0))
+    done, errors = [], []
+    beside = threading.Thread(target=_call, args=(run, Slow(cost=0.3, wait=0.3), "loops", done, errors))
+    beside.start()
+    time.sleep(0.1)
+    sizes = run.wrap(Slow(cost=1.0, wait=0.05))
+    sizes.tell("profile", 40)
+    try:
+        sizes.run("p", {}, ".")
+    except AgentError as e:
+        errors.append(str(e))
+    beside.join()
+    assert not errors and run.spent == pytest.approx(1.3)
 
 
 def _engine(pool, counter, steps, out_dir, cost):
@@ -106,7 +120,7 @@ def test_engines_side_by_side_share_one_gate_and_one_budget_across_processes(tmp
     dirs = [tmp_path / "a", tmp_path / "b"]
     for d in dirs:
         d.mkdir()
-    procs = [ctx.Process(target=_engine, args=(pool, counter, ["profile", "kind_regex", "areas", "kind_heat"], d, 0.5)) for d in dirs]
+    procs = [ctx.Process(target=_engine, args=(pool, counter, ["profile", "kind_regex", "areas", "kind_heat"], d, 0.45)) for d in dirs]
     for p in procs:
         p.start()
     for p in procs:

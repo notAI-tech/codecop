@@ -50,6 +50,7 @@ def load_phases() -> list[Phase]:
     phases.append(ScanPhase())
     phases += _optional("prove", "ProvePhase")      # proof jobs
     phases += _optional("build", "BuildPhase")      # builder jobs (support for an unread library)
+    phases += _optional("archmap", "MapPhase")      # map jobs (the architecture map, `codecop arch`)
     return phases
 
 

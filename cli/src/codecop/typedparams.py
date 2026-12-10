@@ -31,10 +31,10 @@ PLACEHOLDER = re.compile(
     r"\{\s*(?P<chname>\w+)\s*:\s*(?P<chtype>[^{}]+?)\s*\}"    # ClickHouse {name:Type}, `{ name: Type }` too (CodeCop's own form)
     r"|@\{(?P<atb>\w+)\}"                                     # @{name}
     r"|\$\{(?P<dollarb>\w+)\}"                                # ${name}
-    r"|\$(?P<num>\d+)"                                        # $1
+    r"|(?:\$|(?<![\w?])\?)(?P<num>\d+)"                       # $1, and SQLite's numbered ?1
     r"|%\((?P<pyname>\w+)\)s"                                 # %(name)s
     r"|(?P<pys>%s)"                                           # %s
-    r"|(?<![:\w]):(?P<colon>[A-Za-z_]\w*)\b(?!:)"             # :name (not ::cast)
+    r"|(?<![:\w.]):(?P<colon>[A-Za-z_]\w*)\b(?!:)"            # :name (not ::cast, not ClickHouse's typed subcolumn `col.:Int64`)
     r"|(?<![\w@])@(?P<at>[A-Za-z_]\w*)\b"                     # @name
     r"|(?P<q>(?<![\w?])\?(?![?|&\w-]))"                       # ? (not ?| ?& ?? jsonb operators)
 )
@@ -45,6 +45,13 @@ COMPARE_OPS = r"(?:=|==|<>|!=|<=|>=|<|>|\bNOT\s+LIKE\b|\bNOT\s+ILIKE\b|\bLIKE\b|
 LEFT_COMPARE = re.compile(rf"(?P<col>{QUALIFIED})\s*(?:\)\s*)*{COMPARE_OPS}\s*(?:\(\s*)*$", re.I)
 LEFT_FUNC_COMPARE = re.compile(rf"(?P<fn>\w+)\s*\(\s*(?P<col>{QUALIFIED})\s*(?:,[^()]*)?\)\s*{COMPARE_OPS}\s*$", re.I)
 LEFT_IN = re.compile(rf"(?P<col>{QUALIFIED})\s*(?:\)\s*)?(?:NOT\s+)?(?:GLOBAL\s+)?IN\s*\(?(?:\s*[^()]*,)?\s*$", re.I)
+# a list bound whole: `col IN ?`, `col IN :ids` (JPA / Hibernate), `col IN %s` (a tuple), `col IN $1`; and a named value
+# alone in parentheses, `col IN (:ids)`, which the library expands to the list (JPA, Spring's NamedParameterJdbcTemplate,
+# SQLAlchemy's expanding bindparam). PostgreSQL runs either as `= ANY(array)` (the same plan as the expanded IN list);
+# ClickHouse as `IN {p:Array(T)}`
+LEFT_BARE_IN = re.compile(r"\b(?P<not>NOT\s+)?(?:GLOBAL\s+)?IN\s*$", re.I)
+LEFT_ONE_IN = re.compile(r"\b(?P<not>NOT\s+)?(?:GLOBAL\s+)?IN\s*\(\s*$", re.I)
+LIST_ENGINES = ("postgres", "clickhouse")
 LEFT_ANY = re.compile(rf"(?P<col>{QUALIFIED})\s*{COMPARE_OPS}\s*(?:ANY|ALL)\s*\(\s*$", re.I)
 LEFT_BETWEEN = re.compile(rf"(?P<col>{QUALIFIED})\s+(?:NOT\s+)?BETWEEN\s+(?:(?:[^()]|\([^()]*\))+?\s+AND\s+)?$", re.I)
 LEFT_HAS = re.compile(rf"\b(?P<fn>has|hasAny|hasAll|indexOf|arrayExists)\s*\(\s*(?P<col>{QUALIFIED})\s*,\s*$", re.I)
@@ -54,7 +61,12 @@ LEFT_LIMIT = re.compile(r"\b(?P<kw>LIMIT|OFFSET|TOP|FETCH\s+FIRST|FETCH\s+NEXT)\
 LEFT_INTERVAL = re.compile(r"\b(?:INTERVAL\s*|to(?:Interval)\w*\s*\(\s*|\w*(?:add|sub|subtract)\w*\s*\(\s*[^,()]+,\s*)$", re.I)
 LEFT_TIME_FN = re.compile(r"\b(?P<fn>to(?:DateTime|DateTime64|Date|Date32|StartOf\w+|UnixTimestamp\w*)|parseDateTime\w*|fromUnixTimestamp\w*|"
                           r"to_timestamp|to_date|date_trunc\s*\(\s*'[^']*'\s*,)\s*\(?\s*$", re.I)
-CAST_AFTER = re.compile(r"^\s*::\s*(?P<t>[A-Za-z_][\w ]*?(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\[\])?)(?=[\s),;]|$)", re.I)
+# a type of several words first (`::double precision`, `::timestamp with time zone`): the shortest match stopped at its
+# first word and left the rest in the statement (`CAST(... AS double) precision`)
+CAST_AFTER = re.compile(r"^\s*::\s*(?P<t>(?:double\s+precision|timestamp(?:\s*\(\s*\d+\s*\))?\s+with(?:out)?\s+time\s+zone|"
+                        r"time(?:\s*\(\s*\d+\s*\))?\s+with(?:out)?\s+time\s+zone|character\s+varying|bit\s+varying)"
+                        r"(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\[\])?|"
+                        r"[A-Za-z_][\w ]*?(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\[\])?)(?=[\s),;]|$)", re.I)
 ALIAS_AFTER = re.compile(r"^\s*AS\s+(?P<a>[A-Za-z_]\w*)\s*,?", re.I)
 CH_CAST_PAIR = re.compile(r"^\s*,\s*'(?P<t>[^']+)'\s*\)")
 CH_TO_TYPE = re.compile(r"\b(?P<fn>toUUID|toUUIDOrNull|toUInt8|toUInt16|toUInt32|toUInt64|toInt8|toInt16|toInt32|toInt64|toFloat64|"
@@ -106,18 +118,23 @@ class Bound:
     # stand_in (nothing typed it); `through` names the function the value goes through (`col >= fromUnixTimestamp(?)`)
     ops: dict = field(default_factory=dict)
     through: dict = field(default_factory=dict)
+    lists: list = field(default_factory=list)          # names bound as a whole list (`IN ?`, `IN (:ids)`): an array type
 
     def to_dict(self) -> dict:
         return {"sql": self.sql, "params": self.params, "types": self.types, "basis": self.basis, "untyped": self.untyped,
                 "columns": {k: list(v) for k, v in self.columns.items()}, "ops": self.ops}
 
 
+CH_PARAM_OR_QUOTED = re.compile(r"\{\s*\w+\s*:[^{}]+\}|" + QUOTED.pattern, re.S)
+
+
 def _spans_outside_quotes(sql: str) -> list[tuple[int, int]]:
     """(start, end) of every stretch of `sql` outside strings, quoted names and comments."""
     out, pos = [], 0
-    for m in QUOTED.finditer(sql):
-        if m.group(0).startswith(('"', "`")):
-            continue                    # a quoted name: placeholders never sit inside one, but its text is the statement's
+    for m in CH_PARAM_OR_QUOTED.finditer(sql):
+        if m.group(0).startswith(('"', "`", "{")):
+            continue                    # a quoted name: placeholders never sit inside one, but its text is the statement's;
+            #                             a ClickHouse `{name:DateTime64(6, 'UTC')}`: its type's quotes are not a string
         out.append((pos, m.start()))
         pos = m.end()
     out.append((pos, len(sql)))
@@ -425,6 +442,14 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
                 if col_ref is None and (got := _column_type(mm.group("col"), aliases, columns)):
                     col_ref = (got[0], got[1])
                 break
+        list_in = None
+        if engine in LIST_ENGINES and kind != "chname":
+            list_in = LEFT_BARE_IN.search(before) or (
+                kind == "colon" and re.match(r"\s*\)", after) and LEFT_ONE_IN.search(before)) or None
+        if list_in is not None:
+            as_list = True
+            if op in ("", "=", "value", "stand_in"):
+                op = "not in" if list_in.group("not") else "in"
         if not op and (oo := OP_ONLY.search(before)):
             op = _op_word(oo.group("op"))
         if not op:
@@ -449,8 +474,12 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
                 typ = _array_of(typ, engine)
         else:
             typ = "String" if engine == "clickhouse" else "text"
+            if as_list and list_in is not None:
+                typ = _array_of(typ, engine)
             if name not in b.untyped:
                 b.untyped.append(name)
+        if list_in is not None and name not in b.lists:
+            b.lists.append(name)
         if name not in params:
             value = None
             # a row's value only for an equality, IN or membership test: a range bound (`< $1` cutoff, BETWEEN) given the
@@ -460,7 +489,7 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
             if values is not None and col_ref is not None and not ranged:
                 value = values(col_ref[0], col_ref[1], typ)
                 if value is not None and as_list:
-                    value = [value]
+                    value = [value] if engine == "clickhouse" else "{" + str(value) + "}"
             if value is None:
                 if basis == "limit":
                     value = 0 if re.search(r"OFFSET\s*$", before, re.I) else 100
@@ -478,7 +507,16 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
                 b.through[name] = through
             if col_ref:
                 b.columns[name] = col_ref
-        out.append(sql[last:m.start()] + "{" + f"{name}:{b.types.get(name, typ)}" + "}")
+        pre, close = sql[last:m.start()], ""
+        if list_in is not None:
+            paren = list_in.re is LEFT_ONE_IN
+            if engine == "postgres":
+                pre = re.sub(r"\b(?:NOT\s+)?(?:GLOBAL\s+)?IN\s*\(?\s*$", "<> ALL(" if list_in.group("not") else "= ANY(", pre, flags=re.I)
+                close = "" if paren else ")"
+            elif paren:
+                pre = re.sub(r"\(\s*$", "", pre)
+                end = m.end() + re.match(r"\s*\)", after).end()
+        out.append(pre + "{" + f"{name}:{b.types.get(name, typ)}" + "}" + close)
         last = end
     out.append(sql[last:])
     b.sql = "".join(out)

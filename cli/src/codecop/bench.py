@@ -56,7 +56,7 @@ LIMIT_NO_ORDER = re.compile(r"\bLIMIT\b", re.I)
 # A setup made only of these adds a way to reach rows and can not change which rows a query returns.
 ACCESS_PATH_ONLY = re.compile(
     r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX\b|CREATE\s+STATISTICS\b|ANALYZE\b|VACUUM\b|"
-    r"ALTER\s+TABLE\s+\S+\s+(?:ADD|MATERIALIZE)\s+(?:INDEX|PROJECTION)\b)", re.I)
+    r"ALTER\s+TABLE\s+\S+\s+(?:ADD|MATERIALIZE)\s+(?:INDEX|PROJECTION)\b|\{\s*\"createIndexes\"\s*:)", re.I)
 
 
 MIN_TABLE_ROWS = 1000       # a scaled-down table keeps at least this many rows (setting min_table_rows under [bench])
@@ -636,6 +636,11 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 # granules scaled to production's, so re-keys and projections select as many marks as there
                 planned = sandbox_rows(by_name[name]["rows"], capped_max_rows(sb, name, max_rows), fraction, least) * min(factors.get(name, 1.0), 1.0)
                 definition = sb.scale_granularity(definition, real_rpm, planned / max(by_name[name]["rows"], 1))
+            elif getattr(sb, "target_granules_per_part", 0) and hasattr(sb, "aim_granularity"):
+                # nothing known of production's granules: enough granules a part for pruning to show (askflags precondition)
+                real = (by_name.get(name) or {}).get("rows") or capped_max_rows(sb, name, max_rows)
+                planned = sandbox_rows(real, capped_max_rows(sb, name, max_rows), fraction, least) * min(factors.get(name, 1.0), 1.0)
+                definition = sb.aim_granularity(definition, planned, int(sb.target_granules_per_part))
             if only is None and key is not None:
                 testdata.park(sb, name, cache)      # saved test data: the version held now is moved aside, not dropped
             stripped = sb.create_table(definition)
@@ -739,7 +744,8 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                          if n not in {d["column"] for d in entry.get("degraded_columns") or []}]
                     if not picked:
                         raise
-                    columns, table_fixtures, replaced = loadfit.degrade(columns, table_fixtures, picked, types)
+                    columns, table_fixtures, replaced = loadfit.degrade(
+                        columns, table_fixtures, picked, types, loadfit.partition_columns(definition.get("create_sql") or "", types))
                     if more.get("relations"):
                         # a relation sets the column from its parent's keys: it goes with the column's own values
                         more["relations"] = [p for p in more["relations"] if p["column"] not in picked]
@@ -1008,7 +1014,9 @@ def reads_text(base: Measurement, var: Measurement, floor_bytes: int = 0, floor_
     if small or max(rows, size) > MAX_SHARE_SHOWN:
         return (f"reads {_count(var.read_rows)} rows {joiner} {_size(var.read_bytes)}; the baseline read "
                 f"{_count(base.read_rows)} rows and {_size(base.read_bytes)}")
-    return f"reads {pct(rows)} of the rows {joiner} {pct(size)} of the bytes"
+    def share(x):       # "0%" reads as a fault of the tool: nothing measurable was read
+        return "almost none" if x == 0 else pct(x)
+    return f"reads {share(rows)} of the rows {joiner} {share(size)} of the bytes"
 
 
 def verdict(base: Measurement, var: Measurement, same_results: bool, compare_rows_only: bool = False,
@@ -1033,8 +1041,22 @@ def verdict(base: Measurement, var: Measurement, same_results: bool, compare_row
     if same_results and match is False:
         return "rejected", why or (f"row count differs: {base.result_rows} vs {var.result_rows}" if compare_rows_only
                                    else "results differ from the baseline")
-    if base.read_bytes == 0 and base.read_rows == 0 and var.read_bytes == 0 and var.read_rows == 0:
+    if base.read_bytes == 0 and base.read_rows == 0 and var.read_bytes == 0 and var.read_rows == 0 \
+            and not getattr(base, "keys_examined", 0) and not getattr(var, "keys_examined", 0):
         return "no_change", "neither the baseline nor the variant read anything: the parameters match no rows"
+    if hasattr(base, "keys_examined") and hasattr(var, "keys_examined"):
+        # MongoDB (engines/mongodb.py): documents and index keys examined together decide; there is no bytes-read counter
+        b, v = base.read_rows + base.keys_examined, var.read_rows + var.keys_examined
+        ratio = read_ratio(v, b)
+        reads = (f"examines {_count(v)} documents and index keys; the baseline examined {_count(b)}" if b <= floor_rows or ratio > MAX_SHARE_SHOWN
+                 else f"examines {pct(ratio)} of the documents and index keys")
+        if ratio <= WIN_RATIO and b <= floor_rows:
+            return "no_change", f"the baseline already examines little: {b} documents and index keys"
+        if ratio <= WIN_RATIO:
+            if not same_results or match is None or ((base.result_rows == 0 or typical_empty) and not empty_shown):
+                return "mixed", f"{reads}, but it was not shown to return the same documents: {why or 'not compared'}"
+            return "win", reads
+        return ("slower" if ratio >= WORSE_RATIO else "no_change"), reads
     bytes_ratio = read_ratio(var.read_bytes, base.read_bytes)
     rows_ratio = read_ratio(var.read_rows, base.read_rows)
     best, worst = min(bytes_ratio, rows_ratio), max(bytes_ratio, rows_ratio)
@@ -1069,7 +1091,8 @@ def combined_verdict(typical: tuple[str, str], heavy: tuple[str, str] | None) ->
 
     Used when the typical run returns nothing (as production's typical run does): its sameness is shown on the heavy
     run, and each run says what was read. A run that fails or returns other rows decides; a variant that reads less on
-    one run and more on the other is mixed; reading less on either run, and no more on the other, is a win."""
+    one run and more on the other is mixed; reading less on the typical run, and no more on the heavy one, is a win.
+    Reading less on the heavy run alone is no change: the typical run gains nothing (winrules.heavy_only)."""
     if heavy is None:
         return typical
     (tv, tr), (hv, hr) = typical, heavy
@@ -1084,6 +1107,9 @@ def combined_verdict(typical: tuple[str, str], heavy: tuple[str, str] | None) ->
         return ("mixed", both) if verdicts & {"win", "mixed"} else ("slower", both)
     if "mixed" in verdicts:
         return "mixed", both
+    if (tv, hv) == ("no_change", "win"):
+        from .winrules import heavy_only
+        return heavy_only(tr, hr)
     if "win" in verdicts:
         return "win", both
     return "no_change", both
@@ -1195,6 +1221,8 @@ PLAN_DEPENDENT = ("not compared: the query text is the baseline's and the setup 
                   "change what a query returns; the rows differ, so the result depends on the plan (a LIMIT, DISTINCT ON or "
                   "any() without a total order inside the query)")
 ORDER_DIFFERS = "rows before LIMIT and the row count match; the two ORDER BY clauses differ, so the rows LIMIT keeps were not compared"
+COUNT_NOT_ENOUGH = ("not compared: a LIMIT without an outer ORDER BY, and the rows differ; a row count stands only for an access-path "
+                    "change of a statement that orders nothing (an ORDER BY in a subquery or CTE decides which rows come back)")
 
 
 def same_text(a: str, b: str) -> bool:
@@ -1230,6 +1258,9 @@ class Comparison:
         # no ORDER BY at all and a LIMIT anywhere, or an outermost LIMIT that nothing orders: any rows may come back
         self.rows_only = (bool(LIMIT_NO_ORDER.search(self.baseline_sql)) and not re.search(r"\bORDER\s+BY\b", self.baseline_sql, re.I)) \
             or (bool(self.limit) and not self.limit["has_order"])
+        if getattr(sb, "engine", "") == "mongodb":
+            from .engines.mongodb import limited_without_sort
+            self.rows_only = limited_without_sort(self.baseline_sql)
         self.full: str | None | bool = False          # hash of the baseline before its LIMIT; False = not asked yet
         self.repeatable: bool | None = None
 
@@ -1257,6 +1288,11 @@ class Comparison:
         if not m.ok:
             return None, ""
         if self.rows_only:
+            from .winrules import count_is_enough
+            if m.result_hash == self.base.result_hash:
+                return True, ROWS
+            if not count_is_enough(self.baseline_sql, variant.get("sql")):
+                return None, COUNT_NOT_ENOUGH       # a rewrite, or an ordered statement: the rows must match
             return m.result_rows == self.base.result_rows, ROWS_ONLY
         if m.result_hash == self.base.result_hash:
             return True, ROWS
@@ -1292,7 +1328,18 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         # production's threads for this shape: memory and wall time follow the thread count
         sb.thread_override = max(int(round(float((production or {}).get("threads_avg") or 0))), 0) or None
     base = sb.measure(cand["baseline_sql"], params, runs)
+    miss = None
+    if not production and not heavy and not typical_empty:
+        # a lookup that stopped at an early seeded row: judged where nothing matches, if that reads more (nomatch.py)
+        from . import nomatch
+        miss = nomatch.worse_run(sb, cand["baseline_sql"], params, cand.get("param_ops") or {}, base, runs)
+    if miss:
+        matched, matched_params = base, params
+        base, params, typical_empty = miss["measurement"], miss["params"], True
+        log(f"{cand['finding']}: where nothing matches it reads {base.read_rows:,} rows (matched: {matched.read_rows:,}): judged on that run")
     out = {"finding": cand["finding"], "baseline": base.to_dict(), "variants": []}
+    if miss:
+        out["no_match_run"] = nomatch.evidence(miss, matched)
     if getattr(sb, "thread_override", None):
         out["threads_from"] = "production"
     compare = Comparison(sb, cand, base, params)
@@ -1325,9 +1372,25 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         return out
     # the typical run returns nothing (or, an aggregate's one row, was made a run that finds nothing: fidelity.empty_runs):
     # sameness can only be shown on the heavy run, so every variant is measured there too
+    if base.result_rows == 0 and heavy_base is None and not miss:
+        # values drawn column by column that meet on no row: sameness is shown on values from one row it can return
+        from . import matchrow
+        mp = matchrow.matched(sb, cand["baseline_sql"], params)
+        hb = sb.measure(cand["baseline_sql"], mp, 1) if mp else None
+        if hb is not None and hb.ok and hb.result_rows > 0:
+            heavy_base, heavy = hb, {"params": mp}
+            out["matched_run"] = {"params_from": "one row the statement returns", "result_rows": hb.result_rows,
+                                  "read_rows": hb.read_rows, "read_bytes": hb.read_bytes, "params": {k: str(v)[:80] for k, v in mp.items()}}
+        else:
+            from . import nomatchwhy
+            because = nomatchwhy.why(sb, cand["baseline_sql"])
+            if because:
+                out["no_row_satisfies"] = because
+    heavy_params = (heavy or {}).get("params") or {}
+    if miss:
+        heavy_base, heavy_params = matched, matched_params     # the matched run shows sameness, as a heavy run does
     empty = base.result_rows == 0 or typical_empty
     two_runs = empty and heavy_base is not None and heavy_base.ok and heavy_base.result_rows > 0
-    heavy_params = (heavy or {}).get("params") or {}
     heavy_compare = Comparison(sb, cand, heavy_base, heavy_params) if two_runs else None
     if two_runs:
         out["variants_on"] = "typical and heavy run"
@@ -1594,11 +1657,21 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
         built = [n["finding"] for n in heavy["notes"] if n["built"]]
         if built:
             log(f"{len(built)} baseline(s) get a heavy run beside the typical one (production's 99th percentile): {', '.join(built)}")
+    # the tenant column from usage, and a large tenant's curve at the largest scale (tenantcurve.py)
+    from . import tenantcurve
+    tenant_choice = tenantcurve.choose_carried(rank, profile, tenantcurve.cfg_of(settings)) \
+        if tenantcurve.cfg_of(settings)["tenant_curve"] else {"column": None, "why": "off (setting tenant_curve)"}
+    tenant_state: dict = {}
+    result["large_tenant"] = {"choice": tenant_choice, "counts": tenant_state, "sizes": tenantcurve.sizes_of(tenantcurve.cfg_of(settings))}
+    log(f"large tenant: column {tenant_choice['column']} ({tenant_choice['statements']} statements on {tenant_choice['tables']} tables)"
+        if tenant_choice.get("column") else f"large tenant: no column ({tenant_choice.get('why')})")
     related = relations_mod.resolve(rank, profile)
     measured_row_bytes: dict[str, float] = dict(row_bytes or {})
     from .engines import base as engines_base
     engines_base.set_limits(settings.get("sandbox_cpus"), settings.get("sandbox_memory"), settings.get("sandbox_blkio_weight"),
                             settings.get("sandbox_write_bps"))
+    from .engines import clickhouse_server
+    clickhouse_server.set_server(settings)      # the ClickHouse server's memory cap, limit and caches (clickhouse_server.py)
     t_sb = time.monotonic()
     with sandbox_of(engine, version, runtime) as sb:
         timer.add("sandbox_start", time.monotonic() - t_sb)
@@ -1610,6 +1683,13 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             sb.max_relation_parents = int(settings["max_relation_parents"])
         if settings.get("max_parts_per_partition") and hasattr(sb, "max_parts_per_partition"):
             sb.max_parts_per_partition = max(int(settings["max_parts_per_partition"]), 1)
+        # test data that can show pruning (datagen.place_fixtures): the fixtures' rows together, at most this share
+        datagen.FIXTURES_MAX_SHARE = min(max(float(settings.get("fixtures_max_share") or 0.5), 0.01), 0.99)
+        from . import loadfit       # partition-key columns generated from the type or schema alone: this many combinations
+        loadfit.PARTITION_KEY_DISTINCT = max(int(settings.get("partition_key_distinct") or loadfit.PARTITION_KEY_DISTINCT), 1)
+        if hasattr(sb, "aim_granularity"):
+            got = settings.get("target_granules_per_part")      # default 8: several granules a part, so pruning can show; 0 = off
+            sb.target_granules_per_part = max(int(8 if got is None else got), 0)
         if settings.get("min_index_granularity") and hasattr(sb, "min_granularity"):
             sb.min_granularity = max(int(settings["min_index_granularity"]), 1)     # scaled granules
         if settings.get("insert_block_bytes") and hasattr(sb, "insert_block_bytes"):
@@ -1742,7 +1822,8 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                 if near.get("containers"):
                     log(f"[yellow]the sandbox is not alone on its host: {near['containers']} other container(s) hold "
                         f"{near['memory_bytes'] / 1e6:,.0f} MB; the server's memory limit is {(near.get('memory_state') or {}).get('limit', 0) / 1e6:,.0f} MB "
-                        "now and follows the host's free memory, so memory figures and fits are measured beside them[/yellow]")
+                        + ("now, fixed by the container's memory cap (clickhouse_memory_share)" if getattr(sb, "memory_cap", 0) else
+                           "now and follows the host's free memory, so memory figures and fits are measured beside them") + "[/yellow]")
 
             def at_scale(name: str, label: str, counts: dict, fraction=fraction, n=n) -> None:
                 on_event(name, label, {"scale": n, "fraction": fraction, **counts})
@@ -1757,6 +1838,9 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                                          sb.free_bytes() + sum(held_bytes(sb, list(by_name_now)).values()))
             else:
                 planned_rows = {n: sandbox_rows(t["rows"], capped_max_rows(sb, n, max_rows), fraction, least_now) for n, t in by_name_now.items()}
+            profile, span_notes = datagen.widen_times(profile, settings.get("time_span_min_days"))
+            for span_note in span_notes[:20]:
+                log(span_note)
             profile, share_notes = target_shares(profile, planned_rows)
             groups = plan_groups(rank, related, planned_rows, by_name_now, measured_row_bytes, tuple(realism), settings,
                                  together=getattr(after_scale, "together", None)) if len(rank["candidates"]) else \
@@ -1823,7 +1907,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                 if not deadline.fired:
                     deadline.fired = True
                     part = so_far(current, current_tables)
-                    log(f"[yellow]time budget reached after {part['time_budget']['elapsed_s'] / 60:.1f} min: the report so far is written; "
+                    log(f"[yellow]{deadline.said(started)}: the report so far is written; "
                         f"{part['time_budget']['not_measured_yet']} statement(s) not measured yet"
                         + (" are measured now, hottest first" if deadline.mode == "continue" else "; `codecop scan --continue` measures them")
                         + " (settings time_budget_min, after_time_budget in the scan table of codecop.toml)[/yellow]")
@@ -1991,6 +2075,14 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                                 benchorder.CHECK = None
                             if part is not None:
                                 grouped = (grouped or []) + list(part)
+                        if n == len(scales) - 1 and tenant_choice.get("column"):
+                            # after the advisor's indexes were measured on this group (their large-tenant verdicts, tenantcurve.py)
+                            with timer.time("large_tenant"):
+                                try:
+                                    tenantcurve.measure_findings(sb, g_rank, g_findings, g_tables, profile, tenant_choice, settings, log, tenant_state)
+                                except Exception as e:      # noqa: BLE001 -- the stage never fails the scan; said in its counts
+                                    log(f"large tenant: this group not measured ({str(e).splitlines()[0][:160] if str(e) else type(e).__name__})")
+                                    tenant_state["groups_failed"] = tenant_state.get("groups_failed", 0) + 1
                         if getattr(sb, "engine", "") == "postgres":
                             from . import writecost
                             writecost.release_sources(sb)       # the rows the insert-side measurements of this group shared
@@ -2010,7 +2102,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                         if pending and hasattr(sb, "release"):
                             # the tables the next group reads too stay loaded (built once); the others' disk and memory go to it
                             following = set(pending[0]["tables"]) if pending else set()
-                            kept = {t["name"]: t for t in g_tables if t["name"] in following and t.get("ok")}
+                            kept = {t["name"]: t for t in g_tables if t["name"] in following and t.get("ok") and not t.get("changed_in_place")}
                             gone = [t["name"] for t in g_tables if t["name"] not in kept]
                             if settings.get("keep_released_tables") is not False and isinstance(getattr(sb, "loaded", None), dict):
                                 # a sandbox kept for the run's later benches: the tables stay on disk for them (a follow-up
@@ -2063,6 +2155,12 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             previous_rows = {t["name"]: int(t["target_rows"]) for t in tables if t.get("ok") and t.get("target_rows")}
             order = {c["finding"]: i for i, c in enumerate(rank["candidates"])}
             findings.sort(key=lambda f: order.get(f["finding"], len(order)))
+            # which statement a record measured: a later pass may give its finding id to another one (write ids are
+            # numbered per pass), and merges keep records by id (report.build_findings takes a record only for its own)
+            ids = {c["finding"]: c.get("id") for c in rank["candidates"]}
+            for f in findings:
+                if ids.get(f.get("finding")):
+                    f.setdefault("candidate_id", ids[f["finding"]])
             position = {d["name"]: i for i, d in enumerate(rank["table_definitions"])}
             tables.sort(key=lambda t: position.get(t["name"], len(position)))
             if n == len(scales) - 1:
@@ -2093,6 +2191,11 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
         if getattr(sb, "restarts", None):
             # restarts that gave back memory the server held (engines/clickhouse.bound_memory): events, not failures
             result["memory"]["server_restarts"] = list(sb.restarts)
+        if getattr(sb, "revivals", None):
+            # the server stopped (or a connection dropped) between statements and was started again (engines/clickhouse._http)
+            result.setdefault("memory", {})["server_revivals"] = list(sb.revivals)
+        if getattr(sb, "memory_cap", None):
+            result.setdefault("memory", {})["container_cap_bytes"] = int(sb.memory_cap)     # engines/clickhouse_server.py
     if any(s.get("clock") for s in result["scales"]):
         result["limits"].append("Every reading of the clock in a measured query (now(), CURRENT_DATE, today()) is one fixed instant, taken "
                                 "after the data was loaded, so a baseline and its variants see the same time window.")

@@ -24,6 +24,7 @@ def settings_of(cfg: dict | None) -> dict:
     return {
         "max_input_bytes": int(c.get("max_input_bytes", 128 * 1024)),     # the largest attack string measured
         "min_input_bytes": int(c.get("min_input_bytes", 16)),
+        "stall_ms": float(c.get("stall_ms", 100)),                        # what one match must take to count as a stall
         "budget_ms": float(c.get("budget_ms", 1000)),                     # one run slower than this stops the curve
         "timeout_s": float(c.get("timeout_s", 10)),                       # hard timeout of one child process
         "runs": int(c.get("runs", 5)),                                    # repeated runs per size (fewer once slow)

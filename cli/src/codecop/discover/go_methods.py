@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from tree_sitter import Node
 
-from .base import is_test_path
+from .base import is_test_path, part_text
 
 if TYPE_CHECKING:
     from .go import GoFile, Res
@@ -228,4 +228,4 @@ def method_text(gf: "GoFile", call: Node, name: str, recv: Node, args: list[Node
         return Res(texts[0], False, True)
     # the longest text first: the arm that adds a condition (a tenant filter) before the one that adds none
     texts.sort(key=len, reverse=True)
-    return Res("«" + trim(_txt(call), 60).replace("»", ">") + "»", True, True, False, texts)
+    return Res("«" + part_text(_txt(call)).replace("»", ">") + "»", True, True, False, texts)

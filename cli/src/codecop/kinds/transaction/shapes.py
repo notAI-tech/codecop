@@ -55,6 +55,8 @@ RS_CLOSURE = re.compile(r"\.(?:transaction|build_transaction\(\)\.run|transactio
 TS_CLOSURE = re.compile(r"(?:\$transaction|\.transaction|\.transactionAsync|\.withTransaction)\(\s*(?:\{[^}]*\}\s*,\s*)?(?:async\s*)?"
                         r"(?:\(\s*(\w+)?[^)]*\)|(\w+))\s*=>")
 TS_ARRAY = re.compile(r"\$transaction\(\s*\[")
+# `prisma.$transaction(items.map((x) => prisma.t.upsert(..)))`: an array of statements built by a map, one transaction
+TS_MAPPED = re.compile(r"\$transaction\(\s*(?:$|[\w.]+\.map\()")
 TS_BEGIN = re.compile(r"\.(?:query|execute|raw|exec)\(\s*[`'\"]\s*BEGIN(\s+(?:IMMEDIATE|EXCLUSIVE|DEFERRED|TRANSACTION))?", re.I)
 TS_COMMIT = re.compile(r"\.(?:query|execute|raw|exec)\(\s*[`'\"]\s*COMMIT|\.commit\(\)", re.I)
 JAVA_ANN = re.compile(r"^\s*@Transactional\b(?:\(([^)]*)\))?")
@@ -69,19 +71,77 @@ SQLITE_MODE = re.compile(r"\bBEGIN\s+(IMMEDIATE|EXCLUSIVE|DEFERRED)\b|_txlock=(i
 
 # --- SQLite opens and settings --------------------------------------------------------------------------------------------
 SQLITE_OPEN = re.compile(r"\bsqlite3\.connect\(|\baiosqlite\.connect\(|sql\.Open\(\s*\"(?:sqlite3?|sqlite)\"|\bgorm\.Open\(\s*sqlite\.Open\(|"
-                         r"\bSqlitePool(?:Options)?\b|\bSqliteConnectOptions\b|\brusqlite::Connection::open\w*\(|\bConnection::open(?:_with_flags)?\(|"
+                         r"\bSqlitePool(?:Options::new|::connect\w*)\(|\bSqliteConnectOptions::(?:new|from_str)\(|\bSqliteConnection::connect\w*\(|"
+                         r"\brusqlite::Connection::open\w*\(|\bConnection::open(?:_with_flags)?\(|"
                          r"new\s+(?:Database|sqlite3\.Database)\(|\bcreate_engine\(\s*f?['\"]sqlite|\bdrizzle\(\s*new\s+Database|"
                          r"\bsqlite\+aiosqlite://|\bjdbc:sqlite:")
 SQLITE_WAL = re.compile(r"journal_mode\s*[=(:]\s*['\"]?WAL|_journal_mode=WAL|_journal=WAL|journal_mode\(\s*\w*::Wal|\.journal_mode\(|pragma\(\s*['\"]journal_mode\s*=\s*WAL", re.I)
 SQLITE_NOT_WAL = re.compile(r"journal_mode\s*=\s*['\"]?(DELETE|TRUNCATE|PERSIST|MEMORY|OFF)\b", re.I)
 SQLITE_BUSY = re.compile(r"busy_timeout\s*[=(:]\s*['\"]?(\d+)|_busy_timeout=(\d+)|_timeout=(\d+)|\.busy_timeout\(\s*(?:Duration::from_(secs|millis)\(\s*)?(\d+)|"
                          r"sqlite3\.connect\([^)]*timeout\s*=\s*([\d.]+)|\btimeout\s*:\s*(\d+)", re.I)
+SQLITE_BUSY_VAR = re.compile(r"\.busy_timeout\(\s*[A-Za-z_]")          # sqlx connect options, the value from the code
+SQLX_OPEN = re.compile(r"\bSqlite(?:Pool|ConnectOptions|Connection)\b")  # sqlx's connect options default the busy timeout to 5 s
+# a setting SQLite keeps per connection (journal_mode is stored in the file: never one of these)
+CONN_PRAGMA = re.compile(r"PRAGMA\s+(synchronous|busy_timeout|foreign_keys|cache_size|temp_store|mmap_size)\b\s*(?:=\s*|\(\s*)?([\w-]*)", re.I)
+RS_EXEC_ON = re.compile(r"\.(?:execute|fetch\w*)\(\s*(&\s*mut\b|&)?\s*\**\s*([\w.]+)\s*\)")
+GO_EXEC_ON = re.compile(r"\b([\w.]+)\.(?:Exec|ExecContext|Query|QueryContext|QueryRow|QueryRowContext)\(")
+RS_POOL_OPEN = re.compile(r"\bSqlitePool(?:Options::new|::connect\w*)\(")
+RS_POOL_PARAM = re.compile(r"\b(\w+)\s*:\s*&?\s*(?:SqlitePool|Pool<\s*Sqlite\s*>)\b")
+GO_POOL_PARAM = re.compile(r"\b(\w+)\s+\*(?:sql|sqlx|gorm)\.DB\b")
+RS_MODEL = re.compile(r"SqliteConnectOptions\b.*\.(?:busy_timeout|pragma|synchronous|foreign_keys|journal_mode)\(|\.after_connect\(")
+GO_MODEL = re.compile(r"_pragma=|_busy_timeout=|_foreign_keys=|_synchronous=|_fk=")
+# Go SQLite drivers read DSN keys of their own and ignore the other driver's without an error. modernc.org/sqlite (and
+# glebarez's wrapper of it) reads `_pragma=name(value)`; mattn/go-sqlite3 (under gorm.io/driver/sqlite too) reads
+# `_journal_mode=`, `_busy_timeout=` and the rest. Both read `_txlock`.
+GO_SQLITE_DRIVER = {"modernc.org/sqlite": re.compile(r'"(?:modernc\.org/sqlite|github\.com/glebarez/(?:go-)?sqlite)"'),
+                    "mattn/go-sqlite3": re.compile(r'"(?:github\.com/mattn/go-sqlite3|gorm\.io/driver/sqlite)"')}
+GO_DSN_KEYS = {
+    "modernc.org/sqlite": {"_pragma", "_time_format", "_time_integer_format", "_inttotime", "_texttotime"},
+    "mattn/go-sqlite3": {"_journal_mode", "_journal", "_busy_timeout", "_timeout", "_synchronous", "_sync", "_foreign_keys", "_fk",
+                         "_cache_size", "_locking_mode", "_locking", "_auto_vacuum", "_vacuum", "_recursive_triggers", "_rt",
+                         "_secure_delete", "_defer_foreign_keys", "_defer_fk", "_case_sensitive_like", "_cslike",
+                         "_ignore_check_constraints", "_query_only", "_writable_schema", "_loc", "_mutex"},
+}
+GO_DSN_KEY = re.compile(r"(?<![\w.])(_[a-z_]+)=([^&\"'`\s]*)")
+GO_OPEN_NAMED = re.compile(r"\bsqlx?\.Open\(\s*([A-Za-z_]\w*)\s*,")
+
+
+def go_sqlite_driver(text: str) -> str:
+    """The one SQLite driver a Go file imports; "" for none or both."""
+    found = [name for name, rx in GO_SQLITE_DRIVER.items() if rx.search(text)]
+    return found[0] if len(found) == 1 else ""
+
+
+def go_ignored_keys(text: str, driver: str) -> list[str]:
+    """`key=value` DSN settings in this file that the driver does not read (the other driver's dialect)."""
+    other = next((keys for name, keys in GO_DSN_KEYS.items() if name != driver), set()) if driver in GO_DSN_KEYS else set()
+    com = COMMENT["default"]
+    return list(dict.fromkeys(m.group(0) for ln in text.splitlines() if not com.match(ln)
+                              for m in GO_DSN_KEY.finditer(ln) if m.group(1) in other))
+
+
+def _go_named_opens(text: str) -> set[str]:
+    """Names of this file's constants that hold a SQLite driver name: `sql.Open(DriverName, dsn)` opens SQLite."""
+    return {m.group(1) for m in re.finditer(r"\b(?!const\b|var\b)(\w+)(?:\s+\w+)?\s*=\s*\"sqlite3?\"", text)}
+
+
+def _is_open(ln: str, named: set[str]) -> bool:
+    if SQLITE_OPEN.search(ln):
+        return True
+    m = GO_OPEN_NAMED.search(ln) if named else None
+    return bool(m and m.group(1) in named)
+
 
 # --- ORM read-modify-write (Python) --------------------------------------------------------------------------------------
 PY_GET = re.compile(r"^\s*(\w+)\s*=\s*(?:await\s+)?([\w.]+)\.objects(?:\.\w+\([^)]*\))*?\.(?:get|first|last|aget|afirst)\(")
 PY_INC = re.compile(r"^\s*(\w+)\.(\w+)\s*(\+=|-=|=\s*\1\.\2\s*[+-])")
 PY_SAVE = re.compile(r"^\s*(?:await\s+)?(\w+)\.a?save\(")
-PY_SFU = re.compile(r"select_for_update\(|F\(\s*['\"]")
+PY_SFU = re.compile(r"select_for_update\(|with_for_update\(|F\(\s*['\"]")
+# SQLAlchemy: session.get(Model, key), or a query/select of Model ending in one row; then the session commits
+SA_GET = re.compile(r"^\s*(\w+)\s*=\s*\(?\s*(?:await\s+)?[\w.]+\.(?:get\(\s*([A-Z]\w*)\s*,|(?:query|execute|scalars?)\(\s*(?:select\(\s*)?([A-Z]\w*)\b)")
+SA_ONE = re.compile(r"\.(?:first|one|one_or_none|scalar_one|scalar_one_or_none|scalar|get)\(")
+SA_COMMIT = re.compile(r"^\s*(?:await\s+)?[\w.]*\b(?:session|db|sess|s)\.(?:commit|flush)\(", re.I)
+PY_FROM = re.compile(r"^\s*(\w+)\s*=\s*(?!.*\bF\()(.*)$")          # new = obj.f + amount (then obj.f = new)
 
 FN = {
     "python": re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\("),
@@ -294,6 +354,11 @@ def blocks(text: str, lang: str) -> list[dict]:
                 if end is not None:
                     out.append(_block("closure", i, end, lines, lang, funcs, head=ln))
                 continue
+            if TS_MAPPED.search(strip_strings(ln)):
+                end = match_brace(lines, i, strip_strings(ln).find("$transaction(") + len("$transaction"), "(", ")")
+                if end is not None:
+                    out.append(_block("closure", i, end, lines, lang, funcs, head=ln))
+                continue
             if TS_BEGIN.search(ln):
                 out.append(_block("begin_commit", i, until(i, TS_COMMIT), lines, lang, funcs, head=ln))
         elif lang in ("java", "kotlin"):
@@ -360,13 +425,150 @@ def callees(text: str, block: dict) -> list[dict]:
     return out
 
 
-def sqlite_opens(text: str, lang: str) -> list[dict]:
-    """Where a SQLite database is opened, with the settings this file gives it: wal (True/False/None), busy timeout in
-    ms (None when not set), the transaction lock of a Go DSN (_txlock)."""
+def _chain(lines: list[str], i: int, cap: int = 15) -> str:
+    """An open's statement from line i to its end (`;`), a Rust builder chain or a Go call."""
+    out = []
+    for k in range(i, min(len(lines), i + cap)):
+        out.append(lines[k])
+        if strip_strings(lines[k]).rstrip().endswith(";") or (k > i and not lines[k].strip().startswith(".")):
+            break
+    return "\n".join(out)
+
+
+def _test_ranges(lines: list[str], lang: str) -> list[tuple[int, int]]:
+    out = []
+    if lang != "rust":
+        return out
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith("#[cfg(test)]"):
+            k = next((k for k in range(i + 1, min(len(lines), i + 4)) if lines[k].strip()), None)
+            if k is not None and re.match(r"\s*(?:pub\s+)?mod\s+\w+\s*\{", lines[k]):
+                end = match_brace(lines, k, strip_strings(lines[k]).find("{"))
+                out.append((i, end if end is not None else len(lines) - 1))
+    return out
+
+
+def pool_settings(text: str, lang: str) -> list[dict]:
+    """Per-connection PRAGMAs (synchronous, busy_timeout, foreign_keys, cache_size, temp_store, mmap_size) executed once
+    through a pool handle (sqlx `.execute(&pool)`, Go `db.Exec("PRAGMA ..")` on a *sql.DB) of a pool that can hold more
+    than one connection: one connection gets the setting, the others and every one the pool opens later do not.
+    [{line, setting, value, open_line (the open the setting belongs to), pool_size (0: no limit), size_basis,
+    model_line/model_text (a setting this open applies the right way: connect options, a DSN, an after-connect hook)}].
+    Not a site: a pool of one, an acquired connection (`&mut *conn`), a single connection object, an in-memory database,
+    a test module, a pool whose size is a variable."""
+    if lang not in ("rust", "go"):
+        return []
     lines = text.splitlines()
+    com = COMMENT["default"]
+    funcs = functions(lines, lang)
+    tests = _test_ranges(lines, lang)
+    in_test = lambda i: any(a <= i <= b for a, b in tests)       # noqa: E731
+    opens = []                    # {line0, var, size, basis, func, pool, chain}
+    named = _go_named_opens(text) if lang == "go" else set()
+    for i, ln in enumerate(lines):
+        if com.match(ln) or not _is_open(ln, named) or in_test(i):
+            continue
+        f = enclosing(funcs, i)
+        chain = _chain(lines, i)
+        bind = re.search(r"\blet\s+(?:mut\s+)?(\w+)\b[^=]*=" if lang == "rust" else r"\b(\w+)\s*,\s*\w+\s*:?=", ln)
+        o = {"line0": i, "var": bind.group(1) if bind else "", "func": f, "chain": chain, "size": 1, "basis": "one connection", "pool": False}
+        if re.search(r":memory:|mode=memory", chain):
+            o["basis"] = "in memory"
+        elif lang == "rust" and RS_POOL_OPEN.search(ln):
+            m = re.search(r"max_connections\(\s*([^)]*)\)", chain)
+            o["pool"] = True
+            if not m:
+                o.update(size=10, basis="sqlx's default (10)")
+            elif m.group(1).isdigit():
+                o.update(size=int(m.group(1)), basis=f"max_connections({m.group(1)})")
+            else:
+                o.update(size=None, basis="set from a variable")
+        elif lang == "go" and re.search(r"\bsqlx?\.Open\(", ln):
+            body = "\n".join(lines[f["start"]:f["end"] + 1]) if f else chain
+            m = re.search(r"\.SetMaxOpenConns\(\s*([^)]*)\)", body)
+            o["pool"] = True
+            if not m:
+                o.update(size=0, basis="database/sql's default (no limit)")
+            elif m.group(1).strip().isdigit():
+                n = int(m.group(1))
+                o.update(size=n, basis=f"SetMaxOpenConns({n})" if n > 0 else "SetMaxOpenConns(0): no limit")
+            else:
+                o.update(size=None, basis="set from a variable")
+        opens.append(o)
+    pools = [o for o in opens if o["pool"]]
+    out = []
+    for i, ln in enumerate(lines):
+        pm = CONN_PRAGMA.search(ln)
+        if not pm or com.match(ln) or in_test(i) or not re.search(r"[\"'`]\s*PRAGMA", ln, re.I):
+            continue
+        f = enclosing(funcs, i)
+        if not f:
+            continue
+        head = "\n".join(lines[f["start"]:min(f["start"] + 4, f["end"] + 1)])
+        if lang == "rust":
+            em = RS_EXEC_ON.search(" ".join(x.strip() for x in lines[i:i + 4]))
+            if not em or (em.group(1) or "").startswith("&") and "mut" in em.group(1):
+                continue
+            handle = em.group(2)
+            params = {m.group(1) for m in RS_POOL_PARAM.finditer(head)}
+            if not em.group(1) and handle not in params and "pool" not in handle.rsplit(".", 1)[-1].lower():
+                continue
+        else:
+            em = GO_EXEC_ON.search(ln)
+            if not em:
+                continue
+            handle = em.group(1)
+            params = {m.group(1) for m in GO_POOL_PARAM.finditer(head)}
+        mine = [o for o in pools if o["func"] is f and o["var"] == handle and o["line0"] < i]
+        if mine:
+            cands = [mine[-1]]
+        elif handle in params:            # a helper given the pool: the opens of its callers in this file
+            call = re.compile(rf"\b{re.escape(f['name'])}\(")
+            cands = [o for o in pools if o["func"] and o["func"] is not f
+                     and any(call.search(lines[k]) for k in range(o["func"]["start"], o["func"]["end"] + 1))]
+        elif "." in handle and "pool" in handle.rsplit(".", 1)[-1].lower():     # self.pool: the file's pools
+            cands = pools
+        else:
+            continue
+        if not cands or any(o["size"] is None for o in cands) or all(o["size"] == 1 for o in cands):
+            continue
+        o = next(o for o in cands if o["size"] != 1)
+        anchor = o["line0"]
+        cw = re.search(r"\.connect_with\(\s*&?(\w+)", o["chain"])
+        if cw:                             # the pool is built from options bound earlier in the function: they are the open
+            opt = next((p for p in opens if p["func"] is o["func"] and p["var"] == cw.group(1) and p["line0"] < o["line0"]), None)
+            anchor = opt["line0"] if opt else anchor
+        rng = range(o["func"]["start"], o["func"]["end"] + 1) if o["func"] else range(len(lines))
+        model = GO_MODEL if lang == "go" else RS_MODEL
+        mk = next((k for k in rng if model.search(lines[k]) and not com.match(lines[k])), None)
+        if mk is None and lang == "go" and model.search(text):       # a DSN constant elsewhere in the file
+            mk = next((k for k, x in enumerate(lines) if model.search(x) and not com.match(x)), None)
+        out.append({"line": i + 1, "setting": pm.group(1).lower(), "value": pm.group(2), "open_line": anchor + 1,
+                    "pool_size": o["size"], "size_basis": o["basis"], "text": ln.strip()[:120],
+                    "model_line": mk + 1 if mk is not None else None, "model_text": lines[mk].strip()[:120] if mk is not None else ""})
+    return out
+
+
+def sqlite_opens(text: str, lang: str, driver: str = "") -> list[dict]:
+    """Where a SQLite database is opened, with the settings this file gives it: wal (True/False/None), busy timeout in
+    ms (None when not set), the transaction lock of a Go DSN (_txlock), and the per-connection settings executed on one
+    connection of its pool (`pool_settings`). A busy timeout set only that way counts as not set. Go: a DSN key of the
+    other driver's dialect is not a setting (`ignored_keys`, with `driver`: the file's import, else `driver` given,
+    the only SQLite driver of the module); a file that imports both drivers is read as before."""
+    lines = text.splitlines()
+    ignored: list[str] = []
+    if lang == "go":
+        imported = [name for name, rx in GO_SQLITE_DRIVER.items() if rx.search(text)]
+        driver = imported[0] if len(imported) == 1 else ("" if imported else driver)
+        ignored = go_ignored_keys(text, driver) if driver else []
+        for key in ignored:
+            text = text.replace(key, " " * len(key))
     wal = True if SQLITE_WAL.search(text) else (False if SQLITE_NOT_WAL.search(text) else None)
+    pooled = pool_settings(text, lang)
+    on_pool = {p["line"] for p in pooled if p["setting"] == "busy_timeout"}
     busy = None
-    m = SQLITE_BUSY.search(text)
+    m = next((m for m in SQLITE_BUSY.finditer(text) if text.count("\n", 0, m.start()) + 1 not in on_pool), None)
+    busy_set = bool(SQLITE_BUSY_VAR.search(text))
     if m:
         g = list(m.groups())        # busy_timeout=, _busy_timeout=, _timeout=, secs|millis, its number, connect(timeout=s), timeout:
         if g[5]:                                         # sqlite3.connect(timeout=seconds)
@@ -379,20 +581,35 @@ def sqlite_opens(text: str, lang: str) -> list[dict]:
     txlock = re.search(r"_txlock=(\w+)", text)
     out = []
     com = COMMENT.get(lang, COMMENT["default"])
+    named = _go_named_opens(text) if lang == "go" else set()
     for i, ln in enumerate(lines):
-        if com.match(ln) or not SQLITE_OPEN.search(ln):
+        if com.match(ln) or not _is_open(ln, named):
             continue
-        default_timeout = 5000 if lang == "python" and "sqlite3.connect(" in ln and busy is None else None
+        default_timeout, default_why = None, ""
+        if busy is None and lang == "python" and "sqlite3.connect(" in ln:
+            default_timeout, default_why = 5000, "Python sqlite3 default (5 s)"
+        elif busy is None and lang == "rust" and SQLX_OPEN.search(ln):
+            default_timeout, default_why = 5000, "sqlx default (5 s)"
+        basis = ("set in this file" if busy is not None else "set in connect options" if busy_set else default_why or "not set (0)")
+        chain = _chain(lines, i)
+        cw = re.search(r"\.connect_with\(\s*&?(\w+)", chain)
+        if cw:                    # a pool built from options bound just before: their settings are this open's
+            k = next((k for k in range(i - 1, max(-1, i - 20), -1) if re.search(rf"\blet\s+(?:mut\s+)?{cw.group(1)}\b", lines[k])), None)
+            chain += "\n" + (_chain(lines, k) if k is not None else "")
         out.append({"line": i + 1, "wal": wal, "busy_timeout_ms": busy if busy is not None else default_timeout,
-                    "busy_basis": "set in this file" if busy is not None else ("Python sqlite3 default (5 s)" if default_timeout else "not set (0)"),
-                    "txlock": txlock.group(1).lower() if txlock else "", "text": ln.strip()[:100]})
+                    "busy_set": busy is not None or busy_set or default_timeout is not None, "busy_basis": basis,
+                    "txlock": txlock.group(1).lower() if txlock else "", "text": ln.strip()[:100],
+                    "read_only": bool(re.search(r"mode=ro\b|read_?only\(\s*true|SQLITE_OPEN_READ_?ONLY|immutable=1", chain, re.I)),
+                    "pool_settings": [p for p in pooled if p["open_line"] == i + 1],
+                    **({"driver": driver, "ignored_keys": ignored} if ignored else {})})
     return out
 
 
 def orm_rmw(text: str, lang: str) -> list[dict]:
-    """Python ORM read-modify-write: an object read, a field changed from its own value, saved; no select_for_update and
-    no F() expression in the function."""
-    if lang != "python" or ".save(" not in text:
+    """Python ORM read-modify-write: an object read (Django `get`, SQLAlchemy `session.get` or a one-row query), a field
+    changed from its own value (directly or through a variable computed from it), saved or committed; no lock
+    (select_for_update, with_for_update) and no F() expression in the function."""
+    if lang != "python" or not re.search(r"\.save\(|\.commit\(|\.flush\(", text):
         return []
     lines = text.splitlines()
     out = []
@@ -401,16 +618,34 @@ def orm_rmw(text: str, lang: str) -> list[dict]:
         joined = "\n".join(body)
         if PY_SFU.search(joined):
             continue
-        got = {}
+        got: dict = {}
+        derived: dict = {}           # a local computed from obj.f: {local: (obj, f)}
         for k, ln in enumerate(body):
             m = PY_GET.match(ln)
-            if m:
-                got[m.group(1)] = (k, m.group(2))
+            sa = None if m else SA_GET.match(ln)
+            if sa and not SA_ONE.search(" ".join(body[k:k + 4])):
+                sa = None
+            if m or sa:
+                got[(m or sa).group(1)] = (k, m.group(2) if m else (sa.group(2) or sa.group(3)), bool(sa))
                 continue
             m = PY_INC.match(ln)
-            if m and m.group(1) in got:
+            if not m:
+                a = re.match(r"^\s*(\w+)\.(\w+)\s*=\s*(\w+)\s*$", ln)
+                if a and derived.get(a.group(3)) == (a.group(1), a.group(2)):
+                    m = a
+            if not m:
+                d = PY_FROM.match(ln)
+                src = d and re.search(r"\b(\w+)\.(\w+)\b\s*[-+]|[-+]\s*\b(\w+)\.(\w+)\b", d.group(2))
+                if src:
+                    obj, fld = (src.group(1), src.group(2)) if src.group(1) else (src.group(3), src.group(4))
+                    if obj in got:
+                        derived[d.group(1)] = (obj, fld)
+                continue
+            if m.group(1) in got:
                 var, field = m.group(1), m.group(2)
-                save = next((j for j in range(k + 1, len(body)) if (s := PY_SAVE.match(body[j])) and s.group(1) == var), None)
+                orm_sa = got[var][2]
+                save = next((j for j in range(k + 1, len(body))
+                             if (SA_COMMIT.match(body[j]) if orm_sa else (s := PY_SAVE.match(body[j])) and s.group(1) == var)), None)
                 if save is not None:
                     out.append({"line": f["start"] + got[var][0] + 1, "end_line": f["start"] + save + 1, "symbol": f["name"],
                                 "model": got[var][1].split(".")[-1], "field": field, "var": var, "inc_line": f["start"] + k + 1})

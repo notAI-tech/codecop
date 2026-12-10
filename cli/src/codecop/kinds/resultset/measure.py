@@ -35,6 +35,9 @@ SETTINGS = {
     "child_timeout_s": 900,
     "max_sites": 50000,
     "pg_version": "17",
+    "body_max_bytes": 268_435_456,  # bodies held in memory (bodies.py): the largest body generated; a larger cap is scaled, said so
+    "body_chunk_bytes": 1_048_576,  # the chunk of the streamed copy
+    "node": "",                     # the Node the bodies child runs on; "" is `node` on PATH
 }
 
 
@@ -103,6 +106,8 @@ class Facts:
         """The query inventory's read site this fetch belongs to: same file, a select between the function's start and the
         fetch line, the nearest."""
         best = None
+        if s.get("stmt_file"):      # the statement is in another function than the use (a Go store method's caller)
+            s = {"file": s["stmt_file"], "line": s["stmt_line"], "fn_line": s.get("stmt_fn_line")}
         lo = int(s.get("fn_line") or max(1, int(s["line"]) - 30))
         for q in self.sites_by_file.get(s.get("file")) or []:
             if str(q.get("statement") or "").lower() not in ("select", "") or not q.get("tables"):

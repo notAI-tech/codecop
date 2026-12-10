@@ -21,7 +21,9 @@ import os
 import re
 from pathlib import Path
 
+from . import dialect
 from .orm_django_models import BUILTIN_PATHS, DjangoIndex, Manager, Model
+from .orm_django_names import INSTANCE_SQL, Names, declares_attr, declares_method, related_write
 from .orm_django_sql import CONF, HIGH, LOW, MEDIUM, QS, Build, Op, Unresolved, merge_qs
 from .orm_py import SETTINGS, Cls, Emitter, Mod, Project, Stats, const, dotted, kwarg, marker, sql_literal, src, str_const, unmark
 
@@ -56,6 +58,10 @@ CONSUMERS = {"list", "tuple", "set", "frozenset", "sorted", "reversed", "iter", 
 # The form fields, filters and serializer fields that take a `queryset=` and run it to validate input
 FIELD_CALLEE = re.compile(r"(?:Choice|Related|ContentType)(?:Field|Filter)$")
 ROW_METHODS = ("get_","resolve_", "to_representation", "serialize", "transform")
+# notes of a queryset the function hands on unevaluated: it runs where the caller or a template reads it, not here
+# (origins.py does not count such a statement as run by a template context processor)
+RETURNED = "queryset returned to the caller, which may refine it before it runs"
+HANDED_ON = "queryset stored in a container: it runs where the container is read"
 
 
 # ---- values a name can hold -------------------------------------------------------------------------------------
@@ -74,12 +80,14 @@ class Mgr:
 
 
 class Inst:
-    __slots__ = ("model", "origin", "path", "per_iter", "row", "conf", "new", "name")
+    __slots__ = ("model", "origin", "path", "per_iter", "row", "conf", "new", "name", "per_call")
 
     def __init__(self, model: Model, origin: QS | None = None, path: tuple = (), per_iter: int = 0, row: bool = False,
-                 conf: int = HIGH, new: bool | None = None, name: str = ""):
+                 conf: int = HIGH, new: bool | None = None, name: str = "", per_call: list | None = None):
         self.model, self.origin, self.path, self.per_iter, self.row, self.conf, self.new, self.name = \
             model, origin, path, per_iter, row, conf, new, name
+        # a helper's parameter that callers fill with the row of their loop: [(the caller's queryset or None, "file:line")]
+        self.per_call = per_call
 
 
 class Seq:
@@ -151,6 +159,7 @@ class Django:
         self.stats = Stats("django")
         self.out = Emitter(self.stats)
         self.seen_roots: dict[int, str] = {}        # node id -> where
+        self.names: Names | None = None             # models told by a receiver's name, built on first use
         self.done_roots: set[int] = set()
         self.root_reason: dict[int, str] = {}
         self.counted_nodes: set[int] = set()
@@ -161,17 +170,24 @@ class Django:
         self._stack: list[int] = []
         self.lazy = 0
         self.prefetch_served = 0
+        # helpers called with the row of a loop: id(def) -> (mod, def, {parameter: (model, [(caller queryset or None, "file:line")])})
+        self.row_calls: dict[int, tuple] = {}
         self.engine = self._settings_engine()
 
     def _settings_engine(self) -> str:
         """The database engine the project's Django settings name (DATABASES ENGINE or a database URL), when they name
-        one server engine. The ORM's statements go there, whatever other stores the same file talks to."""
+        one server engine. The ORM's statements go there, whatever other stores the same file talks to. SQLite in a
+        settings module for tests, or as the fallback beside an environment database URL, names nothing: the project's
+        engine (its drivers) decides those."""
         found: dict[str, int] = {}
         for mod in self.project.mods.values():
-            if mod.is_test or not ("settings" in mod.rel or "/conf/" in mod.rel or mod.rel.endswith("conf.py")):
+            if mod.is_test or not dialect.settings_module(mod.rel) or dialect.test_settings(mod.rel):
                 continue
+            fallback = dialect.sqlite_fallback(mod.text)
             for m in _DB_ENGINE.finditer(mod.text):
                 word = (m.group(1) or m.group(2)).lower()
+                if fallback and word.startswith("sqlite"):
+                    continue
                 eng = "postgres" if word.startswith(("postg", "psql", "psycopg")) else ("mysql" if word.startswith(("mysql", "maria")) else
                                                                                          ("sqlite" if word.startswith("sqlite") else "oracle"))
                 found[eng] = found.get(eng, 0) + 1
@@ -300,6 +316,7 @@ class Django:
     def run(self) -> None:
         for mod in self.project.mods.values():
             self.walk_module(mod)
+        self.per_call_pass()
         for nid, where in self.seen_roots.items():
             if nid in self.done_roots:
                 self.stats.translated += 1
@@ -313,6 +330,23 @@ class Django:
 
     def walk_module(self, mod: Mod) -> None:
         self._scope(mod, None, mod.tree.body, "", None)
+
+    def per_call_pass(self) -> None:
+        """Lazy loads one call away: a helper that reads a relation on the row its caller's loop passes in runs one query
+        per row. Each such helper is read again with that parameter known as a row; only its lazy loads are emitted
+        (marked per call), and loops.py links them to the caller's loop."""
+        for mod, fn_def, params in self.row_calls.values():
+            preset = {name: Inst(model, conf=MEDIUM, name=name, per_call=calls) for name, (model, calls) in params.items()}
+            w = Walker(self, mod, None, fn_def.name, func=fn_def, emit=False, preset=preset)
+            try:
+                w.run(fn_def.body)
+            except Exception:       # one helper we cannot read must never stop discovery
+                if os.environ.get("CODECOP_ORM_DEBUG") and os.environ["CODECOP_ORM_DEBUG"] in mod.rel:
+                    raise
+        # once per row without a call in the source: a serializer's fields over the rows it is handed, and a model
+        # method called on a loop's row (orm_drf.py)
+        from . import orm_drf
+        orm_drf.run(self)
 
     def _scope(self, mod: Mod, cls: Cls | None, body: list, symbol: str, func, outer_env: dict | None = None) -> None:
         """Walk one scope (module, class body or function), then the functions and classes defined in it."""
@@ -352,6 +386,7 @@ class Walker:
         self.self_val = self_val
         self.captured: list | None = None     # in a custom manager/queryset method read for a caller: the statements it sends
         self.cond = 0         # depth of branches and loops the walk is inside
+        self.maybe = 0        # depth of right-hand operands of `and` / `or`
         self.fwd = None       # (vararg name, kwarg name, the caller's extra positional nodes, extra keywords, the caller's walker)
         self.class_level = func is None and cls is not None
         if func is not None:
@@ -395,6 +430,10 @@ class Walker:
                     v = Inst(ctx[1], row=func.name.startswith(ROW_METHODS), conf=MEDIUM, name=a.arg)
                 elif a.arg == "item_list" and func.name.startswith(ROW_METHODS):
                     v = Seq(Inst(ctx[1], conf=MEDIUM))
+            if v is None and is_method and ctx is not None and ctx[0] == "other" and ctx[1] is not None and ctx[1].table \
+                    and a.arg in ("queryset", "qs") and not func.name.startswith(("filter", "get_queryset", "search", "order")):
+                # the rows a bulk mutation or admin action of a class with `Meta.model` was handed
+                v = QS(ctx[1], (Op("mark", f"rows the caller selected ({a.arg})"),), conf=LOW)
             if isinstance(v, Inst):
                 v.name = a.arg
                 if is_method and func.name.startswith(ROW_METHODS) and self._serializer_like():
@@ -631,7 +670,8 @@ class Walker:
             after = self.env
             merged = after
             for h in st.handlers:
-                merged = self._merge(merged, self._branch(h.body)) if not self._terminates(h.body) else merged
+                got = self._branch(h.body)      # walked either way: a handler that returns still sends its statements
+                merged = self._merge(merged, got) if not self._terminates(h.body) else merged
             self.env = dict(merged)
             self.run(st.orelse)
             self.run(st.finalbody)
@@ -719,9 +759,11 @@ class Walker:
                 ctx = self.dj.class_ctx(self.cls) if self.cls is not None and not v.roots else None
                 if ctx is not None and ctx[0] in ("manager", "queryset"):
                     return
-                self.emit_select(node, v.with_(conf=MEDIUM, note="queryset returned to the caller, which may refine it before it runs"), share=v)
+                self.emit_select(node, v.with_(conf=MEDIUM, note=RETURNED), share=v)
             elif how.startswith("passed"):
                 self.emit_select(node, v.with_(note=f"queryset {how}, which may refine it before it runs"), share=v)
+            elif how == "stored in a container":
+                self.emit_select(node, v.with_(note=HANDED_ON), share=v)
             else:
                 self.emit_select(node, v, share=v)
         elif isinstance(v, TupleV):
@@ -792,7 +834,12 @@ class Walker:
                 return keep.with_(conf=MEDIUM)
             return a if a is not None else b
         if t is ast.BoolOp:
-            vals = [self.ev(v) for v in node.values]
+            vals = [self.ev(node.values[0])]
+            self.maybe += 1         # `a or b`: b runs only on some values of a
+            try:
+                vals += [self.ev(v) for v in node.values[1:]]
+            finally:
+                self.maybe -= 1
             typed = [v for v in vals if isinstance(v, (QS, Inst, Seq))]
             for n, v in zip(node.values[:-1], vals[:-1]):
                 self.consume(n, v)          # `qs or default` tests the queryset: it runs
@@ -991,7 +1038,31 @@ class Walker:
                 nm = dotted(node.value) or ""
                 if nm.split(".")[-1] in ("request", "context", "_request") and dj.index.auth_user is not None:
                     return Inst(dj.index.auth_user, conf=LOW, name=nm + ".user")
+            # `voucher.codes`, `instance.page_type.attributepage`: a row told by its name and the relation it declares
+            inst = self.by_name(node.value, lambda m: declares_attr(m, attr))
+            if inst is not None:
+                return self.inst_attr(node, inst)
         return None
+
+    def by_name(self, recv: ast.AST, declares) -> Inst | None:
+        """A receiver no assignment types, taken as a row of the model its name tells (orm_django_names)."""
+        nm = dotted(recv)
+        if not nm:
+            return None
+        head = nm.split(".")[0]
+        if ("." not in nm and nm in self.env) or head in self.mod.imports or head in self.mod.classes:
+            return None
+        dj = self.dj
+        if nm in ("instance", "obj", "node", "object", "root") and self.cls is not None:
+            # the row a mutation, form or admin class with `Meta.model` works on, when that model declares what follows
+            ctx = dj.class_ctx(self.cls)
+            if ctx[0] == "other" and ctx[1] is not None and ctx[1].table and declares(ctx[1]):
+                return Inst(ctx[1], conf=LOW, name=nm)
+            return None
+        if dj.names is None:
+            dj.names = Names(dj.index)
+        m = dj.names.model_for(nm, declares)
+        return Inst(m, conf=LOW, name=nm) if m is not None else None
 
     def model_from_call(self, call: ast.Call) -> ModelRef | None:
         fn = dotted(call.func) or ""
@@ -1087,7 +1158,8 @@ class Walker:
                 if f.target is None:
                     return None
                 child = Inst(f.target, origin=inst.origin, path=inst.path + (attr,), per_iter=inst.per_iter, row=inst.row,
-                             conf=max(inst.conf, MEDIUM if inst.origin is None else HIGH), name=(inst.name + "." if inst.name else "") + attr)
+                             conf=max(inst.conf, MEDIUM if inst.origin is None else HIGH), name=(inst.name + "." if inst.name else "") + attr,
+                             per_call=inst.per_call)
                 if isinstance(node.ctx, ast.Load):
                     self.lazy_fk(node, inst, f, child)
                 return child
@@ -1114,7 +1186,7 @@ class Walker:
                 base.sink = src(node)
                 if rel.kind == "rev_o2o":
                     child = Inst(far, origin=inst.origin, path=inst.path + (attr,), per_iter=inst.per_iter, row=inst.row, conf=max(inst.conf, MEDIUM),
-                                 name=(inst.name + "." if inst.name else "") + attr)
+                                 name=(inst.name + "." if inst.name else "") + attr, per_call=inst.per_call)
                     if isinstance(node.ctx, ast.Load):
                         self.lazy_rel(node, inst, attr, base)
                     return child
@@ -1163,14 +1235,64 @@ class Walker:
         return False
 
     def _lazy_ok(self, inst: Inst) -> bool:
+        if inst.per_call:       # rows of different models passed in the same place are not read as one
+            return bool(SETTINGS["orm_lazy_loads"]) and all(o is not False for o, _ in inst.per_call)
         if not SETTINGS["orm_lazy_loads"] or not self.emit:
             return False
         return bool(inst.row or (inst.per_iter and self.loop >= inst.per_iter))
+
+    def _per_call(self, inst: Inst, path: tuple) -> tuple[int, str] | None:
+        """A lazy read on a parameter callers fill with their loop's row: None when a caller loaded the relation with the
+        rows (select_related / prefetch_related), else the confidence and the reason, naming the callers. A caller whose
+        rows came from something not read is an assumption: low confidence (guessed, never proven by rule)."""
+        calls = inst.per_call or []
+        unknown = False
+        for origin, _ in calls:
+            if isinstance(origin, tuple):
+                # rows a parent's related manager returned (`post.children.all()`): Django sets the foreign key back to
+                # the parent on each of them (one shared object, read once), and the parent may have prefetched the rest
+                parent, accessor = origin
+                rel = parent.model.reverse.get(accessor)
+                if rel is not None and rel.kind == "rev_fk" and path[0] == rel.field.name:
+                    return None
+                if parent.origin is None:
+                    unknown = True
+                elif self._covered(parent, parent.path + (accessor,) + path):
+                    return None
+            elif origin is None:
+                unknown = True
+            elif self._covered(Inst(inst.model, origin=origin), path):
+                return None
+        where = ", ".join(dict.fromkeys(w for _, w in calls))
+        head = f"lazy load of `{'.'.join(path)}` on the row the caller passes in, once per call; the caller runs it for each row of a loop ({where})"
+        if self.cond or self.maybe:
+            return LOW, head + "; read only on some run-time condition"
+        if unknown:
+            return LOW, head + "; assumed: the rows were loaded without select_related/prefetch_related for it"
+        return MEDIUM, head + " and its queryset has no select_related/prefetch_related for it"
+
+    def _emit_per_call(self, node: ast.AST, model: Model, sql: str, conf: int, why: str) -> None:
+        self.dj.out.emit(self.mod, node, self.symbol, sql, sink=src(node), in_loop=False, model=model.label, operation="lazy_load",
+                         confidence=CONF[conf], notes=why, engine=self.dj.engine)
+        self.dj.lazy += 1
 
     def lazy_fk(self, node: ast.Attribute, inst: Inst, f, child: Inst) -> None:
         if not self._lazy_ok(inst) or inst.new:
             return
         path = inst.path + (f.name,)
+        if inst.per_call:
+            got = self._per_call(inst, path)
+            key = (inst.name.split(".")[0], path, inst.model.table)
+            t = f.target
+            if got is None or key in self.lazy_seen or t is None or not t.table or t.pk is None:
+                return
+            self.lazy_seen.add(key)
+            b = Build(t)
+            tcol = t.fields[f.to_field].column if f.to_field and f.to_field in t.fields else t.pk.column
+            who = unmark(inst.name or inst.model.name.lower())
+            self._emit_per_call(node, t, b.select(extra_where=[f"{b.root}.{tcol} = " + marker(f"{who}.{f.column}")], limit="21", order=False),
+                                *got)
+            return
         if self._covered(inst, path):
             return
         key = (inst.name.split(".")[0], path, inst.model.table)
@@ -1202,6 +1324,14 @@ class Walker:
 
     def lazy_rel(self, node: ast.Attribute, inst: Inst, attr: str, base: QS) -> None:
         if not self._lazy_ok(inst):
+            return
+        if inst.per_call:
+            got = self._per_call(inst, inst.path + (attr,))
+            key = (inst.name.split(".")[0], inst.path + (attr,), inst.model.table)
+            if got is None or key in self.lazy_seen:
+                return
+            self.lazy_seen.add(key)
+            self._emit_per_call(node, base.model, Build(base.model).apply(base).select(limit="21", order=False), *got)
             return
         if self._covered(inst, inst.path + (attr,)):
             return
@@ -1336,6 +1466,12 @@ class Walker:
                     if ref is not None:
                         self.args_use(call)
                         return Inst(ref.model, new=True, per_iter=self.loop)
+            if recv is None and (method in INSTANCE_SQL and not call.args or method not in INSTANCE_SQL and method[:1] != "_"):
+                # `profile.save()`, `request.profile.save()`, `checkout.get_total()`: a row told by its name and a
+                # method its model has
+                inst = self.by_name(fn.value, lambda m: declares_method(dj.project, m, method))
+                if inst is not None:
+                    return self.inst_call(call, inst, method)
             # unknown receiver: a call only a queryset has is counted so the gap is measurable
             if recv is None and (method in DISTINCT or (method in ("filter", "exclude", "get") and any(
                     k.arg and "__" in k.arg for k in call.keywords))):
@@ -1465,6 +1601,8 @@ class Walker:
     def call_function(self, call: ast.Call, mod: Mod, cls: Cls | None, fn_def, self_val=None, capture: list | None = None):
         pos = [self.ev(a) for a in call.args]
         kws = {k.arg: self.ev(k.value) for k in call.keywords if k.arg}
+        if self.emit and self.loop and cls is None and SETTINGS["orm_lazy_loads"]:
+            self.note_row_call(call, mod, fn_def, pos, kws)
         for k in call.keywords:
             if not k.arg:
                 self.use(k.value)
@@ -1484,6 +1622,22 @@ class Walker:
                 got.per_iter = self.loop
         _ = typed
         return got
+
+    def note_row_call(self, call: ast.Call, mod: Mod, fn_def, pos: list, kws: dict) -> None:
+        """Remember a call that hands a module-level function the row of this function's loop itself (not an object
+        reached from it). One call is followed: the function's own calls are not."""
+        params = list(fn_def.args.posonlyargs) + list(fn_def.args.args)
+        names = [a.arg for a in params] + [a.arg for a in fn_def.args.kwonlyargs]
+        pairs = [(params[i].arg, v) for i, v in enumerate(pos) if i < len(params)] + [(k, v) for k, v in kws.items() if k in names]
+        for name, v in pairs:
+            if not isinstance(v, Inst) or v.new or v.path or v.per_call or not (v.per_iter and self.loop >= v.per_iter):
+                continue
+            got = self.dj.row_calls.setdefault(id(fn_def), (mod, fn_def, {}))[2]
+            model, calls = got.setdefault(name, (v.model, []))
+            origin = v.origin
+            if origin is not None and origin.lazy is not None:      # read through a parent row's related manager
+                origin = (origin.lazy[0], origin.lazy[1])
+            calls.append((origin if model is v.model else False, f"{self.mod.rel}:{call.lineno}"))
 
     def call_def(self, cls: Cls | None, fn_def, self_val, mod: Mod | None, pos: list, kws: dict, capture: list | None = None,
                  fwd_call: ast.Call | None = None):
@@ -1550,6 +1704,12 @@ class Walker:
             return self.qs_call(call, sv.base, method, builtin_only=True)
         if isinstance(sv, QS):
             return self.qs_call(call, sv, method, builtin_only=True)
+        if isinstance(sv, Inst) and method in INSTANCE_SQL:
+            # `super().save(*args, **kwargs)` in a model's own save(): Django's save, delete or refresh of this row
+            plain = ast.Call(func=call.func, args=[a for a in call.args if not isinstance(a, ast.Starred)], keywords=call.keywords)
+            ast.copy_location(plain, call)
+            got = self.inst_call(plain, sv, method)
+            return got
         if isinstance(sv, SelfV) and self.cls is not None:
             # the parent's method when it is the project's, else the framework's default
             mro = self.dj.project.mro(sv.cls)
@@ -1704,10 +1864,20 @@ class Walker:
         # the related manager's own methods
         if mgr.base.lazy is not None and method in ("add", "remove", "clear", "set", "aadd", "aremove", "aclear", "aset"):
             self.args_use(call)
+            inst, attr = mgr.base.lazy[0], mgr.base.lazy[1]
+            args = ", ".join(src(a) for a in call.args)
+            for sql, op, note in related_write(inst.model, attr, method, unmark(inst.name or inst.model.name.lower()), args):
+                self.raw_site(call, mgr.model, sql, op, max(inst.conf, MEDIUM), [f"{attr}.{method}()"] + ([note] if note else []))
             return None
         if method == "model":
             self.args_use(call)
             return Inst(mgr.model, new=True, per_iter=self.loop)
+        if method == "get_current" and mgr.model.builtin and mgr.model.table == "django_site" and not call.args:
+            # django.contrib.sites: the SITE_ID row (or the request's domain), cached in the process after the first read
+            b = Build(mgr.model)
+            self.raw_site(call, mgr.model, b.select(extra_where=[f"{b.pk_sql()} = " + marker("settings.SITE_ID")], limit="21", order=False),
+                          "get", MEDIUM, ["Site.objects.get_current(): read once, then served from Django's site cache"])
+            return Inst(mgr.model, conf=MEDIUM, name="site")
         if mgr.mgr is not None and mgr.mgr.cls is not None and method != "get_queryset":
             found = p.find_method(mgr.mgr.cls, method)
             if found is not None:

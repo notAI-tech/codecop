@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from .patterns import KIND_LABEL, SET_ASIDE
+from .fixgroups import plural
 from .formerly import code as _code  # next-step codes stored before the rename
 
 CHANGE_TEXT = {
@@ -70,6 +71,7 @@ SET_ASIDE_TEXT = {
     "loaded_once_per_instance": "a relation loaded once per object", "guarded_by_loop_variable": "runs for one kind of item only",
     "loop_variable_may_reach": "the item may reach the query", "runs_once_then_leaves": "runs once, then leaves the loop",
     "one_off_code": "migrations and other one-off code",
+    "runs_a_pipeline": "each turn runs a whole job (statements in many functions, several calls down)",
 }
 
 
@@ -139,7 +141,7 @@ def summary_lines(data: dict, limit: int = 5) -> list[str]:
     s = data.get("summary") or {}
     aside = s.get("set_aside") or {}
     by_conf = s.get("by_confidence") or {}
-    out = [f"patterns   {s.get('patterns', 0)} patterns from {s.get('loops', 0)} loops above {s.get('select_sites_in_loops', 0)} reads"
+    out = [f"patterns   {plural(s.get('patterns', 0), 'pattern')} from {plural(s.get('loops', 0), 'loop')} above {plural(s.get('select_sites_in_loops', 0), 'read')}"
            f" · code verified {s.get('code_verified', 0)} · guessed {s.get('patterns', 0) - s.get('code_verified', 0) - by_conf.get('production_only', 0)}"]
     by_kind = s.get("by_kind") or {}
     if by_kind:
@@ -278,7 +280,9 @@ def batch_lines(p: dict) -> list[str]:
     o = b.get("outcome") or {}
     lines = ["Batched statement (codecop bench, sandbox)"]
     if o:
-        lines.append(f"  State: {STATE_WORDS.get(o.get('state'), '?')}. {WORDS.get(o.get('reason'), o.get('reason') or '')}."
+        from .fixgroups import STATE_LABEL, display_state
+        state = STATE_LABEL["possible"] if display_state(o) == "possible" else STATE_WORDS.get(o.get('state'), '?')
+        lines.append(f"  State: {state}. {WORDS.get(o.get('reason'), o.get('reason') or '')}."
                      + (f" {o['evidence']['members_fixed']} of {o['evidence']['members']} member(s) fixed."
                         if (o.get("evidence") or {}).get("members", 0) > 1 else ""))
     lines.append("  Round trips fall from N to 1 by construction; the reads are measured; fixed only when every item's rows are "
@@ -449,7 +453,7 @@ def _batch_cell_of(p: dict) -> str:
     b = p.get("batch")
     if not b:
         return ""
-    from .loopbench import STATE_WORDS
+    from .fixgroups import STATE_LABEL as STATE_WORDS, display_state   # the words a person reads; loopbench.STATE_WORDS: the hand-off's
     o = b.get("outcome") or {}
     m = next((x for x in b.get("members") or [] if x.get("typical")), None)
     if m:
@@ -460,7 +464,7 @@ def _batch_cell_of(p: dict) -> str:
             # a batched side that did not run records its reads as None: no change is said then
             reads = f" · reads {(t['read_bytes_after'] / t['read_bytes_before'] - 1) * 100:+.0f}%"
         return (f"<span class=mono>{t.get('statements_before')}→{t.get('statements_after')}</span> {mark}{_e(reads)} "
-                f"{_tag(STATE_WORDS.get(o.get('state'), ''), BATCH_STATE_CLASS.get(o.get('state'), ''))}")
+                f"{_tag(STATE_WORDS.get(display_state(o), ''), BATCH_STATE_CLASS.get(o.get('state'), ''))}")
     if not b.get("qualifies"):
         return _tag("not by rule", "dashed")
     return _tag(STATE_WORDS.get(o.get("state"), "not run"), "dashed")
@@ -480,7 +484,8 @@ def _batch_html(p: dict) -> str:
     b = p.get("batch")
     if not b:
         return ""
-    from .loopbench import STATE_WORDS, WORDS
+    from .loopbench import WORDS
+    from .fixgroups import STATE_LABEL as STATE_WORDS
     o = b.get("outcome") or {}
     head = (f"<h4>Batched statement · {_tag(STATE_WORDS.get(o.get('state'), 'not run'), BATCH_STATE_CLASS.get(o.get('state'), ''))}</h4>"
             f"<p class=muted>{_e(WORDS.get(o.get('reason'), ''))}. Round trips fall to one by construction; reads measured; "
@@ -561,7 +566,7 @@ def html_section(data: dict | None, detail: int = 30) -> str:
                      f"<h4>What could change</h4><div class=wrap><table><tr><th>Changes</th><th>Suggestion</th><th>What CodeCop can prove</th></tr>{changes}</table></div>"
                      f"{_batch_html(p)}<div class=chips>{unknown}</div><p class=muted>Hand-off text: <code>codecop handoff {_e(p['id'])}</code></p></section>")
     aside = s.get("set_aside") or {}
-    aside_html = "".join(_tag(f"{SET_ASIDE_TEXT.get(k, k)}: {v['loops']} loops") for k, v in aside.items())
+    aside_html = "".join(_tag(f"{SET_ASIDE_TEXT.get(k, k)}: {plural(v['loops'], 'loop')}") for k, v in aside.items())
     more = f"<p class=muted>The loop is drawn for the first {detail} patterns (setting `report_detail`).</p>" if len(pats) > detail else ""
     return (f"<style>{css}</style><h2>How queries are called</h2>"
             f"<div class=cards><div class=card><b>{s.get('patterns', 0)}</b>patterns</div><div class=card><b>{s.get('code_verified', 0)}</b>code verified</div>"

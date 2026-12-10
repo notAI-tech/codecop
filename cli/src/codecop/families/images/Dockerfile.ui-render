@@ -1,0 +1,11 @@
+# The image the frontend part renders in (codecop/uirender): Node 24 with corepack, Chromium, Noto fonts (Latin and CJK,
+# so long or non-Latin text renders at its real width) and playwright-core. /opt/codecop holds the component harness's
+# own Vite and React plugin, used when the repository has none (a Next.js app). No repository code is in the image.
+#   podman build -t codecop-ui-render:1 -f Dockerfile.ui-render .
+FROM docker.io/library/node:24-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-core fonts-noto-cjk ca-certificates \
+ && rm -rf /var/lib/apt/lists/* && corepack enable && npm i -g playwright-core@1 \
+ && mkdir -p /opt/codecop && cd /opt/codecop && npm init -y >/dev/null \
+ && npm i --ignore-scripts --no-audit --no-fund vite@7 @vitejs/plugin-react@5 && npm cache clean --force
+ENV CHROME=/usr/bin/chromium NODE_PATH=/usr/local/lib/node_modules
+LABEL codecop=1 codecop.role=isolated

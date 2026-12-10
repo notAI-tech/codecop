@@ -1,7 +1,7 @@
 """Redaction of job logs, job events and the runner's own log.
 
 Two layers: every secret value of the job document (and the forms it travels in: a Basic header's base64 and its
-decoded user:password), and patterns for credentials the runner never saw (Anthropic keys, GitHub tokens, CodeCop
+decoded user:password), and patterns for credentials the runner never saw (Anthropic, OpenAI and AWS keys, GitHub tokens, CodeCop
 tokens, URL user info). Applied to every line before it leaves the runner, and to the runner's logger.
 """
 
@@ -13,12 +13,15 @@ import re
 
 MASK = "[redacted]"
 
+HEADER = re.compile(r"(?i)\b(authorization|x-api-key|proxy-authorization)\s*[:=]\s*(?:(?:basic|bearer|token)\s+)?[^\s,;\"']+")
 PATTERNS = [
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}"),     # OpenAI keys
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                   # AWS access key ids
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"\b(?:codecop|qopt)_[a-z]{1,3}_[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"(?i)\b(authorization|x-api-key|proxy-authorization)\s*[:=]\s*(?:(?:basic|bearer|token)\s+)?[^\s,;\"']+"),
+    HEADER,
     re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+@"),       # URL user:password@
     re.compile(r"(?<=://)[^/\s:@]{16,}@"),             # URL token@
 ]
@@ -57,7 +60,7 @@ def secret_values(secrets: dict | list | str | None) -> list[str]:
         elif isinstance(node, list):
             for v in node:
                 walk(v, key)
-        elif isinstance(node, str) and key not in ("upstream", "source", "name", "expires_at", "tls"):
+        elif isinstance(node, str) and key not in ("upstream", "source", "name", "expires_at", "tls", "provider", "region"):
             found.update(_variants(node))
     walk(secrets)
     return sorted(found, key=len, reverse=True)
@@ -77,7 +80,7 @@ class Redactor:
             if v in text:
                 text = text.replace(v, MASK)
         for p in PATTERNS:
-            text = p.sub(lambda m: (m.group(1) + ": " + MASK) if m.re is PATTERNS[4] else MASK, text)
+            text = p.sub(lambda m: (m.group(1) + ": " + MASK) if m.re is HEADER else MASK, text)
         return text
 
 

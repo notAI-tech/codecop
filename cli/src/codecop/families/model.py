@@ -65,8 +65,8 @@ ROLES = ("value", "table", "predicate", "list", "cte", "column", "order", "tail"
 # Outcome states (blockers.STATES) and what the family roll-up shows.
 JUDGED = ("fixed", "blocked", "nothing_to_gain")
 ROLLUP_STATES = ("improved", "needs_another_fix", "nothing_to_gain", "could_not_be_judged")
-STATE_LABEL = {"improved": "improved", "needs_another_fix": "needs another fix", "nothing_to_gain": "nothing to gain",
-               "could_not_be_judged": "could not be judged"}
+STATE_LABEL = {"improved": "improved", "needs_another_fix": "problem found, no fix yet", "nothing_to_gain": "nothing to fix",
+               "could_not_be_judged": "couldn't test"}
 # Reasons a family leaves its site unjudged, in the report's wording, each with one next step (blockers.NEXT_STEP style).
 REASONS = {
     "run_time_parts": "ask_agent_for_driver_or_allow_builder_evaluation",
@@ -83,8 +83,8 @@ REASON_LABEL = {
     "family_not_benchmarked": "Variants not benchmarked yet",
 }
 NEXT_STEP_LABEL = {
-    "ask_agent_for_driver_or_allow_builder_evaluation": "ask the agent for a driver by heat, or allow builder evaluation",
-    "longer_window_or_allow_builder_evaluation": "longer production window, or allow builder evaluation",
+    "ask_agent_for_driver_or_allow_builder_evaluation": "ask the agent for a driver by heat (builder evaluation, on by default, did not resolve it)",
+    "longer_window_or_allow_builder_evaluation": "longer production window",
     "pull_the_tables_or_check_the_statement": "pull the database that holds the tables",
     "add_query_tag_helper": "tag the query at its client helper (codecop families tag-patch)",
     "run_baseline_pass": "run the baseline pass",

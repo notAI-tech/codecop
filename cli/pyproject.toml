@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codecop"
-version = "0.2.0"
+version = "0.2.1"
 readme = "README.md"
 description = "Find every database call in a repo, rank optimization candidates, and test fixes on a sandbox database."
 requires-python = ">=3.11"
@@ -26,6 +26,8 @@ dependencies = [
     "tree-sitter-kotlin>=1.0",
     # the PostgreSQL driver of the transaction and connection sandboxes (and of `codecop db`). Pure Python.
     "pg8000>=1.30",
+    # the llm kind counts prompt tokens with it (o200k_base); without it, they are estimated from characters.
+    "tiktoken>=0.7",
 ]
 
 [project.optional-dependencies]
@@ -45,4 +47,4 @@ include = ["src/codecop", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["sandbox: starts a real ClickHouse or PostgreSQL container"]
+markers = ["sandbox: starts a real ClickHouse, PostgreSQL or MongoDB container"]

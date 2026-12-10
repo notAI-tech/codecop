@@ -35,6 +35,7 @@ import json
 import re
 import time
 import uuid
+from .sqlcut import for_prompt
 from datetime import datetime, timezone
 
 import sqlglot
@@ -61,7 +62,7 @@ DEFAULTS = {
     "runs": 3,                      # timed runs per statement (the bench's --runs when given)
     "agent_cost_per_member_usd_low": 0.03,      # the paid step's estimate per member statement (rank's measured cost per query)
     "agent_cost_per_member_usd_high": 0.06,
-    "agent_max_sql_chars": 12000,   # a member's statement is cut at this many characters in the prompt
+    "agent_max_sql_chars": 60_000,  # a member's statement longer than this is cut in the prompt, and the prompt says so
     "agent_groups_per_call": 8,     # groups asked about in one agent call of the paid step
 }
 BOOL_DEFAULTS = {"grouping_sets": True, "materialize_cte": True}
@@ -1140,7 +1141,7 @@ def prompt(groups_doc: dict, rank: dict, engine: str, version: str, settings: di
                 continue
             place = f"{m.get('file')}:{m.get('line')}" if m.get("file") else "no place in code"
             lines.append(f"member {m['key']} ({c['finding']}, {place}, runs {((m.get('measured') or {}).get('executions')) or '?'}):\n"
-                         f"```sql\n{c['baseline_sql'][: cfg['agent_max_sql_chars']]}\n```")
+                         f"```sql\n{for_prompt(c['baseline_sql'], cfg['agent_max_sql_chars'], 'groupbench.agent_max_sql_chars')}\n```")
         parts.append("\n\n".join(lines))
     eng = engines.get(engine).label if engine else engine
     return (f"You are combining database statements that run together, for an automated benchmark on {eng} {version}. Each group below lists "

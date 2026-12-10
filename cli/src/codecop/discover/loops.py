@@ -168,6 +168,7 @@ _KEYWORDS = {"const", "let", "var", "mut", "ref", "final", "await", "async", "ra
              "return", "new", "true", "false", "nil", "null", "None", "True", "False", "undefined", "self", "this", "_",
              "int", "string", "bool", "float", "i32", "i64", "u32", "u64", "usize", "str", "String", "Some", "Ok", "Err"}
 _CTOR_NAMES = {"__init__", "constructor", "<init>", "__new__"}
+_GROWS = "\x00grows "      # marks an assignment that is a mutator call's arguments (`xs.push(x)`), not a value
 _MUTATORS = {"push", "append", "add", "put", "set", "insert", "extend", "update", "where", "and", "or", "bind", "push_bind",
              "arg", "args", "param", "setParameter", "addValue", "setdefault", "addAll", "putAll", "Where", "And", "Or",
              "Set", "Add", "Append", "push_str", "write", "andWhere", "orWhere", "values", "setString", "setLong",
@@ -218,6 +219,30 @@ _LITERAL = re.compile(
     r"new\s+[\w.<>]+\s*\[\s*\]\s*\{|frozenset\(\s*[\[({]|tuple\(\s*[\[(])")
 _EMPTY = re.compile(r"(?:\[\]|\{\}|nil|null|None|Vec::new\(\)|vec!\[\]|list\(\)|dict\(\)|set\(\)|make\(.*\)|"
                     r"new\s+[\w.]+(?:<[^>]*>)?\(\d*\)|\[\][\w.*\[\]]+\{\}|Vec::with_capacity\(.*\)|\[\]\s+as\s+.+)$")
+
+
+# `if batch.Done { break }`, `if not page.has_more: break`: a loop that leaves when the last page was read
+_PAGE_DONE = re.compile(r"\bif\s*\(?\s*(?:!\s*|not\s+)?[\w.]*(?:\b|\.|_)(?:[dD]one|DONE|[hH]as_?[mM]ore|HAS_MORE|[iI]s_?[lL]ast|[eE]xhausted|"
+                        r"[fF]inished|[cC]omplete)\b\s*\)?\s*[:{]?\s*(?:\n\s*)?break\b")
+_ASSIGNED = re.compile(r"(?m)^\s*([\w.]+)\s*(?::=|\+=|=(?!=))")      # `result.Cursor = batch.NextCursor`: what a pass assigns
+_STRUCT_TYPE = re.compile(r"^&?\[[\d.\s]*\]\*?struct\s*\{")
+
+
+def _anonymous_struct(text: str) -> str:
+    """A Go literal of an anonymous struct type (`[]struct{ a, b string }{{..}, {..}}`) with the type's field list cut
+    out (`[]T{{..}, {..}}`), so its elements can be counted; any other text as it is."""
+    m = _STRUCT_TYPE.match(text)
+    if m is None:
+        return text
+    depth = 0
+    for i in range(m.end() - 1, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return "[]T" + text[i + 1:].lstrip()
+    return text
 
 
 def _debug() -> bool:
@@ -292,13 +317,41 @@ def _top_level_items(text: str) -> int | None:
 class _Loop:
     """One loop of one file as the scan sees it: its extent, and the part of it that runs once (`ex`)."""
 
-    __slots__ = ("sb", "eb", "ex_sb", "ex_eb", "line", "callback")
+    __slots__ = ("sb", "eb", "ex_sb", "ex_eb", "line", "callback", "later")
 
     def __init__(self, sb, eb, ex_sb, ex_eb, line, callback=False):
         self.sb, self.eb, self.ex_sb, self.ex_eb, self.line, self.callback = sb, eb, ex_sb, ex_eb, line, callback
+        self.later: tuple = ()      # handlers defined in the body (onClick={() => ...}): they run on an event, not per item
 
     def holds(self, pos: int) -> bool:
-        return self.sb <= pos < self.eb and not (self.ex_sb <= pos < self.ex_eb)
+        return self.sb <= pos < self.eb and not (self.ex_sb <= pos < self.ex_eb) and not any(a <= pos < b for a, b in self.later)
+
+
+# A function written as an event handler (a JSX `on*` attribute or an `on*:` property): defined in a loop's body, it
+# runs when the event fires, not once per item of the loop.
+_HANDLER_QUERIES = ("(jsx_attribute (property_identifier) @n (jsx_expression [(arrow_function) (function_expression)] @h))",
+                    "(pair key: (property_identifier) @n value: [(arrow_function) (function_expression)] @h)")
+_HANDLER_NAME = re.compile(r"on[A-Z]\w*")
+_handler_q: dict[int, list] = {}
+
+
+def _handlers(language, root) -> list[tuple[int, int]]:
+    qs = _handler_q.get(id(language))
+    if qs is None:
+        qs = []
+        for text in _HANDLER_QUERIES:
+            try:
+                qs.append(Query(language, text))
+            except Exception:       # noqa: BLE001 -- a grammar without JSX
+                pass
+        _handler_q[id(language)] = qs
+    out = []
+    for q in qs:
+        for _, caps in QueryCursor(q).matches(root):
+            n, h = caps.get("n") or [], caps.get("h") or []
+            if n and h and _HANDLER_NAME.fullmatch(_t(n[0])):
+                out.append((h[0].start_byte, h[0].end_byte))
+    return out
 
 
 def _once_part(lang: str, node: Node) -> Node | None:
@@ -431,6 +484,11 @@ def scan_tree(lang: str, language, tree, query) -> tuple:
                 loops.append(_Loop(a.start_byte, a.end_byte, -1, -1, node.start_point[0] + 1, True))
             elif a.type in ref_types:
                 refs.append((a.start_byte, _ref_name(a), node.start_point[0] + 1))
+    if loops and lang == "typescript":
+        for a, b in _handlers(language, root):
+            for lp in loops:
+                if lp.sb < a and b <= lp.eb:
+                    lp.later += ((a, b),)
     # the calls inside loops: asked for one outermost loop at a time, so a file's other calls cost nothing
     calls: dict[int, Node] = {}
     if loops:
@@ -502,6 +560,7 @@ class Tracker:
         self._ref_hop: dict[tuple[int, int], bool] = {}
         self._line_starts: dict[str, list[int]] = {}
         self.fn_sites: dict[int, list[dict]] = defaultdict(list)
+        self._sites, self._by_line = sites, None
         self.scan_errors = 0
         if not self.on:
             return
@@ -908,7 +967,7 @@ class Tracker:
                 if name in _MUTATORS and recv and texts:
                     root = _IDENT.match(recv)
                     if root and root.group(0) not in ("self", "this"):
-                        assigns.append((node.start_byte, [root.group(0)], " ".join(texts)))
+                        assigns.append((node.start_byte, [root.group(0)], _GROWS + " ".join(texts)))
                 owner = at_byte(fn.file, node.start_byte)
                 if name and (owner is fn or (owner is not None and owner.inline)):
                     calls.append((node.start_byte, name, recv, texts, kws))
@@ -1096,6 +1155,10 @@ class Tracker:
         idents = " ".join(i.replace("_", "").lower() for i in _IDENT.findall(" ".join((cond, update, init))))
         if form in ("while", "infinite"):
             if _SLEEP.search(body) or _SLEEP.search(cond):
+                seed = " ".join(i.replace("_", "").lower() for i in list(info.get("_seed") or ()) + _ASSIGNED.findall(body))
+                if _PAGING.search(seed) and (_PAGE_DONE.search(body) or _SHORT_PAGE.search(body)):
+                    # moves a cursor and leaves on the last page; the wait is a throttle between pages, not a poll
+                    return "chunk", "pages through a result"
                 return "retry-poll", "waits between passes"
             if head_words & RETRY_WORDS:
                 return "retry-poll", "named as a retry"
@@ -1185,7 +1248,10 @@ class Tracker:
         if comp:        # `{r[0] for r in rows}`: the collection is what the comprehension walks
             got = self._source(fn, comp.group(1), before, {}, "", depth + 1) if depth < 3 else {}
             return got or {"source": "local"}
-        if _LITERAL.match(text) and not re.match(r"\(\s*await\b", text):
+        # Rust `let ids = { let mut stmt = conn.prepare(..)?; .. collect()? };`: a block that computes the value, not a list
+        rust_block = fn.lang == "rust" and text.startswith("{") and ";" in text
+        text = _anonymous_struct(text)      # Go `[]struct{ id string }{{"a"}, {"b"}}`: a literal list of two
+        if _LITERAL.match(text) and not re.match(r"\(\s*await\b", text) and not rust_block:
             n = _top_level_items(text)
             if n == 0:
                 return {"source": "local"}      # an empty list or map is filled later: not a list written in the source
@@ -1201,7 +1267,9 @@ class Tracker:
             last = grown = None
             for pos, names, rhs in assigns:
                 if pos < before and name in names:
-                    if not _mentions(rhs, [name]):
+                    if rhs.startswith(_GROWS):        # `xs.push(x)`: an item added, not the collection's value
+                        grown = pos if grown is None or pos > grown else grown
+                    elif not _mentions(rhs, [name]):
                         last = (pos, rhs)
                     elif grown is None or pos > grown:
                         grown = pos
@@ -1547,6 +1615,23 @@ class Tracker:
             self.scan_errors += 1
         self.seconds += time.monotonic() - started
 
+    def _carried(self, c: dict) -> dict:
+        """A loop discover read where the source has none (`orm.rows_loops`); its driver is the read on the line named."""
+        rec = {"hop": 0, "file": c["file"], "line": int(c.get("line") or 0), "function": c.get("function", ""), "kind": "per-item",
+               "kind_basis": c.get("basis") or "a framework runs it once per row", "form": "framework", "source": "framework",
+               "vars": [c["var"]] if c.get("var") else [], "uses_loop_var": bool(c.get("uses_row"))}
+        d = c.get("driver")
+        if d:
+            if self._by_line is None:
+                self._by_line = defaultdict(list)
+                for s in self._sites:
+                    if s.get("statement") == "select":
+                        self._by_line[(s["file"], s["line"])].append(s["id"])
+            ids = self._by_line.get((d[0], int(d[1])))
+            if ids:
+                rec["source"], rec["driver"] = "query", {"site_ids": ids[:3], "hops": 0}
+        return rec
+
     def _site(self, s: dict, fn, starts) -> None:
         fns = self.ix.fns
         out: list[dict] = []
@@ -1559,7 +1644,14 @@ class Tracker:
                 info = self.loop_info(*ref)
                 out.append(self._public(info, 0, self._uses(s, (fn.id,), 0, info), False))
                 seen_refs.add(ref)
-        if not own and _PER_ROW_NOTE.search((s.get("orm") or {}).get("notes") or ""):
+        carried = [c for c in (s.get("orm") or {}).get("rows_loops") or () if isinstance(c, dict) and c.get("file")]
+        framework_rows = [c for c in carried if not c.get("source_loop")]
+        if not own and framework_rows:
+            # no loop in the source, and discover read the rows the framework walks (orm_drf.py): a serializer handed a
+            # queryset with many=True, or a nested many=True field. The loop is that call, read from the code.
+            out.extend(self._carried(c) for c in framework_rows)
+            framework = len(framework_rows)
+        elif not own and _PER_ROW_NOTE.search((s.get("orm") or {}).get("notes") or ""):
             # no loop in the source: the translator saw a method a framework calls once per row of a list (a
             # serializer's field method, a GraphQL resolver). The loop is the framework's, so it is stated as a guess.
             out.append({"hop": 0, "file": s["file"], "line": s["line"], "function": s.get("symbol", ""), "kind": "per-item",
@@ -1573,6 +1665,9 @@ class Tracker:
         for r in dict.fromkeys(roots):
             hits.extend(self._hits.get(r, ()))
         hits.sort(key=lambda h: (h[0], h[1], h[2]))
+        sure = {(c["file"], int(c.get("line") or 0)) for c in carried if c.get("source_loop")}
+        if sure:        # discover typed the loop's row and the method called on it: the call to it is not a guess
+            hits = [(h, u and (ref[0], self.file_loops[ref[0]][ref[1]].line) not in sure, ref, p) for h, u, ref, p in hits]
         total = len(own) + framework
         depth = len(own) + framework
         cache = self._flow_cache = getattr(self, "_flow_cache", {})
@@ -1581,7 +1676,7 @@ class Tracker:
         kinds: Counter = Counter(info.get("kind", "unknown") for info in (self.loop_info(*ref) for ref in own))
         driven = sum(1 for ref in own if self.loop_info(*ref).get("source") == "query")
         if framework:
-            kinds["per-item"] += 1
+            kinds["per-item"] += framework
         found: list[tuple] = []
         for hop, unsure, ref, path in hits:
             if ref in seen_refs:

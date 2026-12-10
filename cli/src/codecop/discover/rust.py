@@ -27,7 +27,7 @@ from pathlib import Path
 import tree_sitter_rust
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from .base import LangRules, RawSite, is_test_path, looks_like_sql, read_text, trim
+from .base import LangRules, RawSite, is_test_path, looks_like_sql, part_text, read_text, trim
 from .base import walk_tree
 
 LANG = Language(tree_sitter_rust.language())
@@ -66,6 +66,8 @@ FORMAT_MACROS = {"format", "formatdoc", "format_args", "indoc", "concat", "inclu
 # A macro whose arguments contain something like a database call. Its `!` is blanked and the
 # file parsed again, so `tokio::try_join!(a.query(..), ..)` is parsed as calls, not left as tokens.
 SINKY = re.compile(rb"\bquery\w*\s*(?:::\s*<[^()]*>\s*)?\(|\bsqlx\s*::|QueryBuilder|\b\w*(?:sql|query|execute|fetch)\w*\s*\(", re.I)
+# sqlx's compile-time checked macros (`sqlx::query!("..", binds)`, `sqlx::query_as!(Type, "..", binds)`): read as the call
+SQLX_MACROS = {"query", "query_as", "query_scalar", "query_unchecked", "query_as_unchecked", "query_scalar_unchecked"}
 KEEP_MACROS = {"format", "formatdoc", "format_args", "indoc", "concat", "include_str", "concatcp", "formatcp", "write",
                "writeln", "matches", "json", "println", "eprintln", "print", "eprint", "info", "debug", "warn", "error",
                "trace", "panic", "unreachable", "todo", "unimplemented", "macro_rules", "assert", "assert_eq",
@@ -79,6 +81,8 @@ NOT_A_SINK = re.compile(
     r"trim_end_matches|rsplit|position|any|all|count|is_match|insert|get|remove|contains_key|unwrap_or|"
     r"context|with_context|println|eprintln|panic|unreachable|info|debug|warn|error|trace|ensure|bail|anyhow)\s*$"
 )
+SQLX_DEP = re.compile(r'(?m)^sqlx\s*=\s*\{[^}]*\}|^\[(?:workspace\.)?dependencies\.sqlx\][^\[]*')
+PARAMS_ARG = re.compile(r"(?:\w+\s*::\s*)*(?:params|named_params)\s*!")
 STR_TYPE = re.compile(r"\b(str|String|Cow|Into|AsRef|Display|ToString|Arguments)\b")
 RECEIVER = re.compile(r"(^|_)(client|clickhouse|ch|conn|connection|db|pool|tx|txn|transaction|session|pg|postgres|database|executor)$", re.I)
 BUILDER_APPEND = re.compile(r"^(push|append|add|write|and_where|or_where|where_|and|or)")
@@ -113,7 +117,7 @@ TEXT_PARAM = re.compile(
     r"^(&('\w+)?(mut)?(str|String)|String|(std::borrow::)?Cow<('\w+,)?str>|impl(Into<String>|AsRef<str>|Into<Cow<('\w+,)?str>>|\w*Sql\w*Str\w*|Into<\w*Sql\w*>)"
     r"|Arc<str>|Box<str>|&Arc<str>|[A-Z]\w?)$"
 )
-TEST_FILE = re.compile(r"(^|/)(tests?|[^/]*_tests?|test_[^/]*|testing|test_support|test_helpers|bench[^/]*)\.rs$|(^|/)benches/")
+TEST_FILE = re.compile(r"(^|/)(tests?|[^/]*_tests?|tests?_[^/]*|testing|test_support|test_helpers|bench[^/]*)\.rs$|(^|/)benches/")
 TEST_ATTR = re.compile(r"#\[\s*(?:cfg\s*\(\s*(?:test\b|all\s*\(\s*test\b)|(?:\w+::)*test\b|rstest\b|test_case\b)")
 
 INDEX_QUERY = Query(LANG, """
@@ -168,7 +172,7 @@ def parse_rust(src: bytes, keep: set[str] | frozenset = frozenset()):
             tt = kids[-1] if kids else None
             if tt is None or tt.type != "token_tree" or not tt.children or tt.children[0].type != "(":
                 continue
-            if not SINKY.search(tt.text):
+            if not SINKY.search(tt.text) and not (name in SQLX_MACROS and b"sqlx" in mac.text):
                 continue
             bang = next((c for c in kids if c.type == "!"), None)
             if bang is not None:
@@ -226,7 +230,7 @@ def _txt(node: Node) -> str:
 
 
 def _ph_text(text: str) -> Res:
-    return Res("«" + trim(text, 60).replace("»", ">") + "»", dynamic=True)
+    return Res("«" + part_text(text).replace("»", ">") + "»", dynamic=True)
 
 
 def _ph(node: Node) -> Res:
@@ -409,6 +413,7 @@ class Ctx:
         self.include_cache: dict[str, str | None] = {}
         self.budget = 0
         self._queries: dict[frozenset, tuple[re.Pattern, Query]] = {}
+        self._sqlx_manifest: dict[str, str | None] = {}
         self.method_sinks: dict[str, str] = {}
         self.path_sinks: list[tuple[list[str], str]] = []
         for s in rules.sinks:
@@ -418,6 +423,21 @@ class Ctx:
                 else:
                     self.method_sinks.setdefault(name, s.engine)
         self.sink_args = {name: s.args for s in rules.sinks for name in s.names}
+
+    def sqlx_manifest_engine(self, rel: str) -> str:
+        """The one database sqlx is built for (`features = ["sqlite", ..]`) in the nearest Cargo.toml that says, else ""."""
+        d = Path(rel).parent
+        while True:
+            key = d.as_posix()
+            if key not in self._sqlx_manifest:
+                text = read_text(self.root / d / "Cargo.toml") or ""
+                m = SQLX_DEP.search(text)
+                found = {e for e in ("sqlite", "postgres", "mysql") if m and re.search(rf'"{e}"', m.group(0))}
+                self._sqlx_manifest[key] = (found.pop() if len(found) == 1 else "") if m and found else None
+            hit = self._sqlx_manifest[key]
+            if hit is not None or d == d.parent:
+                return hit or ""
+            d = d.parent
 
     def call_query(self, names: set[str]) -> tuple[re.Pattern, Query]:
         """A byte pre-filter and a tree query for calls whose callee ends in one of `names`."""
@@ -534,7 +554,7 @@ class RsFile:
             text = self.src.decode("utf-8", "replace")
             found = {e for e, rx in SQLX_DB_FILE if rx.search(text)}
             self._sqlx_file = found.pop() if len(found) == 1 else ""
-        return self._sqlx_file or engine
+        return self._sqlx_file or self.ctx.sqlx_manifest_engine(self.rel) or engine
 
     # ---- tree helpers ---------------------------------------------------
     @staticmethod
@@ -1137,7 +1157,7 @@ class RsFile:
                     r = self.resolve(payload, env, depth + 1)
                     text = " ".join((r.text if r is not None else _txt(payload)).split())
                     pend[-1][4] = self._inline(r, payload)
-                    parts.append(Res(" «or: " + trim(text, 60).replace("»", ">") + "»", True))
+                    parts.append(Res(" «or: " + part_text(text).replace("»", ">") + "»", True))
                 continue
             if kind in ("push", "bpush"):
                 r = self.resolve(payload, env, depth + 1)
@@ -2067,6 +2087,8 @@ class RsFile:
                 ctx.touched = []
                 ctx.budget = 20000
                 res = self.resolve(arg, None, 0)
+                if res is None and any(i < j < len(argv) for j in idxs):
+                    continue                  # sqlx::query_as!(Type, "..", binds): the statement is the next argument
                 if res is not None and not res.param and not c.is_method and len(c.segs) >= 2 and \
                         ((c.name == "new" and "QueryBuilder" in c.segs) or (c.segs[-2], c.name) in ctx.field_ctors):
                     res = self._builder_pushes(call, res)
@@ -2198,8 +2220,12 @@ class RsFile:
         if inner.type in ("array_expression", "tuple_expression", "integer_literal", "boolean_literal", "closure_expression",
                           "struct_expression", "float_literal", "unit_expression", "string_literal", "raw_string_literal"):
             return False
+        if inner.type == "macro_invocation" and PARAMS_ARG.match(_txt(inner)):
+            return False                       # `stmt.query_map(rusqlite::params![..], ..)`: values for a prepared statement
         if inner.type == "call_expression":
             ic = callee_of(inner)
+            if ic is not None and ic.name == "params_from_iter":
+                return False
             if ic is not None and self.match_sink(ic) is not None:
                 return False                   # `.execute(Statement::with_args(sql, ..))`: the inner call is the site
         if inner.type == "identifier":

@@ -8,6 +8,9 @@
 //          transport_per_call: a new http.Transport (and client) per call, as written; client_per_call: a new
 //          http.Client{} per call on the default transport; shared: one client and transport (the fix)
 //   hang   {url, timeout_ms, mode: default_client|client}   one call against a listener that never answers
+//   inloop {base, items, bound, mode: as_written|fix, verb, cafile}
+//          as_written: `items` calls one after another on one client; fix: at most `bound` in flight on the same client
+//          (a semaphore), the answers kept in item order
 package main
 
 import (
@@ -21,6 +24,8 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,6 +37,9 @@ type Req struct {
 	Cafile    string  `json:"cafile"`
 	URL       string  `json:"url"`
 	TimeoutMs float64 `json:"timeout_ms"`
+	Items     int     `json:"items"`
+	Bound     int     `json:"bound"`
+	Verb      string  `json:"verb"`
 }
 
 func out(v interface{}) {
@@ -121,6 +129,71 @@ func hang(r Req) {
 	out(map[string]interface{}{"returned": true, "seconds": time.Since(t).Seconds(), "error": e})
 }
 
+func inloop(r Req) {
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConf(r.Cafile), MaxIdleConnsPerHost: r.Bound}}
+	results := make([]string, r.Items)
+	errs := make([]error, r.Items)
+	var mu sync.Mutex
+	flying, peak := 0, 0
+	one := func(i int) {
+		mu.Lock()
+		flying++
+		if flying > peak {
+			peak = flying
+		}
+		mu.Unlock()
+		var resp *http.Response
+		var err error
+		url := fmt.Sprintf("%s/k%d", r.Base, i)
+		if strings.EqualFold(r.Verb, "post") {
+			resp, err = c.Post(url, "application/json", strings.NewReader(fmt.Sprintf("{\"q\":%d}", i)))
+		} else {
+			resp, err = c.Get(url)
+		}
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			results[i] = string(b)
+		}
+		errs[i] = err
+		mu.Lock()
+		flying--
+		mu.Unlock()
+	}
+	t := time.Now()
+	if r.Mode == "as_written" {
+		for i := 0; i < r.Items; i++ {
+			one(i)
+		}
+	} else {
+		sem := make(chan struct{}, r.Bound)
+		var wg sync.WaitGroup
+		for i := 0; i < r.Items; i++ {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				one(i)
+				<-sem
+			}(i)
+		}
+		wg.Wait()
+	}
+	wall := float64(time.Since(t).Microseconds()) / 1000
+	h := sha256.New()
+	answered := 0
+	for i, s := range results {
+		if errs[i] != nil {
+			out(map[string]string{"error": errs[i].Error()})
+			return
+		}
+		answered++
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	out(map[string]interface{}{"wall_ms": wall, "hash": hex.EncodeToString(h.Sum(nil)), "answered": answered, "peak_in_flight": peak})
+}
+
 func main() {
 	var r Req
 	b, _ := io.ReadAll(os.Stdin)
@@ -135,6 +208,8 @@ func main() {
 		client(r)
 	case "hang":
 		hang(r)
+	case "inloop":
+		inloop(r)
 	default:
 		out(map[string]string{"error": "unknown op " + r.Op})
 	}

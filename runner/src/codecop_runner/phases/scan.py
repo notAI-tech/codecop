@@ -3,8 +3,9 @@
 Nothing of the scan is re-implemented here: this module only builds the command lines and runs each one in a fresh
 container (src read-only, out read-write, tmpfs /tmp, $HOME and /work) on the job's control and sandbox networks.
 
-  scan     codecop scan /src/<name> --out /out --engine E --yes --budget B (--upload | --no-upload) [--no-agent]
+  scan     codecop scan /src/<name> --out /out --engine E --yes --budget B [--parts P] (--upload | --no-upload) [--no-agent]
   pr_scan  codecop scan … --changed-since origin/<base> --no-upload
+           codecop ci questions /src/<name> --out /out --changed-since origin/<base>     (when the CLI has it)
            codecop ci compare /src/<name> --out /out --base-branch <base> --fail-on F --markdown /out/comment.md --json /out/compare.json
            codecop apply /src/<name> --out /out/<engine>          (per engine dir of /out/engines.json)
            codecop ci suggest … --json /out/suggestions.json --markdown /out/comment.md   (skipped while the CLI lacks it)
@@ -18,7 +19,11 @@ from __future__ import annotations
 import json
 import re
 
+from .. import agentenv
 from . import Phase, PhaseResult
+
+PARTS = ("database", "code", "frontend")    # `codecop scan --parts` (cli scanparts.PARTS); job.parts lists the job's
+DEFAULT_PARTS = ("database", "code")        # a scan without --parts (cli scanparts.DEFAULT)
 
 
 
@@ -58,12 +63,37 @@ def scan_env(ctx) -> dict[str, str]:
         "CODECOP_BILLING_SOURCE": str(ctx.job.get("billing_source") or ""),
         # the project the run uploads to; it may hold several repositories, whose tables the scan reads from the server
         "CODECOP_PROJECT": str(ctx.job.get("project") or ""),
+        # the pull request's title: no question is asked about a function it names (ci compare)
+        "CODECOP_PR_TITLE": str((ctx.job.get("pr") or {}).get("title") or "")[:500],
     }
     env.update(exec_env(ctx))
+    fe = ctx.job.get("frontend") if isinstance(ctx.job.get("frontend"), dict) else {}
+    if isinstance(fe.get("npmrc"), dict) and ctx.networks.get("npm"):
+        # what the stored .npmrc covers (hosts, scopes, the default registry), never its content: the Docker filter adds
+        # the file to the Node install container (dockerfilter.py)
+        env["CODECOP_UI_NPMRC"] = json.dumps({k: fe["npmrc"].get(k) for k in ("registry", "scopes", "hosts", "auth_hosts", "env")})
+    if getattr(ctx, "package_sources", None):
+        env["CODECOP_UI_PACKAGE_SOURCES"] = json.dumps(ctx.package_sources)
+    leads = ctx.job.get("prove_leads")
+    if isinstance(leads, list) and leads:
+        # the leads a person asked to prove on demand ([{id, title}]): the scan's prover proves them whatever their rating
+        env["CODECOP_PROVE_LEADS"] = json.dumps([{"id": str(x.get("id") or "")[:12], "title": str(x.get("title") or "")[:300]}
+                                                 for x in leads[:20] if isinstance(x, dict)])
     if ctx.console:
         env.update({"CODECOP_SERVER": "http://gateway:8080/codecop", "CODECOP_TOKEN": "job"})
     if ctx.agent_mode == "agent":
-        env.update({"ANTHROPIC_BASE_URL": "http://gateway:8080/anthropic", "ANTHROPIC_API_KEY": "job"})
+        env.update(agentenv.env(ctx.job, ctx.secrets.get("agent")))
+        if ctx.job.get("llm_agent") is True:
+            env["CODECOP_LLM_AGENT"] = "1"      # the model-call kind's agent questions (setting agent.llm_questions); an older CLI ignores it
+        # what the run may spend past its budget to finish issues it found (the CLI's bump): the console's figure, never
+        # the repository's own codecop.toml (null: bumps off). A local document without the key keeps the CLI's own.
+        if "bump_usd" in ctx.job or ctx.console:
+            bump = ctx.job.get("bump_usd")
+            env["CODECOP_BUMP_USD"] = f"{float(bump):g}" if isinstance(bump, (int, float)) and not isinstance(bump, bool) and bump > 0 else "0"
+        pb = pr_budget(ctx.job)
+        if pb:      # the console's floor and cap (cli prbudget.py), never the repository's own codecop.toml
+            env.update({"CODECOP_PR_BUDGET_USD": f"{pb['floor_usd']:g}", "CODECOP_PR_BUDGET_CAP_USD": f"{pb['cap_usd']:g}",
+                        "CODECOP_PR_BUDGET_SCALE": "1"})
     return env
 
 
@@ -97,13 +127,35 @@ def scan_command(ctx) -> list[str]:
     src = f"/src/{job['repo']['name']}"
     budget = job.get("budget_usd")
     argv = ["codecop", "scan", src, "--out", "/out", "--engine", job.get("engine") or "auto", "--yes"]
-    if budget is not None and ctx.agent_mode == "agent":
+    if pr_budget(job) and ctx.agent_mode == "agent":
+        pass        # the budget grows with the change, from floor to cap (scan_env): no --budget, which would fix it
+    elif budget is not None and ctx.agent_mode == "agent":
         argv += ["--budget", f"{float(budget):g}"]
     if ctx.agent_mode != "agent":
         argv.append("--no-agent")
+    elif job.get("top_up"):
+        argv.append("--top-up")         # an authorized top-up: only what the last scan left for money, nothing paid twice
+        step = job.get("top_up_step")
+        if isinstance(step, str) and re.fullmatch(r"wins|[1-9][0-9]{0,4}", step):
+            argv += ["--area", step]    # a large repository: one step of the size plan (an area, or the wins' reviews)
+    parts = [p for p in PARTS if p in (job.get("parts") or ())]
+    if parts and parts != list(DEFAULT_PARTS):
+        argv += ["--parts", ",".join(parts)]    # not the default parts; database and code: no flag, an older CLI keeps working
     if job.get("kind") == "pr_scan":
         return argv + ["--changed-since", f"origin/{base_branch(ctx)}", "--no-upload"]
     return argv + (["--upload"] if ctx.console else ["--no-upload"])
+
+
+def pr_budget(job: dict) -> dict | None:
+    """{floor_usd, cap_usd} of a pull-request scan whose budget grows with its change (job.pr_budget), else None."""
+    pb = job.get("pr_budget")
+    if job.get("kind") != "pr_scan" or not isinstance(pb, dict):
+        return None
+    try:
+        floor, cap = float(pb["floor_usd"]), float(pb["cap_usd"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"floor_usd": max(floor, 0.0), "cap_usd": max(cap, floor, 0.0)}
 
 
 def base_branch(ctx) -> str:
@@ -134,7 +186,11 @@ def pr_steps(ctx, dirs: list[str]) -> list[tuple[str, list[str], bool]]:
         compare += ["--project", str(job["project"])]
     if ctx.base_out:
         compare += ["--base-out", "/base"]
-    steps = [("compare", compare, True)]
+    steps = []
+    if ctx.cli_has("ci questions"):
+        # functions that give a different result than before: asked on the pull request, never a failure of the job
+        steps.append(("questions", ["codecop", "ci", "questions", src, "--out", "/out", "--changed-since", f"origin/{base}"], False))
+    steps.append(("compare", compare, True))
     for d in dirs:
         steps.append((f"apply-{d.rsplit('/', 1)[-1]}", ["codecop", "apply", src, "--out", d], False))
     if pr.get("suggest", True) and ctx.cli_has("ci suggest"):
@@ -179,6 +235,40 @@ def seed_learnings(ctx, mounts) -> None:
         ctx.sink.event("scan", "learnings.seed_failed", status="progress", message=f"the learnings seed was not written (exit {code})")
 
 
+SIZES_SEED = "mkdir -p /out/learnings && cat > /out/learnings/table_sizes.json"
+
+
+def seed_table_sizes(ctx, mounts) -> None:
+    """The repository's stated table sizes (job.table_sizes) into /out/learnings/table_sizes.json, where the CLI judges a
+    finding's worth with them (statedsizes.py)."""
+    doc = ctx.job.get("table_sizes")
+    if not isinstance(doc, dict) or not isinstance(doc.get("tables"), dict):
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("table-sizes-seed", ["sh", "-c", SIZES_SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=json.dumps(doc) + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "table_sizes.seed_failed", status="progress", message=f"the table sizes were not written (exit {code})")
+
+
+UI_SEED = "mkdir -p /out/ui && cat > /out/ui/{name}.json"
+
+
+def seed_ui_profiles(ctx, mounts) -> None:
+    """The repository's stored product and render profiles (job.frontend) into /out/ui/profile.json and
+    /out/ui/render_profile.json: the CLI keeps the fields a person answered and repairs the render profile."""
+    fe = ctx.job.get("frontend")
+    if not isinstance(fe, dict):
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    for key, name in (("product_profile", "profile"), ("render_profile", "render_profile")):
+        if isinstance(fe.get(key), dict):
+            code = ctx.run_container(f"ui-seed-{name.replace('_', '-')}", ["sh", "-c", UI_SEED.format(name=name)], mounts=out,
+                                     networks=[], user=ctx.SCAN_UID, stdin=json.dumps(fe[key]) + "\n")
+            if code != 0:
+                ctx.sink.event("scan", "ui.seed_failed", status="progress", message=f"the stored {name} was not written (exit {code})")
+
+
 class ScanPhase(Phase):
     name = "scan"
 
@@ -189,12 +279,14 @@ class ScanPhase(Phase):
         mounts = [(ctx.volumes["src"], "/src", True), (ctx.volumes["out"], "/out", False)]
         if ctx.base_out:
             mounts.append((ctx.base_out, "/base", True))
-        routes = ["docker"] + (["codecop"] if ctx.console else []) + (["anthropic"] if ctx.agent_mode == "agent" else [])
+        routes = ["docker"] + (["codecop"] if ctx.console else []) + ([agentenv.provider(ctx.job)] if ctx.agent_mode == "agent" else [])
         for r in routes:
             ctx.gateway.open(r)
         exits: dict[str, int] = {}
         try:
             seed_learnings(ctx, mounts)
+            seed_table_sizes(ctx, mounts)
+            seed_ui_profiles(ctx, mounts)
             steps = [("scan", scan_command(ctx), True)]
             i = 0
             while i < len(steps):

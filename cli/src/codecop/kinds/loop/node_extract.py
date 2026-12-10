@@ -13,6 +13,12 @@ every other request of the process. Two families (node_codecs.py):
   `.arrayBuffer()` / `.formData()`, Hono's `c.req.json()` / `c.req.valid(...)`, a NestJS `@Body()` parameter, or a value
   assigned from one. The rules then require the function to be the entry point itself. `fs` calls are sized by the file.
 
+A helper of the repository (proof level "snippet"): a handler that passes what a client sent to a synchronous function
+of the repository, declared at the top level of the same file or of a file it imports (a relative path, or a path alias a
+tsconfig states), whose body
+parses, serialises or loops over that one parameter. The function is lifted (lift_node.py) and run in the exec container.
+A helper that hashes a password is not one of these: its call is already a site of the first family.
+
 Set aside here: module level (runs once at import), a start-up function, code in a worker thread file (already off the
 loop).
 """
@@ -139,13 +145,100 @@ def _rounds(call_name: str, a: list, src_text: str) -> tuple[int | None, str]:
     return None, ""
 
 
-def ts_sites(root: Path, files: list[str]) -> list[dict]:
+HELPER_READS = re.compile(r"\.body\b|\.(?:json|text|arrayBuffer|formData|blob|parseBody|valid)\s*\(|@Body\b")
+HELPER_WORK = re.compile(r"\bJSON\.(?:parse|stringify)\s*\(|\bBuffer\.from\s*\(|\b(?:gzip|gunzip|deflate|inflate|deflateRaw|inflateRaw|unzip|"
+                         r"brotliCompress|brotliDecompress)Sync\s*\(")
+HELPER_FIXED = re.compile(r"\b(?:pbkdf2|scrypt|hash|compare)Sync\s*\(")
+HELPER_METHODS = ("split", "map", "forEach", "reduce", "filter", "flatMap", "replace", "replaceAll", "match", "matchAll", "sort")
+FUNCTIONS = ("function_declaration", "arrow_function", "function_expression", "function")
+
+
+class Helpers:
+    """Sync functions of the repository a handler calls with request data: top-level functions of the same file and of
+    files it imports (lift_node's module rules; nothing is imported or run)."""
+
+    def __init__(self, root: Path):
+        from ...lift_node import Lifter
+        self.lf = Lifter(root)
+        self.memo: dict = {}
+
+    def find(self, rel: str, name: str):
+        """(file, function node) of the top-level sync function `name` as seen from `rel`, or None."""
+        key = (rel, name)
+        if key not in self.memo:
+            self.memo[key] = None
+            try:
+                m = self.lf.mod(rel)
+                f, target = rel, name
+                if name not in m.defs and name in m.imports:
+                    spec, exported, _ = m.imports[name]
+                    f = self.lf.repo_file(spec, rel) if self.lf.kind_of(spec) in ("relative", "alias") else None
+                    target = self.lf.mod(f).default if f and exported == "default" else exported
+                node = self.lf.mod(f).defs.get(target) if f and target == name else None
+                if node is not None and node.type != "function_declaration":
+                    d = next((d for d in node.named_children if d.type == "variable_declarator" and _t(d.child_by_field_name("name")) == name), None)
+                    node = d.child_by_field_name("value") if d is not None else None
+                if node is not None and node.type in FUNCTIONS and not _ts_async(node):
+                    self.memo[key] = (f, node)
+            except Exception:       # noqa: BLE001 -- a file that does not parse: no helper
+                pass
+        return self.memo[key]
+
+    @staticmethod
+    def work(fn) -> tuple[str, str]:
+        """(what the helper's body does with its one parameter, the input family) or ('', '')."""
+        ps = fn.child_by_field_name("parameters")
+        params = [p for p in (ps.named_children if ps is not None else []) if p.type in ("required_parameter", "optional_parameter", "identifier")]
+        if ps is not None and (len(params) != 1 or any(p.type not in ("required_parameter", "identifier", "comment") for p in ps.named_children)):
+            return "", ""
+        one = fn.child_by_field_name("parameter") if ps is None else None      # `x => ...`
+        pat = one if one is not None else (params[0].child_by_field_name("pattern") or params[0]) if len(params) == 1 else None
+        if pat is None or pat.type != "identifier":
+            return "", ""
+        p, ann = re.escape(_t(pat)), (_t(params[0].child_by_field_name("type")).lstrip(": ") if params else "")
+        body = _t(fn.child_by_field_name("body"))
+        if HELPER_FIXED.search(body):
+            return "", ""
+        work = ""
+        m = HELPER_WORK.search(body)
+        if m and re.search(rf"\b{p}\b", body[m.end():m.end() + 200]):
+            work = m.group(0).rstrip("( ")
+        elif re.search(rf"\bfor\s*\([^)]*\b(?:of|in)\s+{p}\b|\b{p}\.length\b|\b{p}\s*\.\s*(?:{'|'.join(HELPER_METHODS)})\s*\(", body):
+            work = "a loop over the argument"
+        if not work:
+            return "", ""
+        if re.match(r"(Buffer|Uint8Array|ArrayBuffer)\b", ann):
+            return work, "bytes"
+        text = ann == "string" or work == "JSON.parse" or re.search(rf"\b{p}\s*\.\s*(?:split|replace|replaceAll|match|matchAll|charCodeAt|charAt)\s*\(", body)
+        return work, "text" if text else "json"
+
+
+def _helper_site(hx: Helpers, rel: str, n, callee, a, base: dict) -> dict | None:
+    """The site of a call `helper(x)` where x is what a client sent and helper is a sync function of the repository."""
+    fn, _ = _ts_fn(n)
+    if fn is None or callee is None or callee.type != "identifier" or len(a) != 1:
+        return None
+    why = _request_value(a[0], fn, n)
+    found = hx.find(rel, _t(callee)) if why else None
+    if not found:
+        return None
+    work, family = hx.work(found[1])
+    if not work:
+        return None
+    name = _t(callee)
+    return {**base, "call": f"{name}()", "lib": "", "light": False, "text": f"loop:{name}():{base['code']}", "family": "body",
+            "size_key": "body_bytes", "param": True, "request": why, "aside": "",
+            "helper": {"name": name, "file": found[0], "line": found[1].start_point[0] + 1, "work": work, "family": family}}
+
+
+def ts_sites(root: Path, files: list[str], helpers: bool = True) -> list[dict]:
     out: list[dict] = []
+    hx = Helpers(Path(root)) if helpers else None
     for rel in files:
         if rel.endswith(".d.ts") or ".min." in rel:
             continue
         src = read_text(Path(root) / rel)
-        if not src or not TRIGGER.search(src) or vendored(rel, src):
+        if not src or not (TRIGGER.search(src) or (hx is not None and HELPER_READS.search(src))) or vendored(rel, src):
             continue
         tree = parser("tsx" if rel.endswith((".tsx", ".jsx", ".js", ".mjs", ".cjs")) else "ts").parse(src.encode())
         imports = _ts_imports(tree)
@@ -160,9 +253,10 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
             args = n.child_by_field_name("arguments")
             a = [x for x in (args.named_children if args is not None else []) if x.type != "comment"]
             name = _callee(callee, imports, a)
-            if not name or not a:
+            if not a or (not name and (hx is None or callee is None or callee.type != "identifier" or len(a) != 1
+                                       or not hx.find(rel, _t(callee)))):
                 continue
-            row = NODE_CODECS[name]
+            row = NODE_CODECS.get(name) or {"lib": "", "family": "body", "size_key": "body_bytes"}
             fn, sym = _ts_fn(n)
             ln = _line(n)
             code = lines[ln - 1].strip()[:160] if 0 < ln <= len(lines) else ""
@@ -171,6 +265,11 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
                  "call": name, "lib": row["lib"], "light": True, "code": code, "text": f"loop:{name}:{code}", "function": fname,
                  "in_function": fn is not None, "in_async": _ts_async(fn), "browser": browser, "family": row["family"],
                  "size_key": row["size_key"], "in_loop": False, "param": False, "typed_request": False, "arg": _t(a[0])[:80]}
+            if not name:
+                d = None if in_worker or (fn is not None and STARTUP_NAMES.search(fname or "")) else _helper_site(hx, rel, n, callee, a, d)
+                if d:
+                    out.append(d)
+                continue
             aside = ""
             if in_worker:
                 aside = "already off the loop (a worker thread)"

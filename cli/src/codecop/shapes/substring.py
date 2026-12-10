@@ -11,10 +11,15 @@ scope (`project_id = <its most common value>` when the table has such a column a
 without and with `CREATE INDEX ... USING gin (<col> gin_trgm_ops)`: the same rows (hash), fewer pages read; then the
 insert side: `trigram_insert_rows` rows inserted into a copy of the table without and with the index (fastupdate off, so
 the index's whole cost is paid at insert time, not later in a vacuum). Over the insert limit every index kind uses (`[bench]
-insert_cost_max_time_ratio`, weighed by how busy the table is with inserts; `trigram_max_insert_ratio` overrides it) it is a
+insert_cost_max_time_ratio`, tightened for a busy table, never loosened; `trigram_max_insert_ratio` overrides it) it is a
 trade-off. The needle is the rarest of `substring_needles` windows taken from several places in the column's values; when even
 it matches more than `substring_max_match_share` of the searched rows, the search proves nothing and is not judged.
 SQLite and ClickHouse sites are flagged only (ClickHouse's ngram skip index is the scenarios' rule).
+
+A substring test not written as LIKE (`instr(col, x) > 0`, `strpos(col, x) > 0`, `position(x IN col) > 0`, `col GLOB
+'*x*'`) is the same finding, flagged on every engine and never measured: no index on the column answers it (a trigram
+index serves LIKE, not these). Its words say so and its evidence asks the user's agent whether a table records what the
+search looks for. A search over a subquery capped by its own LIMIT reads at most that many rows: not a site.
 """
 
 from __future__ import annotations
@@ -49,6 +54,96 @@ ORM = [
     re.compile(r"\b(?P<op>ilike|like)\s*\(\s*(?P<q>\w+)\.(?P<c>\w+)\s*,(?P<arg>[^)\n]*)"),
     re.compile(r"\.where\s*\(\s*[\"'`](?:(?P<q>\w+)\.)?(?P<c>\w+)[\"'`]\s*,\s*[\"'`](?P<op>ilike|like)[\"'`]\s*,(?P<arg>[^)\n]*)", re.I),
 ]
+# a substring test not written as LIKE: (function, operand text) -> the searched column is the one identifier in the operand
+NOT_LIKE = re.compile(r"\b(?P<fn>instr|strpos|position)\s*\(", re.I)
+GLOB = re.compile(r"(?P<lhs>\((?:[^()]|\([^()]*\))*\)|[\w.\"`]+)\s+GLOB\s+(?P<rhs>'\*[^']*'|\?|\$\d+|@\w+|:\w+)", re.I)
+GLOB_WILD = re.compile(r"""[`'"]\*""")
+NOT_LIKE_FIX = ("written as LIKE '%x%' a trigram index can serve it (PostgreSQL); a table that records the reference (which row "
+                "uses which value) answers it without a scan")
+FUNCS = {"lower", "upper", "coalesce", "ifnull", "trim", "btrim", "ltrim", "rtrim", "nullif", "cast", "as", "text", "varchar",
+         "not", "null", "and", "or", "glob", "like", "in", "concat"}
+
+
+def _balanced(text: str, open_at: int) -> int:
+    """The index of the bracket that closes the one at `open_at` (quotes skipped), or -1."""
+    depth, quote = 0, ""
+    for i in range(open_at, len(text)):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "'\"`":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def col_in(expr: str) -> str:
+    """The one column an operand names (`lower(m.content)`, `COALESCE(avatar, '')`, `(' ' || lower(m.content) || ' ')`), or ''."""
+    s = re.sub(r"'(?:[^']|'')*'", " ", expr or "")
+    names = [n for n in re.findall(r"[A-Za-z_][\w$]*(?:\.[A-Za-z_\"`][\w$\"`]*)?", s) if n.lower() not in FUNCS]
+    names = [n for n in names if not re.search(rf"\b{re.escape(n)}\s*\(", s)]
+    cols = list(dict.fromkeys(n.replace('"', "").replace("`", "") for n in names))
+    return cols[0] if len(cols) == 1 else ""
+
+
+def not_like(text: str, wild=None) -> list[tuple[str, str, int]]:
+    """(column, form, offset) of each substring test in `text` written without LIKE. `wild` tells whether a GLOB's parameter
+    is built with a leading `*` in the code around it (a literal pattern says it itself)."""
+    out = []
+    for m in NOT_LIKE.finditer(text):
+        end = _balanced(text, m.end() - 1)
+        if end < 0:
+            continue
+        inner = text[m.end():end]
+        fn = m.group("fn").lower()
+        if fn == "position":
+            pm = re.match(r"(?s)(.+?)\s+IN\s+(.+)$", inner, re.I)
+            if not pm:
+                continue
+            operand = pm.group(2)
+        else:
+            from .common import split_list
+            args = split_list(inner)
+            if len(args) != 2:
+                continue
+            operand = args[0]
+        if not re.match(r"\s*(?:>\s*0|>=\s*1|<>\s*0|!=\s*0|=\s*0)\b", text[end + 1:end + 12]):
+            continue        # a position used as a number (substring cuts, sorting), not a test
+        col = col_in(operand)
+        if col:
+            out.append((col, fn.upper(), m.start()))
+    for m in GLOB.finditer(text):
+        rhs = m.group("rhs")
+        if not (rhs.startswith("'*") or (wild is not None and wild(m.start()))):
+            continue
+        col = col_in(m.group("lhs"))
+        if col:
+            out.append((col, "GLOB", m.start()))
+    return out
+
+
+def capped_by_subquery(text: str, pos: int) -> bool:
+    """The search at `pos` filters a subquery that has its own LIMIT (`FROM (SELECT ... LIMIT 1000) m WHERE ... LIKE`): it
+    reads at most that many rows."""
+    head = text[:pos]
+    m = None
+    for m in re.finditer(r"\bFROM\s*\(", head, re.I):
+        pass
+    if m is None:
+        return False
+    end = _balanced(text, m.end() - 1)
+    if end < 0 or end > pos:
+        return False
+    inner = text[m.end():end]
+    limited = re.search(r"\bLIMIT\s+(?:\d+|\?|\$\d+|@\w+|:\w+|\$\{\w+\})\s*$", inner.strip(), re.I)
+    return bool(limited and re.search(r"\bWHERE\b", text[end:pos], re.I))
 
 
 def _files(root: Path, max_bytes: int = 1_500_000):
@@ -64,6 +159,15 @@ def _files(root: Path, max_bytes: int = 1_500_000):
                     yield p
             except OSError:
                 continue
+
+
+NOT_LIKE_OPS = ("INSTR", "STRPOS", "POSITION", "GLOB")
+
+
+def _glob_wild(lines: list[str], i: int, span: int = 12) -> bool:
+    """A GLOB pattern with a leading `*` is built in the code around line `i` (its parameter's value)."""
+    lo, hi = max(0, i - span), min(len(lines), i + 8)
+    return any(GLOB_WILD.search(lines[j]) for j in range(lo, hi))
 
 
 def _wild_near(lines: list[str], i: int, span: int = 12) -> bool:
@@ -97,7 +201,7 @@ def scan(root, inventory: dict) -> list[dict]:
         for m in SQL_LIKE.finditer(sql):
             col = (m.group("lc") or m.group("c") or "").replace('"', "").replace("`", "")
             rhs = m.group("rhs")
-            if col.upper() in ("NOT", "AND", "OR", "WHERE") or re.match(r"^\d", col):
+            if col.upper() in ("NOT", "AND", "OR", "WHERE") or re.match(r"^\d", col) or capped_by_subquery(sql, m.start()):
                 continue
             wild = rhs.startswith("'%") or rhs.upper().startswith("CONCAT")
             if not wild and root is not None:
@@ -112,6 +216,20 @@ def scan(root, inventory: dict) -> list[dict]:
                               "qualifier": col.split(".")[-2].lower() if "." in col else "", "op": m.group("op").upper(),
                               "lower": bool(m.group("lc")), "from": "statement", "site_id": s.get("id"), "sql": sql,
                               "engine": s.get("engine") or "", "tables": [bare(t) for t in s.get("tables") or []]})
+        if root is not None:
+            at = int(s.get("line") or 1) - 1
+            wild = lambda _pos, f=s.get("file"), at=at: _glob_wild(_lines(root, f), at, 25)
+        else:
+            wild = None
+        for col, form, pos in not_like(sql, wild):
+            key = (s.get("file"), s.get("line"), col.lower(), "not_like")
+            if key in seen or capped_by_subquery(sql, pos):
+                continue
+            seen.add(key)
+            found.append({"file": s.get("file"), "line": s.get("line"), "column": col.split(".")[-1].lower(),
+                          "qualifier": col.split(".")[-2].lower() if "." in col else "", "op": form, "lower": False,
+                          "form": "not_like", "from": "statement", "site_id": s.get("id"), "sql": sql,
+                          "engine": s.get("engine") or "", "tables": [bare(t) for t in s.get("tables") or []]})
     if root is None:
         return found
     root = Path(root)
@@ -120,7 +238,7 @@ def scan(root, inventory: dict) -> list[dict]:
             text = p.read_text(errors="replace")
         except OSError:
             continue
-        if not re.search(r"like|contains", text, re.I):
+        if not re.search(r"like|contains|instr|strpos|position|glob", text, re.I):
             continue
         rel = str(p.relative_to(root))
         lines = text.splitlines()
@@ -128,8 +246,12 @@ def scan(root, inventory: dict) -> list[dict]:
             if len(line) > 2000:
                 continue
             hits = []
+            if re.search(r"[\"'`]", line):
+                for col, form, pos in not_like(line, lambda _pos, i=i: _glob_wild(lines, i)):
+                    if not capped_by_subquery(line, pos):
+                        hits.append((col.split(".")[-1].lower(), col.split(".")[-2].lower() if "." in col else "", form, False, "code_sql"))
             for m in SQL_LIKE.finditer(line):
-                if not re.search(r"[\"'`]", line):
+                if not re.search(r"[\"'`]", line) or capped_by_subquery(line, m.start()):
                     continue
                 rhs = m.group("rhs")
                 if rhs.startswith("'%") or rhs.upper().startswith("CONCAT") or _wild_near(lines, i):
@@ -153,12 +275,128 @@ def scan(root, inventory: dict) -> list[dict]:
                     hits.append((m.group("c").lower(), q, "ILIKE" if op in ("ilike", "icontains") or "insensitive" in " ".join(lines[i:i + 3]) else "LIKE",
                                  False, "orm"))
             for col, q, op, low, src in hits:
-                key = (rel, i + 1, col)
+                form = "not_like" if op in NOT_LIKE_OPS else ""
+                key = (rel, i + 1, col) + ((form,) if form else ())
                 if key in seen:
                     continue
                 seen.add(key)
-                found.append({"file": rel, "line": i + 1, "column": col, "qualifier": q, "op": op, "lower": low, "from": src})
+                found.append({"file": rel, "line": i + 1, "column": col, "qualifier": q, "op": op, "lower": low, "from": src,
+                              **({"form": form} if form else {})})
     return found
+
+
+def _group_at(sql: str, pos: int) -> str:
+    """The text of the innermost bracket around `pos` (the WHERE clause's own level when there is none)."""
+    depth, opens = 0, []
+    for i, ch in enumerate(sql[:pos]):
+        if ch == "(":
+            opens.append(i)
+        elif ch == ")" and opens:
+            opens.pop()
+    start = opens[-1] + 1 if opens else 0
+    depth, end = 0, len(sql)
+    for i in range(pos, len(sql)):
+        if sql[i] == "(":
+            depth += 1
+        elif sql[i] == ")":
+            if depth == 0:
+                end = i
+                break
+            depth -= 1
+    return sql[start:end]
+
+
+def ored_with(places: list[dict], column: str, inventory: dict | None) -> list[str]:
+    """The other searched columns a statement at one of `places` ORs this column's substring search with (`a ILIKE x OR
+    b ILIKE x`): a one-column index then serves only one branch, and the isolated measurement does not prove the statement
+    reads less. Statements are the inventory's call sites at a place (their line span) or with its site id."""
+    col = str(column or "").lower()
+    if not col:
+        return []
+    out: list[str] = []
+    for p in places or []:
+        if not isinstance(p, dict):
+            continue
+        for s in (inventory or {}).get("call_sites") or []:
+            if not s.get("sql") or s.get("file") != p.get("file"):
+                continue
+            ln = int(p.get("line") or 0)
+            if not (p.get("site_id") and s.get("id") == p.get("site_id")) and not (int(s.get("line") or 0) <= ln <= int(s.get("end_line") or s.get("line") or 0)):
+                continue
+            sql = s["sql"]
+            for m in SQL_LIKE.finditer(sql):
+                c = (m.group("lc") or m.group("c") or "").replace('"', "").replace("`", "")
+                if c.split(".")[-1].lower() != col:
+                    continue
+                grp = _group_at(sql, m.start())
+                if not re.search(r"\bOR\b", grp, re.I):
+                    continue
+                for o in SQL_LIKE.finditer(grp):
+                    oc = (o.group("lc") or o.group("c") or "").replace('"', "").replace("`", "")
+                    if oc.split(".")[-1].lower() != col and oc.upper() not in ("NOT", "AND", "OR", "WHERE") and oc not in out:
+                        out.append(oc)
+    return out
+
+
+_OR_OPEN = re.compile(r"(?:\bor_?|\bOr|\$or|\bOR)\s*(?:\(|:\s*\[)|\bQ\s*\(")
+
+
+def ored_in_code(root, places: list[dict], column: str) -> list[str]:
+    """The other columns the code ORs this column's substring search with, read from the code around each place: the
+    search sits in an `or(...)` / `or_(...)` / `OR: [...]` / `$or: [...]` group, or in `Q(..) | Q(..)`, beside searches of
+    other columns. The isolated measurement of one column then is not the statement the code runs."""
+    col = str(column or "").lower()
+    out: list[str] = []
+    for p in places or []:
+        if not isinstance(p, dict) or p.get("from") == "statement" or root is None:
+            continue
+        lines = _lines(root, p.get("file"))
+        i = int(p.get("line") or 0) - 1
+        if not lines or not 0 <= i < len(lines):
+            continue
+        lo = max(0, i - 20)
+        text = "\n".join(lines[lo:min(len(lines), i + 21)])
+        hit = re.search(rf"{re.escape(col)}", lines[i], re.I)
+        at = sum(len(x) + 1 for x in lines[lo:i]) + (hit.start() if hit else len(lines[i]) - len(lines[i].lstrip()))
+        span = ""
+        for m in _OR_OPEN.finditer(text[:at + 1]):
+            open_at = m.end() - 1
+            close = _balanced(text, open_at) if text[open_at] == "(" else text.find("]", open_at)
+            if text[open_at] == "[":
+                depth, close = 0, -1
+                for j in range(open_at, len(text)):
+                    depth += {"[": 1, "]": -1}.get(text[j], 0)
+                    if depth == 0:
+                        close = j
+                        break
+            if close < at:
+                continue
+            if m.group(0).lstrip().startswith("Q"):
+                # Django: the Q(..) objects joined by `|` within the bracket around them
+                k = max(text.rfind("(", 0, m.start()), 0)
+                end = _balanced(text, k) if text[k:k + 1] == "(" else -1
+                if end < at or "|" not in text[k:end]:
+                    continue
+                span = text[k:end]
+            else:
+                span = text[open_at:close]
+        if not span:
+            continue
+        others = []
+        for rx in ORM:
+            for m in rx.finditer(span):
+                c = m.group("c").lower()
+                q = (m.groupdict().get("q") or "").lower()
+                if c != col:
+                    others.append(f"{q}.{c}" if q else c)
+        for m in SQL_LIKE.finditer(span):
+            c = (m.group("lc") or m.group("c") or "").replace('"', "").replace("`", "")
+            if c.split(".")[-1].lower() != col and c.upper() not in ("NOT", "AND", "OR", "WHERE", "SELECT") and re.match(r"^[A-Za-z_]", c):
+                others.append(c)
+        for c in others:
+            if c not in out:
+                out.append(c)
+    return out
 
 
 _LINES: dict = {}
@@ -200,8 +438,8 @@ def _table_for(hit: dict, defs: dict, inventory: dict) -> tuple[str | None, str]
 
 def insert_limit(table: str, inventory: dict | None, cfg: dict, root=None) -> tuple[float, str]:
     """(the insert-time ratio over which a trigram index is a trade-off, where it comes from): the shapes setting when it
-    is set, else the rule every index kind uses: `[bench] insert_cost_max_time_ratio`, loosened or tightened by how busy
-    the table is with inserts (worth.write_class / insert_limit, `[blockers]` factors)."""
+    is set, else `[bench] insert_cost_max_time_ratio`, tightened for a table busy with inserts (worth.write_class /
+    insert_limit, `[blockers]` factors) and never loosened past it."""
     own = float(cfg.get("trigram_max_insert_ratio") or 0)
     if own > 0:
         return own, "[shapes] trigram_max_insert_ratio"
@@ -217,7 +455,9 @@ def insert_limit(table: str, inventory: dict | None, cfg: dict, root=None) -> tu
     base = float(writecost.settings_of(conf.get("bench"))["insert_cost_max_time_ratio"])
     bset = settings_of(conf.get("blockers"))
     wc = worth.write_class(table, inventory, None, "postgres", None, bset)
-    return worth.insert_limit(base, wc, bset), f"[bench] insert_cost_max_time_ratio {base:g}; {wc.get('words') or wc.get('class')}"
+    # tightened for a busy table, never loosened past the setting: the table's size is not known here (no profile), and a
+    # GIN trigram index writes many entries per row, so a measured insert cost over the setting is a trade-off
+    return min(worth.insert_limit(base, wc, bset), base), f"[bench] insert_cost_max_time_ratio {base:g}; {wc.get('words') or wc.get('class')}"
 
 
 def pick_needle(values: list[str], count, cfg: dict) -> tuple[str | None, int, list]:
@@ -254,19 +494,27 @@ def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
         if table is None:
             unplaced.append({**h, "why": basis, "engine": eng})
             continue
-        key = (table, h["column"], h["lower"] or h["op"] == "ILIKE")
-        g = groups.setdefault(key, {"table": table, "column": h["column"], "op": "ILIKE" if h["op"] in ("ILIKE", "~~*") else "LIKE",
-                                    "lower": h["lower"], "places": [], "table_basis": basis, "engine": eng})
+        form = h.get("form") or ""
+        key = (table, h["column"], h["lower"] or h["op"] == "ILIKE", form)
+        g = groups.setdefault(key, {"table": table, "column": h["column"], "op": "ILIKE" if h["op"] in ("ILIKE", "~~*") else
+                                    (h["op"] if form else "LIKE"), "lower": h["lower"], "places": [], "table_basis": basis, "engine": eng})
         g["places"].append({k: h.get(k) for k in ("file", "line", "from", "site_id")})
     out = []
-    for (table, col, _ci), g in groups.items():
+    for (table, col, _ci, form), g in groups.items():
         first = g["places"][0]
         limit, limit_from = insert_limit(table, inventory, cfg, root)
+        kinds = {s.get("id"): s.get("statement") for s in inventory.get("call_sites") or []}
         plan = {"rule": "substring", "file": first["file"], "line": first["line"], "symbol": f"{table}.{col}", "engine": g["engine"],
                 "tables": [table], "column": col, "op": g["op"], "lower": g["lower"], "places": g["places"][:20],
                 "table_basis": g["table_basis"], "max_insert_ratio": limit, "max_insert_ratio_from": limit_from,
-                "site_id": next((p["site_id"] for p in g["places"] if p.get("site_id")), None)}
-        if g["engine"] and engine and g["engine"] != engine:
+                "site_id": next((p["site_id"] for p in g["places"] if p.get("site_id")), None),
+                "ored_with": (ored_with(g["places"], col, inventory) or ored_in_code(root, g["places"], col))[:6]}
+        if form:
+            # no index on the column answers instr / strpos / position / GLOB: flagged on every engine, never measured
+            plan.update(form=form, skip="substring_flag_only", fix=NOT_LIKE_FIX, check=_check(table, col, g["places"]))
+            if g["engine"] and engine and g["engine"] != engine and g["engine"] in ("postgres", "clickhouse"):
+                plan["skip"] = "other_engine_run"
+        elif g["engine"] and engine and g["engine"] != engine:
             plan["skip"] = "other_engine_run" if g["engine"] in ("postgres", "clickhouse") else "substring_flag_only"
         elif (g["engine"] or engine) != "postgres":
             plan["skip"] = "substring_flag_only"
@@ -275,12 +523,53 @@ def plans(inventory: dict, rank: dict, cfg: dict, root=None) -> list[dict]:
             sql_on_table = [s.get("sql") or "" for s in inventory.get("call_sites") or [] if table in [bare(t) for t in s.get("tables") or []]]
             scope = next((c for c in SCOPE_COLUMNS if c in columns_of(d) and any(re.search(rf"\b{c}\s*=", x, re.I) for x in sql_on_table)), None)
             plan.update(scope=scope, pk=primary_key(d), table_name=d["name"])
+            have = _trigram_index(root, table, col, g["lower"], d)
+            if have:
+                plan.update(skip="trigram_index_exists", why=have)
+        if plan.get("skip") == "substring_flag_only" and not form:
+            plan.update(fix=LIKE_FIX, check=_check(table, col, g["places"]))
+        if plan.get("check") and not any(not p.get("site_id") or kinds.get(p["site_id"]) == "select" for p in g["places"]):
+            plan.pop("check")       # only writes search here (a one-off clean-up UPDATE): nothing to ask about reads
         out.append(plan)
     for h in unplaced[:50]:
         out.append({"rule": "substring", "file": h["file"], "line": h["line"], "symbol": h["column"], "engine": h.get("engine") or "",
                     "tables": [], "column": h["column"], "skip": "substring_no_column" if (h.get("engine") or engine) == "postgres" else "substring_flag_only",
-                    "why": h["why"], "places": [{k: h.get(k) for k in ("file", "line", "from")}]})
+                    "why": h["why"], "places": [{k: h.get(k) for k in ("file", "line", "from")}],
+                    **({"form": h["form"], "fix": NOT_LIKE_FIX} if h.get("form") else {})})
     return out
+
+
+_TRGM: dict = {}
+
+
+def _trigram_index(root, table: str, col: str, lower: bool, d: dict) -> str:
+    """Where a trigram index on the searched expression is created (text search of the repository, or the table's
+    definition), '' when none: the search is already served."""
+    if root is None:
+        return ""
+    key = (str(root), table)
+    if key not in _TRGM:
+        from ..engines.pg_hints import index_statements
+        found, _dropped = index_statements(str(root), {table})
+        _TRGM[key] = [h for h in found.get(table, []) if not h.get("test")] + \
+            [{"sql": x, "file": "table definition", "line": 0} for x in re.findall(r"CREATE[^;]*?INDEX[^;]*", d.get("create_sql") or "", re.I)]
+    col_rx = rf"\"?{re.escape(col)}\"?"
+    want = rf"lower\s*\(\s*{col_rx}\s*\)\s*(?:::\s*text\s*)?gin_trgm_ops" if lower else rf"[(,]\s*{col_rx}\s*(?:::\s*text\s*)?gin_trgm_ops"
+    for h in _TRGM[key]:
+        if re.search(want, h["sql"], re.I):
+            return f"{h['file']}:{h['line']}"
+    return ""
+
+
+LIKE_FIX = ("a leading wildcard reads every row the other filters leave; a full-text index of the engine, or a table that records "
+            "what the search looks for, answers it without a scan")
+
+
+def _check(table: str, col: str, places: list[dict]) -> str:
+    """The question for the user's agent, about the first place."""
+    p = places[0] if places else {}
+    return (f"Is there a table that records what this searches for? {p.get('file')}:{p.get('line')} scans every row of {table} "
+            f"(its {col} text) to find it" + (f", as do {len(places) - 1} other places" if len(places) > 1 else "") + ".")
 
 
 def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
@@ -344,7 +633,7 @@ def run(sb, plan: dict, cfg: dict, profile, log) -> dict:
     return out
 
 
-def _insert_cost(sb, table: str, expr: str, n: int) -> dict:
+def _insert_cost(sb, table: str, expr: str, n: int, opclass: str = "gin_trgm_ops") -> dict:
     """ms to insert n of the table's rows into an empty copy with the table's own indexes, without and with the trigram
     index as production would build it (GIN's defaults), plus the flush of GIN's pending list that a vacuum or a full
     list would pay later: the index's whole insert side."""
@@ -353,7 +642,7 @@ def _insert_cost(sb, table: str, expr: str, n: int) -> dict:
     script = (sb.SESSION + "BEGIN;\nCREATE TEMP TABLE codecop_ins (LIKE " + table + " INCLUDING DEFAULTS INCLUDING INDEXES) ON COMMIT DROP;\n"
               f"\\echo {MARK}\nEXPLAIN (ANALYZE, FORMAT JSON) INSERT INTO codecop_ins SELECT * FROM {table} LIMIT {n};\n"
               "TRUNCATE codecop_ins;\n"
-              f"CREATE INDEX codecop_ins_trgm ON codecop_ins USING gin ({expr} gin_trgm_ops);\n"
+              f"CREATE INDEX codecop_ins_trgm ON codecop_ins USING gin ({expr} {opclass});\n"
               f"\\echo {MARK}\nEXPLAIN (ANALYZE, FORMAT JSON) INSERT INTO codecop_ins SELECT * FROM {table} LIMIT {n};\n"
               f"\\echo {MARK}\nEXPLAIN (ANALYZE, FORMAT JSON) SELECT gin_clean_pending_list('codecop_ins_trgm'::regclass);\n"
               "ROLLBACK;\n")
@@ -381,7 +670,11 @@ def outcome(plan: dict, r: dict) -> dict:
         return done("trigram_rows_differ", **ev)
     if not less(b, a, True):
         return done("trigram_reads_no_less", **ev)
+    if plan.get("ored_with"):
+        # measured on this one column; the statement ORs it with other searched columns, which this index does not serve:
+        # what was timed is not the statement the code runs, so neither a fix nor a trade-off is shown from it
+        return done("trigram_or_other_columns", ored_with=plan["ored_with"], **ev)
     ev["insert_limit"] = plan.get("max_insert_ratio")
     if ins.get("ratio") is None or ins["ratio"] > float(plan.get("max_insert_ratio") or 1.5):
-        return done("trigram_costs_inserts", **ev)
+        return done("trigram_costs_inserts", trade_off=True, **ev)
     return done("trigram_index_verified", **ev)
