@@ -14,6 +14,10 @@ One keeper process per out dir (`python -m codecop.assist_sandbox keep --out DIR
      pid is gone: the next sandbox start of any CodeCop run removes it (engines/base.reap_orphans), and `status` and
      `down` remove it at once.
 
+On a runner (`codecop assist serve`, assist_serve.py) the keeper runs in the serving process, and with saved test data
+(CODECOP_TESTDATA=hosted) its sandbox starts on the job's copy of the saved database, as a scan's does; it never seals
+it. A table whose load key equals the saved one is used as it is; `saved_copy` in the state says how many were.
+
 No container of anyone else is touched: only the one named in this out dir's state file, and only while its owner
 label is this keeper's pid.
 """
@@ -241,7 +245,7 @@ def _profile(ctx: assist.Context, names: list[str]) -> tuple[dict, dict[str, int
 
 def keep(out: Path, repo: Path | None) -> int:
     import fcntl
-    from . import assist_quick, bench, engines
+    from . import assist_quick, bench, engines, testdata
     from .engines.base import SandboxError
     out = Path(out)
     d = _dir(out)
@@ -260,6 +264,7 @@ def keep(out: Path, repo: Path | None) -> int:
     write_state(out, st)
     stop_reason = ""
     sb = None
+    att = None
     stop_flag = {"why": ""}
 
     def on_term(signum, frame):
@@ -279,7 +284,17 @@ def keep(out: Path, repo: Path | None) -> int:
         write_state(out, st)
         t0 = time.monotonic()
         sb = engine.sandbox(version)
-        sb.__enter__()
+        if testdata.mode() == "hosted":
+            # a runner's assist job: the sandbox starts on the job's copy of the last scan's saved test data (as a scan's
+            # does, bench._Kept); never sealed, so the saved copy stays as the scan left it
+            testdata.begin(out, seal=False)
+            att = testdata.attach(ctx.engine, version, getattr(sb, "runtime", "") or "", log=logf)
+        try:
+            sb.__enter__()
+        except BaseException:
+            from .engines import base as _base
+            _base.GIVEN_VOLUME.clear()
+            raise
         try:
             signal.signal(signal.SIGTERM, on_term)      # the adapter's own handler raises the same way; ours keeps the reason
         except (ValueError, OSError):
@@ -292,6 +307,8 @@ def keep(out: Path, repo: Path | None) -> int:
             sb.persistent = True
         sb.stripped = []
         sb.loaded = {}
+        if att is not None:
+            testdata.started(sb, att)
         sb.resource_cfg = None
         if hasattr(sb, "resource_threads"):
             sb.resource_threads = None
@@ -310,6 +327,8 @@ def keep(out: Path, repo: Path | None) -> int:
                  "scan_rows": int((ctx.bench_tables.get(t) or {}).get("rows") or 0)}]
             st["warming"] = [n for n in st["warming"] if n != t]
             write_state(out, st)
+            if (d / STOP).exists():
+                raise KeyboardInterrupt("stop file")
             if st["warming"] and time.monotonic() - t0 > float(settings["sandbox_start_timeout_s"]):
                 raise RuntimeError(f"not warm within [assist] sandbox_start_timeout_s = {settings['sandbox_start_timeout_s']} s; "
                                    f"still to load: {', '.join(st['warming'])} (sandbox_tables keeps fewer warm)")
@@ -319,6 +338,10 @@ def keep(out: Path, repo: Path | None) -> int:
         st["load_keys"] = {assist.short(n): __import__("hashlib").sha1(str(v[0]).encode()).hexdigest()[:16]
                            for n, v in (getattr(sb, "loaded", None) or {}).items()}
         entries = {assist.short(e["name"]): e for e in loaded if e.get("ok")}
+        saved = sorted(n for n, e in entries.items() if e.get("reused_from_saved"))
+        if att is not None:
+            st["saved_copy"] = {"used": bool(att.saved), "tables_reused": len(saved), "tables": len(entries),
+                                **({"why_not": att.why_not} if att.why_not else {}), "data_clock": att.clock}
         try:
             _column_stats(out, sb, ctx.engine, entries, logf)
         except Exception as e:      # noqa: BLE001 -- facts for the table tool; the sandbox stands without them
@@ -335,7 +358,8 @@ def keep(out: Path, repo: Path | None) -> int:
             if (d / STOP).exists():
                 stop_reason = "down"
                 break
-            if time.time() - float(st["last_used"]) > float(settings["sandbox_idle_s"]):
+            # sandbox_idle_s 0: never idle out by itself (`codecop assist serve` stops it after its one answer)
+            if float(settings["sandbox_idle_s"]) > 0 and time.time() - float(st["last_used"]) > float(settings["sandbox_idle_s"]):
                 stop_reason = "idle"
                 break
             pending = sorted(q.iterdir(), key=lambda p: p.stat().st_mtime) if q.is_dir() else []
@@ -361,6 +385,11 @@ def keep(out: Path, repo: Path | None) -> int:
                     rec = assist_quick.run(ctx, sb, rec, settings, log=logf, insert_cache=insert_cache,
                                            blocker_settings=blocker_settings, loaded=entries)
                     _real_db(ctx, rec, config, settings, logf)
+                    if saved:
+                        rec["database"] = {**(rec.get("database") or {}), "data_source": "saved_copy"}
+                        rec["caveats"] = list(rec.get("caveats") or []) + [
+                            f"measured on the saved copy of the last scan's test data ({len(saved)} of {len(entries)} tables as that scan "
+                            "generated them, not generated again)"]
                 except SandboxError as e:
                     rec.update(status="failed", error=f"the sandbox failed: {str(e)[:300]}")
                     try:
@@ -397,6 +426,10 @@ def keep(out: Path, repo: Path | None) -> int:
                 sb.__exit__(None, None, None)
             except Exception as e:      # noqa: BLE001
                 logf(f"could not remove the container: {e}")
+            if att is not None:
+                testdata.discard(sb)        # this machine's working copy; on a runner the worker removes the job's copy
+        if att is not None:
+            testdata.end()
         st.update(state="failed" if stop_reason == "failed" else "stopped", stopped_at=assist.now(), stopped_reason=stop_reason or "stopped")
         write_state(out, st)
         try:

@@ -299,6 +299,8 @@ class Worker:
         sink.on_lost = lambda: job.ctx.cancel("lease_lost")
         if doc["job"].get("kind") in ("prove", "build") or (doc["job"].get("kind") == "map" and doc["job"].get("input")):
             job.ctx.input_bundle = lambda: self.client.get_artifact(jid, "input.tar.gz")
+        if doc["job"].get("kind") == "assist":
+            job.ctx.assist_client = self.client         # asks in, records out (phases/assist.py)
         self.jobs[jid] = job
         hb = threading.Thread(target=self.job_heartbeat_loop, args=(job,), daemon=True)
         hb.start()

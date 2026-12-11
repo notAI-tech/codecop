@@ -136,7 +136,10 @@ def build(ctx: assist.Context, rec: dict, sb, settings: dict) -> tuple[dict | No
             {"from": ("CodeCop's writer" if str(c.get("note") or "").startswith("written by CodeCop") else "your candidate") + (f" {i + 1}" if i else ""),
              "sql": c["sql"], "setup": list(c.get("setup") or []),
              "origin": "codecop" if str(c.get("note") or "").startswith("written by CodeCop") else "caller"})
-    if f is not None:
+    rules = bool(settings.get("rule_candidates", True))
+    if not rules:
+        notes.append("rule candidates not measured ([assist] rule_candidates = false): only the given candidates")
+    if f is not None and rules:
         for v in f.get("variants") or []:
             if not v.get("sql"):
                 continue
@@ -144,7 +147,7 @@ def build(ctx: assist.Context, rec: dict, sb, settings: dict) -> tuple[dict | No
                  "same_results": v.get("same_results", True), "change": v.get("change") or v.get("kind")},
                 {"from": f"last scan: {v.get('change') or v.get('kind')}", "sql": v["sql"], "setup": list(v.get("setup_sql") or []),
                  "origin": "scan"})
-    for s in advisor_indexes(ctx, r.get("sql") or base_sql, tables, settings):
+    for s in advisor_indexes(ctx, r.get("sql") or base_sql, tables, settings) if rules else []:
         add({"kind": "index", "sql": base_sql, "setup_sql": s["ddl"], "same_results": True, "change": f"advisor index {s.get('label') or ''}".strip()},
             {"from": f"rule: index advisor ({'; '.join(s['ddl'])[:120]})", "sql": None, "setup": s["ddl"], "origin": "rule"})
     cand = {"finding": rec["id"], "baseline_sql": base_sql, "params": params, "tables": names, "variants": variants}
@@ -189,6 +192,109 @@ def _insert_cost(sb, cand: dict, record: dict, settings: dict, cache: dict, log,
         if key not in cache:
             cache[key] = writecost.measure(sb, table, v.get("setup_sql") or [], settings, log)
         rec["insert_cost"] = dict(cache[key])
+        rec["insert_table"] = short(table)
+
+
+def _weigh_writes(ctx: assist.Context, cand: dict, record: dict, bset: dict, ins: dict) -> None:
+    """Each measured insert side judged again with the limit for how the application writes its table (worth.write_class,
+    worth.reweigh_insert), as the scan's report does: inserts the application never makes do not count at the flat limit."""
+    from . import worth
+    inventory = {"call_sites": list(ctx.sites_all.values())} if ctx.sites_all else None
+    base = float(ins.get("insert_cost_max_time_ratio") or 1.5)
+    for rec in record.get("variants") or []:
+        ic, table = rec.get("insert_cost"), rec.get("insert_table")
+        if not (isinstance(ic, dict) and ic.get("measured") and table and inventory is not None):
+            continue
+        # as the scan's index advisor weighs it (advisor_bench._write_class): the insert sites and a real catalog's rows,
+        # never the profile's guess (stated sizes are not read here)
+        d = ctx.definitions.get(table) or {}
+        real = (int(d["rows"]), "real catalog") if d.get("source") == "real catalog" and d.get("rows") else None
+        wc = worth.write_class(table, inventory, None, ctx.engine, real, bset)
+        rec["insert_cost"] = worth.reweigh_insert(ic, wc, bset, base, ins)
+
+
+def _shared_rule(ctx: assist.Context, rec: dict, record: dict, cand: dict, rows: list[dict], outcome: dict, bset: dict) -> None:
+    """tradeoff.decide on the change the verdict is about, as the scan weighs it: a saving under `negligible_saved_ms` a run
+    is Nothing to fix (too small to matter) whatever it costs, with that cost said; a trade-off names its cost."""
+    from . import indexadd, tradeoff
+    state = rec["verdict"]["state"]
+    if state not in ("verified_better", "trade_off"):
+        return
+
+    def adds(j: int) -> bool:
+        return j < len(cand["variants"]) and indexadd.adds_index(cand["variants"][j])
+    variants = record.get("variants") or []
+    if state == "trade_off":
+        i = next((j for j, c in enumerate(rows) if c["state"].startswith("trade-off")), None)
+    else:
+        good = [j for j, c in enumerate(rows) if c["state"] == "verified better"]
+        # a free fix (no index) that won is the fix, as on the scan (indexadd: Fixed holds free wins only)
+        good = [j for j in good if not adds(j)] or good
+        i = min(good, key=lambda j: min(x for x in (rows[j].get("pages_ratio"), rows[j].get("rows_read_ratio"), 1e9) if x is not None)) if good else None
+    if i is None:
+        i = next((j for j, v in enumerate(variants) if v.get("verdict") in ("win", "mixed")), None)
+    if i is None or i >= len(variants):
+        return
+    v = variants[i]
+    base = record.get("baseline") or {}
+    m = v.get("measurement") or {}
+    b, a = base.get("duration_ms"), m.get("duration_ms")
+    saved = {"min_ms": float(bset.get("negligible_saved_ms", 1.0))}
+    if isinstance(b, (int, float)) and isinstance(a, (int, float)) and b > 0:
+        saved["saved_ms"] = round(max(b - a, 0.0), 3)
+        saved["before_ms"], saved["after_ms"] = round(b, 3), round(a, 3)
+    if isinstance(rows[i].get("rows_read_ratio"), (int, float)):
+        saved["rows_read_ratio"] = round(rows[i]["rows_read_ratio"], 4)
+    cost = tradeoff.cost_of_insert(v.get("insert_cost"), v.get("insert_table") or "", saved) or tradeoff.cost_of_outcome(outcome, "", saved)
+    # the last scan's word on the same index, read rather than decided again: an index it kept (measured again on a larger
+    # table, the saving grows past the threshold: advisor_worth "grows") matters, whatever this one size saves
+    setup = {assist.norm_sql(x) for x in (cand["variants"][i].get("setup_sql") or [])} if i < len(cand["variants"]) else set()
+    sugg = [x for x in (ctx.advisor or {}).get("table_suggestions") or [] if isinstance(x, dict)]
+    same = next((x for x in sugg if setup and {assist.norm_sql(d) for d in x.get("ddl") or []} == setup), None)
+    if same is not None and ((same.get("verdict") or {}).get("evidence") or {}).get("same_fix_as"):
+        # one index of several orderings or a covering twin: the one the scan kept speaks for it
+        to = same["verdict"]["evidence"]["same_fix_as"]
+        same = next((x for x in sugg if x.get("id") == to), same)
+    kept = same if same is not None and (same.get("verdict") or {}).get("state") == "fixed" else None
+    if kept is not None:
+        saved["matters_from_scan"] = kept.get("id") or True
+    got = tradeoff.decide(None if kept is not None else saved.get("saved_ms"), saved["min_ms"],
+                          cost if state == "trade_off" or (cost or {}).get("over") else None)
+    index = adds(i) and (cost is None or cost.get("what") == "inserts")
+    if got is None:
+        if index and state == "verified_better":
+            _index_to_add(rec, cost, saved)
+        elif state == "trade_off" and cost:
+            rec["verdict"].update(cost=cost, saved=saved, label=cost["label"])
+        return
+    if got["state"] == "nothing_to_gain":
+        rec["verdict"] = {"state": "nothing_to_gain", "words": assist.STATE_WORDS["nothing_to_gain"], "reason": "negligible_gain", "level": "quick",
+                          "label": "Nothing to fix · too small to matter", "saved": saved, **({"cost": cost} if cost else {})}
+        note = tradeoff.side_note(cost)
+        rec["verdict_detail"] = (f"saves {saved.get('saved_ms', 0):g} ms a run on the sandbox's rows, under the {saved['min_ms']:g} ms that "
+                                 "matters" + (f"; {note}" if note else ""))
+        rec.pop("use", None)
+        return
+    if index:
+        # an index whose only price is its insert side: listed apart like the scan's (indexadd.promote), not a trade-off
+        _index_to_add(rec, cost, saved, kept)
+        return
+    rec["verdict"] = {"state": "trade_off", "words": assist.STATE_WORDS["trade_off"],
+                      "reason": rec["verdict"].get("reason") if state == "trade_off" else got["reason"], "level": "quick",
+                      "label": cost["label"], "cost": cost, "saved": saved}
+    rec["verdict_detail"] = cost["detail"] + (f" The last scan kept this index ({kept.get('id')}): measured again on a larger table, "
+                                              f"the saving grows past the {saved['min_ms']:g} ms that matters." if kept is not None else "")
+    rec.pop("use", None)
+
+
+def _index_to_add(rec: dict, cost: dict | None, saved: dict, kept: dict | None = None) -> None:
+    """The verdict of a change that adds an index and costs only write time and storage: "Index to add", its price named."""
+    from . import tradeoff
+    rec["verdict"] = {"state": "index_to_add", "words": assist.STATE_WORDS["index_to_add"], "reason": "verified", "level": "quick",
+                      "label": tradeoff.index_label(cost), "saved": saved, **({"cost": cost} if cost else {})}
+    rec["verdict_detail"] = "; ".join(x for x in (
+        (cost or {}).get("detail") or "", "an index is paid for in write time and storage: listed apart, never counted as a fix",
+        f"the last scan kept this index ({kept.get('id')})" if kept is not None else "") if x)
 
 
 TABLE_LEVEL = ("index", "projection", "ordering_key", "skip_index", "partitioning")
@@ -230,6 +336,7 @@ def candidate_rows(record: dict, cand: dict, metas: list[dict], outcome_ev: dict
         if ic:
             row["insert_cost"] = {"measured": bool(ic.get("measured")), "time_ratio": ic.get("insert_time_ratio"),
                                   "storage_ratio": ic.get("storage_ratio"), "within": ic.get("within"),
+                                  "near_limit": bool(ic.get("near_limit")), "time_range": ic.get("insert_time_ratio_range"),
                                   **({"reason": ic.get("reason")} if not ic.get("measured") else {})}
         out.append(row)
     return out
@@ -265,7 +372,12 @@ def run(ctx: assist.Context, sb, rec: dict, settings: dict, *, log=lambda msg: N
         ins["insert_rows"] = int(settings["insert_rows"])
     if settings.get("insert_rounds"):
         ins["insert_rounds"] = int(settings["insert_rounds"])
+    if not settings.get("insert_cost_reuse", True):
+        insert_cache.clear()
+        sb.insert_cost_cache = {}       # writecost's own cache of (table, index) on this sandbox
     _insert_cost(sb, cand, record, ins, insert_cache, log, engine)
+    bset = blockers.settings_of(blocker_settings)
+    _weigh_writes(ctx, cand, record, bset, ins)
     access = []
     for t in cand["tables"]:
         d = ctx.definitions.get(short(t))
@@ -278,7 +390,7 @@ def run(ctx: assist.Context, sb, rec: dict, settings: dict, *, log=lambda msg: N
     floors = (int(getattr(sb, "floor_bytes", 0) or 0), int(getattr(sb, "floor_rows", 0) or 0))
     outcome = blockers.candidate_outcome(engine, cand, record, blockers.variants_from_bench(record, cand["variants"]), access,
                                          table_rows, {short(k): v for k, v in ctx.definitions.items()},
-                                         blockers.settings_of(blocker_settings), floors)
+                                         bset, floors)
     rec["outcome"] = {k: outcome.get(k) for k in ("state", "reason", "from")}
     rec["verdict"] = assist.verdict_of(outcome, "quick")
     rows = candidate_rows(record, cand, metas, outcome.get("evidence") or {}, ins)
@@ -301,6 +413,7 @@ def run(ctx: assist.Context, sb, rec: dict, settings: dict, *, log=lambda msg: N
         rec["verdict"] = {"state": "trade_off", "words": assist.STATE_WORDS["trade_off"], "reason": "insert_cost_disputed", "level": "quick"}
         rec["verdict_detail"] = (f"insert cost inside the rule in this run, but the last scan measured it {scan_reason.replace('_', ' ')}: "
                                  "the insert side is near the limit, so not a win")
+    _shared_rule(ctx, rec, record, cand, rows, outcome, bset)
     if rec["verdict"]["state"] == "verified_better":
         good = [c for c in rows if c["state"] == "verified better"]
         best = min(good, key=lambda c: min(x for x in (c.get("pages_ratio"), c.get("rows_read_ratio"), 1e9) if x is not None)) if good else None
@@ -309,12 +422,12 @@ def run(ctx: assist.Context, sb, rec: dict, settings: dict, *, log=lambda msg: N
                           "key": best["key"]}
             if best["sql"] is None:
                 rec["use"]["note"] = "the statement as it is, with the index above"
-    elif rec["verdict"]["state"] == "trade_off":
+    elif rec["verdict"]["state"] == "trade_off" and not rec.get("verdict_detail"):
         best = next((c for c in rows if c["state"].startswith("trade-off")), None)
         if best is not None:
             rec["verdict_detail"] = f"{best['from']} reads less but costs inserts over the insert-cost rule: not a win"
     # where the calling code only tests whether there are rows: the yes/no form
-    yn = _yes_no(ctx, sb, rec, cand, log)
+    yn = _yes_no(ctx, sb, rec, cand, log) if settings.get("rule_candidates", True) else None
     if yn is not None:
         rec["candidates"].append(yn)
         if yn["state"] == "verified better" and rec["verdict"]["state"] != "verified_better":

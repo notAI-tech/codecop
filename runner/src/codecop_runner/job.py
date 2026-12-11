@@ -252,8 +252,9 @@ class JobContext:
         self.oom_roles: list[str] = []      # phase containers the kernel stopped for memory (State.OOMKilled)
         self.out_is_state = False           # /out is the repository's state volume: it outlives the job
         self.input_bundle = None            # prove: a callable returning input.tar.gz (the worker downloads it)
+        self.assist_client = None           # assist: the RunnerClient for asks/next and the records (the worker sets it)
         self.testdata = None                # testdata.JobTestData: the repository's saved test data for this job
-        if opts.testdata_dir and self.job.get("kind") in ("scan", "pr_scan") and self.job.get("repo"):
+        if opts.testdata_dir and self.job.get("kind") in ("scan", "pr_scan", "assist") and self.job.get("repo"):
             from . import testdata as td
             self.testdata = td.JobTestData(self, td.Store(Path(opts.testdata_dir), opts.runner_id), opts.testdata_budget_bytes,
                                            opts.runner_name)
@@ -436,12 +437,12 @@ class JobContext:
         else:
             self.volumes["out"] = f"qj-{jid}-out"
             self.docker.volume_create(self.volumes["out"], {**vlabels, dk.ROLE_LABEL: "out"})
-            # a scan of a branch or pull request reuses the default branch's state; a build or proof job never reads it
-            # (and a seeded agent_ledger.json would hide its own spend)
-            if state and self.opts.use_state_volume and self.job.get("kind") in ("scan", "pr_scan") \
+            # a scan of a branch or pull request reuses the default branch's state, a query check reads the last scan's
+            # files from it (a copy); a build or proof job never reads it (and a seeded agent_ledger.json would hide its own spend)
+            if state and self.opts.use_state_volume and self.job.get("kind") in ("scan", "pr_scan", "assist") \
                     and self.docker.exists("volume", state):
                 self.seed_from = state
-                if not self.console:
+                if not self.console and self.job.get("kind") != "assist":
                     self.base_out = state       # no console to ask for the base run: the default branch's last local scan
         self.start_gateway()
 
@@ -699,7 +700,7 @@ class Job:
         if not oc:
             return PhaseResult(True, message="nothing to publish")
         self.out_files = self.docker_out(oc)
-        for name in ("compare.json", "comment.md", "suggestions.json", "db_audit.jsonl", "db_check.json"):
+        for name in ("compare.json", "comment.md", "suggestions.json", "db_audit.jsonl", "db_check.json", "verify.json"):
             if name in self.out_files:
                 self.artifacts[name] = self.out_files[name]
         # the CLI's own tracebacks (crashlog.py: out/errors.log, <engine>/errors.log), redacted, the newest end kept

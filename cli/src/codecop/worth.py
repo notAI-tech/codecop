@@ -597,4 +597,26 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
     counts["precision"] = precision.apply_queries(findings, settings)       # what a kept win must also be (precision.py)
     ix = indexadd.mark(findings, settings, inventory)       # what is still Fixed and adds an index: an index to add
     counts["index_suggestions"], counts[NEGLIGIBLE] = ix["indexes"], counts[NEGLIGIBLE] + ix["time_not_saved"]
+    name_costs(findings)
     return counts
+
+
+def name_costs(findings: list[dict]) -> None:
+    """`evidence.cost` (tradeoff.py) on every trade-off, and on a change set aside as too small that would have cost
+    inserts, memory or CPU: the label names the cost, and the details of "too small to matter" still say it."""
+    from . import fixgroups, tradeoff
+    for f in findings:
+        o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
+        ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else None
+        if ev is None or isinstance(ev.get("cost"), dict):
+            continue
+        if not (fixgroups.is_trade_off(f) or (o.get("state") == "nothing_to_gain" and o.get("reason") in (NEGLIGIBLE, RARE))):
+            continue
+        key = proposed_index(win_variant(f)) or {}
+        w = ev.get("worth") if isinstance(ev.get("worth"), dict) else {}
+        saved = {k: w[k] for k in ("saved_ms",) if isinstance(w.get(k), (int, float))}
+        if isinstance(w.get("rows_ratio"), (int, float)):
+            saved["rows_read_ratio"] = w["rows_ratio"]
+        c = tradeoff.cost_of_outcome(o, key.get("table") or "", saved or None)
+        if c:
+            ev["cost"] = c

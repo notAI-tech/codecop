@@ -15,6 +15,12 @@ import typer
 
 from . import assist, assist_sandbox
 
+# --hosted: the same ask answered on the server's warm sandbox, on the last full scan's data (assist_remote.py)
+HOSTED = typer.Option(False, "--hosted", help="On the server: its warm sandbox on the last full scan's data (codecop login). Free.")
+REPO = typer.Option(None, "--repo", help="With --hosted: the connected repository (id or name). Default: the scanned one.")
+ORG = typer.Option(None, "--org", help="With --hosted: the organisation.")
+ENGINE = typer.Option(None, "--engine", help="With --hosted: a database engine the last scan measured (default: the engine of --at or of the statement's tables, else its first).")
+
 sandbox_app = typer.Typer(add_completion=False, no_args_is_help=True,
                           help="The warm sandbox the quick level of `codecop check` measures on (the last scan's tables).")
 
@@ -45,15 +51,21 @@ def check(
     effort: Optional[str] = typer.Option(None, "--effort", help="instant | quick | auto (default: [assist] default_effort)."),
     wait: Optional[float] = typer.Option(None, "--wait", help="Seconds to wait for the quick result (0: return the id at once)."),
     as_json: bool = typer.Option(False, "--json", help="Print the ask record as JSON."),
+    hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG, engine: Optional[str] = ENGINE,
 ) -> None:
     """Check one statement while you write it: schema, problem shapes, and (quick) measured alternatives on the warm sandbox.
     The verdict uses the product's states; nothing is better unless measured with the same rows. See docs/mcp.md."""
     root, out_dir = _dirs(path, out)
-    _need(out_dir)
     text = file.read_text() if file else (sql or "")
     if not text and not at:
         print("Give the statement, --file or --at.", file=sys.stderr)
         raise typer.Exit(2)
+    if hosted:
+        from . import assist_remote
+        alts = [{"sql": c} for c in candidate] + ([{"sql": text, "setup": list(index), "note": "your index"}] if index else [])
+        return assist_remote.ask("check", {"sql": text, "at": at, "candidates": alts, "effort": effort}, repo=repo,
+                                 out_dir=out_dir, org=org, engine=engine, wait=wait, as_json=as_json)
+    _need(out_dir)
     settings = assist.settings_of(assist.config_of(_repo(root)))
     cands: list = list(candidate)
     if index:
@@ -78,15 +90,21 @@ def plan(
     effort: Optional[str] = typer.Option(None, "--effort", help="instant | quick | auto."),
     wait: Optional[float] = typer.Option(None, "--wait", help="Seconds to wait for the quick result."),
     as_json: bool = typer.Option(False, "--json", help="Print the ask record as JSON."),
+    hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG, engine: Optional[str] = ENGINE,
 ) -> None:
     """Plan a new query: what you need to write it well (tables, columns, indexes, sizes, access paths), or your candidates
     measured. --writer codecop lets CodeCop's agent write candidates (agent spend, an estimate)."""
     from . import assist_mcp, assist_plan
     root, out_dir = _dirs(path, out)
+    spec_doc = json.loads(spec.read_text()) if spec else None
+    if hosted:
+        from . import assist_remote
+        return assist_remote.ask("plan", {"intent": intent, "spec": spec_doc, "candidates": [{"sql": c} for c in candidate],
+                                          "writer": writer, "effort": effort}, repo=repo, out_dir=out_dir, org=org, engine=engine,
+                                 wait=wait, as_json=as_json)
     _need(out_dir)
     settings = assist.settings_of(assist.config_of(_repo(root)))
     ctx = assist.Context(out_dir, _repo(root))
-    spec_doc = json.loads(spec.read_text()) if spec else None
     try:
         rec = assist_plan.plan(ctx, intent=intent or "", spec=spec_doc, candidates=list(candidate), writer=writer, effort=effort,
                                wait_s=wait, settings=settings, session="cli",
@@ -105,10 +123,15 @@ def asks(
     cancel: bool = typer.Option(False, "--cancel", help="Cancel the ask."),
     limit: int = typer.Option(20, "--limit", help="How many asks to list."),
     as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+    hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG,
 ) -> None:
-    """The asks of this out dir (check_query, plan_query, `codecop check`): list, show one, wait for it, cancel it."""
+    """The asks of this out dir (check_query, plan_query, `codecop check`): list, show one, wait for it, cancel it.
+    --hosted: the organisation's asks on the server."""
     from . import assist_mcp
     root, out_dir = _dirs(path, out)
+    if hosted:
+        from . import assist_remote
+        return assist_remote.asks(ask_id, wait=wait, cancel=cancel, limit=limit, repo=repo, out_dir=out_dir, org=org, as_json=as_json)
     sess = assist_mcp.Session(out_dir, _repo(root))
     sess.id = ""
     args: dict = {"id": ask_id or "", "wait_s": wait, "cancel": cancel, "limit": limit, "all_sessions": True}
@@ -123,10 +146,14 @@ def asks(
 @sandbox_app.command("status")
 def sandbox_status(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
                    out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
-                   as_json: bool = typer.Option(False, "--json")) -> None:
+                   as_json: bool = typer.Option(False, "--json"),
+                   hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG, engine: Optional[str] = ENGINE) -> None:
     """Whether the sandbox is warm, which tables are loaded at which scale, what is still warming, when it stops."""
     from . import assist_mcp
     root, out_dir = _dirs(path, out)
+    if hosted:
+        return __import__(f"{__package__}.assist_remote", fromlist=["sandbox"]).sandbox(
+            "status", repo=repo, out_dir=out_dir, org=org, engine=engine, as_json=as_json)
     st = assist_sandbox.status(out_dir)
     print(json.dumps(st, indent=1) if as_json else assist_mcp.render_sandbox(st))
 
@@ -135,10 +162,15 @@ def sandbox_status(path: Path = typer.Argument(Path("."), help="Repository that 
 def sandbox_up(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
                out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
                wait: float = typer.Option(0.0, "--wait", help="Seconds to wait until it is warm."),
-               as_json: bool = typer.Option(False, "--json")) -> None:
-    """Start the warm sandbox from the last scan's stored tables (it stops itself after [assist] sandbox_idle_s idle)."""
+               as_json: bool = typer.Option(False, "--json"),
+               hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG, engine: Optional[str] = ENGINE) -> None:
+    """Start the warm sandbox from the last scan's stored tables (it stops itself after [assist] sandbox_idle_s idle).
+    --hosted: on the runner holding the last full scan (free; one running job until it idles out)."""
     from . import assist_mcp
     root, out_dir = _dirs(path, out)
+    if hosted:
+        return __import__(f"{__package__}.assist_remote", fromlist=["sandbox"]).sandbox(
+            "up", repo=repo, out_dir=out_dir, org=org, engine=engine, as_json=as_json)
     _need(out_dir)
     st = assist_sandbox.up(out_dir, _repo(root), wait)
     print(json.dumps(st, indent=1) if as_json else assist_mcp.render_sandbox(st))
@@ -147,10 +179,14 @@ def sandbox_up(path: Path = typer.Argument(Path("."), help="Repository that was 
 @sandbox_app.command("down")
 def sandbox_down(path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
                  out: Optional[Path] = typer.Option(None, "--out", help="The scan's out dir. Default: its out dir in CodeCop's state dir, outside the repository"),
-                 as_json: bool = typer.Option(False, "--json")) -> None:
-    """Stop the warm sandbox and remove its container and volume."""
+                 as_json: bool = typer.Option(False, "--json"),
+                 hosted: bool = HOSTED, repo: Optional[str] = REPO, org: Optional[str] = ORG, engine: Optional[str] = ENGINE) -> None:
+    """Stop the warm sandbox and remove its container and volume. --hosted: stop the server's (asks not yet taken are cancelled)."""
     from . import assist_mcp
     root, out_dir = _dirs(path, out)
+    if hosted:
+        return __import__(f"{__package__}.assist_remote", fromlist=["sandbox"]).sandbox(
+            "down", repo=repo, out_dir=out_dir, org=org, engine=engine, as_json=as_json)
     st = assist_sandbox.down(out_dir)
     print(json.dumps(st, indent=1) if as_json else assist_mcp.render_sandbox(st)
           + ("\nA container is still there: remove it with the runtime (its name is above)." if st.get("container_left") else ""))
@@ -161,3 +197,4 @@ def register(app) -> None:
     app.command("plan")(plan)
     app.command("asks")(asks)
     app.add_typer(sandbox_app, name="sandbox")
+    __import__(f"{__package__}.assist_serve", fromlist=["register"]).register(app)     # codecop assist serve (a runner's job)

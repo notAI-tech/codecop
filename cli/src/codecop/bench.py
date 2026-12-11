@@ -677,10 +677,14 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
             shared = max(int(wanted * factors.get(name, 1.0)), min(wanted, 1000))
             free = max(disk_free - written, 0) + sum(old.get(n, 0) for n in order if n != name) + spare
             rows = fit_rows(shared, prof["columns"], free, copies, realism, prof.get("fixtures"), row_bytes.get(name))
+            kept = False
             if keep_rows and keep_rows.get(name):
+                # a whole load sized to rows settled before (an assist loading the scan's sizes) is not a disk cut; a
+                # rebuild of some tables (only) keeps saying the cut its first load said
+                kept = only is None and keep_rows[name] <= rows
                 rows = min(keep_rows[name], rows) if only is None else keep_rows[name]
                 entry["planned_rows"] = rows        # the rows an earlier load of the run settled on
-            if rows < wanted:
+            if rows < wanted and not kept:
                 entry["reduced_from"] = wanted
                 log(f"[yellow]{name}: {wanted:,} rows would not fit in the sandbox's free disk; generating {rows:,}[/yellow]")
             planned_here = rows

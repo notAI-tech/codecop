@@ -115,7 +115,7 @@ def access_paths(ctx: assist.Context, table: str, sql: str) -> list[str]:
 
 def plan(ctx: assist.Context, *, intent: str = "", spec: dict | None = None, candidates: Any = None, writer: str | None = None,
          effort: str | None = None, wait_s: float | None = None, settings: dict | None = None, session: str = "",
-         ensure_sandbox=None, spend: dict | None = None) -> dict:
+         ensure_sandbox=None, spend: dict | None = None, ask_id: str = "") -> dict:
     settings = settings or assist.settings_of(None)
     writer = (writer or settings["plan_writer"]).lower()
     if writer not in assist.WRITERS:
@@ -126,7 +126,7 @@ def plan(ctx: assist.Context, *, intent: str = "", spec: dict | None = None, can
     spec_sql, spec_notes = statement_from_spec(spec, ctx) if spec else (None, [])
     cands, refused = assist.clean_candidates(candidates, int(settings["max_candidates"]))
     rec = assist.start_record(ctx, "plan", {"intent": intent[:2000], "spec": spec, "candidates": cands, "writer": writer}, effort or "auto",
-                              settings, session)
+                              settings, session, ask_id)
     rec["caveats"] = assist.caveats_for(ctx, rec) + refused + spec_notes
     if writer == "codecop":
         if not settings["codecop_writer_allowed"]:
@@ -160,7 +160,8 @@ def plan(ctx: assist.Context, *, intent: str = "", spec: dict | None = None, can
     extra = {"guide": guide(ctx, tables, reference), "caveats": rec["caveats"], "cost": {"agent_usd": rec["cost"]["agent_usd"]},
              **({"writer": rec["writer"]} if rec.get("writer") else {})}
     return assist.check(ctx, sql=reference, candidates=rest, effort=effort, wait_s=wait_s, settings=settings, session=session,
-                        ensure_sandbox=ensure_sandbox, kind="plan", inputs={**rec["inputs"], "reference": reference}, extra=extra)
+                        ensure_sandbox=ensure_sandbox, kind="plan", inputs={**rec["inputs"], "reference": reference}, extra=extra,
+                        ask_id=rec["id"])
 
 
 def guide(ctx: assist.Context, tables: list[str], sql: str | None) -> list[dict]:

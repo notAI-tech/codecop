@@ -28,8 +28,10 @@ TOOLS = [
                     "a same-rows check and an index's insert cost. Answer: the verdict first (Verified better / Trade-off / Nothing to "
                     "gain / Needs another fix / Could not be judged), the statement to use, evidence as ratios and rows read, caveats, "
                     "and an ask id. A candidate that returns other rows or was not measured is never called better. When you tell a "
-                    "person the verdict, use the words they see: Verified better is \"Fixed\", Trade-off is \"Faster here, slower "
-                    "elsewhere\", Nothing to gain is \"Nothing to fix\", Needs another fix is \"Problem found, no fix yet\", Could not "
+                    "person the verdict, use the words they see: Verified better is \"Fixed\", Trade-off is its `label`, which names "
+                    "the cost (\"Faster · inserts 1.3× slower\"; \"Faster here, slower elsewhere\" only when no cost is known), "
+                    "Nothing to gain is \"Nothing to fix\" (with reason negligible_gain: \"Nothing to fix · too small to matter\", and "
+                    "still say the cost the change would add), Needs another fix is \"Problem found, no fix yet\", Could not "
                     "be judged is \"Couldn't test\". " + EFFORT_TEXT,
      "inputSchema": {"type": "object", "properties": {
          "sql": {"type": "string", "description": "The statement (one SELECT in this version)."},

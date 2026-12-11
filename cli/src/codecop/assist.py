@@ -49,6 +49,9 @@ DEFAULTS: dict[str, Any] = {
     "wait_s": 20,                      # how long a call blocks for the quick result when it names no wait_s
     "wait_s_max": 60,                  # the longest any call may block
     "max_candidates": 6,               # candidates measured in one ask (the caller's first, then the scan's, then rules)
+    # whether the rule candidates are measured too (the last scan's stored variants, the index advisor's indexes, the
+    # yes/no form); false: only the caller's candidates (a check of one given change)
+    "rule_candidates": True,
     "max_sql_chars": 20_000,           # a statement longer than this is refused
     "runs": 0,                         # timed runs per statement at quick; 0: the last scan's bench setting
     # rows of an index's insert-cost measurement (each side, each round); 0: the last scan's bench setting (200,000 by
@@ -57,6 +60,7 @@ DEFAULTS: dict[str, Any] = {
     # call a trade-off better; the scan's size is the default
     "insert_rows": 0,
     "insert_rounds": 0,                # rounds of that measurement; 0: the last scan's bench setting
+    "insert_cost_reuse": True,         # an index's insert side measured once per keeper; false: again for every ask (verify-one)
     "resources": False,                # CPU and memory runs at quick (they can take a win away; they cost seconds)
     "statement_timeout_s": 30,         # one statement in the sandbox at quick
     "call_seconds": 120,               # sandbox time one ask may use; the candidates after it are not run, and said
@@ -82,7 +86,7 @@ DEFAULTS: dict[str, Any] = {
 }
 
 # The product's states (blockers.py STATES) as an ask says them
-STATE_WORDS = {"verified_better": "Verified better", "trade_off": "Trade-off", "nothing_to_gain": "Nothing to gain",
+STATE_WORDS = {"verified_better": "Verified better", "index_to_add": "Index to add", "trade_off": "Trade-off", "nothing_to_gain": "Nothing to gain",
                "needs_another_fix": "Needs another fix", "could_not_be_judged": "Could not be judged"}
 FROM_OUTCOME = {"fixed": "verified_better", "blocked": "needs_another_fix", "nothing_to_gain": "nothing_to_gain",
                 "not_judged": "could_not_be_judged"}
@@ -252,6 +256,13 @@ def verdict_of(outcome: dict | None, level: str) -> dict:
     reason = o.get("reason") or ""
     if state == "needs_another_fix" and (reason in TRADE_OFF_REASONS or (o.get("evidence") or {}).get("trade_off")):
         state = "trade_off"
+    from . import indexadd
+    if state == "verified_better" and indexadd.is_index(o):
+        # the scan listed it apart (indexadd.mark): an index to add, paid for in write time, never "Verified better"
+        from . import tradeoff
+        cost = tradeoff.cost_of_outcome(o)
+        return {"state": "index_to_add", "words": STATE_WORDS["index_to_add"], "reason": reason, "level": level,
+                "label": tradeoff.index_label(cost), **({"cost": cost} if cost else {})}
     return {"state": state, "words": STATE_WORDS[state], "reason": reason, "level": level}
 
 
@@ -367,7 +378,7 @@ class Context:
     def database(self) -> dict:
         """The data a quick answer is measured on, named as the record keeps it."""
         return {"engine": self.engine, "version": str(self.bench.get("server_version") or self.engine_version),
-                "data_source": "generated", "location": "laptop", "scan_at": self.scan_at, "scan_commit": self.scan_commit[:12],
+                "data_source": "generated", "location": "hosted" if os.environ.get("CODECOP_ASSIST_LOCATION", "").strip() == "hosted" else "laptop", "scan_at": self.scan_at, "scan_commit": self.scan_commit[:12],
                 "tables": len(self.tables_to_load()), "label": self.data_label}
 
 
@@ -592,10 +603,13 @@ def clean_candidates(items: Any, limit: int) -> tuple[list[dict], list[str]]:
     return out, refused
 
 
-def start_record(ctx: Context, kind: str, inputs: dict, effort: str, settings: dict, session: str = "") -> dict:
+def start_record(ctx: Context, kind: str, inputs: dict, effort: str, settings: dict, session: str = "", ask_id: str = "") -> dict:
+    """A new ask record; `ask_id` when the id was given by the caller (a hosted ask keeps the id the server gave it)."""
+    if ask_id and not ID_RE.match(ask_id):
+        raise ValueError(f"not an ask id: {ask_id!r} (ask_ followed by 12 hex characters)")
     behind = ctx.commits_behind()
     return {
-        "schema_version": SCHEMA_VERSION, "id": new_id(), "kind": kind,
+        "schema_version": SCHEMA_VERSION, "id": ask_id or new_id(), "kind": kind,
         "repository": {"name": ctx.repo_name, "scan_commit": ctx.scan_commit[:12], "commits_behind": behind},
         "inputs": inputs, "effort": {"asked": effort, "reached": "instant"},
         "database": ctx.database(), "verdict": None, "use": None, "evidence": {}, "candidates": [], "shapes": [], "facts": [],
@@ -630,7 +644,7 @@ def effort_for(asked: str | None, settings: dict) -> str:
 
 def check(ctx: Context, *, sql: str = "", at: str = "", candidates: Any = None, effort: str | None = None,
           wait_s: float | None = None, settings: dict | None = None, session: str = "", ensure_sandbox=None,
-          kind: str = "check", inputs: dict | None = None, extra: dict | None = None) -> dict:
+          kind: str = "check", inputs: dict | None = None, extra: dict | None = None, ask_id: str = "") -> dict:
     """check_query: the instant answer at once; with quick (or auto), the ask is queued for the warm sandbox and waited for
     up to wait_s. Returns the record as it stands (status done, or queued/running with the id to fetch it).
     plan_query measures through here with kind "plan", its own `inputs` and `extra` fields, written before it is queued."""
@@ -641,7 +655,7 @@ def check(ctx: Context, *, sql: str = "", at: str = "", candidates: Any = None, 
     wait = float(settings["wait_s"] if wait_s is None else wait_s)
     wait = max(0.0, min(wait, float(settings["wait_s_max"])))
     cands, refused = clean_candidates(candidates, int(settings["max_candidates"]))
-    rec = start_record(ctx, kind, {**(inputs or {}), "sql": sql, "at": at, "candidates": cands, "wait_s": wait}, effort, settings, session)
+    rec = start_record(ctx, kind, {**(inputs or {}), "sql": sql, "at": at, "candidates": cands, "wait_s": wait}, effort, settings, session, ask_id)
     got = instant(ctx, sql, at, settings)
     rec.update({k: got[k] for k in ("resolved", "shapes", "facts", "problems") if k in got})
     if got.get("last_scan"):
@@ -695,14 +709,28 @@ def _count(n: Any) -> str:
     return f"{n:,.0f}" if isinstance(n, (int, float)) else "-"
 
 
+def insert_rule_words(ic: dict) -> str:
+    """Where a measured insert side stands against the insert-cost rule: inside, near the limit (its rounds' spread
+    reaches the band around it: a trade-off, never fixed), or over."""
+    if ic.get("within"):
+        return " inside the insert-cost rule"
+    rng = ic.get("time_range")
+    spread = f" (rounds x{rng[0]:.3g}-x{rng[1]:.3g})" if isinstance(rng, list) and len(rng) == 2 and all(isinstance(x, (int, float)) for x in rng) else ""
+    return f" near the insert-cost limit{spread}" if ic.get("near_limit") else " OVER the insert-cost rule"
+
+
 def render(rec: dict) -> str:
     """The text an agent reads: verdict first, the statement to use, evidence with its basis, caveats, the id."""
     v = rec.get("verdict") or {}
     db = rec.get("database") or {}
     status = rec.get("status")
     lvl = (rec.get("effort") or {}).get("reached") or v.get("level") or "instant"
-    head = f"{(v.get('words') or 'Could not be judged').upper()}  {rec.get('id')}  [{lvl}"
-    head += f" · sandbox · generated · {db.get('engine')} {db.get('version')}]" if lvl == "quick" else " · rules, no run]"
+    # a trade-off names its cost ("Faster · inserts 1.3× slower", tradeoff.label); too small says so
+    head = f"{(v.get('label') or v.get('words') or 'Could not be judged').upper()}"
+    head += f"{' (trade-off, not a win)' if v.get('state') == 'trade_off' else ' (listed apart, not a fix)' if v.get('state') == 'index_to_add' else ''}  {rec.get('id')}  [{lvl}"
+    source = {"saved_copy": "saved copy of the last scan", "production_statistics": "production statistics"}.get(
+        db.get("data_source") or "", "generated")
+    head += f" · sandbox · {source} · {db.get('engine')} {db.get('version')}]" if lvl == "quick" else " · rules, no run]"
     out = [head]
     if status in ("queued", "running"):
         sb = rec.get("sandbox") or {}
@@ -716,6 +744,9 @@ def render(rec: dict) -> str:
     reason = v.get("reason") or ""
     if reason and reason not in ("verified", "not_measured_yet"):
         out.append(f"Why: {reason.replace('_', ' ')}" + (f" ({rec['verdict_detail']})" if rec.get("verdict_detail") else ""))
+    cost = v.get("cost") if isinstance(v.get("cost"), dict) else None
+    if cost and cost.get("detail") and cost["detail"] != rec.get("verdict_detail"):
+        out.append(f"{'Its cost' if v.get('state') in ('trade_off', 'index_to_add') else 'It would cost'}: {cost['detail']}")
     r = rec.get("resolved") or {}
     if r.get("place") or r.get("finding"):
         out.append(f"Statement: {r.get('place') or ''}" + (f" (scan finding {r['finding']})" if r.get("finding") else ""))
@@ -739,7 +770,7 @@ def render(rec: dict) -> str:
         ic = c.get("insert_cost") or {}
         if ic.get("measured"):
             bits.append(f"insert time {_ratio(ic.get('time_ratio'))}, storage {_ratio(ic.get('storage_ratio'))}"
-                        + (" inside the insert-cost rule" if ic.get("within") else " OVER the insert-cost rule"))
+                        + insert_rule_words(ic))
         elif c.get("kind") == "index" and c.get("state") not in ("returns other rows", "failed"):
             bits.append("insert cost not measured")
         out.append(f"- {c.get('key')} {c.get('from')}: {c.get('state')} | " + "; ".join(bits)

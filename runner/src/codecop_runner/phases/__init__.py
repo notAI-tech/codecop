@@ -11,6 +11,9 @@ a bundle of stage files the CLI uploaded. `phases/prove.py` runs for such jobs (
 `job.repo` and kind scan/pr_scan): the bundle is unpacked into the out volume, the existing `codecop bench` runs in the
 same isolated container shape with the sibling sandbox (gateway route: the Docker filter only), and the out dir goes
 back as `output.tar.gz`. The CLI side uploads and downloads through the console.
+
+An `assist` job (a query check, `phases/assist.py`) has a repository but no checkout: its out volume is a copy of the
+repository's state volume, and `codecop assist serve` answers the asks the console hands out until it is told to stop.
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ def load_phases() -> list[Phase]:
     phases += _optional("prove", "ProvePhase")      # proof jobs
     phases += _optional("build", "BuildPhase")      # builder jobs (support for an unread library)
     phases += _optional("archmap", "MapPhase")      # map jobs (the architecture map, `codecop arch`)
+    phases += _optional("assist", "AssistPhase")    # query checks (a warm sandbox answering asks, `codecop assist serve`)
     return phases
 
 

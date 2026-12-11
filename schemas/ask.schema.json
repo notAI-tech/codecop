@@ -54,7 +54,7 @@
       "description": "The data a quick answer is measured on.",
       "properties": {
         "engine": {"type": "string"}, "version": {"type": "string"},
-        "data_source": {"type": "string", "enum": ["generated", "production_statistics"]},
+        "data_source": {"type": "string", "enum": ["generated", "saved_copy", "production_statistics"]},
         "location": {"type": "string", "enum": ["laptop", "hosted"]},
         "scan_at": {"type": "string"}, "scan_commit": {"type": "string"}, "tables": {"type": "integer"}, "label": {"type": "string"}
       }
@@ -63,10 +63,29 @@
       "description": "The product's states. Instant answers are never better than could_not_be_judged; only a measured candidate with the same rows that reads less (and, for an index, costs inserts inside the rule) is verified_better.",
       "type": ["object", "null"],
       "properties": {
-        "state": {"type": "string", "enum": ["verified_better", "trade_off", "nothing_to_gain", "needs_another_fix", "could_not_be_judged"]},
+        "state": {"type": "string", "enum": ["verified_better", "index_to_add", "trade_off", "nothing_to_gain", "needs_another_fix", "could_not_be_judged"]},
         "words": {"type": "string"},
         "reason": {"type": "string", "description": "A reason code: the scan's outcome codes (blockers.py), or not_measured_yet, does_not_parse, table_not_in_schema, column_not_in_table, not_a_read, no_candidate_yet, ..."},
-        "level": {"type": "string"}
+        "level": {"type": "string"},
+        "label": {"type": "string", "description": "The verdict as people read it when it says more than `words`: a trade-off names its cost (\"Faster · inserts 1.3× slower\"); a saving too small to matter says so (\"Nothing to fix · too small to matter\")."},
+        "cost": {
+          "type": ["object", "null"],
+          "description": "What the change costs elsewhere (cli tradeoff.py), on a trade-off and on a change set aside as too small to matter. Additive.",
+          "properties": {
+            "what": {"type": "string", "enum": ["inserts", "memory", "cpu", "other_statements"]},
+            "table": {"type": ["string", "null"]},
+            "ratio": {"type": ["number", "null"], "description": "With the change against without (sandbox, generated data)."},
+            "limit": {"type": ["number", "null"], "description": "The limit it was judged against; an index's insert limit is weighed by how the application writes the table."},
+            "range": {"type": ["array", "null"], "items": {"type": "number"}, "description": "Lowest and highest round."},
+            "near_limit": {"type": "boolean"},
+            "over": {"type": "boolean"},
+            "writes_seen": {"type": ["object", "null"], "description": "How the application writes the table: class (busy, quiet, ordinary), sites, words."},
+            "storage_ratio": {"type": ["number", "null"]},
+            "label": {"type": "string"},
+            "detail": {"type": "string"}
+          }
+        },
+        "saved": {"type": ["object", "null"], "description": "What the change saved on the sandbox: saved_ms a run, min_ms (the saving that matters), rows_read_ratio, before_ms, after_ms."}
       }
     },
     "verdict_detail": {"type": "string"},
@@ -140,6 +159,7 @@
         "rows_read": {"type": ["integer", "null"]}, "rows_returned": {"type": ["integer", "null"]},
         "insert_cost": {"type": "object", "properties": {"measured": {"type": "boolean"}, "time_ratio": {"type": ["number", "null"]},
                                                           "storage_ratio": {"type": ["number", "null"]}, "within": {"type": ["boolean", "null"]},
+                                                          "near_limit": {"type": "boolean"}, "time_range": {"type": ["array", "null"], "items": {"type": "number"}},
                                                           "reason": {"type": "string"}}}
       }
     },
