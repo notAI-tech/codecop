@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codecop"
-version = "0.2.2"
+version = "0.2.3"
 readme = "README.md"
 description = "Find every database call in a repo, rank optimization candidates, and test fixes on a sandbox database."
 requires-python = ">=3.11"
