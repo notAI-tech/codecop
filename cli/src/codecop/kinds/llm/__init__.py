@@ -39,7 +39,7 @@ from pathlib import Path
 
 from .. import Kind, clientcode, finding, handoff_text, measure as kmeasure, outcome, proof, register
 from ..calls import rules as crules
-from . import ask as AK, batching as BT, cacheloop as CL, depends as D, fixes as F, framed as FR, offline as OF, prompt as P, remedies as RM, room as R, timeouts as TO, worth as W
+from . import ask as AK, batching as BT, cacheloop as CL, depends as D, fixes as F, framed as FR, judge as JG, offline as OF, prompt as P, remedies as RM, room as R, timeouts as TO, verify as VF, worth as W
 
 DEFAULTS = {"chars_per_token": 4.0, "wide_chars_per_token": 1.5, "min_cache_tokens": 1024, "min_gain_tokens": 1024,
             "reasoning_cap_tokens": 2048, "short_cap_tokens": 64, "max_sites": 50000, "max_callers": 50,
@@ -75,7 +75,9 @@ DEFAULTS = {"chars_per_token": 4.0, "wide_chars_per_token": 1.5, "min_cache_toke
             **BT.SETTINGS,      # model calls in loops, sync clients in async code (batching.py)
             **OF.SETTINGS,      # batch APIs for calls nobody waits for, long calls inline in a handler (offline.py)
             **AK.SETTINGS,      # the agent stage's (ask.py)
-            **W.SETTINGS}       # worth: which findings are listed first (worth.py)
+            **W.SETTINGS,       # worth: which findings are listed first (worth.py)
+            **VF.SETTINGS,      # the agent's check of the shown findings (verify.py)
+            **JG.SETTINGS}      # the agent's judge of every call site (judge.py)
 # The tags a finding of this kind carries (docs/kinds.md "the llm kind"): one per rule, its impact and the evidence.
 AREA = "Model calls"
 TAGS = {"limit_fails": ("Fails at output limit", "correctness"), "limit_default": ("Silently wrong at output limit", "correctness"),
@@ -556,12 +558,19 @@ class Llm(Kind):
         static = [c for c in cands if c.get("rule") != AK.RULE]
         out = [_model_words(self._finding(ctx, c), c) for c in static]
         asks = [c for c in cands if c.get("rule") == AK.RULE]
-        return unique_ids(out + (AK.findings(self, ctx, asks, static, out) if asks else []))
+        from .doubts import attach      # each finding's `check` and named `doubts`, from its own data (doubts.py)
+        return [attach(f) for f in unique_ids(out + (AK.findings(self, ctx, asks, static, out) if asks else []))]
 
     def worth(self, ctx, findings):
         """Each finding's `worth` (worth.py), read once heat has its entry points: a lower-value finding stays a finding,
         listed after the others."""
         W.mark(findings, ctx.root, settings_of(ctx.settings))
+
+    def recheck(self, ctx, findings, runner):
+        """The agent's judge of every call site (judge.py), then its check of the shown findings the judge did not settle
+        (verify.py), after worth: a refuted one is ranked low, an issue the judge adds is a finding."""
+        JG.run(self, ctx, findings, runner)
+        VF.run(self, ctx, findings, runner)
 
     def coverage(self, ctx, sites):
         """What was not looked at, as counts (unread.py): files in languages no reader of this kind reads that name a model
@@ -593,7 +602,7 @@ class Llm(Kind):
         tl = _timeout_line(ctx)
         bl = _loops_line(ctx)
         ol = _batch_line(ctx)
-        line = "; ".join(x for x in (unread.line(found), unread.frameworks_line(fw), rt, put, tl, bl, ol, AK.line(AK.summary(ctx.out_dir))) if x)
+        line = "; ".join(x for x in (unread.line(found), unread.frameworks_line(fw), rt, put, tl, bl, ol, AK.line(AK.summary(ctx.out_dir)), JG.line(JG.summary(ctx.out_dir)), VF.line(VF.summary(ctx.out_dir))) if x)
         return {"line": line, "not_read": found, "not_followed": fw, "not_followed_sites": queue, "set_aside": aside,
                 "read": sorted(unread.READ), **({"timeouts": tl} if tl else {}), **({"loops": bl} if bl else {}),
                 **({"batch": ol} if ol else {})} if line or queue else None
@@ -726,7 +735,7 @@ class Llm(Kind):
         more = caller_lines(f)
         if more:
             lines[-1:-1] = [f"Callers ({(f.get('llm') or {}).get('callers_total') or len(more)}): the fix is in the wrapper, here", *more]
-        lines[-1:-1] = view.agent_lines(f)
+        lines[-1:-1] = view.agent_lines(f) + JG.lines(f) + VF.lines(f)
         return "\n".join(lines)
 
     def report_html(self, ctx, findings):
@@ -1429,9 +1438,23 @@ def _asks_structure(s: dict) -> bool:
         and bool(s.get("structured"))
 
 
+def _model_built_in(root, s: dict, texts: dict) -> bool:
+    """The send's file builds its chat model in code (`OpenAiChatModel.builder()`): the framework's properties do not set it."""
+    f = s.get("file")
+    if f and f not in texts:
+        try:
+            texts[f] = (Path(root) / f).read_text(errors="replace").splitlines()
+        except (OSError, ValueError):
+            texts[f] = []
+    return bool(f) and bool(re.search(r"\b\w*Chat(?:Language)?Model\.builder\(\)|\bnew\s+\w+ChatModel\(", "\n".join(texts.get(f) or [])))
+
+
 def _struct_in_code(root, s: dict, texts: dict) -> bool:
     """The lines that build the request (the call and the 25 lines before it; the wrapper's too) ask for structured output."""
     from .jsontext import asks_structure
+    from . import clients as CLI
+    if root is not None and F._lang(s) in ("java", "kotlin") and CLI.json_mode_prop(root) and not _model_built_in(root, s, texts):
+        return True     # the injected chat model is configured for JSON output (application.properties / .yml)
     spots = [(s.get("file"), s.get("line"), s.get("end_line"))]
     if s.get("via"):
         spots.append((s["via"].get("file"), s["via"].get("line"), int(s["via"].get("line") or 0) + 12))

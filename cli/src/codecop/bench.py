@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 
 from . import __version__
 from . import blockers as blockers_mod, datagen, engines, fidelity, parts as parts_mod, relations as relations_mod, sizes
-from . import benchorder, resources as resources_mod, testdata
+from . import benchorder, livescan, resources as resources_mod, testdata
 from .access import query_filters
 from .datagen import REALISM, ProfileError, base_type, place_fixtures
 from .engines.base import Measurement, QueryError, SandboxError, split_limit
@@ -628,7 +628,8 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 loaded.append(entry)
                 on_event("table_loaded", f"{name}: {entry.get('rows', 0):,} rows (loaded before)",
                          {"fraction": fraction, "table": name, "ok": True, "rows": entry.get("rows", 0), "bytes_on_disk": entry.get("bytes_on_disk", 0),
-                          "reduced": "reduced_from" in entry, "done": len(loaded), "total": len(rank["table_definitions"]), "reused": True})
+                          "reduced": "reduced_from" in entry, "done": len(loaded), "total": len(rank["table_definitions"]), "reused": True,
+                          **livescan.table_facts(entry, fraction)})
                 continue
         try:
             real_rpm = ((real_tables or {}).get(name) or {}).get("rows_per_mark")
@@ -669,6 +670,7 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                 continue
             types = sb.column_types(name)
             wanted = testdata.target_rows(sb, name, sandbox_rows(prof["rows"], capped_max_rows(sb, name, max_rows), fraction, least))
+            entry.update(planned_rows=wanted, **({"disk_share": round(factors[name], 4)} if factors.get(name, 1.0) < 1 else {}))
             if (getattr(sb, "row_caps", None) or {}).get(name):
                 entry["byte_capped"] = dict(sb.row_caps[name])
             copies = copies_of(sb, rank, name)
@@ -677,6 +679,7 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
             rows = fit_rows(shared, prof["columns"], free, copies, realism, prof.get("fixtures"), row_bytes.get(name))
             if keep_rows and keep_rows.get(name):
                 rows = min(keep_rows[name], rows) if only is None else keep_rows[name]
+                entry["planned_rows"] = rows        # the rows an earlier load of the run settled on
             if rows < wanted:
                 entry["reduced_from"] = wanted
                 log(f"[yellow]{name}: {wanted:,} rows would not fit in the sandbox's free disk; generating {rows:,}[/yellow]")
@@ -874,7 +877,7 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
         on_event("table_loaded", f"{name}: {entry.get('rows', 0):,} rows" if entry["ok"] else f"{name}: not loaded",
                  {"fraction": fraction, "table": name, "ok": entry["ok"], "rows": entry.get("rows", 0),
                   "bytes_on_disk": entry.get("bytes_on_disk", 0), "reduced": "reduced_from" in entry,
-                  "done": len(loaded), "total": len(rank["table_definitions"])})
+                  "done": len(loaded), "total": len(rank["table_definitions"]), **livescan.table_facts(entry, fraction)})
     if hasattr(sb, "drop_relation_maps"):
         sb.drop_relation_maps()
     loaded.sort(key=lambda t: position.get(t["name"], len(position)))       # reported in the order the definitions are listed
@@ -1514,7 +1517,9 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         m = rec.get("measurement") or {}
         on_event("variant", f"{cand['finding']} {v['kind']}: {rec['verdict']}",
                  {"finding": cand["finding"], "index": i, "kind": v["kind"], "verdict": rec["verdict"],
-                  "read_rows": m.get("read_rows"), "read_bytes": m.get("read_bytes")})
+                  "read_rows": m.get("read_rows"), "read_bytes": m.get("read_bytes"),
+                  "duration_ms": round(m["duration_ms"], 1) if isinstance(m.get("duration_ms"), (int, float)) else None,
+                  "results_match": rec.get("results_match")})
     if pooled:
         out["baseline"].update(resources_mod.baseline_fields(pooled, out["baseline"].get("cpu_kind") or ""))
         out["baseline"]["noisy"] = resources_mod.noisy(sb)
@@ -2079,7 +2084,8 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                             # after the advisor's indexes were measured on this group (their large-tenant verdicts, tenantcurve.py)
                             with timer.time("large_tenant"):
                                 try:
-                                    tenantcurve.measure_findings(sb, g_rank, g_findings, g_tables, profile, tenant_choice, settings, log, tenant_state)
+                                    tenantcurve.measure_findings(sb, g_rank, g_findings, g_tables, profile, tenant_choice, settings, log, tenant_state,
+                                                                 on_event=on_event)
                                 except Exception as e:      # noqa: BLE001 -- the stage never fails the scan; said in its counts
                                     log(f"large tenant: this group not measured ({str(e).splitlines()[0][:160] if str(e) else type(e).__name__})")
                                     tenant_state["groups_failed"] = tenant_state.get("groups_failed", 0) + 1
@@ -2093,8 +2099,11 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
                         left_s = spent_s * max(units_total - units_done, 0) / max(units_done, 1)
                         log(f"progress: scale {fraction:g}, load group {g_index}: {spent_s / 60:.0f} min of sandbox time so far, "
                             f"about {left_s / 60:.0f} min left ({units_done} of {units_total} candidate-scales)")
-                        on_event("progress", f"{spent_s / 60:.0f} min so far, about {left_s / 60:.0f} min left",
-                                 {"elapsed_s": round(spent_s), "left_s": round(left_s), "done": units_done, "total": units_total})
+                        # under a minute reads "under 1 min", not "0 min"; nothing done yet: no time left is projected
+                        mins = lambda s: "under 1 min" if s < 60 else f"{s / 60:.0f} min"     # noqa: E731
+                        on_event("progress", f"{mins(spent_s)} so far" + (f", about {mins(left_s)} left" if units_done else ""),
+                                 {"elapsed_s": round(spent_s), "left_s": round(left_s) if units_done else None, "done": units_done,
+                                  "total": units_total})
                         seen = {t["name"] for t in g_tables}
                         tables = [t for t in tables if t["name"] not in seen] + g_tables
                         findings += g_findings
@@ -2184,6 +2193,7 @@ def run(rank: dict, profile: dict, *, max_rows: int = 2_000_000, scales: tuple[f
             log(f"[yellow]{len(sb.filled_reads)} measured statement(s) named a column that held filler: see filled_reads in bench.json[/yellow]")
         if getattr(sb, "stripped", None):
             result["stripped"] = sorted(set(sb.stripped))
+        testdata.note_bench(sb, rank, result)      # what each table was filled to, for the saved record
         td = testdata.summary(sb)
         if td:
             # the data this run was measured on: a copy of the saved test data, or loaded from empty (testdata.py)
@@ -2317,11 +2327,12 @@ def close_kept(seal: bool = True, switching: bool = False) -> None:
     unsealed, and the next sandbox of the engine starts on its own copy (testdata.detach)."""
     sb, KEPT["sb"], KEPT["key"] = KEPT.get("sb"), None, None
     if sb is not None:
-        if seal and not switching:
-            try:
-                testdata.finish(sb, log=KEPT.get("log") or (lambda msg: None))      # saved test data: sealed, record written
-            except Exception as e:      # noqa: BLE001 -- the scan's results stand without it
-                (KEPT.get("log") or (lambda msg: None))(f"[yellow]saved test data not kept: {type(e).__name__}: {str(e)[:200]}[/yellow]")
+        try:
+            # saved test data: sealed and the record written; a sandbox let go unsealed still writes what it filled
+            testdata.finish(sb, log=KEPT.get("log") or (lambda msg: None), unsealed="" if seal and not switching else
+                            "replaced by another sandbox before the scan ended" if switching else "the sandbox was lost")
+        except Exception as e:      # noqa: BLE001 -- the scan's results stand without it
+            (KEPT.get("log") or (lambda msg: None))(f"[yellow]saved test data not kept: {type(e).__name__}: {str(e)[:200]}[/yellow]")
         try:
             sb.__exit__(None, None, None)
         except Exception:       # noqa: BLE001 -- stopping a sandbox that is already gone

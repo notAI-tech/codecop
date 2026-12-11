@@ -31,6 +31,9 @@ def scan_env(ctx) -> dict[str, str]:
     """Placeholders only: the gateway replaces them with the real credentials on the way out."""
     env = {
         "CODECOP_EVENTS_FILE": "/out/events.jsonl",
+        # the out dir may be the repository's state volume, shared by its jobs: the CLI continues the server run it left
+        # in run.json only for the same job, so a later job (a top-up, a scan after a cancelled one) gets its own run
+        "CODECOP_JOB_ID": str(ctx.job.get("id") or ""),
         "DOCKER_HOST": "tcp://gateway:2375",
         "CODECOP_SANDBOX_NETWORK": ctx.networks["sbx"],
         # the CLI's own sandbox caps, told the job's share (the Docker filter enforces it whatever the CLI asks)

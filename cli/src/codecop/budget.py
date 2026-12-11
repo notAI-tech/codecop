@@ -991,7 +991,10 @@ def plan(items: list[dict], budget: float | None, estimator: Estimator, *, concu
     """The run's plan: the queue in value order, its estimate by kind, and which items fit the budget.
 
     Items are taken in value order while the middle of their estimate fits what the budget leaves after `reserve` (the
-    review's, sceptic.reserve: kept first, in the total); the asks before the lead proofs up to `discovery_share`. Items that are asked in one call together (`group`) fit as a whole or not at all."""
+    review's, sceptic.reserve: kept first, in the total); the asks before the lead proofs up to `discovery_share`. Items that are asked in one call together (`group`) fit as a whole or not at all.
+    When the room left after `reserve` is under min_call_usd, no item of a step whose calls start only with that much
+    left (call_floor: not the small calls) fits: the run would start none of its calls. Above it, which call starts
+    first is the run's order, and what a call holds and does not spend is given back, so items fit by their estimate."""
     queue = sorted(items, key=value_key)
     for i, it in enumerate(queue):
         lo, hi = estimator.range(it["step"], it["units"])
@@ -1026,6 +1029,7 @@ def plan(items: list[dict], budget: float | None, estimator: Estimator, *, concu
     # everything else in value order (the proofs first) with what is left
     asks_room = None if budget is None else budget * float(estimator.s.get("discovery_share") or 0.0)
     used, asks, picked = 0.0, 0.0, set()
+    no_call = room is not None and room < float(estimator.s.get("min_call_usd") or 0.0) - 1e-9
     pr, proof_first = pr_scan(), [True]
     first_used = 0.0
     # a full scan: the questions' share (what of discovery_share the questions in value order need) and the first proof are
@@ -1076,6 +1080,8 @@ def plan(items: list[dict], budget: float | None, estimator: Estimator, *, concu
                 members[0]["shrunk_to_usd"] = mid
             if room is not None and used + mid > room + 1e-9:
                 continue
+            if no_call and members[0]["step"] not in SMALL_CALLS and members[0]["step"] not in SIZED_STEPS:
+                continue        # its call would not start (call_floor)
             if first_pass and is_ask and asks_room is not None and asks + mid > asks_room + 1e-9:
                 continue
             used += mid
@@ -1482,7 +1488,54 @@ def summary(run: Run | None, p: dict | None, findings: dict | None, after_queue:
         "not_asked_items_more": max(len(after_queue) - 500, 0),
         **({"ledger_total_usd": earlier_total} if earlier_total is not None else {}),
     }
-    return out
+    earlier = same_run_sessions(run) if run is not None else []
+    return whole_run(out, earlier, continued=bool(run.record.get("continued_usd"))) if earlier else out
+
+
+def spent_by_run(ledger: dict, reported_to: str) -> float:
+    """What the ledger's sessions that reported to this server run spent (a resumed session plans with the rest)."""
+    return round(sum(float(c.get("cost_usd") or 0) for r in ledger.get("runs") or [] if reported_to and r.get("reported_to") == reported_to
+                     for c in r.get("calls") or [] if isinstance(c, dict)), 4)
+
+
+def same_run_sessions(run: Run) -> list[dict]:
+    """The ledger's earlier sessions that reported to the same server run as this one (record `reported_to`, the live
+    run id): a scan resumed after a crash or a retry continues its run, and that run's money is every session's. A session
+    that reported nowhere, or to another run (a top-up's own run), is not counted here."""
+    key = run.record.get("reported_to")
+    if not key:
+        return []
+    return [r for r in run.ledger.get("runs") or [] if r is not run.record and r.get("reported_to") == key]
+
+
+def whole_run(out: dict, earlier: list[dict], *, continued: bool = False) -> dict:
+    """The summary of this session with the earlier sessions of the same server run added: spent, calls, steps, items
+    judged and the budgets each session was given. The bundle replaces the run's figures, so they must cover all of it;
+    `sessions` keeps this session's own spend and budget apart. `continued`: this session was given what the run's budget
+    left (a resume, cli._scan), so the run's budget is that plus what the earlier sessions spent, not a sum of budgets.
+    Answers the earlier sessions paid for are counted as judged, not again as reused."""
+    calls = [c for r in earlier for c in r.get("calls") or [] if isinstance(c, dict)]
+    before = sum(float(c.get("cost_usd") or 0) for c in calls)
+    done = [c for c in calls if c.get("status") == "done"]
+    by_step = dict(out["spent_by_step"])
+    for c in calls:
+        step = c.get("step") or "other"
+        by_step[step] = round(by_step.get(step, 0.0) + float(c.get("cost_usd") or 0), 6)
+    budgets = [float(r["budget_usd"]) for r in earlier if isinstance(r.get("budget_usd"), (int, float))]
+    spent = round(out["spent_usd"] + before, 4)
+    paid_before = sum(int(c.get("items") or 0) for c in done)
+    judged = out["judged_items"] + paid_before
+    budget = out["budget_usd"]
+    if budget is not None:
+        budget = round(budget + (before if continued else sum(budgets)), 2)
+    whole = {**out, "spent_usd": spent, "spent_by_step": by_step, "calls": out["calls"] + len(done),
+             "calls_failed": out["calls_failed"] + sum(1 for c in calls if c.get("status") == "failed"),
+             "budget_usd": budget, "reused_items": max(out["reused_items"] - paid_before, 0),
+             "judged_items": judged, "cost_per_judged_item_usd": round(spent / judged, 4) if judged and spent else None,
+             "sessions": {"count": len(earlier) + 1, "this_usd": out["spent_usd"], "this_budget_usd": out["budget_usd"]}}
+    if out["cost_per_verified_fix_basis"] == "this run" and out["verified_fixes"]:
+        whole["cost_per_verified_fix_usd"] = round(spent / out["verified_fixes"], 2) if spent else None
+    return whole
 
 
 def budget_reason(s: dict) -> str:

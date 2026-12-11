@@ -85,7 +85,22 @@ NUM = r"\d[\d_]*(?:\.\d+)?"
 # A deadline wrapped around the call (asyncio.wait_for / asyncio.timeout, a Promise.race with a timer, a Rust
 # tokio::time::timeout, Kotlin withTimeout): group 1 is its value when written there
 DEADLINE = re.compile(r"asyncio\.wait_for\([^\n]*?timeout\s*=\s*([\w.]+)|asyncio\.wait_for\([\s\S]{0,600}?\btimeout\s*=\s*([\w.]+)|asyncio\.timeout\(\s*([\w.]+)|\btokio::time::timeout\(\s*([^,]+),|"
-                      r"\bwithTimeout(?:OrNull)?\(\s*([\w.]+)|Promise\.race\(\s*\[[^\]]*(?:timeout|setTimeout)()")
+                      r"\bwithTimeout(?:OrNull)?\(\s*([\w.]+)|Promise\.race\(\s*\[[^\]]*(?:timeout|setTimeout)()|"
+                      r"asyncio\.wait_for\(\s*(?:await\s+)?[\w.]+\((?:[^()]|\([^()]*\))*\)\s*,\s*([\w.]+)\s*\)")
+# Rust: tokio's timeout imported and called bare (`use tokio::time::timeout;` ... `timeout(Duration::..., call).await`)
+RS_TIMEOUT_USE = re.compile(r"^\s*use\s+tokio::time::(?:timeout\s*;|\{[^}]*\btimeout\b[^}]*\}|self\s*;)|^\s*use\s+tokio::time\s*;", re.M)
+RS_TIMEOUT_BARE = re.compile(r"(?<![\w.:])(?<!fn )(?:time::)?timeout\(\s*([^,]+),")
+
+
+def _deadline(near: str, text: str, lang: str):
+    """The deadline wrapped around the call in `near` (DEADLINE), or for Rust a bare `timeout(d, call)` when the file
+    (`text`) imports tokio's; None when there is none."""
+    m = DEADLINE.search(near)
+    if m or lang != "rust" or not RS_TIMEOUT_USE.search(text):
+        return m
+    return RS_TIMEOUT_BARE.search(near)
+
+
 # A Go http.Client (or its transport) with a timeout of its own
 CLIENT_TIMEOUT = r"http\.Client\{[^}]*\bTimeout\s*:|\.Timeout\s*=\s*\S|ResponseHeaderTimeout\s*:"
 
@@ -205,7 +220,7 @@ GROWS = re.compile(r"\*\*|<<|\bpow\b|Math\.pow|backoff|expo|jitter|random|\batte
                    r"\bretr\w*\s*\*|\*\s*\(?\s*\w*retr|\bi\s*\*|\*\s*i\b|\bdelay\s*\*=|\bwait\s*\*=", re.I)
 CHECKS_KIND = re.compile(r"status|\b429\b|\b5\d\d\b|RateLimit|rate_limit|Timeout|Connection|retryable|Retryable|retriable|Retriable|\bshould_retry\b|Overloaded|overloaded|"
                          r"isinstance\(|instanceof\b|errors\.(?:As|Is)\(|StatusCode|\.code\b|ErrorKind|is_timeout|is_connect|"
-                         r"TooManyRequests|ServiceUnavailable|InternalServerError")
+                         r"TooManyRequests|ServiceUnavailable|InternalServerError|[Tt]ransient|TRANSIENT|[Rr]etriable|RETRYABLE|RETRIABLE")
 RETRY_DECOR = re.compile(r"^\s*@(?:[\w.]+\.)?(?:retry\w*|\w*_retry|on_exception|on_predicate)\b")
 RETRY_CALL = re.compile(r"(?<![\w])(?:\w*[Rr]etry(?!Policy|Config|Options|After|able|Count|Delay)\w*|\w*_retry\w*|backoff\.\w+|"
                         r"exponentialBackoff)\s*(?:::<[^>]*>|\[[^\]]*\])?\(")
@@ -659,9 +674,9 @@ class Reader:
                     hit, on, val = self._named(ls, call, tk, lang, c, (hit, on, val))
                     out.update(timeout=val if on else None, timeout_from=f"the call ({f}:{line})", timeout_set=on)
             if rk:
-                m = re.search(rk + r"\s*\(?\s*(\d+)", call)
-                if m:
-                    out.update(retries=_retries(m, c), retries_from=f"the call ({f}:{line})")
+                r = self._retry_opt(call, rk, c, ls, lang)
+                if r is not None:
+                    out.update(retries=r, retries_from=f"the call ({f}:{line})")
         m = re.search(r"(\w+)\([^()]*?(?:\([^()]*\)[^()]*?)*,\s*&?(?:self\.)?(\w*(?:TIMEOUT|[Tt]imeout)\w*)\s*[,)]", win)
         if s.get("how") == "http" and m and not out.get("timeout_set"):
             # the request goes through a helper that is handed a timeout: the helper applies it to the request
@@ -670,8 +685,7 @@ class Reader:
             vals = []
             for g, n, sp in spans:
                 hit, on, val = _scaled(_opt_value(sp, tk, lang), c) if tk else (False, False, None)
-                m = re.search(rk + r"\s*\(?\s*(\d+)", sp) if rk else None
-                vals.append(((hit, on, val), _retries(m, c) if m else None, f"{g}:{n}"))
+                vals.append(((hit, on, val), self._retry_opt(sp, rk, c, _lines(self.root, g), lang) if rk else None, f"{g}:{n}"))
             kinds = {(h, o, v) for (h, o, v), _, _ in vals}
             if len(kinds) > 1:
                 out["several"] = len(vals)       # clients built differently: the first one in the send's file, or not read
@@ -696,9 +710,9 @@ class Reader:
                 hit, on, val = self._named(ls, win, tk, lang, c, _scaled(_opt_value(win, tk, lang), c))
                 out.update(timeout=val if on else None, timeout_from=f"the call ({f}:{line})", timeout_set=on)
             if rk and re.search(rk, win):
-                m = re.search(rk + r"\s*\(?\s*(\d+)", win)
-                if m:
-                    out.update(retries=_retries(m, c), retries_from=f"the call ({f}:{line})")
+                r = self._retry_opt(win, rk, c, ls, lang)
+                if r is not None:
+                    out.update(retries=r, retries_from=f"the call ({f}:{line})")
         if cid == "async_openai" and spans and not out.get("timeout_set"):
             return {"not_read": "the HTTP client is handed in from elsewhere", "id": cid}
         if c.get("ctx") and out["timeout"] is None and not out.get("timeout_set"):
@@ -728,7 +742,7 @@ class Reader:
             out["timeout_from"] = "http.DefaultClient (no timeout)"
         fn = _func(ls, line - 1, lang)
         near = "\n".join(ls[max(fn[0] if fn else line - 15, line - 30):min(line + 8, fn[1] + 1 if fn else line + 3, len(ls))])
-        m = DEADLINE.search(near)
+        m = _deadline(near, "\n".join(ls), lang)
         if m and not out.get("timeout_set"):      # a deadline wrapped around the call: it bounds the wait whatever the client's
             val = next((g for g in m.groups() if g), "")
             got = seconds(val, "typescript" if lang == "kotlin" else lang) if val else (True, None)
@@ -756,6 +770,29 @@ class Reader:
             out.pop("timeout_unknown", None)
         out["has_timeout"] = out["timeout"] is not None or bool(out.get("timeout_set"))
         return out
+
+    def _retry_opt(self, span: str, rk: str, c: dict, ls: list[str], lang: str) -> int | None:
+        """Retries the client's option sets in `span`: a number, or a constant named in capitals (`maxRetries:
+        MODEL_CALL_MAX_RETRIES`) assigned a number in the file or, one value everywhere, in another file of the language."""
+        m = re.search(rk + r"\s*\(?\s*(\d+)", span)
+        if m:
+            return _retries(m, c)
+        m = re.search(rk + r"\s*\(?\s*([A-Z][A-Z0-9_]{2,})\b(?!\s*[.(\[])", span)
+        if not m:
+            return None
+        got = _resolve(ls, m.group(1))
+        if not got or got[0] != "num":
+            key = ("const", m.group(1), lang)
+            if key not in self._memo:
+                dfn = re.compile(rf"^\s*(?:export\s+)?(?:const|let|var|val|(?:(?:public|private|static|final)\s+)+\w+)\s+"
+                                 rf"{re.escape(m.group(1))}\s*(?::\s*\w+)?\s*=\s*({NUM})\s*;?\s*(?://.*)?$")
+                vals = {d.group(1) for g in self.files(lang) if not TESTISH.search(g) for x in _lines(self.root, g) for d in [dfn.match(x)] if d}
+                self._memo[key] = _number(vals.pop()) if len(vals) == 1 else None
+            got = ("num", self._memo[key]) if self._memo[key] is not None else None
+        if not got or got[1] is None:
+            return None
+        n = int(got[1])
+        return max(n - 1, 0) if c.get("rattempts") else n
 
     def _named(self, ls, span: str, tk, lang, c, got: tuple) -> tuple:
         """A timeout written as a name (`timeout=self._timeout`, `timeout: CHAT_TIMEOUT_MS`): its value from the file, or
@@ -868,7 +905,7 @@ class Reader:
         for g, k in calls:
             gl = _lines(self.root, g)
             near = "\n".join(gl[max(k - 3, 0):k + 4])
-            if DEADLINE.search(near):
+            if _deadline(near, "\n".join(gl), lang):
                 continue
             if lang == "go":
                 up = _func(gl, k, lang)

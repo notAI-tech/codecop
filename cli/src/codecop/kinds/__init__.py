@@ -50,8 +50,9 @@ LEVELS = ("replay", "snippet", "function")
 LEVEL_WORDS = {"replay": "replayed call (CodeCop's harness, the library, generated inputs)", "snippet": "lifted snippet",
                "function": "your function"}
 RAN_KEYS = ("what", "file", "lines", "spans", "sha256", "image", "libs", "missing", "audit", "runtime")
-# Where the size a proof was measured at came from (expected.py): a learning, a line of the code, or a stated default
-SIZED_BY = ("note", "code", "default")
+# Where the size a proof was measured at came from (expected.py): a learning, a line of the code, a stated default, or a
+# table's row count known for real (the real catalog, or the data profile's count from it or from the user)
+SIZED_BY = ("note", "code", "default", "catalog", "profile")
 # Reason codes every kind may use without a prefix, with the state each belongs to.
 GENERIC_REASONS = {
     "verified": "fixed",                    # measured: the fix gains beyond the spread, and the sameness check held
@@ -672,6 +673,16 @@ def option_lines(options: list, ident: str = "") -> list[str]:
 
 
 LOWER_VALUE = "Lower value"     # a finding its kind rates `worth.level` low: real, likely not worth doing first
+MAY_BE_WRONG = "May be wrong"   # a finding its kind rates `worth.level` medium: a real pattern with a named doubt
+
+
+def check_lines(f: dict) -> list[str]:
+    """A finding's named doubts and what to check before fixing it (the llm kind's doubts.py), when it carries them."""
+    ds = [d for d in f.get("doubts") or [] if isinstance(d, dict) and d.get("why")]
+    out = [f"{MAY_BE_WRONG} because {d['why']}. Check: {d.get('check') or f.get('check') or ''}".rstrip(" :") for d in ds]
+    if isinstance(f.get("check"), str) and f["check"]:
+        out.append(f"Check before fixing: {f['check']}")
+    return out
 
 
 def handoff_text(f: dict) -> str:
@@ -694,6 +705,7 @@ def handoff_text(f: dict) -> str:
     w = f.get("worth") if isinstance(f.get("worth"), dict) else {}
     if w.get("level") == "low":     # still a finding, listed after the others (docs/kinds.md, Worth)
         lines.append(f"Worth: {LOWER_VALUE.lower()}" + (f" ({w['why']})" if w.get("why") else ""))
+    lines += check_lines(f)
     h = f.get("heat") if isinstance(f.get("heat"), dict) else None
     if h and h.get("words"):
         lines.append(f"How often it runs: {h['words']} [{h.get('source') or 'none'}, {h.get('confidence') or 'low'} confidence]")

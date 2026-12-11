@@ -73,6 +73,21 @@ def prop(root, key: str) -> str | None:
     return m.group(1) if m else None
 
 
+# JSON mode set in the configuration a JVM framework builds its chat model from (Spring AI
+# `spring.ai.openai.chat.options.response-format.type=JSON_OBJECT`, `spring.ai.ollama.chat.options.format=json`,
+# quarkus-langchain4j / langchain4j starters `...chat-model.response-format=json_object`); YAML read loosely
+JSON_MODE_PROP = re.compile(r"(?im)^\s*(?:spring\.ai\.[\w.-]*chat\.options|(?:quarkus\.)?langchain4j\.[\w.-]*chat-model)\."
+                            r"(?:response-format(?:\.type)?|format)\s*[=:]\s*[\"']?json")
+JSON_MODE_YAML = re.compile(r"(?im)^\s*(?:response-format|format)\s*:\s*(?:\n\s*type\s*:\s*)?[\"']?json")
+JSON_MODE_YAML_ROOT = re.compile(r"(?m)^\s*(?:langchain4j|ai)\s*:\s*$")
+
+
+def json_mode_prop(root) -> bool:
+    """The framework's chat model is configured for JSON output in application*.properties / .yml."""
+    txt = _texts(root, PROPS)
+    return bool(JSON_MODE_PROP.search(txt) or JSON_MODE_YAML.search(txt) and JSON_MODE_YAML_ROOT.search(txt))
+
+
 def _ctor_no_retry(text: str) -> bool:
     """The file builds a Spring AI OpenAI / Anthropic model with `new OpenAiEmbeddingModel(..)` (chat too) whose arguments
     name no RetryTemplate, and builds none with a builder."""

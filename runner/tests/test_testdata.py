@@ -39,7 +39,9 @@ class Docker:
         return subprocess.CompletedProcess(args, 0, out, "")
 
     def copy_out(self, container, path):
-        return dict(self.out_files)
+        # as `docker cp <path>`: the files under path, named from the path's last part on (that part cut, as dk does)
+        rel = path[len("/out"):].strip("/")
+        return {k[len(rel) + 1:] if rel else k: v for k, v in self.out_files.items() if not rel or k.startswith(rel + "/")}
 
 
 class Sink:
@@ -108,10 +110,13 @@ def test_a_sealed_changed_copy_replaces_the_saved_one_after_a_default_branch_sca
     job = td.JobTestData(Ctx(d), store)
     job.before_scan()
     d.out_files = {"postgres/testdata/database-postgres.json": json.dumps({**sealed_record(""), "changed": True, "run": "job_1",
-                                                         "size_bytes": 2_000_000}).encode()}
+                                                         "size_bytes": 2_000_000}).encode(),
+                   # another engine's run of the same scan started a PostgreSQL sandbox of its own: never the saved copy
+                   "clickhouse/testdata/database-postgres.json": json.dumps({**sealed_record(""), "changed": True, "run": "job_1",
+                                                                             "size_bytes": 5}).encode()}
     report = job.after_scan(True)
     rec = store.read("7", "postgres")
-    assert rec["volume"].startswith("qr-1.abc-7-td-postgres-") and rec["state"] == "sealed"
+    assert rec["volume"].startswith("qr-1.abc-7-td-postgres-") and rec["state"] == "sealed" and rec["size_bytes"] == 2_000_000
     assert "qr-saved-pg" not in d.volumes and rec["volume"] in d.volumes
     assert d.volumes[rec["volume"]]["codecop.role"] == "testdata" and "codecop.job" not in d.volumes[rec["volume"]]
     assert report and report[0]["id"].startswith("td_") and report[0]["tables"][0]["name"] == "users"

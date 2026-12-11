@@ -323,6 +323,24 @@ def test_limit_fix_options_contract(tmp_path, cap, after, first):
     if item:
         assert all(set(o) <= set(item["properties"]) and set(item["required"]) <= set(o) for o in opts)
     assert "Apply option 1" in k.handoff({**f, "finding": "LM-001"})
+    # check and doubts (findings[].check, findings[].doubts): every finding carries the rule's question; doubts as the schema has them
+    props = schema["$defs"]["finding"]["properties"]
+    assert isinstance(f["check"], str) and f["check"] and isinstance(f["doubts"], list)
+    assert all(set(d) == set(props["doubts"]["items"]["required"]) for d in f["doubts"])
+
+
+@pytest.mark.parametrize("rule,doubt,want", [
+    ("timeout_none", False, "high"),
+    ("timeout_none", True, "medium"),        # a real pattern with a named doubt: shown, with what to check
+    ("limit_cut", True, "low"),              # a low signal (experimental rule) wins over medium
+])
+def test_worth_medium_is_high_with_a_named_doubt(rule, doubt, want):
+    from codecop.kinds.llm import doubts, worth
+    f = {"rule": rule, "llm": {"rule": rule}, "severity": "low", "site": {"file": "app/x.py", "line": 1},
+         "heat": {"basis": [{"code": "http_route"}]}, "doubts": []}
+    if doubt:
+        doubts.add_doubt(f, "c", "why", "check")
+    assert worth.assess(f)["level"] == want
 
 
 LOOPS_PY = '''

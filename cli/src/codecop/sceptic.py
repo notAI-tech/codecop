@@ -804,12 +804,30 @@ def ask(findings: list[dict], root: Path, runner, store, settings: dict, concurr
                 **({"noticed": noticed(root, raw)} if noticed(root, raw) else {}),
                 "model": getattr(result, "model", "") or settings["model"]})
             count(asked=1)
+        from . import livescan
+        livescan.progress("final_check", "final_check", stats["asked"], None, "results")
 
     with ThreadPoolExecutor(max_workers=max(int(concurrency or 1), 1)) as pool:
         list(pool.map(one, todo))
     stats["seconds"] = round(time.monotonic() - began, 1)
     stats["cost_usd"] = round(stats["cost_usd"], 4)
     return stats
+
+
+def stored_reviews(out_dir: Path | None) -> dict:
+    """{"wins": n, "problems": n}: the findings of the out dir's last findings.json the review answered (`apply` kept its
+    answers on them, `review.answers`). A top-up of the same commit rebuilds the same findings from the same files, so
+    their stored answers are reused and the money kept for the review leaves them out. Zero when there is nothing to read."""
+    from . import showgate
+    out = {"wins": 0, "problems": 0}
+    try:
+        data = json.loads((Path(out_dir) / "findings.json").read_text())
+        for f in data.get("findings") or []:
+            if isinstance(f, dict) and isinstance(f.get("review"), dict) and f["review"].get("answers"):
+                out["problems" if showgate.path_of(f) == "problem" else "wins"] += 1
+    except Exception:       # noqa: BLE001 -- an estimate's input: without it the reserve counts every finding, as before
+        return {"wins": 0, "problems": 0}
+    return out
 
 
 def apply(data: dict, root: Path, out_dir: Path | None, config: dict | None = None, runner=None, concurrency: int = 1,
@@ -826,6 +844,8 @@ def apply(data: dict, root: Path, out_dir: Path | None, config: dict | None = No
     fixes = [f for f in mine if would_be_proven(f)]
     gated = [f for f in mine if not would_be_proven(f) and showgate.path_of(f)]
     findings = fixes + gated
+    from . import livescan      # the scan page: each measured result, then the final check's verdict on it
+    livescan.measured(mine)
     store = verdicts.Store(out_dir)
     # the measured fixes keep the "measured before" lists (and so the stored answers) they had before the gate widened the review
     before = {**earlier(findings), **earlier(fixes)}
@@ -871,8 +891,10 @@ def apply(data: dict, root: Path, out_dir: Path | None, config: dict | None = No
                 + (f" ({len(rest)} not this change's: with the money left)" if rest and sc else ""))
         from .ctxgate import context_of
         cut = todo[:st["max_findings"]]
-        stats = ask(cut[:len(mine)], root, runner, store, st, concurrency, log, before, context_of(root, out_dir),
-                    later=cut[len(mine):])
+        with livescan.passing("final_check", "final_check", "Final check", unit="results"):
+            livescan.progress("final_check", "final_check", 0, len(cut), "results", force=True)
+            stats = ask(cut[:len(mine)], root, runner, store, st, concurrency, log, before, context_of(root, out_dir),
+                        later=cut[len(mine):])
     if runner is not None and unasked:
         stats["skipped"] = list(stats.get("skipped") or []) + [id(f) for f in unasked]     # their area is not this scan's
     asked_now = {id(f) for f in todo}
@@ -892,6 +914,7 @@ def apply(data: dict, root: Path, out_dir: Path | None, config: dict | None = No
         if got is not None and got.get("reason") == SET_ASIDE:
             name = "set_aside"      # also a fix whose output differs (output_differs), whatever else the answers said
         counts[name] = counts.get(name, 0) + 1
+        livescan.checked(f, name, got)
         if review:
             f["review"] = {**review, "verdict": name}
         if got is not None:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+from . import livescan
 
 
 def census_cmd(
@@ -49,6 +50,7 @@ def census_cmd(
     print(json.dumps(c, indent=1) if as_json else census.line(c))
 
 
+@livescan.passing("code", "census", "Listing the server code")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, agent: str, log) -> None:
     """In a paid scan, before the hunts: the census of the files that changed since the cached one (its entry points join
     the reading plan); a scan limited to areas reads their files only, a pull request's scope none. Through the run's budget; a failure leaves the scan as it was."""

@@ -612,9 +612,11 @@ def budget_s(cfg: dict, state: dict) -> float:
 
 
 def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[dict], profile: dict, choice: dict,
-                     settings: dict | None, log, state: dict) -> None:
+                     settings: dict | None, log, state: dict, on_event=None) -> None:
     """The large-tenant curve of every statement of this load group bound to the chosen column (see the module doc).
-    `state`: the run's counts, carried across groups ({measured, statements, not_measured: {why: n}})."""
+    `state`: the run's counts, carried across groups ({measured, statements, not_measured: {why: n}}). `on_event`: the
+    bench's live events (`tenant_progress`, at most one every PROGRESS_EVERY_S seconds and the last), so a stage that can
+    take many minutes is not silent on the run page."""
     from . import bench as B
     from . import winrules
     cfg = cfg_of(settings)
@@ -672,6 +674,7 @@ def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[di
     kinds = _kinds(profile)
     growers: dict[str, Grower] = {}
     began = time.monotonic()
+    sent = {"at": 0.0, "done": 0}         # the last tenant_progress event sent (_progress)
     for t, column in wanted:
         name = next((n for n in loaded if _bare(n) == _bare(t)), None)
         if name is None or _bare(t) in growers:
@@ -742,11 +745,15 @@ def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[di
                 log(f"large tenant: {size:,} rows not grown: about {need / 1e6:,.0f} MB, over {float(cfg['tenant_disk_share']):.0%} "
                     f"of the free disk ({free / 1e6:,.0f} MB; setting tenant_disk_share)")
                 state.setdefault("sizes_not_grown", {})[str(size)] = "disk"
+                for k, g in ready.items():      # the saved test data record says where each table stopped and why
+                    if k in needed and not g.why:
+                        g.asked, g.stop_note = size, f"disk: about {need / 1e6:,.0f} MB, over the tenant_disk_share of the free disk"
                 break
             t_grow = time.monotonic()
             for k, g in ready.items():
                 if g.why or k not in needed:
                     continue
+                g.asked = size          # the size this table was last asked to reach (saved test data record)
                 try:
                     if not g.grow_to(size):
                         g.why = f"fewer_rows ({g.rows:,} of {size:,})"
@@ -782,6 +789,8 @@ def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[di
                     stopped.add(c["finding"])      # over the time limit (or failed) at this size: not run at larger ones
             if not at_size:
                 break
+            _say(on_event, "tenant_size", f"large tenant: {at_size} of {len(todo)} statements measured at {size:,} rows for one tenant",
+                 {"size": size, "statements": at_size, "total": len(todo), "elapsed_s": round(time.monotonic() - began)})
         # the variants at the largest size the tables reached
         for c, rec, bound in todo:
             curve = curves.get(c["finding"]) or []
@@ -829,10 +838,15 @@ def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[di
             state.setdefault("shapes", {})[k] = state.get("shapes", {}).get(k, 0) + 1
             state["measured"] = state.get("measured", 0) + 1
             log(f"{c['finding']} {line(out)}")
+            _progress(on_event, todo, c, column, began, sent)
+        _progress(on_event, todo, None, "", began, sent, final=True)
     finally:
         sb._codecop_write_cache = write_cache if "write_cache" in locals() else getattr(sb, "_codecop_write_cache", None)
         if timeout_before is not None and hasattr(sb, "set_statement_timeout"):
             sb.set_statement_timeout(float(timeout_before))
+        from . import testdata
+        for g in growers.values():      # how far each table grew and why it stopped (the saved test data record)
+            testdata.note_grow(sb, g.table, getattr(g, "asked", 0) or sizes[0], g.rows, g.why or getattr(g, "stop_note", ""))
         t_restore = time.monotonic()
         dirty = [g.real for g in ready.values() if not g.restore()]
         state["restore_s"] = round(float(state.get("restore_s") or 0) + time.monotonic() - t_restore, 1)
@@ -845,6 +859,37 @@ def measure_findings(sb, g_rank: dict, g_findings: list[dict], g_tables: list[di
         if dirty:
             log(f"large tenant: {len(dirty)} table(s) could not be put back as loaded; they are loaded again when read: {', '.join(dirty)}")
         state["seconds"] = round(state.get("seconds", 0) + time.monotonic() - began, 1)
+
+
+PROGRESS_EVERY_S = 15.0
+
+
+def _say(on_event, name: str, label: str, counts: dict) -> None:
+    """One live event; never raises: progress is not worth failing a measurement for."""
+    if on_event is None:
+        return
+    try:
+        on_event(name, label, counts)
+    except Exception:       # noqa: BLE001
+        pass
+
+
+def _progress(on_event, todo: list, cand: dict | None, column: str, began: float, sent: dict, final: bool = False) -> None:
+    """A live event for the statements whose large-tenant curve and fixes are done: at most one every PROGRESS_EVERY_S
+    seconds, and the last one once the group is done (`final`), unless it was already sent."""
+    now = time.monotonic()
+    if not final:
+        sent["done"] += 1
+        sent["table"] = str(((cand or {}).get("write") or {}).get("target") or next(iter((cand or {}).get("tables") or []), "") or "")
+        sent["column"] = column
+        if now - sent["at"] < PROGRESS_EVERY_S:
+            return
+    elif sent["done"] == sent.get("sent_done", 0):
+        return
+    sent["at"], sent["sent_done"] = now, sent["done"]
+    _say(on_event, "tenant_progress", f"large tenant: {sent['done']} of {len(todo)} statements done",
+         {"done": sent["done"], "total": len(todo), "column": sent.get("column", ""), "table": sent.get("table", ""),
+          "elapsed_s": round(now - began)})
 
 
 def has_fix(cand: dict, rec: dict, cfg: dict) -> bool:

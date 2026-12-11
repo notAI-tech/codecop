@@ -52,7 +52,7 @@ it its id (`R-001`: your prefix) and, when you leave `origin` out, its origin fr
 | `series[]` | Curves: `[{name, x_unit, y_unit, points[[x, y]]}]` (≤ 8 series, ≤ 64 points): time against input size. The generic page draws a dense table; a custom panel may draw the curve. |
 | `inputs` | `{family, typical, observed}` short labels: where the inputs came from. |
 | `level` | How it was proven: `replay` (CodeCop's own harness calls the library on generated inputs; no line of the repository runs), `snippet`, `function` (later levels). Printed "Proven by: ...". |
-| `sized_by` | `{key, typical, max, judged_at, source, ref, question, about}`: the size the proof was judged at and where it came from: `note` (a learning, `ref` its id), `code` (a line, `ref` `file:line`), `default` (a stated default: the finding is "sized by assumption", never high severity, with the open `question`). See section 9c. |
+| `sized_by` | `{key, typical, max, judged_at, source, ref, question, about}`: the size the proof was judged at and where it came from: `note` (a learning, `ref` its id), `code` (a line, `ref` `file:line`), `default` (a stated default: the finding is "sized by assumption", never high severity, with the open `question`), `catalog` (the real catalog's row count), `profile` (the data profile's row count, when it came from the real catalog or the user; an inferred count is `default`). See section 9c. |
 
 Rules that hold for every kind: nothing is `fixed` unless measured; a fix whose sameness check failed is a trade-off
 (`blocked`, `fix_results_differ`), never fixed; a gain inside the spread of the repeated runs is not a gain; no
@@ -1367,7 +1367,10 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
   Ollama `format`, a schema or "json"), no forced tool call (`tool_choice`, a function-calling mode that requires a call), no SDK helper that
   parses into a schema. Tools offered without forcing one do not count as structured output. Read from the request's
   fields, with the request's own lines (and the wrapper's, and a config-building function of the same file the call
-  hands in) as a backstop. The parse is the one after the request that
+  hands in) as a backstop. A Java/Kotlin send whose chat model the framework builds from configuration counts as
+  structured when application*.properties / .yml set JSON mode (Spring AI `spring.ai.*.chat.options.response-format`
+  or `format: json`, langchain4j / quarkus-langchain4j `...chat-model.response-format=json_object`), unless the send's
+  file builds its model in code (`OpenAiChatModel.builder()`). The parse is the one after the request that
   reads the reply's text (the name it was kept in or its text, one assignment back); tool-call arguments are not; for a
   raw HTTP request, the argument must read the reply out of the body (`choices`, `content[...]`, `candidates`, ...), not
   the body or a stream line; a parse of the whole raw HTTP body is the envelope, not the reply. The finding says what a
@@ -1532,6 +1535,10 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
     it): set when every path sets context.WithTimeout/WithDeadline (a runner wrapping each call); a path from
     context.Background()/TODO() or a request's own context, or a path not read, keeps the finding. A send handed as a value
     to a function whose loop waits on each item under asyncio.wait_for (a stream read chunk by chunk) is bounded there.
+    Also set: `asyncio.wait_for(call(...), 30)` with the timeout positional, and a Rust `timeout(d, call)` when the file
+    imports tokio's (`use tokio::time::timeout`). A retry option written as a constant in capitals (`maxRetries:
+    MODEL_CALL_MAX_RETRIES`) is read from its number, in the file or in the one other file that assigns it. A retry
+    handler that checks a transient/retriable marker tells errors apart.
     An httpx `AsyncClient(...)` built in the file (imported by name) is read like `httpx.AsyncClient(...)`. An abort signal counts only when a timer is on it (AbortSignal.timeout, setTimeout + abort):
     the caller's cancel signal handed on bounds nothing; a timer helper handed a named value (`withTimeout(CHAT_TIMEOUT_MS,
     signal)`) is read through the name. A framework whose defaults are not known (Spring AI) runs on the SDK client the
@@ -1621,8 +1628,67 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
     retry the whole answer.
   - Settings: `agent_on`, `agent_tier`, `agent_fast_first`, `agent_call_usd`, `agent_sites_per_question`,
     `agent_tool_calls_per_site`, `agent_max_questions`, `agent_parallel`.
-- **Worth** (`worth.py`): every finding is rated `worth.level` high or low, from code the kind already reads, so the
-  findings worth doing are listed first. Low, with a plain why: a request in a script a developer runs by hand (a
+- **Agent check of shown findings** (`kinds/llm/verify.py`, prompt `prompts/llm_verify.md`; on with the agent stage and
+  `verify_on`, default true). After worth, each finding ranked high or medium (`verify_levels`), in rank order, goes to a
+  read-only agent told to prove it wrong or negligible: the value set elsewhere (an injected client, a settings default,
+  a wrapper or framework default, a deadline around the call), not a real retry or loop, a probe, test or hand-run call,
+  a reply short, streamed or checked by design. It follows callers and builders. Findings of one file share a call
+  (`verify_per_call`). The question that decides each finding is the finding's `check` when it has one, else the rule's.
+  - Answer per finding: `verdict` (holds, wrong, negligible, unsure), `reason`, `check` (what a coding agent should check
+    first), `citations` `{at, quote}`. Static code re-reads every citation (the agent stage's check); `wrong` or
+    `negligible` with no citation that holds counts as `unsure`.
+  - Effect, the finding never dropped: wrong or negligible -> worth low (signals `agent_wrong`, `agent_negligible`, why =
+    the reason and its citation); unsure -> medium, the reason added to `doubts` (class `agent_unsure`); holds -> level
+    kept (a medium finding whose doubts it cleared with a checked citation -> high). The finding carries `verified`
+    {verdict, reason, check, citations, by: "agent, citations checked", level_before}.
+  - Money: queue kind `kind_llm` through the run budget and ledger, in rank order, so the budget stops the least
+    important checks; answers stored per finding (the claim, the text of the files it names, the prompt version). A failed
+    call never stops the others. A free scan asks nothing; with no stored answer it writes exactly what it wrote before.
+  - Coverage (`kinds/llm-verify.json`, one clause in the coverage line): "checked N of M shown findings by agent (verdicts);
+    K not checked (budget, usage limit, failed: ..., verify_max_findings)".
+  - Settings: `verify_on`, `verify_levels`, `verify_tier`, `verify_fast_first` (off by default; on, the fast tier's answer
+    is kept only when the claim holds with a checked citation), `verify_per_call`, `verify_tool_calls_per_finding`,
+    `verify_call_usd`, `verify_max_findings`.
+  - `check` is required in every answer; an answer with none takes the finding's own `check` (never empty).
+  - A finding the judge (below) settled is not checked again: verify checks only what the judge did not answer.
+- **Agent judge of call sites** (`kinds/llm/judge.py`, prompt `prompts/llm_judge.md`; on with the agent stage and
+  `judge_on`, default true; runs before verify). Every call site found (a wrapper's send with its callers, or one
+  function's requests; requests the agent stage found and calls through a framework not followed) goes to a read-only
+  agent with the values read there and the static findings as hypotheses to test (listed by place, with no rank). The
+  prompt carries the issue rules and what makes one worth doing or negligible ("would a maintainer accept a pull request
+  for it?"), with a test per rule family: timeouts by what a hang blocks (a lock, a running-task or concurrency slot, a
+  per-account or queue "running" flag that refuses new work, a worker, or a request the platform does not bound: worth
+  doing, citing the line that holds that state; a command or script run by hand, a model server on the person's own
+  machine, a streamed reply the person can stop, a platform limit or request deadline the agent cites: negligible),
+  retries by what a repeat costs, JSON parses by what a failed parse does after any salvage (a fallback is negligible
+  only when it gives what a correct reply usually gives or the person sees the failure and can retry; a fallback that
+  silently changes the outcome, such as a classifier's fallback class, an empty review or a feature quietly off, is
+  worth doing; an error recorded per item is not handling), output caps by the value where it is computed against the
+  reply the prompt asks for.
+  - Answer per call site: `issues` [{rule, site, claim, worth (worth doing | negligible), worth_why,
+    may_be_wrong_because, doubt_strength (none | weak | strong), check (never empty), citations, finding (the static
+    finding it confirms, or null)}],
+    `rejected` [{finding, verdict (wrong | negligible), reason, check, citations}], `no_issue`.
+  - Static code re-reads every citation: an issue whose first (decisive) citation fails is dropped and counted; a
+    rejection whose citations fail is unsure (medium at most, the reason as a doubt).
+  - Effect: a static finding confirmed worth doing -> high, or medium when `may_be_wrong_because` names a doubt, or low
+    when the agent says that doubt is strong (class `agent_likely_wrong`); timeout_waiting at most medium (a library
+    default still ends the wait). Confirmed negligible or rejected -> low with the agent's reason, only when that reason
+    states a fact (a few words, not only "rare" or "minor") and, for a rejection, a citation holds; otherwise the agent's
+    word does not lower it (high -> medium, class `agent_unsure`). An issue static code did not raise is a new finding (evidence
+    "read by agent, citations checked"), ranked the same way. Each judged finding carries `judged` {verdict, claim,
+    worth_why, may_be_wrong_because, check, citations, by, level_before}.
+  - Money: as verify (queue kind `kind_llm`, run budget and ledger), call sites with shown findings first, then hotter,
+    then larger; `judge_units_per_call` per call; answers stored per call site (its prompt text, the text of the files it
+    names, the prompt version). A free scan asks nothing and writes what it wrote before.
+  - Coverage (`kinds/llm-judge.json`, one clause): "judged N of M call sites by agent (C confirmed, L lowered, A added);
+    K not judged (budget, usage limit, failed: ..., judge_max_units)".
+  - Settings: `judge_on`, `judge_tier`, `judge_units_per_call`, `judge_sites_per_unit`, `judge_tool_calls_per_unit`,
+    `judge_call_usd`, `judge_max_units`, `judge_not_followed`.
+- **Worth** (`worth.py`): every finding is rated `worth.level` high, medium or low, from code the kind already reads, so
+  the findings worth doing are listed first. High: the rule's pattern holds and no doubt is known. Medium: a real pattern
+  with one or more named doubts (below); shown after the high ones, never collapsed, with "May be wrong because <why>.
+  Check: <what to check>". A low signal wins over medium. Low, with a plain why: a request in a script a developer runs by hand (a
   scripts/hack/playground folder, or a tools/dev folder at the root, that no route, worker, schedule, product caller or
   product import reaches); a cut reply used as complete under a cap written as a named constant whose comment says why
   that size was chosen; the same under a cap read from configuration whose value the code does not write, the prompt
@@ -1630,7 +1696,10 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
   under 4 x `min_gain_tokens` on a path not known to run often; calls one at a time (or one embedding per request) in a
   loop over a literal list, a constant or a literal count, with no inner loop between it and the call (modes x a count
   is not small); a long wait the code chose for a model server on the person's own machine (its address or name in the
-  sending function's code, not its comments). Never low, whatever matches: a reply that fails or goes
+  sending function's code, not its comments); a timeout finding (timeout_none, timeout_waiting) whose only known path is a
+  command or script a person runs by hand (a command-line entry, script code; `by_hand`) - a server, request handler,
+  worker, queue consumer, schedule or per-item batch on the path keeps it; a finding with a strong doubt (below,
+  `strong_doubt`). Never low, whatever matches: a reply that fails or goes
   on with a default for a person who waits (a route, a desktop command, a command line), outside a hand-run script; a
   reasoning model's cap; high or critical severity. Low before any of these: a request in a function nothing in the product names
   (no caller, only tests name it, or every function naming it is itself named by nothing; a function registered by a
@@ -1638,13 +1707,27 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
   finding with a traced entry point are never this). A rule worth.py does not know is high. Low findings stay counted
   and keep their state; the report collapses them under "N more, lower value". Settings: `worth_structured_cap_tokens`,
   `worth_script_dirs`, `worth_root_script_dirs`, `worth_max_files`, `experimental_rules`.
+- **Check and doubts** (`doubts.py`): every finding carries `check`, the rule's question a coding agent answers by reading
+  the code before fixing (to tell a real finding from a false positive; for `timeout_none`: is a timeout set on the
+  client where it is built, injected, or by a wrapper or framework default?), and `doubts` `[{class, why, check}]`, empty
+  when none is known. A finding that would be high with a doubt is medium (`worth.signal` doubt, `why` the first
+  doubt's). Doubts read from the finding's own data: an output limit set outside the code whose value was not read
+  (`cap_not_read`, the limit rules), a reasoning cap where the code names no model (`model_unknown`), a stacked retry
+  through a loop with no attempt count, which may go over providers or items (`loop_not_a_retry`), a timeout_none whose
+  path was not read: no route, worker, schedule or command found (`path_unknown`), a timeout_waiting bounded by a library
+  default, named with its value (`library_default`). Strong doubts (`doubts.STRONG`: `loop_not_a_retry`,
+  `agent_likely_wrong`) say the finding more likely does not hold: low, not medium. Rules add more with
+  `add_doubt(finding, class, why, check)`. The precision bar (at least 50% worth doing, under 20% wrong) is measured
+  over high and medium together. Shown in the report, the console (one line under the finding, the whole on hover and
+  on the finding page), the API and MCP finding (`worth {level, why}`, `check`, `doubts`), and the hand-off.
 - **Experimental rules** (`experimental_rules`, `[kinds.llm]`): a rule whose findings have not yet held up on a clean
   hold-out is experimental. Its findings that no other signal lowers are rated low with the why "experimental rule:
   lower measured precision": listed after the others, still counted, never dropped; high or critical severity stays
   high. The bar to leave the list: on a clean hold-out (repositories picked and labelled before any scan, not used to
   build the rule), at least 60% of the rule's findings are worth doing by hand verdict. Default list: `limit_fails`,
   `limit_default`, `limit_cut`, `reasoning_cap`, `serial_calls`, `batch_api`, `embed_one_by_one`, `handler_inline`,
-  `cache_order`, `cache_unused` (the cache rules have too few labels to judge). `[]` lists every rule first.
+  `cache_order`, `cache_unused` (the cache rules have too few labels to judge), `timeout_waiting` (most of its
+  findings were negligible or wrong on a clean hold-out). `[]` lists every rule first.
 
 ## 9k. The ui kind (the frontend part: interactive elements, rendered)
 
@@ -1890,7 +1973,9 @@ pass), `max_leads` (12 a pass), `tool_calls` (60, the reading budget the prompt 
 `plan_files` (200: the rows of the reading plan a prompt lists; 0: no plan), `more_passes` (12) and `more_pass_files`
 (24): after the planned steps of a whole scan, while the budget covers one more pass, reading passes (general hunt,
 checklist, then the database hunt while files with call sites are left) over the server files no pass opened, best
-first, at most `more_passes` of them, each listing `more_pass_files` files (`readmore.py`; `codecop hunt --only more`).
+first, at most `more_passes` of them, each listing `more_pass_files` files (`readmore.py`; `codecop hunt --only more`),
+a kind of pass no more once `more_stop_after` (2; 0: off) of its own passes in a row found no new lead rated worth
+doing, and none once every kind has stopped so.
 Their leads are proved and reviewed with what is left. The plan prints how many such passes the budget buys and the
 server files all passes read (est.); the coverage says why files stay unread (the pass limit, the budget).
 

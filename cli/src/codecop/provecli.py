@@ -13,6 +13,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from . import livescan
 
 console = Console()
 err = Console(stderr=True)
@@ -34,6 +35,7 @@ def _step_proofs(out_dir: Path, st: dict) -> list[str]:
     return [str(ld["id"]) for ld in prover.todo(out_dir, st)[:max(n, 0)]]
 
 
+@livescan.passing("database", "prove", "Proving what was found")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str) -> None:
     """The scan's prover, after the kinds' stages: once per paid scan when `[hunt] prove`, through the run budget; never
     on a free pass. Stored proofs whose code did not change are reused (attached again to the rewritten transaction

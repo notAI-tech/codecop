@@ -34,6 +34,9 @@ SETTINGS = {
     # at most this many passes in a scan (0: none), each listing at most more_pass_files files
     "more_passes": 12,
     "more_pass_files": 24,
+    # they stop paying off: a kind of pass stops after this many of its own passes in a row added no new lead rated worth
+    # doing (the rating prove_matters takes); all stop when every kind has (0: off, read while the budget lasts)
+    "more_stop_after": 2,
     # schedules the leads' candidates may start on top of the kind's own max_scenarios, their time on top of its
     # max_seconds: a lead never takes a rule candidate's turn
     "max_lead_scenarios": 20,

@@ -6,6 +6,8 @@ remove it.
     codecop data grow [PATH] --table T --rows N            the next scan loads T with N rows (within the budget)
     codecop data grow [PATH] --scale X                     the next scan loads every table X times larger
     codecop data rm [PATH] [--engine E]                    remove the saved copy and its record
+    codecop data show ID [--org O] [--json]                a saved test database on the server against the map: tables
+                                                           filled, stopped early, not filled and why, not on the map
 """
 
 from __future__ import annotations
@@ -163,3 +165,41 @@ def rm(path: Path = typer.Argument(Path(".")), out: Optional[Path] = typer.Optio
 def td_runtime() -> str:
     from .engines.base import find_runtime
     return find_runtime()
+
+
+@data_app.command("show")
+def show(record_id: str = typer.Argument(..., help="The id the console shows (td_...)."),
+         org: Optional[str] = typer.Option(None, "--org"),
+         as_json: bool = typer.Option(False, "--json", help="GET /orgs/{org}/test-data/{id} as it is.")) -> None:
+    """A saved test database on the server against the map of its project: what the console's test database page shows."""
+    from urllib.parse import quote
+    from . import client as api
+    from .projectcli import _login
+    c, default_org = _login()
+    try:
+        rec = c.request("GET", f"/api/v1/orgs/{quote(c.org_slug(org or default_org))}/test-data/{quote(record_id)}")
+    except api.ApiError as e:
+        err.print(f"{e.code}: {e}", markup=False)
+        raise typer.Exit(1)
+    if as_json:
+        print(json.dumps(rec, indent=1, default=str))
+        return
+    m = rec.get("map") or {}
+    console.print(f"{rec.get('id')}: {rec.get('engine')} {rec.get('engine_version') or ''} · {rec.get('state_label') or rec.get('state')} · "
+                  f"{rec.get('table_count', 0):,} tables · {rec.get('rows', 0):,} rows · {_size(int(rec.get('size_bytes') or 0))}",
+                  markup=False, highlight=False)
+    if not m.get("known"):
+        console.print(f"No map to compare: {m.get('why') or 'unknown'}.", markup=False)
+        return
+    c_ = m.get("counts") or {}
+    console.print(f"{c_.get('filled', 0)} of {m.get('map_tables', 0)} map tables filled · {m.get('not_on_map', 0)} not on the map"
+                  f"{' · ' + str(m['partitions']) + ' partitions counted under their table' if m.get('partitions') else ''} · "
+                  f"{c_.get('stopped_short', 0)} stopped early · {c_.get('not_filled', 0)} not filled", markup=False)
+    for t in m.get("by_table") or []:
+        if t.get("filled") is False:
+            console.print(f"  not filled  {t['name']}: {t.get('reason')} · {t.get('detail') or ''}", markup=False, highlight=False)
+        elif t.get("stopped"):
+            console.print(f"  stopped     {t['name']}: {t.get('rows', 0):,} of {t.get('target_rows') or 0:,} rows · {t.get('stopped')}"
+                          f" · {t.get('stopped_detail') or ''}", markup=False, highlight=False)
+    for n in m.get("not_on_map_names") or []:
+        console.print(f"  not on map  {n['name']}: {n.get('rows', 0):,} rows", markup=False, highlight=False)

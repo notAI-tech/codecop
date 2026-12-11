@@ -5,11 +5,13 @@ entry points' own files) and can leave most server files unread with much of the
 steps, while money is left, more passes read the server files no code pass opened, best first (entry-point files and
 the reading plan's, then files with call sites, then files using a database or HTTP library, then the rest), each pass
 over files not read before: general hunt, checklist, then the database hunt while files with call sites are left. They
-stop when every server file is read, when the budget does not cover one more pass (the middle of its estimate), or at
-`[hunt] more_passes`. Their leads join the others (proofs, the likely tier's reviews) within what is left.
+stop when every server file is read, when the budget does not cover one more pass (the middle of its estimate), at
+`[hunt] more_passes`, or when they stop paying off: a kind of pass stops after `[hunt] more_stop_after` passes of its
+own in a row found no new lead rated worth doing (the rating the provers' `prove_matters` take; a pass's proofs come
+after all passes, so its leads' rating is the signal known in time), and the passes stop when every kind has. Their leads join the others (proofs, the likely tier's reviews) within what is left.
 Whole-repository scans only: a pull request or an area step reads its own scope (huntscope, sizeplan).
 What they did is kept in read_more.json; the coverage says why files stay unread (the pass limit, the budget).
-Settings: `[hunt] more_passes` (0: none), `more_pass_files` (files one pass lists).
+Settings: `[hunt] more_passes` (0: none), `more_pass_files` (files one pass lists), `more_stop_after` (0: off).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from . import livescan
 
 FILE = "read_more.json"
 ORDER = ("general", "checklist", "hunt")
@@ -110,6 +113,26 @@ def budget_expected(p: dict) -> float:
     return expected_spend(p) + float(p.get("reserve_high_usd") or 0.0)
 
 
+def _leads(out_dir: Path) -> set:
+    from . import hunt
+    return {(ld.get("id"), ld.get("title")) for ld in (hunt.load(out_dir) or {}).get("leads") or []}
+
+
+def worth(out_dir: Path, before: set, h: dict, g: dict) -> int:
+    """The leads hunt.json gained since `before` rated worth doing: the rating a prover takes (`[hunt] prove_matters`, or
+    `general_prove_matters` for the general, checklist and finder leads)."""
+    from . import hunt, prover
+    new = [ld for ld in (hunt.load(out_dir) or {}).get("leads") or [] if (ld.get("id"), ld.get("title")) not in before]
+    return sum(1 for ld in new if prover.matters_ok(ld, h if ld.get("pass") != "general" else
+                                                    {"prove_matters": g.get("general_prove_matters") or "worth_doing"}))
+
+
+def dry(done: list, n: int) -> bool:
+    """The last `n` passes (n > 0) each found no new lead rated worth doing (a pass stored before this rule counts as not dry)."""
+    return n > 0 and len(done) >= n and all(p.get("worth") == 0 for p in done[-n:])
+
+
+@livescan.passing("code", "more", "Reading more of the code")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, agent: str, log, run=None) -> int:
     """The reading passes after the planned steps (module docstring). Returns the new leads they found."""
     from . import budget, checklist, cli, generalcli, generalhunt, hunt
@@ -122,6 +145,7 @@ def stage(root: Path, out_dir: Path, agent: str, log, run=None) -> int:
     except ValueError:
         return 0
     limit, per_files = int(h["more_passes"]), max(int(h["more_pass_files"]), 1)
+    stop_after = int(h["more_stop_after"])
     doc = load(out_dir) or {}
     commit = hunt.commit_of(out_dir)
     done = [p for p in doc.get("passes") or [] if p.get("commit") == commit]
@@ -140,20 +164,28 @@ def stage(root: Path, out_dir: Path, agent: str, log, run=None) -> int:
         if len(done) >= limit:
             stopped = "limit"
             break
-        turn = [k for k in kinds if k != "hunt" or t["sites"]]
-        kind = turn[len(done) % len(turn)]
+        # each kind judged on its own passes: a dry general pass says nothing about the database hunt's next one
+        dried = [k for k in kinds if dry([p for p in done if p.get("kind") == k], stop_after)]
+        turn = [k for k in kinds if (k != "hunt" or t["sites"]) and k not in dried]
+        kind = turn[len(done) % len(turn)] if turn else kinds[0]
         files = (t["sites"] if kind == "hunt" else t["files"])[:per_files]
         step = STEP[kind]
         est = _middle(run, step)
         room = budget.room_now(run, step)
         if room is not None and room < max(est, float(run.settings.get("min_call_usd") or 0.0)):
-            stopped = "budget"
+            stopped = "budget"      # money first: out of money is what to fix even when the passes also went dry
             log(f"reading: no more passes: est. ${max(room, 0):,.2f} left, under one pass (est. ${est:,.2f}); "
                 f"{len(t['files'])} of {t['total']} server files unread")
             break
+        if not turn:
+            stopped = "no_payoff" if dried else "no_progress"
+            if dried:
+                log(f"reading: stopped: the last {stop_after} pass(es) of each kind ({', '.join(dried)}) found no new lead "
+                    f"rated worth doing ([hunt] more_stop_after); {len(t['files'])} of {t['total']} server files unread")
+            break
         log(f"reading: pass {len(done) + 1} ({kind}) over {len(files)} of the {len(t['files'])} unread server files")
         runner = generalcli._runner(agent, step, run)
-        before = run.spent
+        before, had = run.spent, _leads(out_dir)
         try:
             if kind == "general":
                 cap = min(float(g["general_budget_usd"]) or est * 2, room if room is not None else 10**9)
@@ -175,7 +207,7 @@ def stage(root: Path, out_dir: Path, agent: str, log, run=None) -> int:
         found = int(((got or {}).get("more") or [{}])[-1].get("leads") or 0)
         new += found
         done.append({"commit": commit, "kind": kind, "listed": len(files), "read": len(t["files"]) - len(after["files"]),
-                     "leads": found, "cost_usd": round(run.spent - before, 4)})
+                     "leads": found, "worth": worth(out_dir, had, h, g), "cost_usd": round(run.spent - before, 4)})
         _save(out_dir, doc, done, "", limit)
         if len(t["files"]) == len(after["files"]):
             stopped = "no_progress"     # a pass that opened none of its list: another of the same would not either
@@ -192,7 +224,8 @@ def _save(out_dir: Path, doc: dict, done: list, stopped: str, limit: int) -> Non
 
 def why_unread(out_dir: Path) -> str | None:
     """Why server files stay unread after the reading passes, as a coverage reason code: `pass_limit`, `budget`,
-    `not_reached` (a pass stopped or opened none of its list), or None (none of these passes ran or stopped)."""
+    `no_payoff` (each kind's last passes found no new lead rated worth doing), `not_reached` (a pass stopped or opened none of its list),
+    or None (none of these passes ran or stopped)."""
     doc = load(out_dir) or {}
-    return {"limit": "pass_limit", "budget": "budget", "no_progress": "not_reached",
+    return {"limit": "pass_limit", "budget": "budget", "no_progress": "not_reached", "no_payoff": "no_payoff",
             "failed": "not_reached"}.get(str(doc.get("stopped") or ""))

@@ -114,25 +114,70 @@ class Store:
         p.write_text(json.dumps(rec, indent=1, sort_keys=True, default=str))
 
 
+FILL_PUBLIC = ("target_rows", "pass", "fraction", "stopped", "stopped_detail", "measured", "large_tenant", "sizes")
+
+
+def _fill(f) -> dict:
+    """One table's fill facts as the CLI's record holds them (testdata.public_fill there): counts and reason codes."""
+    return {k: f.get(k) for k in FILL_PUBLIC if f.get(k) is not None} if isinstance(f, dict) else {}
+
+
+def _planned(entry: dict):
+    ms = entry.get("memory_scaled") or {}
+    return entry.get("planned_rows") or entry.get("reduced_from") or ms.get("rows_planned") or entry.get("target_rows") or None
+
+
 def public(rec: dict, repo_id=None) -> dict:
-    """The record as the console gets it: metadata only (no table entries, no sandbox state, no volume name)."""
+    """The record as the console gets it: metadata only (no table entries, no sandbox state, no volume name). Each
+    table carries what the run filled it to (target rows, the bench and size, why it stopped short, how many measured
+    statements read it); `not_loaded` names the tables read but never loaded, and why."""
+    fill = rec.get("fill") if isinstance(rec.get("fill"), dict) else {}
     tables = [{"name": n, "rows": int(t.get("rows") or 0), "bytes": int(t.get("bytes") or 0),
                "key": hashlib.sha256(str(t.get("key") or "").encode()).hexdigest()[:16] if t.get("key") else "",
-               "target_rows": t.get("target_rows"), "reused": bool(t.get("reused"))}
+               "reused": bool(t.get("reused")), **_fill(fill.get(n)),
+               "target_rows": t.get("target_rows") or (fill.get(n) or {}).get("target_rows")}
               for n, t in sorted((rec.get("tables") or {}).items())]
     # other sizes of the same tables (the free pass and the proof load different row counts), kept beside them
     tables += [{"name": p.get("name", ""), "rows": int(p.get("rows") or 0), "bytes": int(p.get("bytes") or 0),
-                "key": hashlib.sha256(str(k).encode()).hexdigest()[:16], "target_rows": ((rec.get("targets") or {}).get("tables") or {}).get(p.get("name", "")), "reused": False}
+                "key": hashlib.sha256(str(k).encode()).hexdigest()[:16], "target_rows": _planned(p.get("entry") or {}),
+                "reused": False, "other_size": True}
                for k, p in sorted((rec.get("parked") or {}).items(), key=lambda kv: (kv[1].get("name", ""), kv[1].get("rows", 0)))]
+    held = {t["name"] for t in tables}
+    # filled in the run, not in a saved copy (not sealed, or not kept)
+    tables += [{"name": n, "rows": int(f.get("rows") or 0), "bytes": int(f.get("bytes") or 0), "key": "", "reused": False,
+                "kept": False, **_fill(f)} for n, f in sorted(fill.items()) if n not in held and isinstance(f, dict)]
     keep = ("id", "kind", "engine", "engine_version", "server_version", "image", "image_digest", "generator_version",
             "data_clock", "location", "place", "state", "state_reason", "created", "sealed_at", "last_used_at", "uses",
             "size_bytes", "last_run")
     out = {k: rec.get(k) for k in keep}
     out.update(tables=tables[:2000], items=int(rec.get("items") or 0),
-               targets=rec.get("targets") or {"tables": {}, "scale": None}, kind=rec.get("kind") or "database")
+               targets=rec.get("targets") or {"tables": {}, "scale": None}, kind=rec.get("kind") or "database",
+               not_loaded=[{"name": n, **{k: v for k, v in (x or {}).items() if k in ("reason", "detail", "statements")}}
+                           for n, x in sorted((rec.get("not_loaded") or {}).items())][:2000])
     if repo_id is not None:
         out["repo_id"] = repo_id
     return out
+
+
+# The out dirs a scan writes records in: /out (one engine) and /out/<engine> (a scan of several engines, one dir per
+# engine the CLI knows, including the ones with no saved copy: their run may start a PostgreSQL sandbox of its own).
+OUT_DIRS = ("",) + ENGINES + ("sqlite", "mongodb")
+
+
+def read_records(docker: dk.Docker, reader: str) -> dict[str, bytes]:
+    """{file name: bytes} of the records the scan wrote, read from each out dir's testdata/ only (never the whole out
+    volume: a large one was cut at the copy's byte cap). A database record is taken from its own engine's dir first
+    (/out/clickhouse/testdata/database-clickhouse.json), then /out/testdata, then another engine's dir."""
+    found: dict[str, list[tuple[int, bytes]]] = {}
+    for d in OUT_DIRS:
+        base = f"/out/{d}/testdata" if d else "/out/testdata"
+        for path, data in docker.copy_out(reader, base).items():
+            name = path.split("/")[-1]
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            own = 0 if d and name == f"database-{d}.json" else 1 if not d else 2
+            found.setdefault(name, []).append((own, data))
+    return {name: min(got, key=lambda x: x[0])[1] for name, got in found.items()}
 
 
 def volume_bytes(docker: dk.Docker, volume: str, image: str) -> int:
@@ -267,13 +312,7 @@ class JobTestData:
         if not self.applies() or not self.volumes:
             return []
         ctx = self.ctx
-        # one engine's scan writes /out/testdata/; a scan of several engines /out/<engine>/testdata/
-        files = {}
-        if ok:
-            for path, data in ctx.docker.copy_out(ctx.reader(), "/out").items():
-                parts = path.split("/")
-                if len(parts) >= 2 and parts[-2] == "testdata" and parts[-1].endswith(".json") and len(parts) <= 3:
-                    files.setdefault(parts[-1], data)
+        files = read_records(ctx.docker, ctx.reader()) if ok else {}
         with repo_lock(self.repo_key):
             for engine in ENGINES:
                 raw = files.get(f"database-{engine}.json")
@@ -305,8 +344,17 @@ class JobTestData:
                 "repo_budget_bytes": s["repo_budget_bytes"]}
         sealed_now = got.get("state") == "sealed" and got.get("changed") and s["seal"]
         if not sealed_now:
-            if not saved:
-                return None
+            if not saved or not saved.get("volume"):
+                # nothing saved for this engine: the record still says what the run filled and why it was not kept (a
+                # metadata record, no volume; the sweep removes it when idle)
+                if not s["seal"] or (not got.get("fill") and not got.get("state_reason")):
+                    return None         # a pull request's job only reads; a record that says nothing is not kept
+                rec = {**{k: v for k, v in got.items() if k not in ("volume", "copied")}, **base, "volume": "",
+                       "state": "building" if got.get("state") not in ("building", "blocked") else got["state"],
+                       "last_used_at": now_iso(),
+                       "last_run": {**(got.get("last_run") or {}), "job_id": ctx.job["id"], "kind": ctx.job.get("kind")}}
+                self.store.write(self.repo_key, engine, rec)
+                return rec
             if not saved.get("size_bytes") and saved.get("volume"):
                 saved = {**saved, "size_bytes": volume_bytes(ctx.docker, saved["volume"], ctx.image)}
             rec = {**saved, **base, "last_used_at": now_iso(), "uses": int(saved.get("uses") or 0) + 1,
@@ -332,10 +380,10 @@ class JobTestData:
             ctx.sink.event("scan", "testdata.not_kept", status="progress", message=f"{engine}: not kept: {why}")
             rec = {**(saved or {}), **{k: v for k, v in got.items() if k not in ("volume",)}, **base,
                    "state": "over_budget", "state_reason": why, "volume": (saved or {}).get("volume", "")}
-            if saved:
+            if saved and saved.get("volume"):
                 rec = {**saved, **base, "state_reason": f"a newer build was not kept: {why}", "last_used_at": now_iso()}
             self.store.write(self.repo_key, engine, rec)
-            return rec if saved else {**rec, "state": "over_budget"}
+            return rec if saved and saved.get("volume") else {**rec, "state": "over_budget"}
         new_vol = f"qr-{safe(self.store.runner_key, 40)}-{safe(self.repo_key, 40)}-td-{engine}-{ctx.id[-8:]}"
         labels = {dk.LABEL: "1", dk.RUNNER_LABEL: ctx.opts.runner_id, dk.REPO_LABEL: str(self.repo_id or self.repo_key),
                   dk.ROLE_LABEL: ROLE, ID_LABEL: rid}
@@ -405,8 +453,12 @@ def sweep(docker: dk.Docker, store: Store, *, runner_budget_bytes: int = 0, remo
                 why = f"idle {idle} days (more than {days})"
             elif budget and int(rec.get("size_bytes") or 0) > budget:
                 why = f"{int(rec.get('size_bytes') or 0):,} bytes is over the repository's budget of {budget:,}"
-            elif rec.get("state") != "sealed":
-                why = "" if rec.get("volume") else "no saved copy"
+            elif rec.get("state") != "sealed" and rec.get("volume"):
+                why = ""
+            elif rec.get("state") not in ("sealed", "building"):
+                # a record with no saved copy: kept while it explains why nothing was saved (building, the idle rule
+                # above removes it); any other state without a copy goes
+                why = "no saved copy"
         if why:
             remove(docker, store, repo_key, engine, rec, why)
             removed.append({"id": rec.get("id"), "why": why})

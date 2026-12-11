@@ -169,7 +169,7 @@
     },
     "agent": {
       "type": "object",
-      "description": "Model usage, recorded from the first release so hosted runs can be metered later. `cost_usd` sums every paid step's ledger (rank, profile, observed, scenarios, loops, groups); `budget` is the run budget's summary.",
+      "description": "Model usage, recorded from the first release so hosted runs can be metered later. `cost_usd` is the run budget's `spent_usd` when there is a budget (else, from an older out dir, the paid steps' ledgers: rank, profile, observed, scenarios, loops, groups); `budget` is the run budget's summary. A results-so-far bundle (`status: running`) sends neither: the run's live events say what is spent.",
       "properties": {
         "runner": {
           "type": "string"
@@ -212,7 +212,12 @@
               "description": "--budget, --max-budget-usd, codecop.toml [agent] budget_usd, pull-request default, default, confirm_above_usd."
             },
             "spent_usd": {
-              "type": "number"
+              "type": "number",
+              "description": "What the run's agent calls cost, over every session that reported to this run (a resumed scan adds its earlier sessions; see `sessions`)."
+            },
+            "sessions": {
+              "type": "object",
+              "description": "Present when more than one session reported to this run: count, this_usd (this session's own spend), this_budget_usd (its own budget). spent_usd, calls, judged_items, spent_by_step and budget_usd cover all of them."
             },
             "calls": {
               "type": "integer"
@@ -2524,11 +2529,29 @@
         },
         "worth": {
           "type": "object",
-          "description": "Optional, other kinds: whether the kind rates the finding worth doing first (docs/kinds.md, Worth). `low`: real, likely not worth doing first, with `why` in plain words and the `signal` that matched; listed after the others, still counted. Absent or any other value: high.",
+          "description": "Optional, other kinds: whether the kind rates the finding worth doing first (docs/kinds.md, Worth). `medium`: a real pattern with a named doubt (`doubts`), shown after the high ones with `why` the first doubt and `signal` doubt. `low`: real, likely not worth doing first, with `why` in plain words and the `signal` that matched; listed after the others, still counted. Absent or any other value: high. A finding the llm kind's agent checked also carries `verified` {verdict, reason, check, citations, by}.",
           "properties": {
-            "level": {"enum": ["high", "low"]},
+            "level": {"enum": ["high", "medium", "low"]},
             "why": {"type": "string", "maxLength": 600},
             "signal": {"type": "string", "maxLength": 40}
+          }
+        },
+        "check": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Optional, other kinds (the llm kind: every finding): what a coding agent should check in the code before fixing, to tell a real finding from a false positive, as a question."
+        },
+        "doubts": {
+          "type": "array",
+          "description": "Optional, other kinds (the llm kind: every finding, empty when none): named reasons the finding may be wrong, each with what to check. A finding that would be high with a doubt is `worth.level` medium.",
+          "items": {
+            "type": "object",
+            "required": ["class", "why", "check"],
+            "properties": {
+              "class": {"type": "string", "maxLength": 40},
+              "why": {"type": "string", "maxLength": 300},
+              "check": {"type": "string", "maxLength": 300}
+            }
           }
         },
         "authored_by": {
@@ -7362,7 +7385,7 @@
         },
         "sized_by": {
           "type": "object",
-          "description": "The size the proof was judged at and where it came from: a learning (note, ref its id), a line of the code (code, ref file:line) or a stated default (default: sized by assumption, with the open question).",
+          "description": "The size the proof was judged at and where it came from: a learning (note, ref its id), a line of the code (code, ref file:line) a stated default (default: sized by assumption, with the open question), or a table's row count known for real (catalog: the real catalog; profile: the data profile's count from the catalog or the user).",
           "properties": {
             "key": {
               "type": "string"
@@ -7380,7 +7403,9 @@
               "enum": [
                 "note",
                 "code",
-                "default"
+                "default",
+                "catalog",
+                "profile"
               ]
             },
             "ref": {

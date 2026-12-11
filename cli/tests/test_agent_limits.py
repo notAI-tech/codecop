@@ -145,7 +145,7 @@ def test_the_summary_says_what_the_limit_left_unasked_apart_from_the_budget(tmp_
     run = budget.Run(tmp_path, 50.0, settings=settings(), billing="plan")
     run.stopped_by_limit = {"kind": "usage_limit", "resets_at": "2026-11-30T03:00:00+00:00", "message": "x"}
     run.limits.append({"kind": "usage_limit", "waited_s": None})
-    est = budget.Estimator(settings())
+    est = budget.Estimator(settings(min_call_usd=0.0))
     items = [budget.item("statement", f"q{i}", path=True) for i in range(4)]
     p = budget.plan(items, 0.1, est, concurrency=6, items_per_call=budget.ITEMS_PER_CALL)
     fits = [i for i in p["queue"] if i["fits"]]

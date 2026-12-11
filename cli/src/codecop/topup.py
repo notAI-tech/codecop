@@ -117,6 +117,9 @@ def parts(out_dir: Path, root: Path | None, checked: dict) -> dict | None:
     if q["count"]:
         words = "statements not asked" if q["kinds"] <= {"statement", "assembled"} else "questions not asked"
         out.append(_part("statements", words, q["count"], "items", max(q["lo"], 0.0), max(q["hi"], 0.0)))
+        # the steps its questions are asked in whose first call needs one call's minimum (price): rank, table sizes, ...
+        from .budget import SIZED_STEPS, SMALL_CALLS, STEP_OF
+        out[-1]["calls"] = max(len({STEP_OF.get(k, k) for k in q["kinds"]} - set(SMALL_CALLS) - SIZED_STEPS), 1)
     passes = {p.get("key"): p for p in checked.get("passes") or []}
 
     def money(key: str) -> int:
@@ -140,10 +143,14 @@ def parts(out_dir: Path, root: Path | None, checked: dict) -> dict | None:
         return None
     lo, hi = round(sum(x["est_low_usd"] for x in out), 2), round(sum(x["est_high_usd"] for x in out), 2)
     spent = [p.get("after") or {} for p in plans]
-    short = {"schema_version": 1, "parts": out, "est_low_usd": lo, "est_high_usd": hi, "steps": steps(out, config),
+    floor = float(est.s.get("min_call_usd") or 0.0)
+    keep = _keep(out_dir, config, est, out, floor)
+    amount = price(out, keep, floor)
+    short = {"schema_version": 1, "parts": out, "est_low_usd": lo, "est_high_usd": hi, "steps": steps(out, config, keep, floor),
              "budget_usd": next((a.get("budget_usd") for a in spent if a.get("budget_usd") is not None), None),
              "spent_usd": round(sum(float(a.get("spent_usd") or 0) for a in spent), 4),
-             "command": f"codecop scan --top-up --budget {max(math.ceil(hi), 1)}"}
+             "reserve_usd": keep, "call_floor_usd": floor, "topup_usd": amount,
+             "command": f"codecop scan --top-up --budget {amount}"}
     plan = checked.get("plan") if isinstance(checked.get("plan"), dict) else None
     from . import changed as changed_scope
     pr_scan = changed_scope.scope_of(out_dir) is not None      # a pull request: the change is its scope, never an area step
@@ -151,6 +158,7 @@ def parts(out_dir: Path, root: Path | None, checked: dict) -> dict | None:
         # a large repository (sizeplan.py): what money buys next is the plan's next step, not a share of everything left
         nxt = plan["next"]
         short.update(steps=[], plan_step={k: nxt.get(k) for k in ("key", "arg", "est_low_usd", "est_high_usd")}, command=nxt["command"])
+        short.pop("topup_usd", None)        # the size plan's step prices itself (backend topup.budget_for)
     # the one place the rest's figure is made: the run summary, `codecop coverage`, findings.json and so the API, MCP and
     # console read it from here. After a top-up each part is held to the estimate before it (not_higher)
     run = _last_run(out_dir)
@@ -188,26 +196,64 @@ def unreviewed_wins(out_dir: Path, paths: tuple = ("fix", "trade_off")) -> int:
     return n
 
 
+# parts whose calls start only with agent.min_call_usd left (budget.call_floor; rank.MIN_BATCH_BUDGET_USD): each needs that
+# much on top of its estimate for its first call to start. The review's parts are paid from the review's reserve
+CALL_PARTS = ("statements", "proofs", "checklist", "hunts", "entry_points")
+REVIEW_PARTS = ("reviews", "problem_reviews", "likely")
+
+
+def price(parts_: list[dict], keep: float = 0.0, floor: float = 0.0) -> int:
+    """What a top-up asks for, whole dollars (an estimate, not a bill): the parts' high end, plus what the run keeps for
+    the review (`keep`, sceptic.reserve, uncapped; the review's parts are paid from it, not twice), plus one call's
+    minimum (`floor`, agent.min_call_usd) per part whose calls must start (the questions': per step, `calls`). Owner: generous; never an amount that keeps the
+    reserve and then cannot start a call (a $1 top-up of 9 questions left $0.34 and asked none)."""
+    hi = sum(float(p.get("est_high_usd") or 0) for p in parts_)
+    rev = sum(float(p.get("est_high_usd") or 0) for p in parts_ if p.get("key") in REVIEW_PARTS)
+    calls = sum(int(p.get("calls") or 1) for p in parts_ if p.get("key") in CALL_PARTS)
+    return max(math.ceil(hi - rev + max(float(keep or 0), rev) + float(floor or 0) * calls - 1e-9), 1)
+
+
+def _keep(out_dir: Path, config: dict, est, parts_: list[dict], floor: float) -> float:
+    """What a top-up of these parts keeps for the review (cli: review_keep): sceptic.reserve, not capped by the budget,
+    per engine directory with a plan (each engine keeps its own), the stored reviews left out, the likely tier's once."""
+    from . import likely, provemore, sceptic
+    try:
+        dirs = [d for d in _dirs(out_dir) if (d / "agent_plan.json").exists()] or [Path(out_dir)]
+        passes = sum(int(p.get("count") or 0) for p in parts_ if p.get("key") == "hunts")
+        tier = likely.money(out_dir, config, est.ledger, passes=passes)
+        keep = 0.0
+        for i, d in enumerate(dirs):
+            less = sum(sceptic.stored_reviews(d).values())
+            keep += sceptic.reserve(config, est.ledger, provemore.to_review(d, less=less), floor, 1e9, tier if i == 0 else 0.0)
+        return round(keep, 2)
+    except Exception:       # noqa: BLE001 -- an estimate's input: without it the amount is the parts' and one call each
+        return 0.0
+
+
 # the order money buys the parts left in: measured wins' reviews, proofs of leads already found and the likely tier's
 # reviews of them, the questions (measured problems' fixes come first in the plan), then more reading
 STEP_ORDER = ("reviews", "proofs", "likely", "problem_reviews", "statements", "checklist", "hunts", "entry_points")
 
 
-def steps(parts_: list[dict], config: dict | None = None) -> list[dict]:
+def steps(parts_: list[dict], config: dict | None = None, keep: float = 0.0, floor: float = 0.0) -> list[dict]:
     """What the next amounts buy, each part at the middle of its estimate per unit, in STEP_ORDER: [{budget_usd, buys:
-    {key: count}, all}]. Amounts: [scan] topup_steps_usd (default 10, 25) and the whole rest."""
+    {key: count}, all}]. Amounts: [scan] topup_steps_usd (default 10, 25) and the whole rest (price). Each amount keeps
+    the review's reserve beyond the review's parts (`keep`) and one call's minimum per call part it starts (`floor`)."""
     raw = ((config or {}).get("scan") or {}).get("topup_steps_usd") or (10, 25)
     amounts = [float(a) for a in raw if isinstance(a, (int, float)) and not isinstance(a, bool) and a > 0]
-    whole = max(math.ceil(sum(float(p.get("est_high_usd") or 0) for p in parts_)), 1)
+    whole = price(parts_, keep, floor)
+    rev = sum(float(p.get("est_high_usd") or 0) for p in parts_ if p.get("key") in REVIEW_PARTS)
     order = sorted(parts_, key=lambda p: STEP_ORDER.index(p["key"]) if p["key"] in STEP_ORDER else len(STEP_ORDER))
     out = []
     for amount in sorted({a for a in amounts if a < whole}) + [whole]:
-        left, buys = float(amount), {}
+        left, buys = float(amount) - max(float(keep or 0) - rev, 0.0), {}
         for p in order:
             n = int(p.get("count") or 0)
             mid = (float(p.get("est_low_usd") or 0) + float(p.get("est_high_usd") or 0)) / 2
             per = mid / n if n else 0.0
-            take = n if per <= 0 or amount >= whole else min(n, int(left // per))
+            if p.get("key") in CALL_PARTS:
+                left -= float(floor or 0) * int(p.get("calls") or 1)
+            take = n if per <= 0 or amount >= whole else min(n, int(max(left, 0.0) // per))
             if take:
                 buys[p["key"]] = take
                 left -= take * per
@@ -280,8 +326,11 @@ def not_higher(short: dict | None, before: dict | None) -> dict | None:
                  "est_high_usd": round(min(p["est_high_usd"], float(o.get("est_high_usd") or 0) * share), 2)}
         out.append(p)
     lo, hi = round(sum(x["est_low_usd"] for x in out), 2), round(sum(x["est_high_usd"] for x in out), 2)
-    return {**short, "parts": out, "est_low_usd": lo, "est_high_usd": hi,
-            "command": short["command"] if short.get("plan_step") else f"codecop scan --top-up --budget {max(math.ceil(hi), 1)}"}
+    if short.get("plan_step"):
+        return {**short, "parts": out, "est_low_usd": lo, "est_high_usd": hi}
+    amount = price(out, float(short.get("reserve_usd") or 0), float(short.get("call_floor_usd") or 0))
+    return {**short, "parts": out, "est_low_usd": lo, "est_high_usd": hi, "topup_usd": amount,
+            "command": f"codecop scan --top-up --budget {amount}"}
 
 
 def finish(out_dir: Path, root: Path | None) -> dict | None:

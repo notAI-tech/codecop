@@ -22,7 +22,7 @@ FILE = "hunt_general.json"
 PROMPT_VERSION = "hunt-general-1"
 SETTINGS = {
     "general": True,                    # every paid scan reads the code for general leads once, in a pass of its own
-    "general_tier": "opus",
+    "general_tier": "opus",             # a cheaper tier reads too: it missed leads the best tier's proofs and reviews kept
     "general_passes": 1,
     "general_budget_usd": 4.0,          # every general pass together (est. at API rates), within the run budget
     "general_min_usd": 0.6,             # outside the plan's estimate: a smaller pass with what is free, down to this; below, none

@@ -13,7 +13,7 @@ READ_BY_AGENT = "Read by agent, citations checked, not tested"      # a finding 
 NOT_RUN = "Read from the code: nothing was run and no model was called; confirm it in the code before you change it."
 CSS = ("<style>.lm-t td{vertical-align:top}.lm-t .lm-w{font:12.5px/1.45 ui-monospace,Menlo,monospace}.lm-t .lm-w small{display:block;"
        "color:var(--muted)}.lm-t details{margin:0}.lm-t summary{color:var(--ink);font-size:14px}.lm-t pre{font-size:12px;margin:6px 0 0}"
-       ".lm-t .tag{font-size:11.5px}.lm-t small.muted{display:block;color:var(--muted)}.lm-more{margin-top:8px}.lm-t td:first-child,.lm-t td:last-child{white-space:nowrap;overflow-wrap:normal}</style>")
+       ".lm-t .tag{font-size:11.5px}.lm-t small.muted{display:block;color:var(--muted)}.lm-more{margin-top:8px}.lm-t small.lm-doubt{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}.lm-t td:first-child,.lm-t td:last-child{white-space:nowrap;overflow-wrap:normal}</style>")
 
 
 def short_title(f: dict) -> str:
@@ -60,6 +60,8 @@ def section(out_dir, findings: list[dict], handoff) -> str:
     head = (f"{sites:,} model request{'s' if sites != 1 else ''} · " if isinstance(sites, int) else "") + f"{len(findings)} finding{'s' if len(findings) != 1 else ''}"
     head += f" · {READ_FROM_CODE.lower()}" if findings else ""
     n_low = sum(1 for f in findings if low(f))
+    n_med = sum(1 for f in findings if medium(f))
+    head += f" · {n_med} may be wrong (a doubt named: check first)" if n_med else ""
     head += f" · {n_low} lower value, listed last" if n_low else ""
     n_ag = sum(1 for f in findings if agent_read(f))
     head += f" ({n_ag} read by agent, citations checked)" if n_ag else ""
@@ -77,6 +79,19 @@ def section(out_dir, findings: list[dict], handoff) -> str:
 
 TABLE_HEAD = ("<div class=wrap><table class=lm-t><tr><th>Id</th><th>Where</th><th>Finding (click for the hand-off)</th><th>Rule</th>"
               "<th class=num>Callers</th><th>Runs</th></tr>")
+
+
+def medium(f: dict) -> bool:
+    return (f.get("worth") or {}).get("level") == "medium"
+
+
+def doubt_line(f: dict) -> str:
+    """'May be wrong because <why>. Check: <what to check>' for a finding rated medium; '' otherwise."""
+    if not medium(f):
+        return ""
+    d = next((d for d in f.get("doubts") or [] if isinstance(d, dict) and d.get("why")), None) or {}
+    why = d.get("why") or (f.get("worth") or {}).get("why") or ""
+    return f"May be wrong because {why}. Check: {d.get('check') or f.get('check') or ''}".rstrip()
 
 
 def low(f: dict) -> bool:
@@ -104,7 +119,8 @@ def _rows(findings: list[dict], handoff, e, tag, why: bool = False) -> list[str]
             f"<tr><td class=mono>{e(f.get('finding'))}</td>"
             f"<td class=lm-w>{e(site.get('file'))}:{e(site.get('line'))}<small>{e(site.get('symbol') or '')}</small></td>"
             f"<td><details><summary>{e(short_title(f))}</summary><pre>{e(handoff(f))}</pre></details>"
-            + (f"<small class=muted>{e((f.get('worth') or {}).get('why') or '')}</small>" if why else "") + "</td>"
+            + (f"<small class=muted>{e((f.get('worth') or {}).get('why') or '')}</small>" if why else
+               f"<small class='muted lm-doubt' title='{e(doubt_line(f))}'>{e(doubt_line(f))}</small>" if medium(f) else "") + "</td>"
             f"<td>{tag((f.get('tags') or {}).get('rule') or lm.get('rule') or '', 'not_judged')}"
             f"{' ' + tag(str(lm.get('provider') or '')) if lm.get('provider') else ''}</td>"
             f"<td class=num>{n if n else ''}</td>"

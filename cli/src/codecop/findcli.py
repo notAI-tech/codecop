@@ -12,6 +12,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from . import livescan
 
 console = Console()
 err = Console(stderr=True)
@@ -48,6 +49,7 @@ def file_area(root: Path, out_dir: Path, config: dict) -> dict:
     return {f: a["n"] for a in reversed(areas or []) for f in a.get("files") or []}
 
 
+@livescan.passing("code", "finders", "Checking known risk places")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str, run=None) -> None:
     """After the checklist pass: list the places; asked only on a paid scan whose plan has the step (or money is free)."""
     from . import cli
