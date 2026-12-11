@@ -6746,7 +6746,7 @@ def doctor(
 
 
 @app.command()
-def login(server: Optional[str] = typer.Option(None, "--server", help="Server URL. Default: CODECOP_SERVER or the saved one.")) -> None:
+def login(server: Optional[str] = typer.Option(None, "--server", help="Server URL. Default: CODECOP_SERVER, the saved one, or https://app.codecop.dev.")) -> None:
     """Pair this machine with your CodeCop account (opens the browser)."""
     import webbrowser
     from . import client as api

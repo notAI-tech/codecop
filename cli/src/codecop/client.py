@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import __version__, engines, formerly
 
-DEFAULT_SERVER = "http://127.0.0.1:8080"
+DEFAULT_SERVER = "https://app.codecop.dev"
 KEYRING_SERVICE = "codecop"
 FORBIDDEN_KEYS = {"dsn", "password"}
 
