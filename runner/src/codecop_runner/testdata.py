@@ -4,7 +4,7 @@ One saved copy per repository and engine: a volume labelled codecop.role=testdat
 recovery leave it) and its record in the work directory (<work_dir>/testdata/<runner>/<repo>/database-<engine>.json;
 the record is the CLI's own, see the CLI's testdata.py). A volume is a saved copy only once its record names it.
 
-Per job (scan and pr_scan, unless the job document's test_data.enabled is false):
+Per job (scan, pr_scan and assist, unless the job document's test_data.enabled is false; an assist job only reads):
 
   before the scan   the worker creates one job volume per engine (labels of the job's sandboxes, so the Docker filter
                     lets the CLI mount it and job cleanup removes it) and copies the saved copy into it (cp -a in a
@@ -232,13 +232,15 @@ class JobTestData:
         on_default = ref in ("", "HEAD", default_branch, f"refs/heads/{default_branch}")
         if self.settings["seal"] is None:
             self.settings["seal"] = job.get("kind") == "scan" and on_default
+        if job.get("kind") == "assist":
+            self.settings["seal"] = False       # a query check reads the saved copy, never replaces it
         self.volumes: dict[str, str] = {}
         self.copied: dict[str, dict] = {}
         self.report: list[dict] = []
         self.events: list[str] = []
 
     def applies(self) -> bool:
-        return bool(self.repo_key) and self.ctx.job.get("kind") in ("scan", "pr_scan") and self.settings["enabled"]
+        return bool(self.repo_key) and self.ctx.job.get("kind") in ("scan", "pr_scan", "assist") and self.settings["enabled"]
 
     def _labels(self, role: str) -> dict:
         return {**self.ctx.labels, dk.ROLE_LABEL: role}

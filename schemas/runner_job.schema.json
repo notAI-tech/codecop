@@ -54,7 +54,8 @@
             "db_check",
             "prove",
             "build",
-            "map"
+            "map",
+            "assist"
           ]
         },
         "trigger": {
@@ -663,6 +664,19 @@
             "paths"
           ]
         },
+        "verify": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`pr_scan` made to check one finding's change (the console's, API's or MCP's verify): the finding in the base branch's last scan. The fetch copies that scan's JSON to /out/.verify-base, and after the scan the runner runs `codecop verify-one --base /out/.verify-base --out /out --finding <fingerprint> --file <file> --symbol <symbol>`, which measures the changed statement against the original on the base data and writes /out/verify.json ({verdict, why, evidence}), sent back as the artifact verify.json. null otherwise (absent in a document from an older console).",
+          "properties": {
+            "fingerprint": {"type": "string"},
+            "label": {"type": "string"},
+            "file": {"type": "string"},
+            "symbol": {"type": "string"}
+          }
+        },
         "map": {
           "type": [
             "object",
@@ -697,6 +711,23 @@
             "mode",
             "max_bytes"
           ]
+        },
+        "assist": {
+          "type": ["object", "null"],
+          "description": "`assist` only: a query check's warm sandbox on the runner that holds the last default-branch full scan (hosted/assist.py). Seed the out dir from the state volume (none there: complete failed with `no_scan_here`), attach the saved test data (never sealed), write `settings` as the CLI's `[assist]` table (CODECOP_CONFIG) and run `codecop assist serve`; take asks with `POST /jobs/{id}/asks/next`, send each ask record with `PUT /jobs/{id}/asks/{ask_id}` and sandbox.json with `PUT /jobs/{id}/sandbox`. No checkout, no agent. Null for every other job.",
+          "required": ["engine", "scan_job_id", "scan_sha", "settings"],
+          "properties": {
+            "engine": {"type": "string", "description": "The engine to warm; empty: the scan's first."},
+            "scan_job_id": {"type": ["string", "null"], "description": "The scan whose data the asks are checked on."},
+            "scan_sha": {"type": "string"},
+            "settings": {
+              "type": "object",
+              "required": ["sandbox_idle_s", "sandbox_start_timeout_s", "statement_timeout_s", "call_seconds", "max_candidates"],
+              "properties": {"sandbox_idle_s": {"type": "integer", "minimum": 0}, "sandbox_start_timeout_s": {"type": "integer", "minimum": 0},
+                             "statement_timeout_s": {"type": "integer", "minimum": 0}, "call_seconds": {"type": "integer", "minimum": 0},
+                             "max_candidates": {"type": "integer", "minimum": 0}}
+            }
+          }
         }
       }
     },

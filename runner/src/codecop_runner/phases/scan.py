@@ -9,6 +9,8 @@ container (src read-only, out read-write, tmpfs /tmp, $HOME and /work) on the jo
            codecop ci compare /src/<name> --out /out --base-branch <base> --fail-on F --markdown /out/comment.md --json /out/compare.json
            codecop apply /src/<name> --out /out/<engine>          (per engine dir of /out/engines.json)
            codecop ci suggest … --json /out/suggestions.json --markdown /out/comment.md   (skipped while the CLI lacks it)
+           codecop verify-one --base /out/.verify-base --out /out --finding F --file P --symbol S   (job.verify: a check of
+                                                                                                     one finding's change)
 
 `ci compare` exit 3 (threshold crossed) is a result, not a failure. A failing apply or suggest is reported and does
 not fail the job: the comparison is the result.
@@ -199,6 +201,12 @@ def pr_steps(ctx, dirs: list[str]) -> list[tuple[str, list[str], bool]]:
     if pr.get("suggest", True) and ctx.cli_has("ci suggest"):
         steps.append(("suggest", ["codecop", "ci", "suggest", src, "--out", "/out", "--changed-since", f"origin/{base}",
                                   "--json", "/out/suggestions.json", "--markdown", "/out/comment.md"], False))
+    v = job.get("verify")
+    if isinstance(v, dict) and v.get("fingerprint") and ctx.cli_has("verify-one"):
+        # the changed statement against the original on the base scan's data: /out/verify.json (never fails the job)
+        steps.append(("verify", ["codecop", "verify-one", "--base", "/out/.verify-base", "--out", "/out",
+                                 "--finding", str(v["fingerprint"]), "--file", str(v.get("file") or ""),
+                                 "--symbol", str(v.get("symbol") or "")], False))
     return steps
 
 
@@ -297,7 +305,7 @@ class ScanPhase(Phase):
                 i += 1
                 if ctx.cancelled():
                     return PhaseResult(False, None, "cancelled", state_reason=ctx.cancel_reason or "cancelled")
-                slot = getattr(ctx.opts, "sandbox_slots", None) if step == "scan" else None
+                slot = getattr(ctx.opts, "sandbox_slots", None) if step in ("scan", "verify") else None
                 if slot is not None and not wait_for_slot(ctx, slot):
                     return PhaseResult(False, None, "cancelled while waiting", state_reason=ctx.cancel_reason or "cancelled")
                 try:

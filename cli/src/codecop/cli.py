@@ -7022,6 +7022,7 @@ app.add_typer(exec_app, name="exec")
 from .assist_cli import register as _assist_register  # noqa: E402
 
 _assist_register(app)       # check, plan, asks, sandbox (agent assist, docs/mcp.md)
+__import__(f"{__package__}.verifyone", fromlist=["register"]).register(app)  # noqa: E402 -- verify-one (a hosted check of a change)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,11 @@ printf '@fetch {"head_sha": "%s", "base_ref": "%s", "branch": "%s", "files": %s}
 """
 
 SEED_SCRIPT = "set -eu; cp -a /state/. /out/ 2>/dev/null || true; echo '@seed done'"
+# a check of one finding's change (job.verify): the base scan's results kept apart, before the scan of the change
+# replaces them in /out; `codecop verify-one --base /out/.verify-base` reads them
+VERIFY_BASE_SCRIPT = (r"""rm -rf /out/.verify-base; mkdir -p /out/.verify-base; cp /state/*.json /out/.verify-base/ 2>/dev/null || true; """
+                      r"""for d in /state/*/; do [ -f "$d/findings.json" ] || continue; n=$(basename "$d"); """
+                      r"""mkdir -p "/out/.verify-base/$n"; cp "$d"*.json "/out/.verify-base/$n/"; done; echo '@verify-base done'""")
 
 # git's words for a failure of the network or of the server, not of the request: worth an automatic retry
 TRANSIENT = re.compile(r"returned error: 5\d\d|error: 5\d\d|Could not resolve host|Connection (?:refused|reset|timed out)|"
@@ -243,7 +248,8 @@ class FetchPhase(Phase):
             ctx.fetched["scope"] = scope_report(job, paths, lines, ctx.fetched["tree"])
         ctx.package_sources = fetch_package_sources(ctx, mounts)
         if ctx.seed_from:       # a pull request: copy of the state volume, never the volume itself
-            ctx.run_container("seed", ["sh", "-c", SEED_SCRIPT], mounts=[(ctx.seed_from, "/state", True),
+            script = SEED_SCRIPT + ("; " + VERIFY_BASE_SCRIPT if isinstance(job.get("verify"), dict) else "")
+            ctx.run_container("seed", ["sh", "-c", script], mounts=[(ctx.seed_from, "/state", True),
                                                                         (ctx.volumes["out"], "/out", False)],
                               networks=[], user=ctx.SCAN_UID)
         return PhaseResult(True, code, f"{got_sha[:12]} checked out, {info.get('files')} files")

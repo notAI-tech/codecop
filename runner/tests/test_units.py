@@ -416,6 +416,9 @@ def test_pr_steps_follow_engines():
     steps = pr_steps(ctx, engine_dirs(eng))
     assert [s[0] for s in steps] == ["questions", "compare", "apply-clickhouse", "apply-postgres", "suggest"]
     assert steps[0][2] is False         # a question never fails the job
+    # a check of one finding's change (job.verify, backend hosted/verify.py): verify-one last, never failing the job
+    v = pr_steps(SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "verify": {"fingerprint": "abc", "file": "a.go", "symbol": "F"}}}), ["/out"])[-1]
+    assert v[0] == "verify" and v[1][:6] == ["codecop", "verify-one", "--base", "/out/.verify-base", "--out", "/out"] and v[2] is False
     assert steps[1][1][steps[1][1].index("--fail-on") + 1] == "high" and "--project" in steps[1][1]
     full = SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "kind": "scan"}, "agent_mode": "free"})
     assert scan_command(full)[-2:] == ["--no-agent", "--upload"] and "--budget" not in scan_command(full)
@@ -520,6 +523,21 @@ def test_prove_doc_matches_contract_and_phases():
         assert sorted(t.getnames()) == ["bench.json", "postgres/rank.json"]
     import os
     assert pack({"big": os.urandom(5000)}, 1000) is None
+
+
+def test_assist_doc_matches_contract_and_phases():
+    from types import SimpleNamespace
+    from codecop_runner.phases import load_phases
+    from codecop_runner.phases.assist import config_toml
+    schema = json.loads((ROOT / "schemas/runner_job.schema.json").read_text())
+    settings = {"sandbox_idle_s": 1800, "sandbox_start_timeout_s": 1800, "statement_timeout_s": 30, "call_seconds": 120,
+                "max_candidates": 6}
+    job = {**FIXTURE["job"], "kind": "assist", "assist": {"engine": "", "scan_job_id": "job_1", "scan_sha": "a" * 40,
+                                                          "settings": settings}}
+    assert required_keys(schema, {**FIXTURE, "job": job}) == []
+    assert [p.__class__.__name__ for p in load_phases() if p.applies(SimpleNamespace(job=job))] == ["AssistPhase"]
+    import tomllib
+    assert tomllib.loads(config_toml(settings))["assist"] == settings
 
 
 def test_fetch_checks_out_a_branch():

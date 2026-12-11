@@ -25,16 +25,17 @@ change is proven better. Use its MCP tools (server `codecop`) instead of guessin
    `console_table`.
 3. **Apply the verified fix.** Change the code to the candidate the verdict names, nothing broader.
 4. **Check.** `check_query sql=... at=<file:line>` measures your new statement against today's on the warm sandbox.
-   `wait_s: 0` returns an ask id at once; fetch it later with `result id=<id>`. Hosted: mark it with
-   `console_set_status finding=<id> status="patched"`.
+   `wait_s: 0` returns an ask id at once; fetch it later with `result id=<id>`. Hosted (no local scan):
+   `console_check_query finding=<id> sql=...` (or `repo=... at=...`) measures it on the last full scan's data; read it
+   again with `console_check_query id=<ask id>`. Then mark it with `console_set_status finding=<id> status="patched"`.
 
 ## Reading verdicts
 
 | Verdict | Meaning | What you do |
 |---|---|---|
 | Fixed (older: Verified better, Verified win) | Measured in the sandbox, same output, reads less. The only win. | Apply it. |
-| Faster here, slower elsewhere (older: Trade-off) | Reads less but costs inserts, memory or CPU over a limit. **Never a win.** | Do not call it an improvement; ask the user. |
-| Nothing to fix; by reason: Already fast, Rarely runs, Too small to matter, Covered by the same fix, Already has an index (older: Nothing to gain, Low value fix) | Today's form is already fine, or the saving is not worth a change. | Leave it. |
+| Faster · <the cost>, e.g. "Faster · inserts 1.3× slower", "Faster · memory 2×", "Faster · CPU 1.6×" (generic: Faster here, slower elsewhere; older: Trade-off) | Reads less but costs inserts, memory or CPU over or near a limit. The answer's `cost` says what, the ratio against the limit, how the app writes that table. **Never a win.** | Do not call it an improvement; name the cost and ask the user. |
+| Nothing to fix; by reason: Already fast, Rarely runs, Too small to matter (a too-small saving wins over any cost; the cost is still said), Covered by the same fix, Already has an index (older: Nothing to gain, Low value fix) | Today's form is already fine, or the saving is not worth a change. | Leave it. |
 | Problem found, no fix yet (older: Needs another fix) | The problem is real but no measured candidate solved it. | Not fixed; try a different change and `check_query` it. |
 | Couldn't test (older: Could not be judged, Not judged) | Not measured (unknown table, no sameness check, sandbox too unlike production). | No claim either way; say so. |
 
@@ -71,7 +72,7 @@ what the last budget left out. `plan_query writer="codecop"` spends too; the def
 | | Local: `codecop mcp` (stdio, in the repository) | Hosted: `https://<server>/api/v1/mcp` |
 |---|---|---|
 | Evidence | `priorities`, `statement`, `table`, `call_patterns`, `findings`, `not_asked`, `project` | `console_overview`, `console_findings`, `console_finding`, `console_queries`, `console_patterns`, `console_table`, `console_map`, `console_search`, `console_runs` |
-| Measure a change | `check_query`, `plan_query`, `result`, `sandbox` | none (use the local CLI) |
+| Measure a change | `check_query`, `plan_query`, `result`, `sandbox` | `console_check_query`, `console_plan_query` (`id` reads or cancels an ask), `console_sandbox`: on the last full scan's data, free |
 | Learnings | `learnings`, `learn` | `console_learnings`, `console_learn`, `console_questions`, `console_answer` |
 | Checks | `checks`, `check_answer` | `console_checks`, `console_check_answer` |
 | Act | `project_update` | `console_set_status`, `console_scan`, `console_jobs`, `console_job_action` |

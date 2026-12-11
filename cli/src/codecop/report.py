@@ -810,8 +810,9 @@ def status_label(f: dict) -> str:
     if f["status"] == "verified" and (f.get("review") or {}).get("verdict") not in (None, "proven") or (f.get("outcome") or {}).get("reason") == "measured_not_reviewed":
         return (reason_label(f["outcome"]) if f["outcome"].get("reason") in REASON_LABEL else "") or fixgroups.PROOF_WORDS.get(fixgroups.proof_state(f), "Not confirmed")
     if f["status"] == "verified" and fixgroups.proof_state(f) in ("index", "trade_off", "write_cost_unknown", "negligible", "already_indexed", "same_fix", "rare_path"):
-        # read less in the sandbox, but not a proven fix: said as the finding's outcome says it
-        return fixgroups.PROOF_WORDS[fixgroups.proof_state(f)]
+        # read less in the sandbox, but not a proven fix: said as the finding's outcome says it (a trade-off names its cost)
+        st = fixgroups.proof_state(f)
+        return fixgroups.trade_off_words(f.get("outcome")) if st == "trade_off" else fixgroups.PROOF_WORDS[st]
     o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
     if f["status"] == "unverified" and o.get("state") in ("nothing_to_gain", "not_judged", "blocked"):
         # what the finding's outcome says (the label its Outcome section shows), not "Not verified": a write at its floor,

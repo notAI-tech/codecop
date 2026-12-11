@@ -105,6 +105,20 @@ class RunnerClient:
             raise ProtocolError(0, f"{name}: checksum mismatch")
         return r.content
 
+    # ---- a query check (job kind assist, phases/assist.py) ------------------------------------------------------
+    def asks_next(self, job_id: str, sandbox: dict | None = None, wait_seconds: int = 20) -> dict:
+        """Long-poll: {asks: [{id, kind, inputs}], stop: "" | "yield" | "newer_scan" | "idle_cap" | "cancelled"}."""
+        return self._call("POST", f"/jobs/{job_id}/asks/next", json={"sandbox": sandbox} if sandbox else {},
+                          timeout=wait_seconds + 15) or {}
+
+    def put_ask(self, job_id: str, ask_id: str, record: dict, sandbox: dict | None = None) -> dict:
+        """The CLI's ask record (and sandbox.json); {state} of the ask after."""
+        body = {"record": record, **({"sandbox": sandbox} if sandbox else {})}
+        return self._call("PUT", f"/jobs/{job_id}/asks/{ask_id}", json=body) or {}
+
+    def put_sandbox(self, job_id: str, sandbox: dict) -> None:
+        self._call("PUT", f"/jobs/{job_id}/sandbox", json={"sandbox": sandbox})
+
     def complete(self, job_id: str, body: dict) -> dict:
         return self._call("POST", f"/jobs/{job_id}/complete", json=body) or {}
 

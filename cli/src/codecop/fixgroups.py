@@ -220,7 +220,15 @@ def state_words(o) -> str:
     if o.get("state") == "nothing_to_gain" and o.get("reason") in VERIFIED_NOT_WORTH and (o.get("evidence") or {}).get("verified"):
         return PROOF_WORDS[VERIFIED_NOT_WORTH[o["reason"]]]
     state = display_state(o)
-    return STATE_LABEL.get(state, state)
+    return trade_off_words(o) if state == "trade_off" else STATE_LABEL.get(state, state)
+
+
+def trade_off_words(o) -> str:
+    """A trade-off named by its cost ("Faster · inserts 1.3× slower", tradeoff.py's `evidence.cost`); the generic words
+    only when no cost is known."""
+    ev = (o.get("evidence") if isinstance(o, dict) else None) or {}
+    c = ev.get("cost") if isinstance(ev, dict) else None
+    return c["label"] if isinstance(c, dict) and c.get("label") else STATE_LABEL["trade_off"]
 
 
 def place(f: dict) -> tuple:

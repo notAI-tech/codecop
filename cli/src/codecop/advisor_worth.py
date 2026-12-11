@@ -267,7 +267,34 @@ def apply(doc: dict, settings: dict | None = None, plausible: dict[str, tuple[in
             s["verdict"] = _low_value(v, why, min_ms, share, was=v.get("reason"))
             counts["negligible_gain"] += 1
     counts["cheap_at_stated_size"] = cheap_at_size(doc, cfg, plausible, measured_rows)
+    name_costs(doc)
     return counts
+
+
+def name_costs(doc: dict) -> None:
+    """`evidence.cost` (tradeoff.py) on a trade-off suggestion and on one set aside as too small: its insert side (the
+    write-class weighed `write_cost`) or the other statements it slows, so the label names it and "too small to matter"
+    still says what the index would cost."""
+    from . import tradeoff
+    for s in doc.get("table_suggestions") or []:
+        v = s.get("verdict") if isinstance(s.get("verdict"), dict) else {}
+        ev = v.get("evidence") if isinstance(v.get("evidence"), dict) else None
+        if ev is None or isinstance(ev.get("cost"), dict):
+            continue
+        if not (ev.get("trade_off") or (v.get("state") == "nothing_to_gain" and v.get("reason") == "negligible_gain")):
+            continue
+        m = ev.get("worth") if isinstance(ev.get("worth"), dict) else {}
+        won = _won(s)
+        saved = {"saved_ms": m["saved_ms"]} if isinstance(m.get("saved_ms"), (int, float)) else {}
+        rb, ra = (m.get("rows_read") or [0, 0]) if isinstance(m.get("rows_read"), list) else (0, 0)
+        if won and rb:
+            saved["rows_read_ratio"] = round(ra / rb, 4)
+        table = worth.short(s.get("table") or "")
+        slows = "fix_slows_other_statements" in (v.get("reason"), ev.get("was"))
+        c = (tradeoff.cost_of_outcome(v, table, saved or None) if slows else None) \
+            or tradeoff.cost_of_insert(s.get("write_cost"), table, saved or None)
+        if c:
+            ev["cost"] = c
 
 
 def _existing_of(doc: dict) -> dict[str, list[tuple]]:

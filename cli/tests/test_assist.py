@@ -79,6 +79,21 @@ def test_verdict_vocabulary_trade_off_is_not_better():
     assert assist.verdict_of({"state": "blocked", "reason": "no_variant_reads_less"}, "quick")["state"] == "needs_another_fix"
     assert assist.verdict_of({"state": "not_judged", "reason": "sameness_not_shown"}, "quick")["state"] == "could_not_be_judged"
     assert assist.verdict_of(None, "quick")["words"] == "Could not be judged"
+    # the shared rule (tradeoff.decide) of the scan, the check and verify-one: too small beats a trade-off; inserts the
+    # application never makes loosen an index's limit (worth.reweigh_insert, write class quiet), so 1.34x is then within
+    from codecop import tradeoff, worth
+    ic = {"measured": True, "insert_time_ratio": 1.34, "insert_time_ratio_range": [1.32, 1.36], "storage_ratio": 1.27,
+          "thresholds": {"insert_cost_max_time_ratio": 1.5}}
+    flat = worth.reweigh_insert(ic, {"class": "ordinary"}, {}, 1.5)
+    never = worth.reweigh_insert(ic, worth.write_class("orders", {"call_sites": []}), {}, 1.5)
+    for saved_ms, weighed, want in ((0.26, flat, "nothing_to_gain"), (5.0, flat, "trade_off"), (5.0, never, None)):
+        got = tradeoff.decide(saved_ms, 1.0, tradeoff.cost_of_insert(weighed, "orders"))
+        assert (got or {}).get("state") == want, (saved_ms, weighed, got)
+    # an index the scan listed apart (indexadd.mark) is "Index to add" with its price, never "Verified better" (owner, 2026-12-08)
+    ix = {"state": "fixed", "reason": "verified", "evidence": {"index_suggestion": {"insert_time_ratio": 1.36},
+          "insert_cost": {"measured": True, "insert_time_ratio": 1.36, "thresholds": {"insert_cost_max_time_ratio": 1.5}}}}
+    assert assist.verdict_of(ix, "quick")["state"] == "index_to_add"
+    assert assist.verdict_of(ix, "quick")["label"] == "Index to add · inserts 1.4× slower"
 
 
 def test_instant_schema_problems_and_last_scan(tmp_path):
@@ -169,6 +184,22 @@ def test_result_fetch_list_and_cancel(tmp_path):
     assert d4["status"] == "cancelled" and assist.cancelled(out, rec["id"])
     with pytest.raises(ValueError):
         assist.path_of(out, "../../etc/passwd")
+
+
+def test_serve_inbox_contract(tmp_path):
+    """The runner's inbox file in, the ask record out under the id the server gave; a file that is not an ask set aside."""
+    from codecop import assist_serve
+    out = stage(tmp_path / "out")
+    inbox = out / "assist" / "inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "a.json").write_text(json.dumps({"id": "ask_0123456789ab", "kind": "check", "inputs": {"at": "Q-001", "effort": "quick"}}))
+    (inbox / "b.json").write_text(json.dumps({"kind": "check"}))
+    ctx, s = assist.Context(out), assist_serve.settings()
+    assert [assist_serve.take(out, p, ctx, s) for p in sorted(inbox.glob("*.json"))] == ["ask_0123456789ab", None]
+    rec = assist.load(out, "ask_0123456789ab")
+    valid(rec)
+    assert rec["status"] == "queued" and (out / "assist" / "queue" / "ask_0123456789ab").exists()
+    assert not (inbox / "a.json").exists() and (inbox / "bad" / "b.json").exists()
 
 
 def test_sandbox_status_without_a_keeper(tmp_path):
