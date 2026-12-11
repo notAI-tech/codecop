@@ -23,6 +23,17 @@ CODECOP_TESTDATA=off (or `[testdata] enabled = false` in codecop.toml) turns it 
 
 What leaves the machine (the public record, `public()`): table and column names, row counts, sizes, keys (hashes),
 how and when it was made. Never a row.
+
+What each table was filled to (`fill` in the record, note_bench / note_grow): per table the rows the plan wanted at the
+size it was last loaded (`target_rows`), the rows it holds (`rows`), which bench of the run and which size (`pass`,
+`fraction`), why it stopped short when it did (`stopped`: a reason code from STOP_REASONS and the server's words), how
+many measured statements read it, and the large-tenant growth (`large_tenant`). `not_loaded` names the tables the run's
+statements read that no sandbox table held, and why. `targets` is something else: the row counts a person asked for
+("Populate with more data"), empty unless asked.
+
+Engines: PostgreSQL and ClickHouse keep a saved copy (a server's data directory on a volume). SQLite does not: its
+sandbox is a file the CLI fills in-process, usually in seconds, so a copy would cost more disk and plumbing than the load
+it saves; bench.json says what it filled.
 """
 
 from __future__ import annotations
@@ -159,22 +170,41 @@ def short_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:16] if key else ""
 
 
+FILL_PUBLIC = ("target_rows", "pass", "fraction", "stopped", "stopped_detail", "measured", "large_tenant", "sizes")
+
+
+def public_fill(f: dict | None) -> dict:
+    """The fill facts of one table as they leave the machine: counts, reason codes, the server's short words."""
+    f = f or {}
+    return {k: f.get(k) for k in FILL_PUBLIC if f.get(k) is not None}
+
+
 def public(rec: dict) -> dict:
     """What a record says outside this machine: metadata only (names, counts, sizes, key hashes, provenance)."""
     tables = []
+    fill = rec.get("fill") or {}
     for name, t in sorted((rec.get("tables") or {}).items()):
         tables.append({"name": name, "rows": int(t.get("rows") or 0), "bytes": int(t.get("bytes") or 0),
-                       "key": short_key(t.get("key") or ""), "target_rows": t.get("target_rows"),
-                       "reused": bool(t.get("reused"))})
+                       "key": short_key(t.get("key") or ""), "reused": bool(t.get("reused")),
+                       **public_fill(fill.get(name)), "target_rows": t.get("target_rows") or (fill.get(name) or {}).get("target_rows")})
     for key, p in sorted((rec.get("parked") or {}).items(), key=lambda kv: (kv[1].get("name", ""), kv[1].get("rows", 0))):
         # another size of a table the same scans load (the baseline pass and the proof use different row counts)
         tables.append({"name": p.get("name", ""), "rows": int(p.get("rows") or 0), "bytes": int(p.get("bytes") or 0),
-                       "key": short_key(key), "target_rows": ((rec.get("targets") or {}).get("tables") or {}).get(p.get("name", "")), "reused": False})
+                       "key": short_key(key), "target_rows": _planned(p.get("entry") or {}) or None, "reused": False,
+                       "other_size": True})
+    held = {t["name"] for t in tables}
+    for name, f in sorted(fill.items()):
+        if name not in held:
+            # filled in this run, not in the saved copy (not sealed, or not kept)
+            tables.append({"name": name, "rows": int(f.get("rows") or 0), "bytes": int(f.get("bytes") or 0), "key": "",
+                           "reused": False, "kept": False, **public_fill(f)})
     keep = ("id", "kind", "engine", "engine_version", "server_version", "image", "image_digest", "generator_version",
             "data_clock", "location", "place", "state", "state_reason", "created", "sealed_at", "last_used_at", "uses",
             "size_bytes", "items", "targets", "last_run")
     out = {k: rec.get(k) for k in keep}
     out["tables"] = tables
+    out["not_loaded"] = [{"name": n, **{k: v for k, v in (x or {}).items() if k in ("reason", "detail", "statements")}}
+                         for n, x in sorted((rec.get("not_loaded") or {}).items())]
     out["items"] = int(rec.get("items") or 0)
     out["targets"] = rec.get("targets") or {"tables": {}, "scale": None}
     return out
@@ -384,6 +414,10 @@ class Attachment:
         # its key. key -> {name, park, entry, rows, bytes, state, renames}
         self.parked: dict[str, dict] = {}
         self.used: set[str] = set()         # keys this run loaded or used: the ones a seal keeps
+        self.fill: dict[str, dict] = {}     # table -> what this run filled it to (note_bench, note_grow)
+        self.not_loaded: dict[str, dict] = {}   # table a measured statement reads that no sandbox table held -> why
+        self.passes = 0                     # benches of this run on this sandbox
+        self.load_s = 0.0                   # seconds this run spent loading tables (reused ones cost none)
 
     # -- the load key and the row targets
     def key_extra(self) -> list:
@@ -426,6 +460,13 @@ def attach(engine_name: str, version: str, runtime: str, log=lambda msg: None) -
     if m == "hosted":
         given = os.environ.get(ENV_VOLUME + engine_name.upper(), "").strip()
         if not given:
+            return None
+        own = CONTEXT["out_dir"].name
+        if own != engine_name and own in engines.supported():
+            # another engine's process of a multi-engine scan (a SQLite run whose transaction check starts PostgreSQL):
+            # the job's copy belongs to that engine's own process, which runs at the same time; two servers must never
+            # open one data directory. This sandbox starts on a volume of its own, as without saved data.
+            log(f"[dim]saved test data for {engine_name}: not used by the {own} run (the {engine_name} run of this scan uses it)[/dim]")
             return None
         saved = read_record(Path(os.environ.get(ENV_SAVED, "") or "/nonexistent") / record_name("database", engine_name))
         att.volume = given
@@ -510,6 +551,165 @@ def key_extra(sb) -> list:
 def target_rows(sb, name: str, wanted: int) -> int:
     att = of(sb)
     return att.target(name, wanted) if att else wanted
+
+
+# ---- what each table was filled to ---------------------------------------------------------------------------------
+# Why a table holds fewer rows than planned, or none: a code for the console, the server's own words beside it.
+STOP_REASONS = {
+    "duplicate_key": "a unique key rejected generated rows",
+    "value_not_accepted": "the server refused a generated value",
+    "depends_on_table": "it follows a table that stayed small or was not built",
+    "took_too_long": "the load or the growth went past its time limit",
+    "disk": "the sandbox's free disk held fewer rows",
+    "memory": "the server's memory held fewer rows",
+    "byte_cap": "the table's byte cap held fewer rows",
+    "no_profile": "no data profile describes it",
+    "no_rows": "the load produced no rows",
+    "sandbox_stopped": "the sandbox server stopped during the load",
+    "fewer_rows": "fewer rows than planned, cause not named by the server",
+    "load_failed": "the load failed",
+    "no_definition": "no table definition was found for it, so the sandbox has no such table",
+    "not_built": "its load failed in every bench of the run",
+    "not_needed": "no measured statement reads it",
+}
+SHORT_SHARE = 0.98          # rows under this share of the plan: stopped short
+MAX_SIZES = 8               # sizes kept per table in the record (one per bench and scale)
+
+
+def _planned(entry: dict) -> int:
+    """The rows the plan wanted for a load entry (bench.load_tables): before the disk, memory or a unique key cut them."""
+    for k in ("planned_rows", "reduced_from"):
+        if entry.get(k):
+            return int(entry[k])
+    ms = entry.get("memory_scaled") or {}
+    return int(ms.get("rows_planned") or entry.get("target_rows") or 0)
+
+
+def reason_of_error(text: str) -> str:
+    """A reason code from the server's or the load's words."""
+    t = (text or "").lower()
+    if re.search(r"duplicate key|unique constraint|unique key|violates unique|duplicate entry", t):
+        return "duplicate_key"
+    if re.search(r"timeout|timed out|did not finish|time limit|too long|canceling statement", t):
+        return "took_too_long"
+    if "no data profile" in t:
+        return "no_profile"
+    if "produced no rows" in t:
+        return "no_rows"
+    if "sandbox server stopped" in t:
+        return "sandbox_stopped"
+    if re.search(r"foreign key|could not be built|holds no rows to follow", t):
+        return "depends_on_table"
+    if re.search(r"invalid input|out of range|cannot parse|cannot_parse|violates check|value too long|type_mismatch|"
+                 r"invalid value|not accepted|bad value|incorrect|cannot convert|overflow", t):
+        return "value_not_accepted"
+    return "load_failed"
+
+
+def stop_of(entry: dict) -> tuple[str, str]:
+    """(reason code, detail) when a loaded table holds fewer rows than planned or none; ("", "") when it is full."""
+    if not entry.get("ok"):
+        err = str(entry.get("error") or "not built")
+        return reason_of_error(err), " ".join(err.split())[:200]
+    planned, rows = _planned(entry), int(entry.get("rows") or 0)
+    if not planned or rows >= planned * SHORT_SHARE:
+        return "", ""
+    if entry.get("rows_lost"):
+        return "duplicate_key", f"{int(entry['rows_lost']):,} generated rows were dropped by a unique key"
+    if entry.get("memory_scaled"):
+        return "memory", str((entry["memory_scaled"] or {}).get("basis") or "")[:200]
+    if entry.get("reduced_from") or entry.get("disk_share"):
+        return "disk", "the free disk was shared between the tables of the load"
+    if entry.get("byte_capped"):
+        return "byte_cap", ""
+    weak = [r for r in entry.get("relations") or [] if not r.get("enforced")]
+    if weak:
+        return "depends_on_table", str(weak[0].get("reason") or "")[:200]
+    return "fewer_rows", f"{rows:,} of {planned:,}"
+
+
+def _bare_name(name: str) -> str:
+    return _norm(name).split(".")[-1]
+
+
+def note_bench(sb, rank: dict, result: dict) -> None:
+    """After a bench of the run on this sandbox: what each table was filled to at each size, why one stopped short,
+    how many measured statements read it, and the tables its statements read that were never loaded (and why). Kept in
+    the attachment for the record finish() writes; never changes a measurement."""
+    att = of(sb)
+    if att is None:
+        return
+    try:
+        att.passes += 1
+        tables_of = {c.get("finding"): [_bare_name(t) for t in c.get("tables") or []] for c in rank.get("candidates") or []}
+        defined = {_bare_name(d.get("name") or ""): d.get("name") for d in rank.get("table_definitions") or []}
+        seen: dict[str, dict] = {}
+        for sc in result.get("scales") or []:
+            fraction = sc.get("fraction")
+            for t in sc.get("tables") or []:
+                name = t.get("name") or ""
+                if not name:
+                    continue
+                f = att.fill.setdefault(name, {"measured_findings": []})
+                code, detail = stop_of(t)
+                size = {"pass": att.passes, "fraction": fraction, "target_rows": _planned(t) or None,
+                        "rows": int(t.get("rows") or 0) if t.get("ok") else 0, **({"stopped": code} if code else {})}
+                if not t.get("reused_from_earlier_run"):
+                    att.load_s += float(t.get("load_s") or 0)
+                f["sizes"] = ([s for s in f.get("sizes") or [] if (s.get("pass"), s.get("fraction")) != (att.passes, fraction)]
+                              + [size])[-MAX_SIZES:]
+                if t.get("ok") or not f.get("ok"):
+                    # the last size this table was loaded at, or why it never was
+                    f.update(target_rows=size["target_rows"], rows=size["rows"], ok=bool(t.get("ok")), fraction=fraction,
+                             bytes=int(t.get("bytes_on_disk") or 0), stopped=code or None, stopped_detail=detail or None,
+                             **{"pass": att.passes})
+                seen[_bare_name(name)] = f
+            for rec in sc.get("findings") or []:
+                if not (rec.get("baseline") or {}).get("ok"):
+                    continue
+                for bare in tables_of.get(rec.get("finding")) or []:
+                    f = seen.get(bare)
+                    if f is not None and rec.get("finding") not in f["measured_findings"]:
+                        f["measured_findings"].append(rec.get("finding"))
+        for f in att.fill.values():
+            f["measured"] = len(f.get("measured_findings") or [])
+        # tables a statement of this bench reads that no load entry held: why each was not filled
+        loaded_ok = {_bare_name(n) for n, f in att.fill.items() if f.get("ok")}
+        failed = {_bare_name(n): f for n, f in att.fill.items() if not f.get("ok")}
+        reads: dict[str, int] = {}
+        for c in rank.get("candidates") or []:
+            for bare in set(tables_of.get(c.get("finding")) or []):
+                reads[bare] = reads.get(bare, 0) + 1
+        for bare, n in reads.items():
+            if bare in loaded_ok:
+                att.not_loaded.pop(bare, None)
+                continue
+            if bare in failed:
+                why = {"reason": "not_built", "detail": f"{failed[bare].get('stopped') or 'load_failed'}: "
+                                                         f"{failed[bare].get('stopped_detail') or ''}"[:200]}
+            elif bare not in defined:
+                why = {"reason": "no_definition", "detail": STOP_REASONS["no_definition"]}
+            else:
+                why = {"reason": "not_needed", "detail": "defined, but no load group of this bench loaded it"}
+            att.not_loaded[bare] = {**why, "statements": n}
+    except Exception:       # noqa: BLE001 - the facts are a record's detail; a measurement never depends on them
+        pass
+
+
+def note_grow(sb, table: str, target: int, reached: int, why: str = "", kind: str = "large_tenant") -> None:
+    """A table grown in place past its load (the large tenant's rows, tenantcurve.py): the size asked, the rows it
+    reached and why it stopped there. The growth is put back after the stage; the record says how far it went."""
+    att = of(sb)
+    if att is None:
+        return
+    f = att.fill.setdefault(table, {"measured_findings": []})
+    code = reason_of_error(why) if why and not why.startswith("fewer_rows") else ("fewer_rows" if why else "")
+    if why.startswith("grow_failed") or why.startswith("prepare_failed"):
+        code = reason_of_error(why.split(":", 1)[-1])
+    elif why.startswith("disk"):
+        code = "disk"
+    f[kind] = {"target_rows": int(target or 0), "rows": int(reached or 0), **({"stopped": code, "detail": " ".join(why.split())[:200]}
+                                                                              if why else {})}
 
 
 def adopt(sb, name: str, definition: dict) -> None:
@@ -786,9 +986,16 @@ def _clean(sb, att: Attachment) -> None:
             pass
 
 
-def finish(sb, log=lambda msg: None) -> dict | None:
+def _fill_record(att: Attachment) -> dict:
+    """The record's `fill` (table -> what this run filled it to) and `not_loaded`."""
+    fill = {n: {k: v for k, v in f.items() if k != "measured_findings"} for n, f in att.fill.items()}
+    return {"fill": fill, "not_loaded": dict(att.not_loaded)}
+
+
+def finish(sb, log=lambda msg: None, unsealed: str = "") -> dict | None:
     """Before the kept sandbox is stopped: seal its copy when the scan ended normally and sealing is on, and write the
-    record. Returns the record written, or None."""
+    record. `unsealed`: why this sandbox is let go without a seal (lost, replaced mid-scan): the record still says what
+    was filled and why it was not kept. Returns the record written, or None."""
     att = of(sb)
     if att is None or not CONTEXT.get("on"):
         return None
@@ -802,7 +1009,8 @@ def finish(sb, log=lambda msg: None) -> dict | None:
     changed = after != before or set(used_parked) != set(((att.saved or {}).get("parked") or {})) or att.saved is None
     loaded = sorted(getattr(sb, "_loaded_here", set()) or ())
     last_run = {"at": now_iso(), "tables_reused": len(att.reused), "tables_loaded": len(loaded),
-                "copy_s": att.copy["s"], "bytes_copied": att.copy["bytes"], "scan_id": CONTEXT["scan"].get("scan_id", "")}
+                "load_s": round(att.load_s, 1), "copy_s": att.copy["s"], "bytes_copied": att.copy["bytes"],
+                "scan_id": CONTEXT["scan"].get("scan_id", ""), "benches": att.passes}
     place = "laptop" if CONTEXT["mode"] == "local" else "runner"
     rid = (att.saved or previous or {}).get("id") or record_id(out_key(CONTEXT["out_dir"]) if place == "laptop" else "hosted",
                                                               "database", att.engine)
@@ -814,26 +1022,34 @@ def finish(sb, log=lambda msg: None) -> dict | None:
            "run": CONTEXT.get("run", "")}
     rec.pop("copied", None)
     try:
+        if unsealed:        # a lost sandbox is not asked (a ClickHouse sandbox would start its server again to answer)
+            raise RuntimeError(unsealed)
         rec["server_version"] = sb.server_version()
     except Exception:       # noqa: BLE001
         rec["server_version"] = (att.saved or {}).get("server_version", "")
-    sealing = CONTEXT.get("seal") and CONTEXT.get("ok") and (keep or used_parked)
+    sealing = not unsealed and CONTEXT.get("seal") and CONTEXT.get("ok") and (keep or used_parked)
     if not sealing:
         # nothing is kept from this run: a pull request's scan, a run that failed, a bench with no table loaded
-        log(f"[dim]saved test data for {att.engine}: not sealed ("
-            + ("no sealing for this scan" if not CONTEXT.get("seal") else "the scan did not finish normally"
-               if not CONTEXT.get("ok") else "no table was loaded") + ")[/dim]")
+        why = unsealed or ("no sealing for this scan" if not CONTEXT.get("seal") else "the scan did not finish normally"
+                           if not CONTEXT.get("ok") else "no table was loaded")
+        log(f"[dim]saved test data for {att.engine}: not sealed ({why})[/dim]")
         if att.saved and CONTEXT["mode"] == "local" and previous:
-            previous.update(last_used_at=now_iso(), uses=int(previous.get("uses") or 0) + 1, last_run={**last_run, "sealed": False})
+            # `fill` stays the saved copy's: this run's tables were not kept
+            previous.update(last_used_at=now_iso(), uses=int(previous.get("uses") or 0) + 1,
+                            last_run={**last_run, "sealed": False, "not_sealed": why})
             write_record(att.path, previous)
             return previous
         if CONTEXT["mode"] == "hosted":
             rec.update(state=(att.saved or {}).get("state", "building") if att.saved else "building",
-                       changed=False, last_run={**last_run, "sealed": False})
+                       changed=False, last_run={**last_run, "sealed": False, "not_sealed": why})
+            if not att.saved:
+                # no saved copy: what this run filled, and why it was not kept
+                rec.update(state_reason=f"not saved: {why}"[:200], **_fill_record(att))
             rec["tables"] = (att.saved or {}).get("tables") or {}
             write_record(att.path, rec)
             return rec
         return None
+    rec.update(_fill_record(att))       # sealed: the saved copy holds what this run filled
     if not changed:
         rec.update(state="sealed", changed=False)
         rec["tables"] = {n: {**t, "reused": True} for n, t in ((att.saved or {}).get("tables") or {}).items()}
@@ -851,7 +1067,8 @@ def finish(sb, log=lambda msg: None) -> dict | None:
     for n, (key, entry, *_rest) in keep.items():
         tables[n] = {"key": key, "entry": entry, "rows": int(entry.get("rows") or 0),
                      "bytes": int(entry.get("bytes_on_disk") or 0), "reused": n in att.reused and before.get(n) == key,
-                     "target_rows": (att.targets.get("tables") or {}).get(n),
+                     # the rows the plan wanted at the size kept (a person's asked target, `targets`, when there is one)
+                     "target_rows": (att.targets.get("tables") or {}).get(n) or _planned(entry) or None,
                      "loaded_at": ((att.saved or {}).get("tables") or {}).get(n, {}).get("loaded_at") if n in att.reused and before.get(n) == key else now_iso()}
         state[n] = _state_of(sb, n)
     global_state = {}

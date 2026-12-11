@@ -11,6 +11,7 @@ Never on a free pass; a scan only (`codecop prove` proves every lead it picks wi
 from __future__ import annotations
 
 from pathlib import Path
+from . import livescan
 
 STEPS = ("prove", "prove_general")
 
@@ -24,9 +25,14 @@ def _spent(run, step: str) -> float:
     return sum(float(c.get("cost_usd") or 0) for c in list(run.calls) if c.get("step") == step)
 
 
-def to_review(out_dir: Path) -> int:
+def to_review(out_dir: Path, less: int = 0) -> int:
     """The findings measured so far that are headed for a shown state (the bench's statements and every kind's stage
-    file): fixed, or blocked (showgate.py: the review reads both)."""
+    file): fixed, or blocked (showgate.py: the review reads both). `less`: those whose review is stored (a top-up,
+    sceptic.stored_reviews), left out."""
+    return max(_to_review(out_dir) - max(int(less or 0), 0), 0)
+
+
+def _to_review(out_dir: Path) -> int:
     import json
     from .kinds import all_kinds, pipeline
     heading = ("fixed", "blocked")
@@ -110,6 +116,7 @@ def left(root: Path, out_dir: Path) -> bool:
     return any(scanparts.pass_on("hunt" if c[0] == "prove" else "general") for c in candidates(out_dir, st, gst, set()))
 
 
+@livescan.passing("code", "prove_more", "Proving more of what was found")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, no_agent: bool, agent: str, log, after_review: bool = False) -> list[str]:
     """Prove more leads while the run has money (module docstring). Returns the ids proved here. `after_review`: the
     report's review already read what was measured, so only the findings these proofs add keep money for the next one."""

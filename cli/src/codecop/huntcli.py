@@ -14,11 +14,13 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from . import livescan
 
 console = Console()
 err = Console(stderr=True)
 
 
+@livescan.passing("database", "hunt", "Looking for query problems")     # the scan page's pass (livescan.py)
 def stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str, model: Optional[str]) -> None:
     """The scan's hunt (before the kinds' rules): once per paid scan when `[hunt] on`, through the run budget; never on a
     free pass. A stored hunt of the same commit is reused; a failed or refused call leaves the rules as they are."""
@@ -30,8 +32,9 @@ def stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, a
         return
     if no_agent or cli.RUN is None or not st["on"] or (sharedkinds.active() and not sharedkinds.owner()):
         return
-    from . import censuscli     # the independent list first: the entry points discovery missed join the reading plan
-    censuscli.stage(root, out_dir, agent, lambda t: console.print(f"  {t}", markup=False, highlight=False))
+    from . import censuscli, topup     # the independent list first: the entry points discovery missed join the reading plan
+    if not (getattr(cli, "TOP_UP", False) and not topup.wants(out_dir, "hunts", "entry_points")):     # a top-up reads only for a reading part
+        censuscli.stage(root, out_dir, agent, lambda t: console.print(f"  {t}", markup=False, highlight=False))
     try:
         _stage(root, out_dir, chosen, over, agent, st)
     finally:

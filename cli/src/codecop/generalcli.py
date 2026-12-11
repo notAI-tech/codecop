@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from rich.console import Console
+from . import livescan
 
 console = Console()
 
@@ -237,6 +238,7 @@ def room_outside_plan(kind: str, min_usd: float, label: str) -> float | None:
     return room
 
 
+@livescan.passing("code", "hunt", "Looking for problems")     # the scan page's pass (livescan.py)
 def _hunt(root: Path, out_dir: Path, chosen: dict, over: bool, agent: str, st: dict, leave: float = 0.0) -> None:
     """`leave`: what a pass asked after this one needs at least; left to it when the room covers both smallest passes."""
     from . import generalhunt
@@ -261,6 +263,7 @@ def _hunt(root: Path, out_dir: Path, chosen: dict, over: bool, agent: str, st: d
         _say(f"general hunt: the agent step stopped ({type(e).__name__}: {e})")
 
 
+@livescan.passing("code", "checklist", "Going through the checklist")     # the scan page's pass (livescan.py)
 def checklist_stage(root: Path, out_dir: Path, chosen: dict, over: bool, agent: str, run=None) -> None:
     """The checklist pass (checklist.py) after the general one: asked once per commit, within the plan."""
     from . import checklist, cli
@@ -302,6 +305,7 @@ def checklist_stage(root: Path, out_dir: Path, chosen: dict, over: bool, agent: 
             cli.RUN.keep("hunt_checklist", 0.0)
 
 
+@livescan.passing("code", "prove", "Proving what was found")     # the scan page's pass (livescan.py)
 def prove_stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str) -> None:
     """The scan's general prover, after the replica prover. Stored runs whose files did not change are reused; the leads a
     hosted job was asked to prove (CODECOP_PROVE_LEADS) are proved whatever their rating."""

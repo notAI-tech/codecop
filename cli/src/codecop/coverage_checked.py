@@ -64,6 +64,7 @@ REASONS = {
     "budget": ("Not covered within the budget", "authorize a top-up (codecop scan --top-up --budget N); only what the budget left runs"),
     "not_reached": ("The pass did not reach it", "raise [hunt] passes or budget_usd"),
     "pass_limit": ("The reading passes' limit was reached, budget left", "raise [hunt] more_passes"),
+    "no_payoff": ("Reading stopped: each kind's last passes found no lead rated worth doing", "raise [hunt] more_stop_after, or 0 to read while the budget lasts"),
     "other_pass": ("Read by another pass (every server file was read)", "none"),
     "read_once": ("Each reading pass ran once with budget left", "scan again: more reading passes run while the budget lasts"),
     "pr_scope": ("Outside the pull request's change", "scan the whole repository"),
@@ -643,7 +644,7 @@ def _money(out_dir: Path, scope_files: set[str] | None) -> dict:
 
 def unread_why(out_dir: Path, money: dict) -> str:
     """Why server files a pass could read stay unread: the reading passes after the planned ones stopped at their limit
-    (`pass_limit`) or for money (`budget`, readmore.py); with none, `budget` only when the budget was the limit (the plan
+    (`pass_limit`), for money (`budget`) or when they stopped paying off (`no_payoff`, readmore.py); with none, `budget` only when the budget was the limit (the plan
     left passes out, or the run stopped for budget), else `read_once` (each pass ran once with budget left)."""
     from . import readmore
     got = readmore.why_unread(out_dir)

@@ -118,6 +118,9 @@ class Facts:
         return best
 
 
+KNOWN_ROWS = ("real catalog", "user")      # the data profile's row counts that are known, not inferred (profile.py)
+
+
 def table_rows(resolver: expected.Resolver, facts: Facts, table: str) -> dict:
     """{key: rows, typical, max, source: note|catalog|profile|default, ref, question, about}."""
     about = f"table:{table}"
@@ -127,7 +130,7 @@ def table_rows(resolver: expected.Resolver, facts: Facts, table: str) -> dict:
     if table in facts.catalog:
         n = facts.catalog[table]
         return {"key": "rows", "typical": n, "max": n, "source": "catalog", "ref": "real catalog", "about": about}
-    if table in facts.profile:
+    if table in facts.profile and facts.profile[table][1] in KNOWN_ROWS:      # an inferred count is an assumption: asked below
         n, ev = facts.profile[table]
         return {"key": "rows", "typical": n, "max": n, "source": "profile", "ref": f"profile ({ev})", "about": about}
     return resolver.resolve("rows", [about])

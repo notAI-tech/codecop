@@ -1509,10 +1509,13 @@ def compute_query(f: dict, facts: Facts | None = None) -> dict | None:
 # --- ranking and applying ---------------------------------------------------------------------------------------------
 
 def rank_key(f: dict):
-    """Sort key: proven gain first, then a finding its kind rates lower value (`worth.level` low) last, then heat x gain
-    (log scale), then the finding's own order."""
+    """Sort key: proven gain first, then by the worth its kind rates (`worth.level` high, medium: a named doubt, low:
+    lower value, last), then heat x gain (log scale), then the finding's own order."""
     h = f.get("heat") or {}
-    return (0 if h.get("proven") else 1, 1 if (f.get("worth") or {}).get("level") == "low" else 0, -(h.get("rank") or 0.0))
+    return (0 if h.get("proven") else 1, WORTH_ORDER.get((f.get("worth") or {}).get("level"), 0), -(h.get("rank") or 0.0))
+
+
+WORTH_ORDER = {"medium": 1, "low": 2}     # any other worth (high, absent) first
 
 
 def annotate(findings: list[dict], facts: Facts, *, sort: bool = True) -> list[dict]:

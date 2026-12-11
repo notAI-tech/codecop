@@ -113,9 +113,19 @@ def take(out_dir: Path, names: list[str], log=lambda t: None, wait_s: float | No
     if not names or not active():
         return [], list(names)
     began = time.monotonic()
-    while not PLAN["done"].wait(5.0):
-        if wait_s is not None and time.monotonic() - began > wait_s:
-            break
+    from . import livescan      # the scan page: a step while waiting, so its heartbeat says the run is alive
+    waiting = not PLAN["done"].is_set()
+    if waiting:
+        from .advisor_view import ENGINE_LABEL
+        livescan.start("database", "shared_wait",
+                       f"Waiting for the {ENGINE_LABEL.get(PLAN['owner'], PLAN['owner'])} run's checks shared by every database")
+    try:
+        while not PLAN["done"].wait(5.0):
+            if wait_s is not None and time.monotonic() - began > wait_s:
+                break
+    finally:
+        if waiting:
+            livescan.finish("database", "shared_wait")
     src, dst = PLAN["owner_dir"] / "kinds", Path(out_dir) / "kinds"
     copied, missing = [], []
     for n in names:

@@ -533,7 +533,7 @@ def _without_observed_text(findings: dict) -> dict:
 BUDGET_KEYS = ("billing", "cost_basis", "budget_usd", "budget_basis", "spent_usd", "calls", "calls_failed", "stopped_by_budget",
                "spent_by_step", "planned", "judged_items", "reused_items", "verified_fixes", "cost_per_verified_fix_usd",
                "cost_per_verified_fix_basis", "cost_per_judged_item_usd", "reads_covered_by_verified_fixes", "not_asked", "no_agent", "ledger_total_usd",
-               "verified_by_kind", "stopped_first", "usage_limits", "bump")
+               "verified_by_kind", "stopped_first", "usage_limits", "bump", "sessions")
 LIMIT_KEYS = ("kind", "at", "resets_at", "limit_type")     # stopped_by_usage_limit: the event, never the CLI's message text
 BUDGET_ITEM_KEYS = ("kind", "step", "ref", "label", "file", "line", "share", "path", "units", "est_low_usd", "est_high_usd", "why", "next_step")
 
@@ -646,6 +646,10 @@ def build_bundle(out_dir: Path, include_unmatched_queries: bool = False, observe
         doc = _read(out_dir, name) or {}
         cost += float(((doc.get("agent") or {}) if isinstance(doc, dict) else {}).get("cost_total_usd") or 0)
     agent_budget = _agent_budget(out_dir, findings)
+    if agent_budget and isinstance(agent_budget.get("spent_usd"), (int, float)):
+        # the stage files' ledgers above miss the hunts, proofs and reviews, and count other runs of the out dir: the
+        # budget's spend (every session of this run, budget.whole_run) is the run's money
+        cost = float(agent_budget["spent_usd"])
     # What kind of run the files are. An out dir with an inventory and nothing after it, where no stage is recorded as
     # having failed (`codecop discover`, `codecop scan --offline`), is an inventory: it completed, and the later stages were
     # not run. It is not a ClickHouse run that failed in rank, which is what it used to be sent as.

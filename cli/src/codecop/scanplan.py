@@ -88,9 +88,13 @@ def measured(out_dir: Path, shared_kinds: bool = True) -> dict:
     return {"wins": sorted(wins, reverse=True), "problems": problems}
 
 
-def demand(out_dir: Path, queue: list[dict], per_review: float, shared_kinds: bool = True) -> dict:
-    """What one engine says before the split: its wins (values), problems, the cost of one review, and its weight."""
+def demand(out_dir: Path, queue: list[dict], per_review: float, shared_kinds: bool = True, reviewed: int = 0) -> dict:
+    """What one engine says before the split: its wins (values), problems, the cost of one review, and its weight.
+    `reviewed`: wins whose review is stored (a top-up, sceptic.stored_reviews): not paid again, so not kept for; the
+    best ones, as the review reads the wins best first."""
     m = measured(out_dir, shared_kinds)
+    if reviewed > 0:
+        m = {**m, "wins": m["wins"][reviewed:]}
     from . import sizeplan
     if not sizeplan.wins_in_scope(out_dir):     # `--area N`: the wins' reviews were their own step (sizeplan.py)
         m = {**m, "wins": []}

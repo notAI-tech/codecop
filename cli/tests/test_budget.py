@@ -15,7 +15,7 @@ def settings(**kw):
 
 
 def test_queue_is_in_value_order_and_the_budget_fits_the_most_valuable_first():
-    est = budget.Estimator(settings())
+    est = budget.Estimator(settings(min_call_usd=0.0))     # budgets under one call's minimum fit nothing (plan)
     items = [budget.item("statement", "cold", score=9.0),                       # app code, no entry point found
              budget.item("statement", "path", path=True, score=1.0),            # on a request path: before any other app code
              budget.item("statement", "heavy", share=0.4),                      # measured: before everything unmeasured
@@ -94,6 +94,7 @@ def test_every_call_is_in_one_ledger_and_the_budget_stops_cleanly(tmp_path):
     ("hunt", True, 10.0, 10.0, 5.0, "", False, 0.5),             # new hunts, rank, table sizes: never the bump
     ("rank", True, 10.0, 10.0, 5.0, "", False, 0.5),
     ("profile", True, 10.0, 10.0, 5.0, "", False, 0.5),
+    ("kind_llm", True, 10.0, 10.0, 5.0, "", False, 0.5),         # the llm kind's questions and its check of shown findings: stop at the budget
     ("review", False, 4.0, 4.0, 10.0, "", True, 0.25),      # the bump is at most bump_share of the budget: $1 of a $4 run
     ("review", False, 4.0, 4.8, 10.0, "", False, 0.25),     # ... not the whole bump_usd
     ("review", False, 4.0, 4.8, 10.0, "5", False, 0.25),    # ... a hosted organisation's bump too
@@ -698,6 +699,23 @@ def test_top_up_prices_at_what_batches_cost_and_keeps_room_for_the_rest():
     assert [it["ref"] for it in got] == ["s4", "s5", "s6", "s7", "s8", "s9"]
     assert all(it["fits"] and it["topped_up"] for it in got)
     assert budget.top_up(p, run, 2.00, settings={"call_usd_high": 0.15}) == []      # nothing left to ask
+
+
+@pytest.mark.parametrize("parts,keep,amount", [
+    # 9 questions in two steps (rank, table sizes) est. $0.30-0.68, the review keeps $0.66: was $1 (0.34 left, nothing asked)
+    ([{"key": "statements", "count": 9, "est_low_usd": 0.30, "est_high_usd": 0.68, "calls": 2}], 0.66, 3),
+    # the measured gains' reviews are paid from the review's reserve, not twice; one proof call's minimum
+    ([{"key": "reviews", "count": 20, "est_low_usd": 0.6, "est_high_usd": 1.2}, {"key": "proofs", "count": 2, "est_low_usd": 1.0,
+      "est_high_usd": 2.0}], 0.9, 4),
+])
+def test_a_top_up_is_priced_so_its_calls_can_start_after_the_review_reserve(parts, keep, amount):
+    from codecop import topup
+    assert topup.price(parts, keep, 0.5) == amount
+    assert topup.steps(parts, None, keep, 0.5)[-1] == {"budget_usd": amount, "buys": {p["key"]: p["count"] for p in parts}, "all": True}
+    # the plan says honestly that the old amount's room after the reserve starts no call
+    items = [budget.item("statement", f"s{i}") for i in range(9)]
+    p = budget.plan(items, 1.0, budget.Estimator(settings()), concurrency=6, items_per_call=budget.ITEMS_PER_CALL, reserve=(0.66, 0.66))
+    assert p["fit_items"] == 0
 
 
 def test_top_up_without_room_asks_nothing():

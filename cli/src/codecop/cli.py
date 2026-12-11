@@ -17,7 +17,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, crashlog, live
+from . import __version__, crashlog, live, livescan
 from . import stages as stages_mod
 from .agent import DEFAULT_AGENT
 
@@ -38,6 +38,11 @@ LIVE: live.NullRun = live.NullRun()
 
 def _event(stage: str, status: str, name: str, message: str = "", data: dict | None = None) -> None:
     LIVE.emit(stage, status, f"{stage}.{name}", message, data)
+    livescan.observe(stage, status, name, data)     # the scan page's passes (livescan.py)
+
+
+# the scan page's events (pass.*, result.*, coverage.flow) go to the same run
+livescan.SINK = lambda *event: LIVE.emit(*event)
 
 
 def load_config(root: Path) -> dict:
@@ -3297,6 +3302,7 @@ def bench(
                     "outcomes": dict(Counter(o.get("state") for o in (partial.get("outcomes") or {}).values()))})
             if REPORT_SO_FAR is not None:
                 REPORT_SO_FAR()
+        livescan.bench_started(rank_data)
         result = bench_mod.run(rank_data, prof, max_rows=max_rows, scales=tuple(float(x) for x in scales.split(",")), runs=runs,
                                deadline=deadline, on_budget=on_budget, heat=heat,
                                # a proof after the first look: its tables sized by what a row took there (provelarge.py)
@@ -3305,7 +3311,8 @@ def bench(
                                realism=wanted, production=production, real_tables=real_tables, fit_rounds=fit_rounds,
                                sandbox=sandbox, settings=load_config(root).get("bench", {}), blocker_settings=load_config(root).get("blockers"),
                                log=lambda msg: err.print(f"[dim]  {msg}[/dim]"),
-                               on_event=lambda name, label, counts: _event("bench", "progress", name, label, counts), after_scale=hook,
+                               on_event=lambda name, label, counts: _event("bench", "progress", name, *livescan.bench_event(name, label, counts)),
+                               after_scale=hook,
                                on_checkpoint=None if follow_up or previous_for_writes is not None else
                                (lambda partial: (out_dir / "bench.json").write_text(json.dumps(
                                    _joined_bench(resumed_from, partial) if resumed_from is not None else partial, indent=1, ensure_ascii=False))),
@@ -3321,6 +3328,8 @@ def bench(
             # what the advisor measured before the sandbox stopped is kept (advisor_bench.json) and judged now
             _advisor_after_bench(root, out_dir, adv_engine, adv_doc, adv_record(False, None))
         raise typer.Exit(1)
+    finally:
+        livescan.bench_finished()       # the bench's passes (sandbox, fill, measure, try fixes, large tenant) end with it
     if resumed_from is not None:
         result = _joined_bench(resumed_from, result)
         result["summary"] = bench_mod.summary(result)
@@ -4138,6 +4147,7 @@ def _print_kinds(data: dict) -> None:
                                  for fam, n in by.items() if n) if by is not None else
                          f"; {wrong} {kinds_mod.harm_words(name, 'correctness')}" if wrong else "")
                       + (f"; {k['scale']} {kinds_mod.SCALE.lower()} (the size each breaks at is stated)" if k.get("scale") else "")
+                      + (f"; {k['may_be_wrong']} {kinds_mod.MAY_BE_WRONG.lower()}, with what to check" if k.get("may_be_wrong") else "")
                       + (f"; {k['lower_value']} {kinds_mod.LOWER_VALUE.lower()}, listed last" if k.get("lower_value") else "")
                       + "".join(f"; {n} more in the {e} engine's report" for e, n in (k.get("elsewhere") or {}).items())
                       + (f"; {k['not_looked_at']}" if k.get("not_looked_at") else ""),
@@ -4325,7 +4335,7 @@ def _start_live(root: Path, out_dir: Path, engine: str, agent: str, resume: bool
     c = api.Client(url, token)
     state = live.load_state(out_dir) if resume else None
     warn = lambda msg: err.print(f"[yellow]{msg}[/yellow]")   # noqa: E731
-    if state and state.get("server") == url and state.get("project") == root.name:
+    if state and state.get("server") == url and state.get("project") == root.name and (state.get("job") or "") == live.current_job():
         return live.LiveRun(c, state["run_id"], url=state.get("url", ""), out_dir=out_dir,
                             state={**state, "scan_id": state.get("scan_id") or scan_id},
                             seq=int(state.get("next_seq") or 0), continued=True, log=warn)
@@ -4339,7 +4349,7 @@ def _start_live(root: Path, out_dir: Path, engine: str, agent: str, resume: bool
         return None
     console.print(f"Live status: [bold]{run.get('url', '')}[/bold]")
     return live.LiveRun(c, run["run_id"], url=run.get("url", ""), out_dir=out_dir,
-                        state={"server": url, "project": root.name, "scan_id": scan_id}, log=warn)
+                        state={"server": url, "project": root.name, "scan_id": scan_id, "job": live.current_job()}, log=warn)
 
 
 def _upload_so_far(run, out_dir: Path) -> None:
@@ -4352,6 +4362,10 @@ def _upload_so_far(run, out_dir: Path) -> None:
         bench_doc = json.loads((out_dir / "bench.json").read_text()) if (out_dir / "bench.json").exists() else {}
         tb = bench_doc.get("time_budget") or {}
         bundle["status"] = "running"
+        # this session's money is not summarised yet: findings.json's agent_budget is the last scan's (in a hosted state
+        # volume another job's run), so the page reads the live events until the final bundle
+        bundle["agent"].pop("budget", None)
+        bundle["agent"].pop("cost_usd", None)
         bundle["results_so_far"] = {"not_measured_yet": int(tb.get("not_measured_yet") or 0), "elapsed_s": tb.get("elapsed_s")}
         if api.find_forbidden(bundle):
             return
@@ -5168,8 +5182,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     _event("run", "started", "resumed" if LIVE.continued else "started", "Scan resumed" if LIVE.continued else "Scan started",
            {"tool_version": __version__, "engine": engine, "resume": resume, **({"scan_id": scan_id} if scan_id else {})})
 
-    def run_stage(name: str, title: str, file: str, call) -> None:
-        if resume and (out_dir / f"{file}.json").exists() and not _is_partial(out_dir / f"{file}.json"):
+    def run_stage(name: str, title: str, file: str, call, again: bool = False) -> None:
+        # `again`: a stage that asks what the plan chose (a top-up's questions): run on a resume too, stored answers reused
+        if resume and not again and (out_dir / f"{file}.json").exists() and not _is_partial(out_dir / f"{file}.json"):
             if not LIVE.continued:      # a run created by this --resume: say what was already on disk
                 label, counts = _stage_summary(name, out_dir)
                 _event(name, "finished", "finished", label, {**counts, "from_disk": True})
@@ -5300,6 +5315,10 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if not plan_only:
         budget_usd, where = _confirm_budget(root, typed, budget_usd, where, yes=yes)
     inv = json.loads((out_dir / "inventory.json").read_text())
+    if not plan_only:      # the scan page's parts and first time-left range (livescan.py)
+        from . import sceptic as _sc_on
+        livescan.configure(load_config(root))
+        livescan.scan_shape(out_dir, kinds, engine, budget_usd, budget_basis, no_agent, _sc_on.settings_of(load_config(root))["enabled"])
     from . import engines as engines_mod
     # the version the plan is made for (no runtime needed); the rank stage checks the sandbox exists before anything is paid
     requested, source = _target_version(root, inv, engine, engine_version)
@@ -5346,6 +5365,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             finally:
                 _stage_time(stage_times, "baseline" if base_on else "measure_first", "baseline pass", out_dir,
                             time.monotonic() - started_first)
+    if not plan_only:       # the set-aside, the queue of every kind and the plan: minutes on a large repository
+        livescan.start("database" if query_on else "code", "plan", "Planning what to check")
     aside, notes = _sandbox_set_aside(root, out_dir) if measured_first else ({}, {})
     if not measured_first and query_on and (out_dir / "bench.json").exists():
         _ask_flagged(root, out_dir, aside, notes)       # --plan and --resume: an earlier free pass's measurement prices the flagged order
@@ -5409,6 +5430,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     from . import scanplan      # one budget plan for the scan: measured wins' reviews first, then shares by weight
     split_part = None
     size_part = None            # the size plan (sizeplan.py): a large repository's budget goes busiest area first
+    # a top-up of the same commit reuses the stored reviews: the money kept for the review leaves them out
+    from . import sceptic as _scp
+    reviewed = _scp.stored_reviews(out_dir) if TOP_UP and not no_agent else {"wins": 0, "problems": 0}
     scan_budget = POOL.budget if POOL is not None and POOL.budget is not None else budget_usd
     if not no_agent and not (changed_since and not AREA):     # a pull request is scoped by its change, not by the busiest areas
         from . import sizescan
@@ -5416,7 +5440,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if not no_agent and budget_usd is not None and not plan_only:
         from . import sceptic as _sc
         per_review = (_sc.estimate(load_config(root), estimator.ledger) or (0.0, 0.0))[0]
-        want = scanplan.demand(out_dir, queue["items"], per_review, shared_kinds=not sharedkinds.active() or sharedkinds.owner())
+        want = scanplan.demand(out_dir, queue["items"], per_review, shared_kinds=not sharedkinds.active() or sharedkinds.owner(),
+                                 reviewed=reviewed["wins"])
         want["reading"] = budget_mod.reading_usd(queue["items"], estimator)     # a pull request reads its change first
         if size_part is not None:
             want["size"] = size_part
@@ -5454,6 +5479,14 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         else:
             scan_total, budget_usd = budget_usd, POOL.plan_share()
             where = f"{where}; what is left of the scan's ${scan_total:,.2f} for every engine"
+    continued = 0.0
+    if resume and not TOP_UP and budget_usd is not None and LIVE.run_id:
+        # a resumed session of the same server run (a crash, a retry in the job): the run's budget less what its earlier
+        # sessions spent, never the whole budget again; a top-up's --budget is more money on top
+        continued = budget_mod.spent_by_run(budget_mod.load_ledger(out_dir), LIVE.run_id)
+        if continued:
+            budget_usd = round(max(budget_usd - continued, 0.0), 4)
+            where = f"{where}; less ${continued:,.2f} its earlier sessions spent"
     from . import provemore, sceptic
     from . import likely        # each tier lead is read twice (likely.py), from the same reserve
     # the tier reads the leads where the hunts ran: an engine that does not run them keeps nothing for it
@@ -5467,12 +5500,12 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         # a full scan: the tier's two reviews of the expected leads are kept from what the reading passes, the finders'
         # questions, one proof and the questions' share leave (budget.plan's first pass); more proofs and the other
         # questions come after it. The tier's real need is kept as soon as the reading answers (generalcli._keep_tier)
-        measured_keep = sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir), cfg["min_call_usd"],
+        measured_keep = sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir, less=sum(reviewed.values())), cfg["min_call_usd"],
                                         budget_usd, 0.0, wins_usd=wins_usd)
         p0 = budget_mod.plan([dict(it) for it in queue["items"]], budget_usd, estimator, concurrency=concurrency,
                              items_per_call=cfg["items_per_call"], reserve=(measured_keep, measured_keep))
         tier_usd = round(min(tier_usd, max(budget_usd - measured_keep - float(p0.get("first_pass_usd") or 0.0), 0.0)), 2)
-    review_keep = 0.0 if no_agent or not sceptic.reviews_any(kinds) else sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir),
+    review_keep = 0.0 if no_agent or not sceptic.reviews_any(kinds) else sceptic.reserve(load_config(root), estimator.ledger, provemore.to_review(out_dir, less=sum(reviewed.values())),
                                                        cfg["min_call_usd"], budget_usd, tier_usd, wins_usd=wins_usd)
     p = budget_mod.plan(queue["items"], budget_usd, estimator, concurrency=concurrency, items_per_call=cfg["items_per_call"],
                         reserve=(review_keep, review_keep))
@@ -5537,7 +5570,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     _event("run", "progress", "agent.plan", f"{p['items']:,} items to judge, est. ${p['est_low_usd']:,.2f}–{p['est_high_usd']:,.2f}",
            {"items": p["items"], "est_low_usd": p["est_low_usd"], "est_high_usd": p["est_high_usd"], "budget_usd": budget_usd,
             "billing": billing, "over_budget": p["over_budget"], "fit_items": p["fit_items"], "answered_before": queue["answered_before"],
-            "set_aside": queue["set_aside"]["items"], "by_kind": {k["kind"]: {"items": k["items"], "est_low_usd": k["est_low_usd"],
+            "set_aside": queue["set_aside"]["items"], **({"continued_usd": continued} if continued else {}),
+            "by_kind": {k["kind"]: {"items": k["items"], "est_low_usd": k["est_low_usd"],
                                                                                 "est_high_usd": k["est_high_usd"]} for k in p["by_kind"]}})
     if plan_only:
         console.print("Nothing was spent (--plan). `codecop scan` runs this plan.")
@@ -5563,7 +5597,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         total = max(total_items, judged)        # table sizes and follow-ups are estimated before the run: never "23/19"
         err.print(budget_mod.progress_line(run, judged, total), markup=False, highlight=False)
         _event("run", "progress", "agent.progress", f"{money_of(run)} · judged {judged}/{total}",
-               {"step": call.get("step"), "status": call.get("status"), "items": call.get("items"), "cost_usd": call.get("cost_usd"),
+               {"step": call.get("step"), "part": livescan.part_of_step(call.get("step")), "status": call.get("status"),
+                "items": call.get("items"), "cost_usd": call.get("cost_usd"),
                 "spent_usd": round(run.spent, 4), "budget_usd": run.budget, "judged": judged, "total": total,
                 "calls_done": sum(1 for c in run.calls if c.get("status") == "done")})
 
@@ -5576,6 +5611,10 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                              pool=POOL)
         if pr_choice is not None:
             RUN.record["pr_budget"] = pr_choice     # findings.json agent_budget.pr_budget: the comment says it
+        if LIVE.run_id:
+            RUN.record["reported_to"] = LIVE.run_id     # the summary adds the earlier sessions of this server run (whole_run)
+        if continued:
+            RUN.record["continued_usd"] = continued     # its budget is what the run's budget left: not added to it
         console.print("  Ctrl-C now spends nothing.", markup=False, highlight=False)
         wait = float(cfg["api_key_first_run_wait_s"])
         if billing == "api_key" and ask_ok and wait > 0 and not budget_mod.ledger_total(budget_mod.load_ledger(out_dir)):
@@ -5593,6 +5632,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         RUN.plan = p                        # passes the plan left out are asked when the money really left pays (room_now)
     nothing_ran = False
     has_rank = False
+    ids_before_ask = None
     asked_lg: dict = {"loops": set(), "groups": set()}
     # Steps that do not need each other's answers run side by side under the one gate and budget ([scan] steps_side_by_side):
     # the other kinds of finding (their questions, their verifier, then heat) beside the whole query pipeline; the loop
@@ -5609,12 +5649,15 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             console.print(f"  No {engine} SELECT call sites: the rank step is not run.", markup=False, highlight=False)
         elif not no_agent and query_on:
             console.rule("[bold]4/7 ask[/bold]", align="left")
+            if TOP_UP and not measured_first:      # the bench of the last scan is kept (resume): what this rank adds is proven with the late proof below
+                ids_before_ask = _finding_ids(out_dir)
             run_stage("rank", "4/7 ask: rank", "rank",
                       lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
                                    agent=agent, model=model, include=include, budget=None, max_budget=None, dry_run=False, classify=True,
                                    depth=depth, batch_size=None, concurrency=concurrency, resume=resume, yes=True, use_db=True, keep=True,
                                    require_sandbox=True, queue=chosen["statement"] if over or SCAN_SET_ASIDE else None,
-                                   fresh_items=fresh_only if fresh_only else ("all" if fresh else None)))
+                                   fresh_items=fresh_only if fresh_only else ("all" if fresh else None)),
+                      again=TOP_UP and bool(chosen["statement"]))
             def top_up_statements(finished: frozenset = frozenset()) -> None:
                 for _round in range(int(cfg.get("top_up_rounds") or 0) if over and RUN is not None and RUN.budget is not None else 0):
                     # the plan cut the statements at its estimate; what was really spent may leave room: the next ones in value
@@ -5698,7 +5741,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             if rank_data["candidates"] and (not over or chosen["table_profile"]):
                 run_stage("profile", "4/7 ask: table sizes", "profile",
                           lambda: profile(path=path, out=out, agent=agent, model=model, max_budget=None, show=False, db_sizes=True,
-                                          refresh_facts=False, observed=False, dry_run=False, yes=True, fresh=fresh is True))
+                                          refresh_facts=False, observed=False, dry_run=False, yes=True, fresh=fresh is True),
+                          again=TOP_UP and bool(chosen["table_profile"]))
                 prof_path = out_dir / "profile.json"
                 if prof_path.exists():
                     prof_now = json.loads(prof_path.read_text())
@@ -5822,14 +5866,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         # ---- the money the hunts and proofs held and did not spend: the statements the plan left unasked, best first, and
         # their proof (as provemore does for leads). Only now is that money free: it was kept for them until they finished
         if RUN is not None and query_on and over and RUN.budget is not None and _has_selects(out_dir, engine):
-            def finding_ids() -> set:
-                try:
-                    return {c["finding"] for c in json.loads((out_dir / "rank.json").read_text()).get("candidates") or []}
-                except (OSError, ValueError):
-                    return set()
-            before_ids = finding_ids()
+            before_ids = _finding_ids(out_dir) if ids_before_ask is None else ids_before_ask
             top_up_statements(frozenset(set(budget_mod.STEP_OF.values()) - {"rank"}) | set(budget_mod.KEPT_FIRST))
-            fresh_ids = finding_ids() - before_ids
+            fresh_ids = _finding_ids(out_dir) - before_ids
             if fresh_ids:
                 run_stage("bench", f"6/7 prove the statements asked with the money left ({len(fresh_ids)})", "late_proof",
                           lambda: bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
@@ -5931,7 +5970,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                                   "cost_per_verified_fix_usd", "cost_per_judged_item_usd", "reads_covered_by_verified_fixes",
                                   "stopped_by_budget")}
                | {"not_asked": {k: s["not_asked"][k] for k in ("items", "est_low_usd", "est_high_usd")}}
-               | ({"bump": s["bump"]} if s.get("bump") else {}))
+               | ({"bump": s["bump"]} if s.get("bump") else {}) | ({"sessions": s["sessions"]} if s.get("sessions") else {}))
         if POOL is not None:
             scanplan.note(POOL, engine, spent_usd=round(RUN.spent, 4) if RUN is not None else 0.0,
                           bumped_usd=round(RUN.bumped_usd, 4) if RUN is not None else 0.0,
@@ -5997,6 +6036,13 @@ class _lane:
 def _scan_cfg_of(root: Path) -> dict:
     from .multi import scan_settings
     return scan_settings(load_config(root).get("scan"))
+
+
+def _finding_ids(out_dir: Path) -> set:
+    try:
+        return {c["finding"] for c in json.loads((out_dir / "rank.json").read_text()).get("candidates") or []}
+    except (OSError, ValueError):
+        return set()
 
 
 def _ask_loops_groups(root: Path, out_dir: Path, agent: str, model: Optional[str], chosen: dict, over: bool, step, *,

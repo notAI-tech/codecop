@@ -1,8 +1,9 @@
 """Worth of a model-call finding: whether it is worth doing first, read from the code the kind already reads.
 
 Every finding stays a finding and stays counted; a lower-value one is listed after the others (heat.rank_key, the report,
-the console). `assess` returns {"level": "high" | "low", "why": "..."}: low only when a signal below matches and nothing
-says the harm is serious; a rule this module does not know (a rule added later) is high.
+the console). `assess` returns {"level": "high" | "medium" | "low", "why": "..."}: low only when a signal below matches
+and nothing says the harm is serious; medium when it would be high and the finding names a doubt (doubts.py: shown, with
+"May be wrong because <why>. Check: <check>"); a rule this module does not know (a rule added later) is high.
 
 Low-value signals, each about an idiom, never a repository's names:
   script      the request is in a script a developer runs by hand: a file in a scripts/hack/playground-style folder (or a
@@ -24,6 +25,14 @@ Low-value signals, each about an idiom, never a repository's names:
 
   wait_bounded a long wait on a model call the code chose: a long timeout set for a model server on the person's own
               machine (slow by nature; named in the function's code, not its comments).
+  by_hand     a timeout finding (`TIMEOUT_RULES`) whose only known path is a command or script a person runs by hand (a
+              command-line entry, script code): that person sees the wait and stops it. A server, request handler,
+              worker, queue consumer, schedule or per-item batch on the path keeps it high.
+  strong_doubt the finding has a strong doubt (doubts.STRONG): it more likely does not hold than holds.
+
+Timeouts by path (`timeout_path`): no timeout at all on a served path (above) is high; on a path not read (no entry point
+found) it is medium with the doubt `path_unknown`; a library default bound (timeout_waiting) carries the doubt
+`library_default` naming that default (doubts.py).
 
   experimental the finding's rule is in `experimental_rules`: a clean hold-out has not shown that most of its findings are
               worth doing (the bar: at least 60%). Applied last, only to a finding no other signal lowers.
@@ -54,23 +63,33 @@ SETTINGS = {
     # are listed after the others, lower value, still counted. A rule leaves this list when a clean hold-out shows at least
     # 60% of its findings worth doing. [] lists every rule first.
     "experimental_rules": ["limit_fails", "limit_default", "limit_cut", "reasoning_cap", "serial_calls", "batch_api",
-                           "embed_one_by_one", "handler_inline", "cache_order", "cache_unused"],
+                           "embed_one_by_one", "handler_inline", "cache_order", "cache_unused", "timeout_waiting"],
 }
 EXPERIMENTAL_WHY = "experimental rule: lower measured precision"
 
-HIGH, LOW = "high", "low"
+HIGH, MEDIUM, LOW = "high", "medium", "low"
+LEVELS = (HIGH, MEDIUM, LOW)     # the order findings are listed in
 # each low signal in a few words, for a count line ("3 more, lower value: 2 hand-run scripts, 1 small saving")
 LABELS = {"script": ("hand-run script", "hand-run scripts"), "deliberate": ("deliberate cap", "deliberate caps"),
           "config_cap": ("cap from configuration", "caps from configuration"),
           "structured": ("small structured reply", "small structured replies"), "small_cache": ("small saving", "small savings"),
           "small_fanout": ("small fixed fan-out", "small fixed fan-outs"), "unused": ("uncalled function", "uncalled functions"),
           "wait_bounded": ("wait bounded elsewhere", "waits bounded elsewhere"),
-          "experimental": ("experimental rule", "experimental rules")}
+          "experimental": ("experimental rule", "experimental rules"),
+          "agent_wrong": ("refuted by agent", "refuted by agent"), "agent_negligible": ("negligible by agent", "negligible by agent"),
+          "by_hand": ("command run by hand", "commands run by hand"), "strong_doubt": ("likely wrong", "likely wrong")}
 # entry points that make a request product code: a route, a worker, a schedule, a desktop command (heat.py's basis codes)
 PRODUCT_ENTRY = {"http_route", "admin_route", "middleware", "context_processor", "health_check", "consumer", "schedule", "poll_loop",
                  "job", "job_no_schedule", "workflow", "desktop_command"}
 # entry points where a person waits for the reply (the routes and commands above, and a command line)
 PERSON_WAITS = {"http_route", "admin_route", "middleware", "context_processor", "desktop_command", "cli"}
+# entry points that make a long wait matter: a served path, a worker or a batch over items (a hang holds it)
+SERVED = PRODUCT_ENTRY | {"per_item"}
+# who waits (timeouts.Reader.waits) on a served path
+SERVED_WAITS = {"http", "chat", "ui", "desktop"}
+# entry points of a command or script a person runs by hand (heat.py's basis codes)
+BY_HAND = {"cli", "script"}
+TIMEOUT_RULES = ("timeout_none", "timeout_waiting")
 # a reply format bound to a schema or JSON mode (the request's structured parts as the readers name them); tools alone are not
 STRUCTURED = {"response_format", "format", "text_format", "parse", "output", "schema", "response_schema", "response_mime_type",
               "responseSchema", "responseMimeType", "json_schema", "output_config", "json_mode", "generationConfig.responseSchema"}
@@ -101,6 +120,13 @@ def assess(f: dict, root=None, st: dict | None = None) -> dict:
     rule = str(lm.get("rule") or f.get("rule") or "")
     if got["level"] == HIGH and rule in (st.get("experimental_rules") or []) and f.get("severity") not in ("high", "critical"):
         return {"level": LOW, "signal": "experimental", "why": EXPERIMENTAL_WHY}
+    ds = [d for d in f.get("doubts") or [] if isinstance(d, dict) and d.get("why")]
+    from .doubts import strong
+    sd = strong(ds)
+    if got["level"] == HIGH and sd:         # the finding more likely does not hold: listed lower, its doubt said
+        return {"level": LOW, "signal": "strong_doubt", "why": str(sd["why"])}
+    if got["level"] == HIGH and ds:         # a real pattern with a named doubt: shown, with what to check (a low signal wins)
+        return {"level": MEDIUM, "signal": "doubt", "why": str(ds[0]["why"])}
     return got
 
 
@@ -117,6 +143,9 @@ def _assess(f: dict, root, st: dict) -> dict:
     why = "" if entries else _unused(f, root, st)
     if why:
         return {"level": LOW, "signal": "unused", "why": why}
+    if rule in TIMEOUT_RULES and timeout_path(f) == "by_hand":
+        return {"level": LOW, "signal": "by_hand",
+                "why": "a command or script a person runs by hand: they see the wait and can stop it"}
     if rule in ("limit_fails", "limit_default") and entries & PERSON_WAITS:
         return {"level": HIGH}      # a failed or defaulted reply a person waits for: never lowered by the cap's look
     if rule == "limit_cut":
@@ -151,8 +180,20 @@ def _assess(f: dict, root, st: dict) -> dict:
 
 
 def mark(findings: list[dict], root=None, st: dict | None = None) -> list[dict]:
-    """Every finding gets `worth`; a failure leaves the finding high (never lost, never lowered by an error)."""
+    """Every finding gets `check`, `doubts` (doubts.py) and `worth`; a failure leaves the finding high (never lost, never
+    lowered by an error)."""
+    from .doubts import attach, add_doubt
     for f in findings:
+        attach(f)
+        try:
+            lm = f.get("llm") if isinstance(f.get("llm"), dict) else {}
+            if (lm.get("rule") or f.get("rule")) == "timeout_none" and not timeout_path(f):
+                add_doubt(f, "path_unknown", "no route, worker, schedule or command was found that reaches this call, so "
+                          "whether a hang holds a request or a worker, or a person running it by hand, was not read",
+                          "What runs this call: a server request, a worker, queue or scheduled job, or a command someone runs "
+                          "by hand?")
+        except Exception:       # noqa: BLE001 -- a doubt only ranks
+            pass
         try:
             f["worth"] = assess(f, root, st)
         except Exception:       # noqa: BLE001 -- worth only orders findings: an error keeps the finding first
@@ -161,6 +202,19 @@ def mark(findings: list[dict], root=None, st: dict | None = None) -> list[dict]:
 
 
 # --- signals ------------------------------------------------------------------------------------------------------------
+
+def timeout_path(f: dict) -> str:
+    """The path a timeout finding is on: "served" (a server, handler, worker, consumer, schedule or per-item batch),
+    "by_hand" (only a command or script a person runs), or "" (no entry point read)."""
+    lm = f.get("llm") if isinstance(f.get("llm"), dict) else {}
+    entries = _entries(f)
+    how = str((lm.get("waits") or {}).get("how") or "")
+    if entries & SERVED or how in SERVED_WAITS:
+        return "served"
+    if how == "cli" or entries & BY_HAND:
+        return "by_hand"
+    return ""
+
 
 def _entries(f: dict) -> set[str]:
     return {str(b.get("code") or "") for b in (f.get("heat") or {}).get("basis") or [] if isinstance(b, dict)}

@@ -29,6 +29,15 @@ MAX_PENDING = 2000          # unsent events kept while the server is unreachable
 MAX_FAILURES = 3            # failed posts in a row before giving up for this run
 HEARTBEAT_S = 30            # with nothing to post for this long, post an empty batch: "still here"
 EVENTS_FILE_ENV = "CODECOP_EVENTS_FILE"    # set (a hosted job): every event is also one JSON line in this file
+JOB_ENV = "CODECOP_JOB_ID"  # set (a hosted job): the job this process works for
+
+
+def current_job() -> str:
+    """The hosted job this scan works for ("" outside one). A hosted repository's out dir is shared by its jobs: a run
+    another job left in run.json (cancelled, finished, the scan before a top-up) is that job's, and a new job starts its
+    own run (the server links a run to the job that created it). Within one job (a retry after running out of memory)
+    the run is continued."""
+    return os.environ.get(JOB_ENV, "").strip()[:80]
 
 
 def append_event_file(stage: str, status: str, type: str, message: str = "", data: dict | None = None) -> None:

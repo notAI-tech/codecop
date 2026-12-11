@@ -149,7 +149,12 @@ def queue_items(root: Path, out_dir: Path, inventory: dict | None, names: list[s
 def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> dict:
     """One kind's stage: rules, the agent for the chosen items (through the run budget), the verifier. Writes and returns
     `<out>/kinds/<name>.json`: {schema_version, kind, generated_at, sites, candidates, asked, findings, summary}."""
-    cands = candidates(k, ctx)
+    from .. import livescan     # the scan page: each step of the kind is a pass (find, ask, verify)
+    livescan.kind_step_started(k.name, "find")
+    try:
+        cands = candidates(k, ctx)
+    finally:
+        livescan.kind_step_finished(k.name, "find", {"found": len(locals().get("cands") or [])})
     asked = 0
     if runner is not None and not ctx.no_agent:
         # what the plan chose (over budget), else every item the kind's questions name: only those are asked
@@ -159,14 +164,18 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
             if ctx.run is not None:
                 runner = ctx.run.wrap(runner)
                 ctx.run.tell(k.queue_kind, len(mine))
+            livescan.kind_step_started(k.name, "ask", total=len(mine))
             try:
                 k.ask(ctx, mine, runner)
                 asked = len(mine)
             except Exception as e:      # noqa: BLE001 -- a budget stop or a failed call: what was answered is kept
                 ctx.say(f"kind {k.name}: the agent step stopped ({type(e).__name__}: {e})")
+            finally:
+                livescan.kind_step_finished(k.name, "ask", {"asked": asked})
     found = []
     sites = {s.get("id"): s for s in ctx.sites()}
     leads = {c["id"]: c["hunt"] for c in cands if c.get("hunt")}
+    livescan.kind_step_started(k.name, "verify", total=len(cands))
     try:
         verified = list(k.verify(ctx, cands) or [])
     except Exception as e:      # noqa: BLE001 -- one candidate must not lose the kind: each is verified alone
@@ -177,6 +186,8 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
         good, bad = crashlog.isolate(f"kind {k.name}", lambda one: verified.extend(k.verify(ctx, one) or []), cands,
                                      lambda c: c.get("id"), ctx.out_dir)
         verified += [internal_error_finding(k.name, c, fid) for c, fid in bad]
+    finally:
+        livescan.kind_step_finished(k.name, "verify", {"findings": len(locals().get("verified") or [])})
     for f in verified:
         try:
             check(f, k.name)
@@ -190,6 +201,7 @@ def run_kind(k, ctx: Context, chosen: set[str] | None = None, runner=None) -> di
         found.append(f)
     found = with_heat(found, ctx)
     found = with_worth(k, found, ctx)
+    found = with_recheck(k, found, ctx, runner)
     n_sites = len(cands) if getattr(k, "scoped_sites", False) else len(ctx.sites())     # the scope, the same as its coverage
     if callable(getattr(k, "counted_sites", None)):     # a kind that counts only what it judges (its coverage says the rest)
         n_sites = k.counted_sites(ctx, ctx.sites())
@@ -246,6 +258,22 @@ def with_worth(k, found: list[dict], ctx: Context) -> list[dict]:
         return found
 
 
+def with_recheck(k, found: list[dict], ctx: Context, runner=None) -> list[dict]:
+    """A kind that has the agent check its shown findings again (`Kind.recheck`, after worth: it reads the rank) moves the
+    ones it refutes down; through the run budget like its questions. A kind without it, or an error: unchanged."""
+    if not callable(getattr(k, "recheck", None)):
+        return found
+    try:
+        if runner is not None and ctx.run is not None:
+            runner = ctx.run.wrap(runner)
+        k.recheck(ctx, found, None if ctx.no_agent else runner)
+        from .. import heat
+        return sorted(found, key=heat.rank_key)
+    except Exception as e:      # noqa: BLE001 -- the check only ranks findings
+        ctx.say(f"kind {k.name}: check of shown findings stopped ({type(e).__name__}: {e})")
+        return found
+
+
 def origin_of(site: dict) -> dict:
     """A finding's `origin` (the query findings' shape) from its call site's shared trace: role, the nearest entry point's
     kind, the entry points, whether the path was traced without a guess, and whether it runs in a loop."""
@@ -284,6 +312,8 @@ def summary(found: list[dict], sites: int) -> dict:
             "good_practice": sum(1 for f in found if precision.is_good_practice(f.get("outcome"))),
             # rated lower value by the kind (`worth.level` low): still findings, counted in states above, listed last
             "lower_value": sum(1 for f in found if (f.get("worth") or {}).get("level") == "low"),
+            # rated medium by the kind (`worth.level` medium): shown, with a named doubt and what to check before fixing
+            "may_be_wrong": sum(1 for f in found if (f.get("worth") or {}).get("level") == "medium"),
             # a correctness harm counts only for a finding that shows it (fixed, or needs another fix); one never judged
             # or with nothing to gain is "unconfirmed", so "N wrong results" never counts findings nobody judged
             "harm": dict(Counter((f.get("harm") or "speed") if (f.get("harm") or "speed") == "speed"
