@@ -52,10 +52,23 @@ def runs(out_dir: Path, kinds, pass_: str | None = None) -> bool:
     return wanted(kinds, pass_) and (s is None or bool(s.get("code_places")))
 
 
+_MEMO: dict[tuple, dict] = {}      # one change's places per process: every engine of a scan asks the same question
+
+
 def compute(root: Path, active: dict, inventory: dict | None = None) -> dict:
     """The places of a change (changed.ACTIVE): {file: [[first, last, why, function name]]}. A changed code file whose
     language has no call graph is a place as a whole; a call site reading a table whose definition changed
-    (changed.REASONS) brings its function in."""
+    (changed.REASONS) brings its function in. Computed once per process and change: the second engine of a scan (or an
+    engine forked after multi.py computed it) does not build the call graph again."""
+    key = (str(root), active.get("ref"), active.get("base"), active.get("head"), (inventory or {}).get("generated_at"),
+           tuple(active.get("site_ids") or ()))
+    if key not in _MEMO:
+        _MEMO.clear()
+        _MEMO[key] = _compute(root, active, inventory)
+    return json.loads(json.dumps(_MEMO[key]))
+
+
+def _compute(root: Path, active: dict, inventory: dict | None = None) -> dict:
     from . import changed
     from .discover import LANG_BY_EXT, list_files
 
@@ -63,7 +76,7 @@ def compute(root: Path, active: dict, inventory: dict | None = None) -> dict:
     places: dict[str, list[list]] = {f: [[a, b, "changed", ""] for a, b in r] for f, r in lines.items() if r}
     got = changed.last_graph()
     graph = True
-    if got is None and lines:
+    if got is None and changed.has_code(lines):
         try:
             got = changed.graph(root, list_files(root))
             changed.last_graph()

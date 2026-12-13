@@ -402,6 +402,11 @@ def run(ctx: assist.Context, sb, rec: dict, settings: dict, *, log=lambda msg: N
                                                         "rows_returned": base.get("result_rows"),
                                                         "table_rows": sum(table_rows.get(short(t), 0) for t in cand["tables"])},
                        "runs": runs}
+    matched = record.get("matched_run") or {}
+    if (outcome.get("evidence") or {}).get("measured_on") == "matched_run" and matched:
+        # judged on the run with values the rows hold (the typical one found nothing): its figures are the ones said
+        rec["evidence"]["baseline"].update(rows_read=matched.get("read_rows"), rows_returned=matched.get("result_rows"),
+                                           pages_read=int(matched.get("read_bytes") or 0) // block, values=matched.get("params_from"))
     if not base.get("ok"):
         rec["verdict_detail"] = str(base.get("error") or "")[:300]
     scan = next((x for x in ctx.findings if x.get("finding") and x.get("finding") == (rec.get("resolved") or {}).get("finding")), None)

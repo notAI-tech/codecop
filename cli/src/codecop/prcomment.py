@@ -143,14 +143,6 @@ def mostly_unread(cov: dict | None) -> bool:
     return bool(cov) and cov["files_changed"] > 0 and cov["files_read"] * 2 < cov["files_changed"]
 
 
-def left_line(left: Counter) -> list[str]:
-    n = sum(left.values())
-    if not n:
-        return []
-    why = ", ".join(f"{v} {k}" for k, v in left.most_common())
-    return ["", f"{n} low-impact item{'s' if n != 1 else ''} in the report, not listed here ({why})."]
-
-
 def budget_line(runs: list[dict]) -> str:
     """The pull request's budget, when it scaled with the change (prbudget.py, findings.json agent_budget.pr_budget): which
     budget was chosen and why, and how much of the change's reading it fitted when that was not all of it."""
@@ -163,3 +155,28 @@ def budget_line(runs: list[dict]) -> str:
         tail = f"; the plan fitted about {fit / whole:.0%} of the change's reading" if whole and fit + 1e-9 < whole else ""
         return f"Pull-request budget ${float(pb.get('budget_usd') or 0):,.2f}: {pb['why']}{tail} (est.)."
     return ""
+
+
+def incomplete(runs: list[dict], scan_dir: Path) -> list[dict]:
+    """The steps of the scan that could not finish (crashlog's incomplete.json, the scan's own and each engine's): a check
+    whose step stopped (a full disk, a crash) must say so, not read as a clean result."""
+    from . import crashlog
+    seen, out = set(), []
+    for d in dict.fromkeys([Path(scan_dir), *(Path(r["dir"]) for r in runs if r.get("dir"))]):
+        for item in crashlog.load(d):
+            key = (str(item.get("step") or ""), str(item.get("reason") or ""))
+            if key[0] and key not in seen:
+                seen.add(key)
+                out.append({"step": key[0], "reason": key[1][:200], **({"engine": d.name} if d != Path(scan_dir) else {})})
+    return out
+
+
+def incomplete_line(items: list[dict]) -> str:
+    """One line for the comment when a step could not finish: what may be missing from it, and the first reason."""
+    if not items:
+        return ""
+    first = items[0]
+    more = f" and {len(items) - 1} more" if len(items) > 1 else ""
+    return (f"**Not complete:** {len(items)} step{'s' if len(items) != 1 else ''} of the scan could not finish "
+            f"({first['step']}: {first['reason']}{more}). What {'they' if len(items) != 1 else 'it'} would have found is "
+            f"missing from this comment.")

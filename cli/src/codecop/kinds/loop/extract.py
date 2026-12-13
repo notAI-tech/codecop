@@ -60,21 +60,46 @@ def _func_name(n) -> str:
 
 
 def python_sites(root: Path, files: list[str], helpers: bool = True) -> list[dict]:
+    from ... import filecache
     out: list[dict] = []
     hx = Helpers(Path(root)) if helpers else None
+    # what a file's sites read of other files (a helper it calls, a constant it imports): looked up again before a kept
+    # entry is used
+    probes = {"loop.helper": lambda rel, name: _helper_info(hx, rel, name), "loop.constant": lambda rel, name: hx.constant(rel, name)}
+
+    def one(rel: str, src: str) -> list[dict]:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError):
+            return []
+        try:
+            return _file(rel, src, tree, hx)
+        except RecursionError:
+            return []
+
     for rel in files:
         src = read_text(Path(root) / rel)
         if not src or not (TRIGGER.search(src) or (hx is not None and "async def" in src)):
             continue
-        try:
-            tree = ast.parse(src)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        try:
-            out.extend(_file(rel, src, tree, hx))
-        except RecursionError:
-            continue
+        out.extend(filecache.cached("loop.py.file", rel, src, lambda rel=rel, src=src: one(rel, src), extra=bool(helpers),
+                                    probes=probes))
     return out
+
+
+def _helper_info(hx, rel: str, name: str) -> dict | None:
+    """The sync helper `name` as `rel` sees it and the CPU work its body does on its one argument: {name, file, line, work,
+    family}, or None (not a helper of the repository, more than one required argument, no work)."""
+    found = hx.find(rel, name)
+    if not found:
+        return None
+    f, fn2 = found
+    req = [a for a in fn2.args.posonlyargs + fn2.args.args if a.arg not in SKIP_PARAMS]
+    if len(req) - len(fn2.args.defaults) != 1 or fn2.args.kwonlyargs and len([d for d in fn2.args.kw_defaults if d is None]):
+        return None
+    work = hx.work(f, fn2)
+    if not work:
+        return None
+    return {"name": fn2.name, "file": f, "line": fn2.lineno, "work": work[:80], "family": _helper_family(fn2, work)}
 
 
 PASSWORD_NAME = re.compile(r"pass|pwd|secret", re.I)
@@ -121,25 +146,18 @@ def _file(rel: str, src: str, tree, hx=None) -> list[dict]:
                             pass
             elif name in ("pydantic.TypeAdapter",):
                 adapters |= set(tg)
+    from ... import filecache
+
     def helper_of(n):
         if hx is None or not isinstance(n.func, ast.Name) or len(n.args) != 1 or n.keywords:
             return None
-        found = hx.find(rel, n.func.id)
-        if not found:
-            return None
-        f, fn2 = found
-        req = [a for a in fn2.args.posonlyargs + fn2.args.args if a.arg not in SKIP_PARAMS]
-        if len(req) - len(fn2.args.defaults) != 1 or fn2.args.kwonlyargs and len([d for d in fn2.args.kw_defaults if d is None]):
-            return None
-        work = hx.work(f, fn2)
-        if not work:
-            return None
-        return {"name": fn2.name, "file": f, "line": fn2.lineno, "work": work[:80], "family": _helper_family(fn2, work), "arg": n.args[0]}
+        info = filecache.probe("loop.helper", lambda r, name: _helper_info(hx, r, name), rel, n.func.id)
+        return {**info, "arg": n.args[0]} if info else None
 
     out: list[dict] = []
     for fn in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)):
         out.extend(_function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters, ctx_rounds, imports_pydantic,
-                             helper_of if hx is not None else None, (lambda name: hx.constant(rel, name)) if hx is not None else None))
+                             helper_of if hx is not None else None, (lambda name: filecache.probe("loop.constant", hx.constant, rel, name)) if hx is not None else None))
     return out
 
 

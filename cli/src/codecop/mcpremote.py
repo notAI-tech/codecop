@@ -1,5 +1,5 @@
-"""The console tools of `codecop mcp`: the server's MCP tools (POST /api/v1/mcp), listed next to the local ones and
-called with the saved login (`codecop login`) or CODECOP_TOKEN. Only the tool arguments leave the laptop; nothing
+"""The server side of `codecop mcp`: the server's MCP tools (POST /api/v1/mcp), reached under the same ten names
+(mcptools.py) with the saved login (`codecop login`) or CODECOP_TOKEN. Only the tool arguments leave the laptop; nothing
 from the out dir is sent. `--no-remote` or `[mcp] remote = false` turns this off (docs/mcp.md)."""
 
 from __future__ import annotations
@@ -11,16 +11,12 @@ from pathlib import Path
 
 from . import client
 
-STUB = {
-    "name": "console_whoami",
-    "title": "CodeCop console (not connected)",
-    "description": "The CodeCop console tools (every project, hosted scans, shared statuses and learnings) appear after "
-                   "`codecop login` (or with CODECOP_TOKEN set). Call this to check again.",
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    "annotations": {"readOnlyHint": True, "openWorldHint": False},
-}
 
-DEFAULTS = {"remote": True, "remote_timeout_s": 60, "remote_list_timeout_s": 5, "remote_refresh_s": 300}
+# max_chars: the most one `context` answer holds.
+# push: a change's proof goes to the console by itself while connected (proofs/sync.py).
+# repo: the console repository this checkout is ("" = its origin's owner/name): the upload and the project use it.
+DEFAULTS = {"remote": True, "remote_timeout_s": 60, "remote_list_timeout_s": 5, "remote_refresh_s": 300,
+            "max_chars": 16000, "push": True, "repo": ""}
 
 
 def settings_of(config: dict) -> dict:
@@ -70,7 +66,7 @@ class Remote:
     def _why(self, e: client.ApiError) -> tuple[str, str]:
         if e.status == 401:
             return "signed_out", (f"Not signed in to {self.server}. Run `codecop login` (or set CODECOP_TOKEN), "
-                                  "then call console_whoami.")
+                                  "then call the tool again.")
         if e.code in ("unreachable", "connection_lost"):
             return "unreachable", f"Cannot reach {self.server}."
         if e.status in (404, 405):
@@ -118,18 +114,22 @@ class Remote:
                 repos = (api.request("GET", base + "/repos") or {}).get("data") or []
             except client.ApiError:
                 repos = []
-            for r in repos:
-                if low in ((r.get("name") or "").lower(), (r.get("full_name") or "").lower()) and (r.get("project") or {}).get("slug"):
+            for r in repos:     # as the server matches an upload's name: owner/name, name, or */name
+                full = (r.get("full_name") or "").lower()
+                if (low in ((r.get("name") or "").lower(), full) or full.endswith("/" + low)) and (r.get("project") or {}).get("slug"):
                     self.project = r["project"]["slug"]
                     return
+            known = sorted(r.get("full_name") or r.get("name") or "" for r in repos)[:20]
             for p in (api.request("GET", base + "/projects") or {}).get("data") or []:
                 if low in ((p.get("slug") or "").lower(), (p.get("name") or "").lower()):
                     self.project = p["slug"]
                     return
         except client.ApiError:
             return
-        self.project_note = (f"No console project matches this repository ({name}), so no project was assumed; "
-                             "pass `project` (console_whoami lists them) or start `codecop mcp --project <slug>`.")
+        self.project_note = (f"No console project matches this repository ({name}), so no project was assumed"
+                             + (f"; the console has: {', '.join(known)}" if known else "")
+                             + ". Pass `project` (`inbox` lists them), or set `repo = \"<owner/name>\"` under [mcp] in codecop.toml "
+                             "(or start `codecop mcp --repo <owner/name>`).")
 
     def _fill(self, name: str, args: dict) -> dict:
         tool = next((t for t in self._tools if t.get("name") == name), {})
@@ -137,6 +137,8 @@ class Remote:
         args = dict(args or {})
         if "org" in props and not args.get("org") and self.org:
             args["org"] = self.org
+        if "repo" in props and not args.get("repo") and str(self.settings.get("repo") or "").strip():
+            args["repo"] = str(self.settings["repo"]).strip()       # [mcp] repo / --repo: the repository the server's form reads
         self._takes_project = "project" in props
         if "project" in props and not args.get("project"):
             self._resolve_project()

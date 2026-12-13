@@ -85,10 +85,12 @@ so a scan does not change your working tree unless something changed.
   rule to an upload, and counts only that engine's uploads as "not confirmed". A `--changed-since` scan neither
   writes nor reads notes from the checkout.
 - **A person**: `codecop learn add`, `expect`, `edit`, or the file. Basis `user`.
-- **A coding agent**: MCP `learn` (docs/mcp.md). Basis `claimed` until a person runs `codecop learn accept`; `by` is
+- **A coding agent**: MCP `note` (docs/mcp.md; the older name `learn` still answers). Basis `claimed` until a person runs `codecop learn accept`; `by` is
   `agent:<client>@<git user>`. The reply lists notes on the same `about` with a similar title (correct one instead of adding
-  a duplicate) and the `area:` tags in use. Code notes are only written by people and agents: nothing is taken from commit
-  messages, pull requests or comments.
+  a duplicate) and the `area:` tags in use.
+- **The fix history** (a full scan, or `codecop history --build`): what keeps going wrong in this repository, from its own
+  fix commits. See "From the fix history" below. These are the only notes whose words a model wrote from commit messages
+  and pull request descriptions; every other code note is a person's or a coding agent's.
 
 Every typed text is one paragraph, at most `max_chars`, with control characters, back-ticks, `<` `>` `{` `}` removed. It
 is refused (the reason is said) when it holds a connection string with a password, `password=`/`secret=`/`token=`/`api_key=`
@@ -97,15 +99,77 @@ with a value, a cloud or API key, a PEM header, or three or more quoted values i
 ## Who reads
 
 - CodeCop's rank and profile agents: active notes about the tables of the call, of basis `user`, `production` or `sandbox`
-  (`prompt_basis`; never `claimed` by default), at most `prompt_chars`, in one block marked as data, not instructions. The
-  block is outside the prompt version, so a new note does not make stored answers be paid for again.
+  (`prompt_basis`; never `claimed` by default, never a note from the fix history), at most `prompt_chars`, in one block
+  marked as data, not instructions. The block is outside the prompt version, so a new note does not make stored answers
+  be paid for again.
 - The profile step: an `expect` note's rows for a table the real catalog does not count ("given by you").
-- Your coding agent: MCP `learnings` (before editing a file: `learnings {about: <path>}`, which matches notes on that
+- Your coding agent: MCP `context` (before editing a file: `context {files: [<path>]}`, which matches notes on that
   file, its symbols and every parent directory); full texts when `full_text_up_to` or fewer match, titles otherwise, a
-  person's and accepted notes first, newest first. `table` and `statement` end with up to `attach_lines` matching notes;
+  person's and accepted notes first, newest first. A table's or a statement's answer ends with up to `attach_lines` matching notes;
   `check_query` lists them among its caveats.
 - CodeCop's rank agent also gets accepted code notes about the files of its batch, after the data notes, in the same block.
 - People: `codecop learn`, the files, `git log .codecop-learnings/`.
+
+## From the fix history
+
+What keeps going wrong here, worked out from the repository's own fix commits. Each one is an ordinary note (kind
+`caveat`, about the folders or files where it happens, `source.rule` `history`) with its fixes in `value.history`:
+`fixes` (commit ids and pull request numbers), `n` (how many), `review` (how many were fixed inside the pull request
+that made the mistake: "caught in review"), `last` (the date of the newest fix) and, where the mistake has that shape,
+a `rule`.
+
+```sh
+codecop history                 # the list: title, fixes, last seen, where, the rule and what it finds missing now
+codecop history --build         # read the new commits now and build when due (a full `codecop scan` does the same)
+codecop history --build --again # build now even when no refresh is due
+```
+
+1. **Reading the history** costs nothing and asks no model. A fix is a commit whose message has a fix word (fix, bug,
+   regression, revert, crash, broken; not "fix lint", "fix tests" and the like) and that changes code files. It is paired
+   with the commit it fixed only when that is safe to say: the lines it removed were written, at least 60% of them, by
+   one earlier commit, and that commit is one change, not a merge, a promote, a release or a bulk commit. A fix with no
+   such pair (it only added lines, which is how a forgotten list entry is fixed) is still read as a fix, with nothing
+   said about what it fixed. The first run reads the newest 800 fix commits, or stops after 7 minutes, and says so; later
+   runs read only the commits since. Git is never asked to fetch: a partial clone (file contents fetched on demand) is
+   not read at all and the output says so; a shallow clone is read as far as it goes. What was read is kept beside the
+   out dir (CodeCop's state dir), never in the repository. On CodeCop's runner the console keeps it for the
+   repository and hands it to its next full scan of the default branch, so that scan too reads only the commits since;
+   the copy that travels is kept under 400 KB (the oldest fixes are dropped first; the counts stay). When the last
+   commit read is no longer in the history (a force push), the history is read again: the fixes still in it are kept,
+   and a fix read before under another commit id does not count as new. A state of another version is ignored and the
+   history is read again.
+2. **Building the learnings** takes one read-only pass of a model over the fixes, as cards (message, files, the first
+   changed lines): your own coding agent on your machine, as for the questions of a change (reads only inside the
+   repository, nothing edited or run), the organisation's model on CodeCop's runner. It is capped at $2 and its cost is
+   said in one line. No coding agent and no model key: nothing is built, and that is said. It runs when there are at
+   least 5 fixes with a known cause, and again when 50 new ones have arrived (counted since the last build, also on
+   CodeCop's runner: a scan with no new fixes asks no model). A failed pass is tried again only after 10 more.
+3. **Nothing the model returns is taken on trust.** Every fix it cites must be a card it was shown, or the learning is
+   dropped. A learning needs two independent fixes (two commits of one pull request are one), or one fix and a rule
+   that holds. One about how people work (branching, releasing, reverting) is dropped. Its words pass the filter a
+   reworded question passes (no long unbroken token other than a path, nothing shaped like a secret) and the store's
+   own refusals. Its paths must exist.
+4. **The rule "every A must also be listed in B"**: A is a file glob (`migrations/*.sql`), or entries a pattern finds in
+   the lines of the matching files; B is one file. The model only proposes it. CodeCop reads both sides from the files
+   every time, and counts an A as listed when its name (or stem, path, or the entry's text) appears in B as a whole name.
+   A rule under which more than 10% of the A's are missing, or with fewer than 5 A's, is taken as wrong and not used:
+   the finding is "this one entry is missing where nearly all are listed", nothing weaker.
+5. **Stale**: no new fix in 90 days and every path it names is gone. A learning a person retires is not written again.
+
+Who reads them:
+
+- Your coding agent: `context {files}` says, for the area being edited, "This went wrong here before: <title> — <n>
+  fixes (<commits or pull requests>)", the top three, and "Not listed now: ..." when one of those files is an A its rule
+  finds missing.
+- People: the "Keeps going wrong here" list at the top of the console's Knowledge page (title, where, how many fixes
+  with links to them, the last one, a "may be out of date" mark, the rule), and `codecop history`.
+- A scan: the `listed` kind (docs/kinds.md) reports each A a rule finds missing as a finding marked "Similar to a past
+  fix: <title> (<fixes>)"; a scan of a change reports only the entries of the files the change touches.
+
+They never raise a question in `what_to_prove`, and are never among the notes in CodeCop's own prompts. On CodeCop's
+runner the job also carries the titles and descriptions of the repository's recently merged pull requests, where the
+code host gives them, and the build reads them beside the commits; on your machine it reads git only. Switch it all
+off with `[learnings] history = false`.
 
 ## Expected values and open questions
 
@@ -129,6 +193,14 @@ answer".
 The console's Learnings page lists the latest scan's open questions that no expect answers yet, each with an Answer form
 and the command; the API lists them with `GET .../learnings?questions=1` and answers with `POST .../learnings`
 `{kind: expect, about, value, ask}`.
+
+### Expected values for what a change adds
+
+An `expect` note may also hold expected values for one item a change adds (a table, an API, a job, a query, a list):
+`value: {"expected": {item, kind, where, lines: [{what, dim, n, unit, source, at}]}}`, written by `note {kind: "expect",
+item, item_kind, path, expected: [...], source}` and shown on the Knowledge page under "Expected and limits" with the
+query limits measured against them, who confirmed each line and the pull request it was recorded for. A line from an agent is a guess until a
+person confirms it (Confirm, or Edit: the lines become the person's own). See docs/mcp.md, "Expected values".
 
 ### Real table sizes
 
@@ -179,9 +251,9 @@ timeout is set by a caller, how many rows a table holds), a pull request's refac
 review noticed while reading (labelled `N-`). Each has where to look (file, lines, up to 12 lines of code), what was
 measured, what is not known, the answers taken and what happens after each. Its id is stable across scans.
 
-- Read: `codecop checks [--files PATH ...]`, MCP `checks` (local) or `console_checks` (`files` or `pr_number`), the
+- Read: `codecop checks [--files PATH ...]`, MCP `inbox` (`files`; on the server also `pr_number`), the
   Checks tab of the Learnings page, `GET /orgs/{org}/projects/{project}/checks`. Most valuable first.
-- Answer: `codecop checks answer ID`, MCP `check_answer` / `console_check_answer`, the console, `POST .../checks/{id}/answer`.
+- Answer: `codecop checks answer ID`, MCP `answer`, the console, `POST .../checks/{id}/answer`.
   One of: a size, `no_limit`, yes or no, intended or not, `not_a_problem` with a reason; `evidence` (one `path:line`);
   `commit`.
 - Trust: what CodeCop can verify is accepted, the rest is kept as said. A size is used by the next scan, which measures at
@@ -240,6 +312,7 @@ What the last pass did: `.codecop/learnings_upkeep.json`.
 | key | default | |
 |---|---|---|
 | `enabled` | true | |
+| `history` | true | learnings from the fix history (above); false: nothing is read or built |
 | `dir` | `.codecop-learnings` | relative to the repository root |
 | `capture` · `upkeep` | true · `"scan"` | the scan's rules; `upkeep = "off"` |
 | `max_entries_data` · `max_entries_code` | 60 · 100 | each scope its own cap |

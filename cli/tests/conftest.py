@@ -37,6 +37,22 @@ def fixed_console_width(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_agent_pick(monkeypatch):
+    """The proof list's Check again asks are picked in CodeCop's order: no test starts the user's coding agent (a test that
+    picks with an agent fakes the runner and sets this itself)."""
+    monkeypatch.setenv("CODECOP_PROVE_REFINE", "off")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def no_history_build(monkeypatch):
+    """A scan in a test neither reads the fix history nor starts an agent to build learnings from it (history.py); a test
+    of the history itself removes this."""
+    monkeypatch.setenv("CODECOP_HISTORY", "off")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def own_state_dir(monkeypatch, tmp_path_factory):
     """Default out dirs, ledgers and confirmed budgets live in CodeCop's state dir (statedir.py): a test's, never the user's."""
     monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path_factory.mktemp("state")))
@@ -80,3 +96,13 @@ def pytest_configure(config):
 
     for name in ("_exit", "execv", "execve"):       # execl*, execvp* go through these two
         setattr(os, name, guard(name, getattr(os, name)))
+
+
+@pytest.fixture(autouse=True)
+def sizes_stay_here(monkeypatch):
+    """`prove` runs a read's sizes on this machine: no test sends one to a console with the user's own login (a test of
+    the hosted sizes sets hostedsizes._REMOTE itself)."""
+    from codecop.proofs import hostedsizes
+    monkeypatch.setattr(hostedsizes, "_REMOTE", None)
+    monkeypatch.setattr(hostedsizes, "configure", lambda remote: None)
+    yield

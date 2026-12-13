@@ -311,6 +311,58 @@
               ],
               "description": "Optional: the pull request's head branch name. The worker checks the head commit out under it (`git checkout -B <head_ref> <head_sha>`); absent or null: `pull/<pr_number>`."
             },
+            "proof": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Optional: proof on pull requests (the settings proof.pull_requests, proof.only_codecop_proof, proof.required). `mode`: off (no `codecop ci proofs` step), report (default: shown in the comment, never fails), required (`codecop ci compare --require-proof`: the check fails while a required row has no proof). `only_codecop_proof` (default false): `--only-codecop-proof`, a recording or an answer the agent made is not done. `required`: the asks that fail the check unanswered (`--required`). `query_ms`: a new query's time budget in ms, on a request or per-item path and elsewhere (`--query-ms`, the settings proof.query_ms_hot and proof.query_ms). Absent or null: the defaults.",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": ["off", "report", "required"]
+                },
+                "only_codecop_proof": {
+                  "type": "boolean"
+                },
+                "required": {
+                  "type": "array",
+                  "items": {"type": "string", "enum": ["query_figures", "event_loop", "pattern", "timeout", "per_item"]}
+                },
+                "query_ms": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {"type": "number", "minimum": 1}
+                },
+                "query_read_mb": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {"type": "number", "minimum": 1}
+                },
+                "query_memory_mb": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The memory a new query may use, in MB, on every engine (`--query-memory-mb`, the setting proof.query_memory_mb). Absent: the engine's default (2000 on ClickHouse, 50 on other engines)."
+                },
+                "sizes_max": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "How many new queries CodeCop runs at three sizes in this check (`--sizes-max`, the setting proof.ci_sizes_max)."
+                },
+                "sizes_max_rows": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The most rows loaded into the table that grows (`--sizes-max-rows`, the setting proof.sizes_max_rows)."
+                },
+                "pick_usd": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "What the model's pick of the questions may spend, US dollars (CODECOP_PROOF_PICK_USD; 0: no pick; the setting proof.pick_usd)."
+                }
+              }
+            },
             "title": {
               "type": [
                 "string",
@@ -455,6 +507,85 @@
             "type": "object"
           }
         },
+        "history_pulls": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "`scan` with an agent: the repository's recently merged pull requests, for the build of learnings from its fix history (docs/learnings.md). The runner writes them to `/out/learnings/history_pulls.json`; null when the provider gives none, or no model is asked.",
+          "items": {
+            "type": "object",
+            "required": [
+              "number"
+            ],
+            "properties": {
+              "number": {
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "merged_at": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "history_state": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`scan` of the default branch (the whole repository, not a top-up): the fix-history mining state the console kept from the repository's last such scan (docs/learnings.md: the last commit read, the fixes read, the counts, when the learnings were last built). The runner writes it to `/out/learnings/history_state.json` before the scan, so the scan reads only the commits since and builds again only when new fixes arrived; after the scan it sends the file back as the artifact `history_state.json`, which the console keeps for the next scan. At most 512 KB (the CLI trims its copy to 400 KB, oldest fixes first). The CLI ignores a state of another `version` and reads the history again when the last commit read is no longer in it (a force push). null: none kept yet; the history is read from the start.",
+          "required": [
+            "version"
+          ],
+          "properties": {
+            "version": {
+              "type": "integer"
+            },
+            "head": {
+              "type": "string"
+            },
+            "pairs": {
+              "type": "array"
+            },
+            "counts": {
+              "type": "object"
+            },
+            "built": {
+              "type": "object"
+            }
+          }
+        },
+        "file_cache": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`scan` and `pr_scan` of the whole repository: the repository's per-file discovery cache kept from its last scan of the default branch (the CLI's filecache.py: what each discovery pass read from each file, keyed by the file's content, the CLI's code and the settings). The runner downloads it from `GET /jobs/{id}/artifacts/file_cache.json.gz` (its `sha256` is checked) and writes it where the CLI reads it (`CODECOP_FILE_CACHE`), so the scan reads again only the files that changed. A `scan` of the default branch returns the updated store as the artifact `file_cache.json.gz`; a pull request never does. The CLI ignores a store it cannot read or of another version of its code. null: none kept yet, or not such a job; the scan reads every file.",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "bytes",
+            "sha256"
+          ],
+          "properties": {
+            "name": {
+              "const": "file_cache.json.gz"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sha256": {
+              "type": "string"
+            }
+          }
+        },
         "table_sizes": {
           "type": [
             "object",
@@ -467,6 +598,27 @@
               "additionalProperties": {
                 "type": "integer",
                 "minimum": 0
+              }
+            }
+          }
+        },
+        "proofs": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "`pr_scan`: the proof that came with this change, `{records: [record], own: [record]}`, each record one line of schemas/proof.schema.json the console holds for the change. `records`: proofs and blockers an agent or a person recorded; the runner writes them to /out/proofs/came.jsonl. `own`: what CodeCop's own earlier jobs recorded for the change (`by: codecop`), written to /out/proofs/own.jsonl so a later push does not run again a row whose code did not change. `codecop ci proofs` takes both: a line saying `by: codecop` counts only from `own`, a record of an item the change does not list is dropped, and each is checked against the checkout (a proof of code that changed since is stale). The step then runs every row that still has no proof and writes /out/proofs.json ({list, records, came, ran, summary}), sent back as the artifact proofs.json; the recordings CodeCop made are sent as proof_files.tar.gz (members `<sha256><ext>`). null or absent: none came.",
+          "properties": {
+            "records": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "own": {
+              "type": "array",
+              "items": {
+                "type": "object"
               }
             }
           }
@@ -717,6 +869,7 @@
           "description": "`assist` only: a query check's warm sandbox on the runner that holds the last default-branch full scan (hosted/assist.py). Seed the out dir from the state volume (none there: complete failed with `no_scan_here`), attach the saved test data (never sealed), write `settings` as the CLI's `[assist]` table (CODECOP_CONFIG) and run `codecop assist serve`; take asks with `POST /jobs/{id}/asks/next`, send each ask record with `PUT /jobs/{id}/asks/{ask_id}` and sandbox.json with `PUT /jobs/{id}/sandbox`. No checkout, no agent. Null for every other job.",
           "required": ["engine", "scan_job_id", "scan_sha", "settings"],
           "properties": {
+            "mode": {"enum": ["sizes"], "description": "A sizes job (no repository, no scan): run `codecop assist serve --sizes --out /out` with no seed and no saved test data; its asks (kind sizes) are each measured in a fresh sandbox. Absent for a query check."},
             "engine": {"type": "string", "description": "The engine to warm; empty: the scan's first."},
             "scan_job_id": {"type": ["string", "null"], "description": "The scan whose data the asks are checked on."},
             "scan_sha": {"type": "string"},

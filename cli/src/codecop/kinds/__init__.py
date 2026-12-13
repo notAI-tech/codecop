@@ -31,6 +31,9 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 QUERY = "query"
+# kinds that read a pull request's change themselves (their own files or elements): a --changed-since scan does not narrow
+# their sites (changed.kind_scope); every other kind judges only the sites the change can reach
+OWN_CHANGE_SCOPE = ("ui", "migration", "listed", "smaller")
 # the documented kinds (docs/kinds.md): reserved names
 PLANNED = ("query", "regex", "transaction", "calls", "dbshape", "dbconn", "loop", "setup", "vector", "migration", "llm")
 NAME = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
@@ -351,6 +354,8 @@ def _load_builtin() -> None:
     from . import scale  # noqa: F401  (statements that fail past a size: an id list past the driver's bind-parameter limit)
     from . import ui  # noqa: F401  (the frontend part: interactive elements, product profile, coverage per element)
     from . import llm  # noqa: F401  (requests to language models: prompt cache order, unchecked truncation, reasoning caps)
+    from . import listed  # noqa: F401  (an entry missing from a list the fix history shows is forgotten: history.py's rules)
+    from . import smaller  # noqa: F401  (where the repository could lose code: copies, duplicates, unused code, long files)
 
 
 def parse_list(text: Any) -> list[str]:
@@ -747,7 +752,8 @@ class Context:
 
     def sites(self) -> list[dict]:
         sec = ((self.inventory or {}).get("kinds") or {}).get(self.kind) or {}
-        return [s for s in sec.get("sites") or [] if isinstance(s, dict)]
+        from .. import changed      # a --changed-since scan: the sites the change can reach (changed.kind_scope)
+        return changed.kind_sites(self.kind, [s for s in sec.get("sites") or [] if isinstance(s, dict)])
 
     def item(self, ref: str, *, label: str = "", file: str = "", line: int = 0, path: bool = False, score: float = 0.0,
              units: int = 1, why: str = "") -> dict:

@@ -188,26 +188,34 @@ def _pattern(uses: list[str]) -> str:
 
 
 def python_sites(root: Path, files: list[str]) -> list[dict]:
+    from ... import filecache
     out: list[dict] = []
     for rel in files:
         src = read_text(Path(root) / rel)
         if not src or not TRIGGER.search(src):
             continue
+        out.extend(filecache.cached("resultset.py.file", rel, src, lambda rel=rel, src=src: _python_file(rel, src)))
+    return out
+
+
+def _python_file(rel: str, src: str) -> list[dict]:
+    """The sites of one file, from its text alone."""
+    out: list[dict] = []
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError, RecursionError):
+        return out
+    lines = src.splitlines()
+    cls_of = {}
+    for c in ast.walk(tree):
+        if isinstance(c, ast.ClassDef):
+            for f in c.body:
+                cls_of[f] = c.name
+    for fn in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
         try:
-            tree = ast.parse(src)
-        except (SyntaxError, ValueError, RecursionError):
+            out.extend(_function(rel, fn, lines, cls_of.get(fn)))
+        except RecursionError:
             continue
-        lines = src.splitlines()
-        cls_of = {}
-        for c in ast.walk(tree):
-            if isinstance(c, ast.ClassDef):
-                for f in c.body:
-                    cls_of[f] = c.name
-        for fn in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
-            try:
-                out.extend(_function(rel, fn, lines, cls_of.get(fn)))
-            except RecursionError:
-                continue
     return out
 
 

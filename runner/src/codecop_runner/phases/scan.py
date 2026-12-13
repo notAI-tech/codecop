@@ -6,6 +6,10 @@ container (src read-only, out read-write, tmpfs /tmp, $HOME and /work) on the jo
   scan     codecop scan /src/<name> --out /out --engine E --yes --budget B [--parts P] (--upload | --no-upload) [--no-agent]
   pr_scan  codecop scan … --changed-since origin/<base> --no-upload
            codecop ci questions /src/<name> --out /out --changed-since origin/<base>     (when the CLI has it)
+           codecop ci proofs /src/<name> --out /out --base origin/<base>                 (when the CLI has it: what the change
+                                                         must prove, the proof that came with it (job.proofs), CodeCop's own
+                                                         run of the rest: /out/proofs.json. The agent's settings reach it
+                                                         only to pick the questions (proof_picks), with its own cap)
            codecop ci compare /src/<name> --out /out --base-branch <base> --fail-on F --markdown /out/comment.md --json /out/compare.json
            codecop apply /src/<name> --out /out/<engine>          (per engine dir of /out/engines.json)
            codecop ci suggest … --json /out/suggestions.json --markdown /out/comment.md   (skipped while the CLI lacks it)
@@ -18,6 +22,8 @@ not fail the job: the comparison is the result.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 
@@ -64,6 +70,10 @@ def scan_env(ctx) -> dict[str, str]:
         "CODECOP_HOSTED": "1",                # hosted defaults: families evaluate builders (pure slice) in isolation
         # the learnings store of a hosted scan: seeded from the job document, never the checkout's .codecop-learnings/
         "CODECOP_LEARNINGS_DIR": "/out/learnings",
+        # discovery's per-file cache: seeded from the repository's last scan of the default branch (seed_file_cache), and
+        # returned by such a scan as the artifact file_cache.json.gz; capped (an older CLI ignores both)
+        "CODECOP_FILE_CACHE": "/out/" + FILE_CACHE_PATH,
+        "CODECOP_FILE_CACHE_MB": str(FILE_CACHE_MB),
         # whose key the gateway puts on the agent calls (org, runner_key, or CodeCop's own): the comment says who paid
         "CODECOP_BILLING_SOURCE": str(ctx.job.get("billing_source") or ""),
         # the project the run uploads to; it may hold several repositories, whose tables the scan reads from the server
@@ -191,10 +201,29 @@ def pr_steps(ctx, dirs: list[str]) -> list[tuple[str, list[str], bool]]:
         compare += ["--project", str(job["project"])]
     if ctx.base_out:
         compare += ["--base-out", "/base"]
+    elif not ctx.console:
+        # no console to ask and no earlier scan of the default branch on this runner: a base dir that holds no run, so
+        # the change is judged on its changed lines (`codecop ci compare` without a base run) instead of asking for a token
+        compare += ["--base-out", "/out/.no-base"]
     steps = []
     if ctx.cli_has("ci questions"):
         # functions that give a different result than before: asked on the pull request, never a failure of the job
         steps.append(("questions", ["codecop", "ci", "questions", src, "--out", "/out", "--changed-since", f"origin/{base}"], False))
+    proof = pr.get("proof") if isinstance(pr.get("proof"), dict) else {}
+    if ctx.cli_has("ci proofs") and proof.get("mode", "report") != "off":
+        # the change's proof list before the comparison, which words it and applies the setting proof.pull_requests
+        # (report: shown in the comment, never fails; required: the check fails for required rows with no proof)
+        req = proof.get("required")
+        steps.append(("proofs", ["codecop", "ci", "proofs", src, "--out", "/out", "--base", f"origin/{base}"]
+                      + (["--only-codecop-proof"] if proof.get("only_codecop_proof") else [])
+                      + (["--required", ",".join(str(x) for x in req) or "none"] if isinstance(req, list) else [])
+                      + (["--query-ms", ",".join(str(int(x)) for x in proof["query_ms"])]
+                         if isinstance(proof.get("query_ms"), list) and len(proof["query_ms"]) == 2 else [])
+                      + (["--query-read-mb", ",".join(str(int(x)) for x in proof["query_read_mb"])]
+                         if isinstance(proof.get("query_read_mb"), list) and len(proof["query_read_mb"]) == 2 else [])
+                      + sizes_flags(proof), False))
+        if proof.get("mode") == "required":
+            compare.append("--require-proof")
     steps.append(("compare", compare, True))
     for d in dirs:
         steps.append((f"apply-{d.rsplit('/', 1)[-1]}", ["codecop", "apply", src, "--out", d], False))
@@ -262,6 +291,164 @@ def seed_table_sizes(ctx, mounts) -> None:
         ctx.sink.event("scan", "table_sizes.seed_failed", status="progress", message=f"the table sizes were not written (exit {code})")
 
 
+PULLS_SEED = "mkdir -p /out/learnings && cat > /out/learnings/history_pulls.json"
+
+
+def seed_history_pulls(ctx, mounts) -> None:
+    """The repository's merged pull requests (job.history_pulls: number, title, description) into
+    /out/learnings/history_pulls.json, where the CLI's build of learnings from the fix history reads them beside the
+    commits (history.py). They travel in the job document: the scan itself reaches no code host."""
+    pulls = ctx.job.get("history_pulls")
+    if not isinstance(pulls, list) or not pulls:
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("history-pulls-seed", ["sh", "-c", PULLS_SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=json.dumps({"schema_version": 1, "pulls": [p for p in pulls if isinstance(p, dict)]}) + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "history_pulls.seed_failed", status="progress", message=f"the pull request texts were not written (exit {code})")
+
+
+FILE_CACHE_PATH = "filecache/filecache.json.gz"     # in the out dir, where CODECOP_FILE_CACHE points the CLI
+FILE_CACHE_MB = 256             # the CLI's cap on its store, before compression (about 8 to 10 times smaller on disk)
+FILE_CACHE_BYTES = 64 * 1024 * 1024     # larger than this either way: not carried (the console's cap)
+FILE_CACHE_SEED = ("set -eu; mkdir -p /out/filecache; base64 -d > /out/filecache/.seed.tmp; "
+                   "mv /out/filecache/.seed.tmp /out/" + FILE_CACHE_PATH)
+
+
+def file_cache(data) -> bytes | None:
+    """A store fit to carry: gzip bytes, at most FILE_CACHE_BYTES (the CLI checks the inside and ignores a bad one)."""
+    if not isinstance(data, (bytes, bytearray)) or not bytes(data[:2]) == b"\x1f\x8b" or len(data) > FILE_CACHE_BYTES:
+        return None
+    return bytes(data)
+
+
+def seed_file_cache(ctx, mounts) -> None:
+    """The repository's per-file discovery cache the console kept from its last scan of the default branch (job.file_cache:
+    {name, bytes, sha256}; the worker downloads it) into /out/filecache/filecache.json.gz, where the CLI reads it: the scan
+    reads again only the files that changed. None (the first scan, or nothing kept): a store the out dir may already hold
+    stays, or every file is read. A download that fails, or bytes that do not match, are a slower scan, never a failed one."""
+    spec = ctx.job.get("file_cache") if ctx.job.get("kind") in ("scan", "pr_scan") else None
+    get = getattr(ctx, "file_cache", None)
+    if not isinstance(spec, dict) or not callable(get):
+        return
+    try:
+        data = get()
+    except Exception as e:      # noqa: BLE001 -- the scan goes on without it
+        ctx.sink.event("scan", "file_cache.seed_failed", status="progress", message=f"the file cache was not downloaded ({type(e).__name__})")
+        return
+    if file_cache(data) is None or (spec.get("sha256") and hashlib.sha256(data).hexdigest() != spec["sha256"]):
+        ctx.sink.event("scan", "file_cache.seed_failed", status="progress", message="the file cache was not usable: every file is read")
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("file-cache-seed", ["sh", "-c", FILE_CACHE_SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=base64.b64encode(data).decode() + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "file_cache.seed_failed", status="progress", message=f"the file cache was not written (exit {code})")
+
+
+HISTORY_STATE_SEED = "mkdir -p /out/learnings && cat > /out/learnings/history_state.json"
+HISTORY_STATE_PATH = "learnings/history_state.json"     # in the out dir: read back and returned as history_state.json
+HISTORY_STATE_BYTES = 512 * 1024    # larger than this either way: not carried (the CLI keeps its copy under 400 KB)
+
+
+def history_state(doc) -> dict | None:
+    """A mining state fit to carry (a JSON object with a version, small), else None."""
+    if isinstance(doc, (bytes, str)):
+        if len(doc) > HISTORY_STATE_BYTES:
+            return None
+        try:
+            doc = json.loads(doc)
+        except ValueError:
+            return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("version"), int) or isinstance(doc.get("version"), bool):
+        return None
+    return doc if len(json.dumps(doc, separators=(",", ":"))) <= HISTORY_STATE_BYTES else None
+
+
+def seed_history_state(ctx, mounts) -> None:
+    """The repository's fix-history mining state the console kept from its last full scan (job.history_state: the last
+    commit read, the fixes read, the counts, the build marks) into /out/learnings/history_state.json, where the CLI's
+    history.py reads it: the scan then reads only the commits since, and builds again only when new fixes arrived. None
+    (the first scan, or nothing kept): the file the out dir may already hold stays, or the history is read from the
+    start. The CLI ignores a state of another version, and one whose last commit is no longer in the history."""
+    doc = history_state(ctx.job.get("history_state")) if ctx.job.get("kind") == "scan" else None
+    if doc is None:
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("history-state-seed", ["sh", "-c", HISTORY_STATE_SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=json.dumps(doc, separators=(",", ":")) + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "history_state.seed_failed", status="progress", message=f"the fix history state was not written (exit {code})")
+
+
+def sizes_flags(proof: dict) -> list[str]:
+    """`ci proofs` flags for CodeCop's own three sizes of a new query (the settings proof.query_memory_mb,
+    proof.ci_sizes_max, proof.sizes_max_rows), each only when the job document has it (no memory budget: the CLI takes
+    the engine's own, 2000 MB on ClickHouse and 50 MB on other engines)."""
+    out = []
+    for key, flag, least in (("query_memory_mb", "--query-memory-mb", 1), ("sizes_max", "--sizes-max", 0), ("sizes_max_rows", "--sizes-max-rows", 1)):
+        v = proof.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= least:
+            out += [flag, str(v)]
+    return out
+
+
+PROOFS_SEED = "mkdir -p /out/proofs && cat > /out/proofs/{name}"
+PROOF_PICK_USD = 1.00       # what the model's pick of a change's questions may spend (job.pr.proof.pick_usd overrides)
+
+
+def proof_picks(ctx) -> bool:
+    """Whether the proof step may ask the job's model which questions the change gets: only a job that has a model set
+    up (agent mode, the organisation's key or CodeCop's, through the gateway like the scan's calls), and not when the
+    job says no (job.pr.proof.pick false). Otherwise the step runs without the agent's settings and cannot spend."""
+    proof = (ctx.job.get("pr") or {}).get("proof") if isinstance((ctx.job.get("pr") or {}).get("proof"), dict) else {}
+    # a pick budget of 0 (proof.pick_usd): CodeCop's own order, the step cannot spend
+    return ctx.agent_mode == "agent" and proof.get("pick") is not False and proof.get("pick_usd") != 0
+
+
+def proofs_env(ctx, env: dict) -> dict:
+    """The proof step's environment from the scan's: with a model set up, the agent's settings stay and the step is told
+    it may pick the questions with it, capped; without one they are removed."""
+    if proof_picks(ctx):
+        proof = (ctx.job.get("pr") or {}).get("proof") if isinstance((ctx.job.get("pr") or {}).get("proof"), dict) else {}
+        cap = proof.get("pick_usd")
+        cap = float(cap) if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap >= 0 else PROOF_PICK_USD
+        return {**env, "CODECOP_PROOF_PICK": "model", "CODECOP_PROOF_PICK_USD": f"{cap:g}"}
+    if ctx.agent_mode == "agent":
+        for k in agentenv.env(ctx.job, ctx.secrets.get("agent")):
+            env.pop(k, None)
+    return env
+
+
+def seed_proofs(ctx, mounts) -> None:
+    """The proof records that came with this change (job.proofs: {records: [record], own: [record]}, the lines of
+    schemas/proof.schema.json the server holds for it) where `codecop ci proofs` takes them: `records` (what an agent or
+    a person recorded) into /out/proofs/came.jsonl, `own` (what CodeCop's own earlier jobs recorded) into
+    /out/proofs/own.jsonl. A line saying `by: codecop` counts only from the second file. No key: none came. `pick`
+    (the questions your agent picked for this base and head, sent with the change) goes into /out/proofs/pick.json: the
+    proof step uses it instead of asking a model."""
+    doc = ctx.job.get("proofs")
+    if ctx.job.get("kind") != "pr_scan" or not isinstance(doc, dict):
+        return
+    out = [m for m in mounts if m[1] == "/out"]
+    for key, name in (("records", "came"), ("own", "own")):
+        records = [r for r in doc.get(key) or [] if isinstance(r, dict)] if isinstance(doc.get(key), list) else []
+        if not records:
+            continue
+        code = ctx.run_container(f"proofs-seed-{name}", ["sh", "-c", PROOFS_SEED.format(name=name + ".jsonl")], mounts=out, networks=[], user=ctx.SCAN_UID,
+                                 stdin="".join(json.dumps(r) + "\n" for r in records))
+        if code != 0:
+            ctx.sink.event("scan", "proofs.seed_failed", status="progress", message=f"the proof that came with the change was not written (exit {code})")
+    # a pick of another base or head is not used (the proof step compares both), so an older file left on a repository's
+    # state volume does no harm
+    pick = doc.get("pick") if isinstance(doc.get("pick"), dict) else None
+    if pick:
+        code = ctx.run_container("proofs-seed-pick", ["sh", "-c", PROOFS_SEED.format(name="pick.json")], mounts=out, networks=[], user=ctx.SCAN_UID,
+                                 stdin=json.dumps(pick) + "\n")
+        if code != 0:
+            ctx.sink.event("scan", "proofs.seed_failed", status="progress", message=f"the pick that came with the change was not written (exit {code})")
+
+
 UI_SEED = "mkdir -p /out/ui && cat > /out/ui/{name}.json"
 
 
@@ -297,7 +484,11 @@ class ScanPhase(Phase):
         try:
             seed_learnings(ctx, mounts)
             seed_table_sizes(ctx, mounts)
+            seed_history_pulls(ctx, mounts)
+            seed_history_state(ctx, mounts)
+            seed_file_cache(ctx, mounts)
             seed_ui_profiles(ctx, mounts)
+            seed_proofs(ctx, mounts)
             steps = [("scan", scan_command(ctx), True)]
             i = 0
             while i < len(steps):
@@ -305,11 +496,15 @@ class ScanPhase(Phase):
                 i += 1
                 if ctx.cancelled():
                     return PhaseResult(False, None, "cancelled", state_reason=ctx.cancel_reason or "cancelled")
-                slot = getattr(ctx.opts, "sandbox_slots", None) if step in ("scan", "verify") else None
+                slot = getattr(ctx.opts, "sandbox_slots", None) if step in ("scan", "verify", "proofs") else None
                 if slot is not None and not wait_for_slot(ctx, slot):
                     return PhaseResult(False, None, "cancelled while waiting", state_reason=ctx.cancel_reason or "cancelled")
                 try:
                     env = scan_env(ctx)
+                    if step == "proofs":
+                        # the proof step asks a model for one thing only, the pick of the questions, and only when the
+                        # job has a model set up; otherwise it runs without the agent's settings and cannot spend
+                        env = proofs_env(ctx, env)
                     td = getattr(ctx, "testdata", None) if step == "scan" else None
                     if td is not None:
                         # saved test data: a copy of the repository's saved databases for this job (testdata.py); the

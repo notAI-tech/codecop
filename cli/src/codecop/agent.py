@@ -108,6 +108,7 @@ def limit_of(events: list[dict], result: dict | None, returncode: int = 0) -> Us
 
 class AgentRunner:
     name = "base"
+    repo_only = False       # True: the agent may read only inside the working directory (the question pick sets it)
 
     def available(self) -> bool:
         raise NotImplementedError
@@ -171,7 +172,9 @@ class ClaudeRunner(AgentRunner):
             "--json-schema", json.dumps(schema),
             "--model", model,
             "--tools", ",".join(READ_ONLY_TOOLS),
-            "--allowedTools", *READ_ONLY_TOOLS,
+            # repo_only: no --allowedTools, so Claude Code's own rule stands: reads inside the working directory need no
+            # permission, a read outside it (a path, `..`, a symlink out) asks for one, and with no one to ask it is refused
+            *([] if getattr(self, "repo_only", False) else ["--allowedTools", *READ_ONLY_TOOLS]),
             "--setting-sources", "",          # do not load user, project or local settings: no hooks, no plugins
             "--strict-mcp-config",            # no MCP servers
             "--no-session-persistence",

@@ -172,3 +172,122 @@ def load(out_dir: Path | str) -> dict | None:
         if isinstance(doc, dict):
             return doc
     return None
+
+
+# ---- what a changed element must show (the proof list, proofs/items.py) -------------------------------------------------
+import re as _re
+
+MUST_SHOW = ("works", "loading", "empty", "error", "long text", "narrow width", "keyboard", "dark mode", "right-to-left")
+WAITS = _re.compile(r"\bawait\b|\bfetch\(|\$fetch\(|useMutation|useQuery|useSWR|useFetch|useAsyncData|createResource|\.mutate(?:Async)?\(|"
+                    r"\baxios\b|isLoading|isPending|isSubmitting|isFetching|onSubmit|@submit|on:submit|\.then\(")
+KEYS = _re.compile(r"\bonKey(?:Down|Up|Press)\b|@key(?:down|up)|on:key(?:down|up)")
+LISTS = _re.compile(r"\.map\(|\bv-for=|\{#each\b|<(?:table|tbody|ul|ol)\b|<(?:Table|DataTable|DataGrid|List|VirtualList)\b")
+
+
+# The changed lines of a screen row that are an error or a loading branch: the change is that state, so it is likely
+ERROR_BRANCH = _re.compile(r"\bis(?:Error|Failed)\b|\bonError\b|\.catch\(|\bcatch\s*[({]|[\"'`]error[\"'`]|\berror\b|\bfailed\b|"
+                           r"\bcould ?n[o']t\b|role=[\"']alert[\"']|<Alert\b|\bretry\b|\brefetch\(", _re.I)
+LOADING_BRANCH = _re.compile(r"\bis(?:Loading|Pending|Fetching|Submitting)\b|[\"'`]loading[\"'`]|<\w*(?:Skeleton|Spinner|Loader)\b|"
+                             r"\bloading\b|\bpending\b", _re.I)
+# a list drawn by the element itself: its own markup maps over data or hands a component its items
+OWN_LISTS = _re.compile(LISTS.pattern + r"|\b(?:items|options|rows|data|entries|results)=\{")
+
+
+def branches(changed: str) -> list[str]:
+    """The states the changed lines themselves are a branch of (`error`, `loading`), in MUST_SHOW's order."""
+    got = {"loading": bool(LOADING_BRANCH.search(changed or "")), "error": bool(ERROR_BRANCH.search(changed or ""))}
+    return [s for s in MUST_SHOW if got.get(s)]
+
+
+def must_show(element: dict, checks: dict | None, code: str = "", own: str | None = None, changed: str = "") -> list[str]:
+    """The states a changed element must show, in MUST_SHOW's order. `works` always. From the code of its component
+    (`code`): `loading` and `error` when it waits on something (a request, a submit); from the changed lines (`changed`):
+    `loading` or `error` when they are that branch. `empty` and `long text` when the element draws a list: judged on its
+    own markup (`own`) when given, else on `code`; a fixed-label control beside a `.map(` of the same component draws
+    no list. From the product profile's checks (profile.checks): `narrow width`, `long text`, `keyboard`, `dark mode`,
+    `right-to-left` when the profile says they apply; an element with a key handler, a dialog, a menu or another container is reached by keyboard whatever
+    the profile says."""
+    on = lambda name: bool(((checks or {}).get(name) or {}).get("run"))     # noqa: E731
+    waits = bool(WAITS.search(code or ""))
+    lists = bool(OWN_LISTS.search(own)) if own is not None else bool(LISTS.search(code or ""))
+    keys = bool(KEYS.search(str(element.get("open_text") or "")))      # the element handles keys itself
+    branch = branches(changed)
+    want = {"works": True, "loading": waits or "loading" in branch, "error": waits or "error" in branch, "empty": lists, "long text": lists or on("long_text"),
+            "narrow width": on("narrow_widths"), "keyboard": on("keyboard_shortcuts") or keys or element.get("kind") == "container",
+            "dark mode": on("dark_mode"), "right-to-left": on("rtl")}
+    return [s for s in MUST_SHOW if want[s]]
+
+
+SUBMITS = _re.compile(r"\bonSubmit\b|@submit|on:submit|useMutation|\.mutate(?:Async)?\(|isSubmitting|type=[\"']submit[\"']|"
+                      r"method:\s*[\"'](?:POST|PUT|PATCH|DELETE)[\"']")
+
+# ---- the states a changed line touches --------------------------------------------------------------------------------------
+# Each changed line of a screen row is read for the states it adds or alters; a row asks the states its lines touch most.
+EMPTY_BRANCH = _re.compile(r"\.length\s*(?:===?|!==?|<=?|>)\s*[01]\b|!\s*[\w.?]+\.length\b|\bis(?:Empty|Blank)\b|\bempty\w*\s*=|"
+                           r"\bwhenEmpty\b|\w+WhenEmpty\b|<\w*Empty\w*\b|\bEmpty(?:State|Text|Message)\b|\bnoResults?\b|"
+                           r"[>\"'`]\s*(?:No|Nothing)\s+[\w ]{0,40}?\b(?:yet|found|match\w*|available|discovered|selected|here|to \w+|results?)\b", _re.I)
+LOADING_TOUCH = _re.compile(LOADING_BRANCH.pattern + r"|\baria-busy\b|<Suspense\b|\bfallback=|\bsetLoading\(|\bdisabled=\{[^}]*(?:Fetching|Loading|Pending|Submitting)", _re.I)
+LONG_TEXT = _re.compile(r"\btruncate\b|\btext-ellipsis\b|\bellipsis\b|\bline-clamp|\blineClamp\b|\bwhitespace-nowrap\b|\bnowrap\b|"
+                        r"\btext-?[oO]verflow|\boverflow-wrap\b|\bwordBreak\b|\bbreak-(?:all|words)\b|\bmax-w-|\bmin-w-|\bw-\[|"
+                        r"\bmax[wW]idth\b|\bmin[wW]idth\b|\bwidth:\s*\d|\btitle=\{[^}]*(?:\.join\(|\.(?:name|email|path|value|text|display)\b)|"
+                        r"\$\{[^}]*\b(?:search|query|term|email|path|value|text|display|parent)\b|"
+                        r"(?<![=\w])\{\s*[\w.?]*\b(?:name|label|title|email|path|description|displayName|fullName|message|comment|summary|filename|fileName|url|value)\s*\}")
+# a JSX child that is one expression (`{triggerLabel(field, values)}`), not a spread, a branch, a callback or an object
+JSX_TEXT = _re.compile(r"^\s*\{(?!\.\.\.)(?![^}]*(?:&&|\|\||\?|=>))[^{}:]+\}\s*$|>\s*[^<>{}]*\{(?!\.\.\.)[^{}?&|:]+\}[^<>{}]*<")
+KEY_TOUCH = _re.compile(KEYS.pattern + r"|\.focus\(|\bautoFocus\b|\btabIndex\b|\baria-activedescendant\b|\baria-expanded\b|\bonOpenChange\b|"
+                        r"<(?:Dialog|Modal|Popover|Menu|Dropdown\w*|Combobox|Listbox|Sheet|Drawer|Command)\b|"
+                        r"\brole=[\"'](?:dialog|menu|menuitem|listbox|option|combobox|tab|tablist)[\"']|[\"'](?:Escape|ArrowDown|ArrowUp|Enter|Tab)[\"']|"
+                        r"\bFocus(?:Scope|Trap)\b|\bonBlur\b|\bonFocus\b|\bfocusable\b")
+# a condition on a permission, a role or a flag: the screen has a variant without it
+VARIANT = _re.compile(r"\b(is(?:Admin|Owner|Viewer|ReadOnly|Readonly|Editor|Member|Staff|SuperUser|Superuser)|"
+                      r"can[A-Z]\w*|has(?:Permission|Role|Access|Scope|Feature|Entitlement)\w*|(?:featureFlags?|flags)\.(?!length\b)\w+|"
+                      r"use(?:Feature)?Flags?\(\s*[\"'][\w.-]+[\"']|isFeatureEnabled\(\s*[\"'][\w.-]+[\"']|role\s*===?\s*[\"']\w+[\"'])")
+# the states a changed line can touch, in the order of harm when two are touched as often (rank.HARM)
+TOUCH_ORDER = ("keyboard", "error", "empty", "loading", "long text")
+
+
+def variant_name(text: str) -> str:
+    """`canEdit`, `flags.newBilling`, `useFlag('new-billing')` -> `new-billing`, `role === 'admin'` -> `admin role`."""
+    quoted = _re.search(r"[\"']([\w.-]+)[\"']", text)
+    if text.startswith("role"):
+        return f"{quoted.group(1)} role" if quoted else "role"
+    return quoted.group(1) if quoted else text
+
+
+def touched(changed: str) -> dict:
+    """{state: how many changed lines touch it} for the states the changed lines of a screen row add or alter: an empty
+    branch or text (`empty`), an error branch, catch or error prop (`error`), a loading, skeleton, pending or
+    disabled-while-fetching (`loading`), truncation, a width or newly rendered user text (`long text`), key handlers,
+    focus calls, a dialog or popover opening (`keyboard`), and a condition on a permission, a role or a flag (`<name> off`:
+    the screen without it)."""
+    n: dict = {}
+    for line in (changed or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith(("//", "import ", "*", "/*")):
+            continue
+        hit = {"empty": EMPTY_BRANCH.search(s), "error": ERROR_BRANCH.search(s), "loading": LOADING_TOUCH.search(s),
+               "long text": LONG_TEXT.search(s) or JSX_TEXT.search(s), "keyboard": KEY_TOUCH.search(s)}
+        for k, v in hit.items():
+            if v:
+                n[k] = n.get(k, 0) + 1
+        for name in dict.fromkeys(variant_name(m.group(1)) for m in VARIANT.finditer(s)):
+            k = f"{name} off"
+            n[k] = n.get(k, 0) + 1
+    return n
+
+
+def required(element: dict, checks: dict | None, code: str = "", limit: int = 3, *, own: str | None = None,
+             changed: str = "") -> tuple[list[str], list[str]]:
+    """(the states a changed element must show, the other states that apply: worth a look, not required).
+
+    `works` always, then at most `limit` of the states the changed lines (`changed`) touch (touched()): the ones they
+    touch most first, ties in TOUCH_ORDER (the harm of the problem each state hides), a variant last. A state the change
+    did not touch is never asked: the states its component's code makes possible (must_show: it waits on a request, it
+    draws a list, the product profile says it is keyboard-heavy) are hints. `own`: the element's own markup (lists are
+    judged on it for the hints)."""
+    n = touched(changed)
+    rank = {s: i for i, s in enumerate(TOUCH_ORDER)}
+    top = sorted(n, key=lambda s: (-n[s], rank.get(s, len(TOUCH_ORDER)), s))[: max(int(limit), 0)]
+    every = must_show(element, checks, code, own, changed)
+    also = [s for s in list(n) + every if s != "works" and s not in top]
+    return ["works"] + top, list(dict.fromkeys(also))

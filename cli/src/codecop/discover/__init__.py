@@ -244,6 +244,29 @@ def apply_settings(settings: dict | None) -> None:
     orm_py.apply_settings(settings)
 
 
+def _path_filter(patterns: list[str], exact: bool = False):
+    """Whether a path is named by `patterns`: a folder above it, or a glob that matches it (`exact`: or the pattern's own
+    text). The same answer as testing every pattern against the path, in one set lookup per folder of the path: an
+    include list can hold thousands of plain paths, and only the patterns with glob characters need matching."""
+    norm = os.path.normcase
+    same = set(patterns) if exact else set()
+    plain = {norm(p) for p in patterns if not any(c in p for c in "*?[")}       # a glob without glob characters: equality
+    folders = {p.rstrip("/") for p in patterns}
+    globs = [re.compile(fnmatch.translate(norm(p))).match for p in patterns if any(c in p for c in "*?[")]
+
+    def named(f: str) -> bool:
+        if f in same:
+            return True
+        i = f.find("/")
+        while i != -1:
+            if f[:i] in folders:
+                return True
+            i = f.find("/", i + 1)
+        n = norm(f)
+        return n in plain or any(m(n) for m in globs)
+    return named
+
+
 def discover(root: Path, include: list[str] | None = None, exclude: list[str] | None = None,
              wrappers: list[dict] | None = None, progress=None, on_event=None, *,
              max_file_bytes: int | None = None, default_engine: str | None = None, settings: dict | None = None,
@@ -253,7 +276,31 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     `max_file_bytes`: files larger than this are not read, and are listed in the inventory. `default_engine`:
     the engine of statements nothing else decides (basis `default`); without it one is inferred when the
     project's drivers and configuration name a single engine (basis `inferred`). `settings`: the other
-    `[discover]` limits from codecop.toml."""
+    `[discover]` limits from codecop.toml.
+
+    Passes that read one file at a time keep what they found per file between runs (filecache.py): every setting
+    given here is part of each kept entry's key, but for the kinds selected (which passes run, not what one finds) and
+    the tables only passes that keep nothing read (origins, outbound, attribution). So `codecop discover`, a full scan,
+    a scan of a change and `--only` reuse each other's entries."""
+    from .. import filecache
+    kept = {k: v for k, v in (settings or {}).items() if k not in ("origins", "outbound", "attribution")}
+    filecache.begin(Path(root).resolve(), {"include": include, "exclude": exclude, "wrappers": wrappers,
+                                          "max_file_bytes": max_file_bytes, "default_engine": default_engine,
+                                          "settings": kept, "kind_settings": kind_settings})
+    try:
+        return _discover(root, include, exclude, wrappers, progress, on_event, max_file_bytes=max_file_bytes,
+                         default_engine=default_engine, settings=settings, kinds=kinds, kind_settings=kind_settings)
+    finally:
+        got = filecache.finish()
+        if got and progress:
+            progress(f"file cache: {got['hits']:,} of {got['hits'] + got['misses']:,} file results reused"
+                     + (f" ({got['problem']})" if got.get("problem") else ""))
+
+
+def _discover(root: Path, include: list[str] | None = None, exclude: list[str] | None = None,
+              wrappers: list[dict] | None = None, progress=None, on_event=None, *,
+              max_file_bytes: int | None = None, default_engine: str | None = None, settings: dict | None = None,
+              kinds: list[str] | None = None, kind_settings: dict | None = None) -> dict:
     def tell(name: str, label: str, **counts) -> None:
         if on_event:
             on_event(name, label, counts)
@@ -266,9 +313,15 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
     apply_settings(settings)
     files = list_files(root)
     if include:
-        files = [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(f, p) for p in include)]
+        named = _path_filter(include, exact=True)
+        have = set(files)
+        # a plain path named on purpose that git does not track yet (a coding agent's new file, not added) is read too:
+        # list_files only lists tracked files, and a change's new files are untracked until someone runs git add
+        new = [f for f in dict.fromkeys(include) if f not in have and not any(c in f for c in "*?[") and (root / f).is_file()]
+        files = [f for f in files if named(f)] + new
     if exclude:
-        files = [f for f in files if not any(f.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(f, p) for p in exclude)]
+        named = _path_filter(exclude)
+        files = [f for f in files if not named(f)]
 
     by_lang: dict[str, list[str]] = {}
     for f in files:
@@ -503,6 +556,8 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
         rec = asdict(r)
         if rec.get("orm") is None:
             rec.pop("orm", None)      # only sites synthesised from an ORM call carry it
+        if not rec.get("built"):
+            rec.pop("built", None)
         hint = rec.pop("engine_hint")
         site_ev = rec.pop("engine_evidence", None) or {}
         id_from = rec["orm"].pop("id_from", None) if rec.get("orm") else None

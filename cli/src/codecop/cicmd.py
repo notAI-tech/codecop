@@ -133,7 +133,10 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
     """New findings and queries that got worse, for one engine. Findings are matched by `id`: the call site's
     fingerprint (its SQL, file and function), which does not move when lines above it do.
 
-    `base` None: there is nothing to compare with, so nothing is called new or worse.
+    `base` None: no run of the base branch. With the changed lines (`lines`) the change is judged on them alone, as a
+    base run with no finding would be: a problem is the change's when a line on its cited path is changed code, nothing
+    is "worse" or "no longer reported", and `judged_by` in the result says `changed_lines`. Without the lines either,
+    there is nothing to judge by, so nothing is called new (`compared` false, `judged_by` `nothing`).
     A query "got worse" when both runs benchmarked it and it now reads more than WORSE_RATIO times what it read
     on the base, in rows or in bytes. The two sandboxes may have built the table at different sizes, so when
     both know the table's size the comparison is of the share of the table read.
@@ -163,8 +166,9 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
     statement gone from the head's code is, when it sat in a file the change touched."""
     from . import prowner
     touched = {str(t).replace('"', "").split(".")[-1].lower() for t in tables_changed or ()}
-    result = {"engine": engine, "compared": base is not None, "new": [], "worse": [], "gone": [], "unchanged": 0,
-              "already_there": 0, "new_fine": 0, "already": [], "not_judged_again": 0}
+    result = {"engine": engine, "compared": base is not None or lines is not None, "new": [], "worse": [], "gone": [], "unchanged": 0,
+              "already_there": 0, "new_fine": 0, "already": [], "not_judged_again": 0,
+              "judged_by": "base_run" if base is not None else "changed_lines" if lines is not None else "nothing"}
     counted = counted if counted is not None else set()
     sc = None if lines is None else {**((owner or {}).get("scope") or {"functions": {}}), "lines": lines}
     head_leads, base_leads = (owner or {}).get("head") or {}, (owner or {}).get("base") or {}
@@ -176,7 +180,9 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
             result["already_there"] += 1
             result["already"].append({**_row(f, engine), **({"in_touched_function": True} if touched else {})})
     if base is None:
-        return result
+        if lines is None:
+            return result
+        base = []       # judged on the changed lines alone
     before = {f.get("id"): f for f in base if f.get("id")}
     head_ids = {f.get("id") for f in head}
 
@@ -507,13 +513,13 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
            fail_on: str, reasons: list[str], project: str, head_commit: str = "", behind: dict | None = None,
            flags: list[dict] | None = None, nothing_in_scope: bool = False, questions: list[dict] | None = None,
            questions_shown: int = 10, questions_more: int = 0, likely: list[dict] | None = None, left=None,
-           cover: str = "", mostly_unread: bool = False, frontend: list[str] | None = None) -> str:
+           cover: str = "", mostly_unread: bool = False, frontend: list[str] | None = None, proof: list[str] | None = None) -> str:
     """The pull-request comment. Its first line is the marker `codecop ci comment` finds it again by; the second the counts
     (new, worse, verified fixes), the third what was compared with what. `behind`: {commit, commits} of the base run.
-    It leads with what the change introduced; what was there before is one line with a count (`already_line`), never a list."""
+    It leads with what the change introduced and stays short: what was there before, what was
+    not asked, what is gone and the details of each proof row are on the console."""
     new = [f for r in results for f in r["new"]]
     worse = [f for r in results for f in r["worse"]]
-    gone = [f for r in results for f in r["gone"]]
     compared = [r for r in results if r["compared"]]
     several = len(results) > 1
     lines = [MARKER]
@@ -521,8 +527,9 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         total = sum(r.get("head_findings", 0) for r in results)
         lines.append(f"### CodeCop · no run of `{base_branch}` to compare with")
         lines.append(context_line(head_commit, base_branch, None, scope, agent))
-        lines.append(f"The console has no completed run of `{base_branch}` for `{project}` yet, so nothing can be called new. "
-                     f"This scan reported {total} finding{'s' if total != 1 else ''}. A scheduled scan of `{base_branch}` creates the base.")
+        lines.append(f"There is no completed run of `{base_branch}` for `{project}`, and the change's lines could not be read "
+                     f"(no git checkout, or `{base_branch}` was not fetched), so nothing can be called new. "
+                     f"This scan reported {total} finding{'s' if total != 1 else ''}.")
     else:
         head = headline(results, len(flags or []), nothing_in_scope, len(questions or []))
         if likely:
@@ -537,27 +544,25 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
                          f"{(scope or {}).get('sites_total', 0):,} call sites is in a changed file, is reached from a changed "
                          f"function or reads a table whose definition changed, and no finding sits on a changed line.")
         against = []
+        no_base = [r for r in compared if not bases.get(r["engine"])]
         for r in compared:
+            if r in no_base:
+                continue
             run = bases.get(r["engine"]) or {}
             link = (run.get("links") or {}).get("console")
             name = f"[{run.get('id', 'a local scan')}]({link})" if link else _code(run.get("id") or "a local scan")
             against.append(f"{name}{' (' + r['engine'] + ')' if several and r['engine'] else ''}"
                            + (f" at {_code(str(run.get('commit'))[:10])}" if run.get("commit") else ""))
-        lines.append(f"Compared with the latest run of `{base_branch}`: {', '.join(against)}.")
+        if against:
+            lines.append(f"Compared with the latest run of `{base_branch}`: {', '.join(against)}.")
         missing = [r["engine"] for r in results if not r["compared"]]
         if missing:
             lines.append(f"No run of `{base_branch}` for {', '.join(missing)}: not compared.")
-    if scope and not nothing_in_scope:
-        by = scope.get("by_reason") or {}
-        tables = scope.get("tables_changed") or []
-        lines.append(f"Scanned what this change touches: {scope.get('sites', 0):,} of {scope.get('sites_total', 0):,} call sites "
-                     f"({by.get('changed_file', 0):,} in {scope.get('files_changed', 0):,} changed files, "
-                     f"{by.get('reached_from_changed_code', 0):,} reached from {scope.get('functions_changed', 0):,} changed functions"
-                     + (f", {by.get('table_definition_changed', 0):,} reading {len(tables):,} table{'s' if len(tables) != 1 else ''} "
-                        f"whose definition changed" if tables else "")
-                     + "). The rest of the repository was not ranked.")
+    # the comment is short: what was scanned, what was not asked and what was there before are
+    # on the console; one short coverage line stays
     if cover:
         lines.append(cover)
+    lines += proof or []        # what the change must prove and what has none (proofs/ci.py), before the findings
     from . import prflags        # new-code problems first: flagged with evidence, apart from what the sandbox verified
     lines += prflags.lines(flags or [], several, _cell, _where, MAX_ROWS)
     from . import prcomment
@@ -565,12 +570,7 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     if frontend:        # the frontend part's own section (kinds/ui/show.py): its findings are not rows of the table below
         lines += frontend
         new = [f for f in new if f.get("kind") != "ui"]
-    # checked and nothing to fix: one count line per kind, not a row each (the console lists them on demand)
-    small: dict[str, int] = {}
-    minor = [f for f in new if f.get("proof") in fixgroups.MINOR]
-    for f in new:
-        if f.get("proof") in SMALL_PROOFS and f.get("proof") not in fixgroups.MINOR:
-            small[f.get("kind") or "query"] = small.get(f.get("kind") or "query", 0) + 1
+    # checked and nothing to fix, minor fixes, one fix at several sites, what was there before, what is gone: on the console
     new = [f for f in new if f.get("proof") not in SMALL_PROOFS]
     if new:
         lines += ["", "#### New findings", "", "| Finding | Severity | Where | What | Result |", "|---|---|---|---|---|"]
@@ -587,21 +587,6 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
             listed = wide.site_lines({"loop": f}, code=_code) if f.get("sites") else []
             if listed:
                 lines += ["", f"{_cell(f['finding'])} {_where(f)} {_cell(f['title'])}:"] + listed
-    if minor:
-        at = ", ".join(f"{_cell(f['finding'])} {_where(f)}" for f in minor[:8]) + (f" and {len(minor) - 8} more" if len(minor) > 8 else "")
-        lines += ["", f"{len(minor):,} minor fix{'es' if len(minor) != 1 else ''} (same results, a small saving; worth doing only "
-                      f"if you are already editing this code): {at}."]
-    if small:
-        lines += ["", "Checked, nothing to fix (already fast or too small to matter; listed in the console): "
-                  + " · ".join(f"{n:,} {_kind_label(k, n)}" for k, n in sorted(small.items(), key=lambda kv: -kv[1])) + "."]
-    shared = sorted((g for g in _fix_groups(results).values() if len(g["sites"]) > 1), key=lambda g: -len(g["sites"]))
-    if shared:
-        lines += ["", "#### One fix, several call sites", "", "| Fix | Verified at |", "|---|---|"]
-        for g in shared[:MAX_ROWS]:
-            at = ", ".join(_code(f"{file}:{line}" if line else str(file)) for file, line in g["sites"][:8] if file != "#")
-            more = len(g["sites"]) - min(len(g["sites"]), 8)
-            lines.append(f"| {_cell(g['label'])}: {_cell(_code(g['text'][:160]))} | {len(g['sites'])} call sites: {_cell(at)}"
-                         + (f" and {more} more" if more else "") + " |")
     if worse:
         lines += ["", f"#### Queries that read more than on `{base_branch}`", "",
                   f"| Finding | Severity | Where | On `{base_branch}` | Now | |", "|---|---|---|---|---|---|"]
@@ -615,13 +600,6 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     if questions:
         from . import changequestions
         lines += changequestions.lines(questions, questions_shown, questions_more)
-    lines += already_line(results, base_branch, bases)
-    lines += prcomment.left_line(left or {})
-    if gone:
-        lines += ["", f"<details><summary>No longer reported: {len(gone)}</summary>", ""]
-        lines += [f"- {_cell(f['finding'])} {_where(f)} {_cell(f['title'])}" for f in gone[:MAX_ROWS]]
-        lines += ["", "Not reported again means fixed, or not picked by this run's agent.", "</details>"]
-    lines += _not_asked_lines(agent)
     lines.append("")
     notes = ["Each fix was run against the original on generated data and counts only if the results are identical. "
              "The figures compare runs: they are not production numbers."]
@@ -644,29 +622,6 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n(cut: the comment was too long)\n"
     return body
-
-
-def already_line(results: list[dict], base_branch: str, bases: dict[str, dict | None]) -> list[str]:
-    """The one line about what was there before the change: a count and the base run, never a list. Also how many
-    statements the change added that need nothing."""
-    touched = [f for r in results for f in r.get("already") or [] if f.get("in_touched_function")]
-    old = len(touched)      # only older problems inside functions this change edits: the rest is not this change's code
-    fine = sum(int(r.get("new_fine") or 0) for r in results)
-    bits = []
-    if old:
-        link = next(((b.get("links") or {}).get("console") for b in bases.values() if b and (b.get("links") or {}).get("console")), None)
-        scan = f"[the scan of `{base_branch}`]({link})" if link else f"the scan of `{base_branch}`"
-        rank = {"proven": 0, "blocked": 1}
-        top = sorted(touched,
-                     key=lambda f: (rank.get(f.get("proof") or "", 2), -SEVERITIES.index(f["severity"]) if f.get("severity") in SEVERITIES else 0))
-        named = "; ".join(f"{_cell(f['finding'])} {_where(f)} {_cell(str(f.get('title') or '')[:90])}"
-                          + (" (older, in a function this change edits)" if f.get("in_touched_function") else "") for f in top[:2])
-        bits.append(f"{old:,} problem{'s were' if old != 1 else ' was'} already in the code this change touches: not this change's, "
-                    f"never counted against it" + (f" ({'' if old == 1 else 'top: '}{named})" if named else "") + f". See {scan}.")
-    if fine:
-        bits.append(f"{fine:,} statement{'s' if fine != 1 else ''} this change adds {'are' if fine != 1 else 'is'} not listed: "
-                    f"already fast, too small to matter, or could not be tested.")
-    return ["", " ".join(bits)] if bits else []
 
 
 # a hosted job's billing source -> whose key paid ("qopt" is the stored code of CodeCop's own key)
@@ -707,27 +662,6 @@ def _agent(runs: list[dict]) -> dict:
         if all(b.get("no_agent") for b in budgets):
             out["no_agent"] = True
     return out
-
-
-NOT_ASKED_WORDS = {"statement": "statements", "observed_variant": "observed statements' variants", "scenario_variant": "scenario variants",
-                   "loop": "loop members", "group": "scan groups", "table_profile": "table sizes", "areas": "code areas"}
-
-
-def _not_asked_lines(agent: dict) -> list[str]:
-    """What the run did not ask the agent, by kind, with its estimate and the command that asks it."""
-    na = agent.get("not_asked") or {}
-    if not na:
-        return []
-    items = sum(v["items"] for v in na.values())
-    lo, hi = sum(v["est_low_usd"] for v in na.values()), sum(v["est_high_usd"] for v in na.values())
-    lines = ["", f"<details><summary>Not asked yet: {items:,} item{'s' if items != 1 else ''} · est. ${lo:,.2f}–{hi:,.2f}</summary>", "",
-             "| What | Items | Estimate |", "|---|---|---|"]
-    for k, v in sorted(na.items(), key=lambda kv: -kv[1]["est_high_usd"]):
-        lines.append(f"| {_cell(NOT_ASKED_WORDS.get(k, k))} | {v['items']:,} | est. ${v['est_low_usd']:,.2f}–{v['est_high_usd']:,.2f} |")
-    if agent.get("not_asked_limit"):
-        lines.append(f"\n{agent['not_asked_limit']:,} of them were not asked because the agent's usage limit was reached, not the budget.")
-    lines += ["", "A larger `budget` (or `pr-budget`) for this job asks them; answers already given are never paid for again.", "</details>"]
-    return lines
 
 
 def behind_of(root: Path, bases: dict[str, dict | None], scope: dict | None) -> dict | None:
@@ -778,6 +712,9 @@ def compare_cmd(
     quiet: bool = typer.Option(False, "--quiet", help="Do not print the comment to stdout."),
     intended: list[str] = typer.Option([], "--intended", metavar="FUNCTION", help="A function whose result this change alters on "
                                        "purpose: no question is asked about it. Repeat for several."),
+    require_proof: bool = typer.Option(False, "--require-proof", help="Exit 3 while a changed item that CodeCop can prove has "
+                                       "no proof (the list `codecop ci proofs` wrote into the out dir). Approved rows, rows a person "
+                                       "marked not needed and rows not checked yet never fail it. Off: rows without proof are only reported."),
 ) -> None:
     """Compare the scan in the out dir with the base branch: new findings, and queries whose cost got worse."""
     from . import changed
@@ -862,6 +799,10 @@ def compare_cmd(
         res["base_run"] = (bases[r["engine"]] or {}).get("id")
         results.append(res)
     reasons = threshold(results, fail_on)
+    from .proofs import ci as proofci       # the change's proof list (`codecop ci proofs`): its own gate, whatever --fail-on is
+    proof_doc = proofci.load(scan_dir)
+    proof = proofci.gate(proof_doc.get("summary") or {"error": proof_doc.get("error") or "no summary"}, require_proof) if proof_doc else None
+    reasons += (proof or {}).get("reasons") or []
     head_commit = (runs[0]["findings"].get("repo") or {}).get("commit", "")
     behind = behind_of(root, bases, scope)
     from . import changequestions, prflags
@@ -887,9 +828,12 @@ def compare_cmd(
                   project=name, head_commit=head_commit, behind=behind, flags=shown_flags, nothing_in_scope=nothing_in_scope,
                   questions=asked["ask"], questions_shown=changequestions.settings_of(_ci_settings(root))["questions_max_shown"],
                   questions_more=asked["more"], likely=likely, left=left, cover=prcomment.coverage_text(cov, short),
-                  mostly_unread=prcomment.mostly_unread(cov), frontend=_frontend_lines(runs, scan_dir))
+                  mostly_unread=prcomment.mostly_unread(cov), frontend=_frontend_lines(runs, scan_dir),
+                  proof=proofci.section(proof, _cell, _code))
     body = add_to_comment(body, scanparts.pr_line(head_parts)) if scanparts.pr_line(head_parts) else body
     body = add_to_comment(body, prcomment.budget_line(runs)) if prcomment.budget_line(runs) else body
+    stopped = prcomment.incomplete(runs, scan_dir)     # a step that could not finish (a full disk, a crash) is said, not hidden
+    body = add_to_comment(body, prcomment.incomplete_line(stopped)) if stopped else body
     head_cov = coverage_mod.from_out_dir(scan_dir)
     if head_cov and not (scope and cov):     # a pull request says its own coverage of the change (prcomment.coverage_text)
         # a scan scoped to the change judges only what it touches: its share is not comparable with the base's full scan,
@@ -903,10 +847,17 @@ def compare_cmd(
                "questions": asked["ask"], "questions_not_asked": asked["quiet"],
                "verified_fixes": verified_fixes(results), "verified_call_sites": verified_sites(results),
                "already_there": sum(r["already_there"] for r in results), "new_fine": sum(r["new_fine"] for r in results),
-               "nothing_in_scope": nothing_in_scope, "introduced_by": "base_run_and_changed_lines" if lines is not None else "base_run",
+               "nothing_in_scope": nothing_in_scope, "incomplete": stopped, "introduced_by": ("base_run_and_changed_lines" if any(bases.values()) else "changed_lines") if lines is not None else "base_run",
                "head_commit": head_commit, "base": behind, "parts": head_parts,
                "gone": sum(len(r["gone"]) for r in results), "compared": any(r["compared"] for r in results),
                "scope": {k: v for k, v in scope.items() if k != "site_ids"} if scope else None, "agent": _agent(runs), "engines": results,
+               # the proof list's counts, rows without proof and gate (proofs/ci.py judge); null: no list was built
+               "proof": proof,
+               # what the check spent on what: the agent's review (est.), and the proof step (0 unless a model picked the
+               # questions in this job)
+               "spent": {"review_usd": _agent(runs).get("cost_usd"),
+                         "proof_usd": float(((proof or {}).get("ran") or {}).get("spent_usd") or 0.0) if proof else None,
+                         "proof_rows_run": ((proof or {}).get("ran") or {}).get("rows")},
                "coverage": {"judged_share": head_cov["judged_share"], "judged_measured_share": head_cov["judged_measured_share"],
                             "sites": head_cov["sites"], "base_judged_share": base_share} if head_cov else None}
     if markdown is not None:
@@ -916,10 +867,70 @@ def compare_cmd(
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(summary, indent=1, ensure_ascii=False))
     if not quiet:
-        print(body)
+        from .proofs.brief import unlink        # no console publishes what is printed: its links are taken out
+        print(unlink(body))
     if reasons:
         err.print(f"[red]--fail-on {fail_on}:[/red] {'; '.join(reasons)}.")
         raise typer.Exit(EXIT_THRESHOLD)
+
+
+@ci_app.command("proofs")
+def proofs_cmd(
+    path: Path = typer.Argument(Path("."), help="Repository (a git checkout at the change's head)."),
+    out_dir: Optional[Path] = typer.Option(None, "--out", help="The check's out dir: proofs.json and proofs/ are written here."),
+    base: Optional[str] = typer.Option(None, "--base", help="The base the change is read against (for example origin/main)."),
+    head: Optional[str] = typer.Option("HEAD", "--head", help="The change's head; it must be the commit checked out."),
+    came: Optional[Path] = typer.Option(None, "--came", help="The proof records that came with the change (one a line). "
+                                        "Default: <out>/proofs/came.jsonl when it is there; no file: none came."),
+    own: Optional[Path] = typer.Option(None, "--own", help="CodeCop's own records of an earlier push of this change, as the "
+                                       "console stored them from a job (one a line). Default: <out>/proofs/own.jsonl. A record "
+                                       "saying `by: codecop` is taken from here only; in --came it is refused."),
+    run_missing: bool = typer.Option(True, "--run/--no-run", help="Run the rows that have no proof (queries, indexes, loops, "
+                                     "model calls; screens with a render profile). No model is asked for a row."),
+    only_codecop_proof: bool = typer.Option(False, "--only-codecop-proof", help="Only CodeCop's own proof counts: a recording "
+                                            "or an answer the agent made is not done (the hosted setting proof.only_codecop_proof)."),
+    required: Optional[str] = typer.Option(None, "--required", help="Comma-separated: the asks that fail the pull-request check "
+                                           "when proof is required and they are not answered (query_figures, event_loop, pattern, "
+                                           "timeout, per_item, filter; the hosted setting proof.required). Default: [prove] required. "
+                                           "\"none\": nothing."),
+    query_ms: Optional[str] = typer.Option(None, "--query-ms", metavar="HOT,OTHER", help="A new query's time budget in ms: on a "
+                                           "request or per-item path, and elsewhere (the hosted settings proof.query_ms_hot and "
+                                           "proof.query_ms). Default: [prove] query_ms_hot and query_ms."),
+    query_read_mb: Optional[str] = typer.Option(None, "--query-read-mb", metavar="HOT,OTHER", help="What a new query may read, in MB: "
+                                                "on a request or per-item path, and elsewhere (the hosted settings proof.query_read_mb_hot "
+                                                "and proof.query_read_mb). Default: [prove] query_read_mb_hot and query_read_mb."),
+    query_memory_mb: Optional[float] = typer.Option(None, "--query-memory-mb", help="The memory a new query may use, in MB (the "
+                                                    "hosted setting proof.query_memory_mb), on every engine. Default: [prove] query_memory_mb, "
+                                                    "else 2000 on ClickHouse and 50 on other engines."),
+    sizes_max: Optional[int] = typer.Option(None, "--sizes-max", help="How many new queries CodeCop runs at three sizes in this "
+                                            "check (the hosted setting proof.ci_sizes_max). Default: [prove] ci_sizes_max."),
+    sizes_max_rows: Optional[int] = typer.Option(None, "--sizes-max-rows", help="The most rows loaded into the table that grows "
+                                                 "(the hosted setting proof.sizes_max_rows). Default: [prove] sizes_max_rows."),
+) -> None:
+    """What this change must prove, with the proof that came with it and CodeCop's own run of the rest: proofs.json."""
+    from .proofs import change, ci as proofci
+    root = path.resolve()
+    scan_dir = out_dir or statedir.default_out(root)
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ms = [float(x) for x in (query_ms or "").split(",") if x.strip().replace(".", "", 1).isdigit()]
+        mb = [float(x) for x in (query_read_mb or "").split(",") if x.strip().replace(".", "", 1).isdigit()]
+        budgets = {**({"query_ms_hot": ms[0], "query_ms": ms[1]} if len(ms) == 2 and min(ms) > 0 else {}),
+                   **({"query_read_mb_hot": mb[0], "query_read_mb": mb[1]} if len(mb) == 2 and min(mb) > 0 else {}),
+                   **({"query_memory_mb": float(query_memory_mb)} if query_memory_mb and query_memory_mb > 0 else {}),
+                   **({"ci_sizes_max": int(sizes_max)} if sizes_max is not None and sizes_max >= 0 else {}),
+                   **({"sizes_max_rows": int(sizes_max_rows)} if sizes_max_rows and sizes_max_rows > 0 else {})}
+        doc = proofci.run(root, scan_dir, base, head, came=came, own=own, run_missing=run_missing, only_codecop_proof=only_codecop_proof,
+                          say=lambda text: print(text, flush=True),
+                          budgets=budgets or None,
+                          required=None if required is None else [x.strip() for x in required.split(",") if x.strip() and x.strip() != "none"])
+    except change.ChangeError as e:
+        (scan_dir / proofci.FILE).write_text(json.dumps({"schema_version": 1, "error": str(e)[:500]}))
+        err.print(f"codecop: the change could not be read: {e}", markup=False, highlight=False)
+        raise typer.Exit(1)
+    s = doc["summary"]
+    from .proofs import store as proofstore
+    print(f"{proofstore.count_line(s)}: {s['by']['change']} recorded by the agent, {s['by']['codecop']} run by CodeCop. {s['coverage']}")
 
 
 def _intended_env() -> list[str]:
@@ -1260,8 +1271,8 @@ def suggest_cmd(
     target = json_out or (scan_dir / SUGGEST_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(doc, indent=1, ensure_ascii=False))
-    if markdown is not None and markdown.exists():
-        markdown.write_text(add_to_comment(markdown.read_text(), suggest_line(doc)))
+    if markdown is not None and markdown.exists() and (doc.get("suggestions") or (doc.get("skipped") or {}).get("schema_change")):
+        markdown.write_text(add_to_comment(markdown.read_text(), suggest_line(doc)))       # nothing suggested: no line
     out.print(f"{len(doc['suggestions'])} suggestion(s) on the diff; skipped: "
               + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in doc["skipped"].items() if v) + f". Wrote {target}.",
               markup=False)
@@ -1341,7 +1352,8 @@ def comment_cmd(
     if not file.exists():
         err.print(f"[red]No file {file}.[/red]")
         raise typer.Exit(2)
-    body = file.read_text()
+    from .proofs.brief import unlink            # posted from CI, not by a console: the console's links are taken out
+    body = unlink(file.read_text())
     if MARKER not in body:
         body = MARKER + "\n" + body
     try:

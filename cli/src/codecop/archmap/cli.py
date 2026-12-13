@@ -195,6 +195,14 @@ def build_cmd(paths: Optional[list[Path]] = typer.Argument(None, help="Repositor
         typer.echo(f"{name + ': ' if name else ''}in code: values rung 1/2/3 {v['1']}/{v['2']}/{v['3']}, helpers {h['1']}/{h['2']}/{h['3']}; "
                    f"{lad['calls']} calls, {lad['cached']} answers reused, ${lad['cost_usd']:.2f} (estimate)")
     typer.echo("\n".join(coverage.table(m.product["coverage"])))
+    if len(roots) == 1:     # the call graph beside the map: every function, its callers, fingerprints, edits (callgraph.py)
+        from .. import callgraph
+        try:
+            g = callgraph.build(root)
+            p = callgraph.write(g, target.parent)
+            typer.echo(f"call graph: {len(g.fns):,} functions, {p.stat().st_size / 1e6:.1f} MB -> {p}")
+        except Exception as e:      # noqa: BLE001 -- the map stands without it
+            typer.echo(f"call graph not written ({type(e).__name__}: {str(e)[:200]})")
 
 
 @arch_app.command("coverage")

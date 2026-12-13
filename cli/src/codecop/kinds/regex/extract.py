@@ -278,36 +278,68 @@ def _bound_py(fn, call_line: int, arg, consts: _PyConsts) -> dict | None:
     return best
 
 
+def _py_parsed(text: str):
+    """(tree, mods, funcs, consts) of a file, or None when it does not parse."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    mods, funcs = _re_aliases(tree)
+    return tree, mods, funcs, _py_module_consts(tree, mods, funcs)
+
+
+def _py_walk(rel: str, text: str, imported: dict, parsed=None) -> dict:
+    """The sites of one file and the compiled patterns they use ((file, name) pairs). Depends on the file and on
+    `imported` (the one compiled pattern each imported name stands for, from another file) only."""
+    tree, mods, funcs, consts = parsed or _py_parsed(text)
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            child._codecop_parent = parent       # noqa: SLF001 -- what a compile call sits in
+    out: list[dict] = []
+    used: set = set()
+    _PyWalk(rel, mods, funcs, consts, imported, out, used).visit(tree)
+    return {"sites": out, "used": sorted([list(u) for u in used])}
+
+
 def python_sites(root: Path, files: list[str]) -> list[dict]:
-    trees: dict[str, tuple] = {}
+    from ... import filecache
+    texts: dict[str, str] = {}
+    trees: dict[str, tuple] = {}            # parsed in this run (a file whose facts were kept is parsed only if needed)
+    facts: dict[str, dict] = {}
     global_compiled: dict[str, list[tuple[str, dict]]] = {}
     for rel in files:
         text = read_text(root / rel)
         if not text or "import" not in text:
             continue
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError, RecursionError):
+
+        def first(text=text, rel=rel):
+            """What the second pass of other files needs of this one, from this file alone: its compiled module-level
+            patterns and the names its `from ... import` statements bring in (local name, imported name), in walk order."""
+            got = _py_parsed(text)
+            if got is None:
+                return None
+            trees[rel] = got
+            return {"compiled": got[3].compiled,
+                    "froms": [[a.asname or a.name, a.name] for n in ast.walk(got[0]) if isinstance(n, ast.ImportFrom) for a in n.names]}
+        f = filecache.cached("regex.py.facts", rel, text, first)
+        if f is None:
             continue
-        mods, funcs = _re_aliases(tree)
-        consts = _py_module_consts(tree, mods, funcs)
-        trees[rel] = (tree, mods, funcs, consts)
-        for name, d in consts.compiled.items():
+        texts[rel], facts[rel] = text, f
+        for name, d in f["compiled"].items():
             global_compiled.setdefault(name, []).append((rel, d))
     out: list[dict] = []
     used_defs: set = set()
-    for rel, (tree, mods, funcs, consts) in trees.items():
+    for rel, f in facts.items():
         imported = {}
-        for n in ast.walk(tree):
-            if isinstance(n, ast.ImportFrom):
-                for a in n.names:
-                    defs = global_compiled.get(a.name) or []
-                    if len(defs) == 1 and defs[0][0] != rel:
-                        imported[a.asname or a.name] = defs[0]
-        for parent in ast.walk(tree):
-            for child in ast.iter_child_nodes(parent):
-                child._codecop_parent = parent       # noqa: SLF001 -- what a compile call sits in
-        _PyWalk(rel, mods, funcs, consts, imported, out, used_defs).visit(tree)
+        for local, name in f["froms"]:
+            defs = global_compiled.get(name) or []
+            if len(defs) == 1 and defs[0][0] != rel:
+                imported[local] = defs[0]
+        got = filecache.cached("regex.py.sites", rel, texts[rel],
+                               lambda rel=rel, imported=imported: _py_walk(rel, texts[rel], imported, trees.pop(rel, None)),
+                               extra=imported)
+        out.extend(got["sites"])
+        used_defs.update((u[0], u[1]) for u in got["used"])
     # compiled patterns nothing in the repository uses (exported, or used dynamically): a site at the definition
     for name, defs in global_compiled.items():
         for rel, d in defs:
@@ -986,6 +1018,7 @@ def _js_count_use(call) -> tuple:
 
 
 def ts_sites(root: Path, files: list[str]) -> list[dict]:
+    from ... import filecache
     out = []
     for rel in files:
         if rel.endswith(".d.ts") or ".min." in rel:
@@ -993,68 +1026,75 @@ def ts_sites(root: Path, files: list[str]) -> list[dict]:
         src = read_text(root / rel)
         if not src or ("/" not in src):
             continue
-        tree = parser("tsx" if rel.endswith((".tsx", ".jsx", ".js", ".mjs", ".cjs")) else "ts").parse(src.encode())
-        consts, defs = {}, {}
-        for n in _walk(tree.root_node):
-            if n.type == "variable_declarator" and n.parent is not None and n.parent.parent is not None \
-                    and n.parent.parent.type in ("program", "export_statement"):
-                v = n.child_by_field_name("value")
-                s = _js_str(v, consts)
-                if s is not None:
-                    consts[_t(n.child_by_field_name("name"))] = s
-                elif v is not None and v.type == "regex":
-                    defs[_t(n.child_by_field_name("name"))] = v
-        browser = browser_path(rel)
-        flows = "vendored" if vendored(rel, src) else "browser" if browser else ""
-        used = set()
-        for n in _walk(tree.root_node):
-            if n.type == "regex":
-                pat = _t(n.child_by_field_name("pattern"))
-                fl = _t(n.child_by_field_name("flags"))
-                fn, sym = _js_fn(n)
-                decl = n.parent if n.parent is not None and n.parent.type == "variable_declarator" else None
-                if decl is not None and _t(decl.child_by_field_name("name")) in defs and fn is None:
-                    continue        # a module-level constant: its uses are the sites
-                api, call, arg = _js_use(n)
-                loop = _js_loop(n, fn)
-                take, cuse = _js_count_use(call) if api == "match" and "g" in fl else (None, None)
-                out.append(make(rel, _line(call), "typescript", "node", pat, fl, api, symbol=sym, compiled="once", in_loop=loop,
-                                arg=_t(arg), flows=flows, use=(cuse or _t(call))[:200], def_line=_line(n), take=take))
-            elif n.type == "identifier" and _t(n) in defs and n.parent is not None and n.parent.type != "variable_declarator":
-                api, call, arg = _js_use(n)
-                if call == n:
-                    continue
-                name = _t(n)
-                used.add(name)
-                d = defs[name]
-                fn, sym = _js_fn(n)
-                dfl = _t(d.child_by_field_name("flags"))
-                take, cuse = _js_count_use(call) if api == "match" and "g" in dfl else (None, None)
-                out.append(make(rel, _line(call), "typescript", "node", _t(d.child_by_field_name("pattern")), dfl,
-                                api, symbol=sym, compiled="once", in_loop=_js_loop(n, fn), source="constant", def_line=_line(d), arg=_t(arg),
-                                flows=flows, name=name, use=(cuse or _t(call))[:200], take=take))
-            elif n.type in ("new_expression", "call_expression"):
-                ctor = n.child_by_field_name("constructor") or n.child_by_field_name("function")
-                if _t(ctor) != "RegExp":
-                    continue
-                args = n.child_by_field_name("arguments")
-                a = args.named_children if args is not None else []
-                if not a:
-                    continue
-                pat = _js_str(a[0], consts)
-                fl = _js_str(a[1], consts) if len(a) > 1 else ""
-                fn, sym = _js_fn(n)
-                loop = _js_loop(n, fn)
-                api, call, arg = _js_use(n) if n.parent is not None and n.parent.type != "variable_declarator" else ("new", n, None)
-                api = "new" if api == "literal" else api
-                out.append(make(rel, _line(n), "typescript", "node", pat, fl or "", api, symbol=sym,
-                                compiled="once" if fn is None else ("loop" if loop else "function"), in_loop=loop,
-                                source="literal" if a[0].type in ("string", "template_string") else "constant", arg=_t(arg), flows=flows,
-                                use=_t(call)[:200]))
-        for name, d in defs.items():
-            if name not in used:
-                out.append(make(rel, _line(d), "typescript", "node", _t(d.child_by_field_name("pattern")), _t(d.child_by_field_name("flags")),
-                                "literal", compiled="once", source="constant", name=name, flows=flows))
+        out.extend(filecache.cached("regex.ts", rel, src, lambda rel=rel, src=src: _ts_file(rel, src)))
+    return out
+
+
+def _ts_file(rel: str, src: str) -> list[dict]:
+    """The sites of one TypeScript or JavaScript file: from its text alone."""
+    out: list[dict] = []
+    tree = parser("tsx" if rel.endswith((".tsx", ".jsx", ".js", ".mjs", ".cjs")) else "ts").parse(src.encode())
+    consts, defs = {}, {}
+    for n in _walk(tree.root_node):
+        if n.type == "variable_declarator" and n.parent is not None and n.parent.parent is not None \
+                and n.parent.parent.type in ("program", "export_statement"):
+            v = n.child_by_field_name("value")
+            s = _js_str(v, consts)
+            if s is not None:
+                consts[_t(n.child_by_field_name("name"))] = s
+            elif v is not None and v.type == "regex":
+                defs[_t(n.child_by_field_name("name"))] = v
+    browser = browser_path(rel)
+    flows = "vendored" if vendored(rel, src) else "browser" if browser else ""
+    used = set()
+    for n in _walk(tree.root_node):
+        if n.type == "regex":
+            pat = _t(n.child_by_field_name("pattern"))
+            fl = _t(n.child_by_field_name("flags"))
+            fn, sym = _js_fn(n)
+            decl = n.parent if n.parent is not None and n.parent.type == "variable_declarator" else None
+            if decl is not None and _t(decl.child_by_field_name("name")) in defs and fn is None:
+                continue        # a module-level constant: its uses are the sites
+            api, call, arg = _js_use(n)
+            loop = _js_loop(n, fn)
+            take, cuse = _js_count_use(call) if api == "match" and "g" in fl else (None, None)
+            out.append(make(rel, _line(call), "typescript", "node", pat, fl, api, symbol=sym, compiled="once", in_loop=loop,
+                            arg=_t(arg), flows=flows, use=(cuse or _t(call))[:200], def_line=_line(n), take=take))
+        elif n.type == "identifier" and _t(n) in defs and n.parent is not None and n.parent.type != "variable_declarator":
+            api, call, arg = _js_use(n)
+            if call == n:
+                continue
+            name = _t(n)
+            used.add(name)
+            d = defs[name]
+            fn, sym = _js_fn(n)
+            dfl = _t(d.child_by_field_name("flags"))
+            take, cuse = _js_count_use(call) if api == "match" and "g" in dfl else (None, None)
+            out.append(make(rel, _line(call), "typescript", "node", _t(d.child_by_field_name("pattern")), dfl,
+                            api, symbol=sym, compiled="once", in_loop=_js_loop(n, fn), source="constant", def_line=_line(d), arg=_t(arg),
+                            flows=flows, name=name, use=(cuse or _t(call))[:200], take=take))
+        elif n.type in ("new_expression", "call_expression"):
+            ctor = n.child_by_field_name("constructor") or n.child_by_field_name("function")
+            if _t(ctor) != "RegExp":
+                continue
+            args = n.child_by_field_name("arguments")
+            a = args.named_children if args is not None else []
+            if not a:
+                continue
+            pat = _js_str(a[0], consts)
+            fl = _js_str(a[1], consts) if len(a) > 1 else ""
+            fn, sym = _js_fn(n)
+            loop = _js_loop(n, fn)
+            api, call, arg = _js_use(n) if n.parent is not None and n.parent.type != "variable_declarator" else ("new", n, None)
+            api = "new" if api == "literal" else api
+            out.append(make(rel, _line(n), "typescript", "node", pat, fl or "", api, symbol=sym,
+                            compiled="once" if fn is None else ("loop" if loop else "function"), in_loop=loop,
+                            source="literal" if a[0].type in ("string", "template_string") else "constant", arg=_t(arg), flows=flows,
+                            use=_t(call)[:200]))
+    for name, d in defs.items():
+        if name not in used:
+            out.append(make(rel, _line(d), "typescript", "node", _t(d.child_by_field_name("pattern")), _t(d.child_by_field_name("flags")),
+                            "literal", compiled="once", source="constant", name=name, flows=flows))
     return out
 
 

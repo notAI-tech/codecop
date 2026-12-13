@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeCop sizes request and answer",
+  "description": "A new read's three sizes, measured by CodeCop in a fresh sandbox (cli proofs/sizes.py). The request is made on the developer's machine (sizes.prepare) from the repository's files and is data only: the statement as the app sends it, the engine and version, its tables' definitions and generation profile, the table that grows and its sizes, the run's bounds and the row's limit spec. No repository code, no file, no row of a real database. It is measured in the same process (`prove` with no console), or sent to the console as an ask of kind sizes (POST /orgs/{org}/asks {kind: sizes, request, repo}) and measured on a runner (`codecop assist serve --sizes`, sizes.measure), which checks every field again (sizes.clean_request) and caps the bounds by the console's assist.sizes_* settings. The answer is the per-size measures; the limit and its words are computed where the row lives (sizes.finish, rules.limit_of), so a run on a runner reads like one on the developer's machine. Version 1.",
+  "type": "object",
+  "required": ["schema_version", "engine", "version", "statement", "table", "sizes", "definitions", "profile", "list_len", "settings"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "engine": {"enum": ["clickhouse", "postgres"]},
+    "version": {"type": "string", "pattern": "^([0-9A-Za-z][0-9A-Za-z._-]{0,39})?$", "description": "The server version the sandbox runs (empty: CodeCop's default)."},
+    "statement": {
+      "type": "object",
+      "required": ["sql"],
+      "properties": {
+        "sql": {"type": "string", "minLength": 1, "maxLength": 200000, "description": "The statement as measured, parameters written as {name:Type}."},
+        "baseline_sql": {"type": "string", "description": "The statement before parametric aggregates were inlined (its JSON paths shape the generated rows)."},
+        "params": {"type": "object", "maxProperties": 200, "propertyNames": {"pattern": "^[A-Za-z0-9_]{1,64}$"},
+                   "description": "Made-up values of its parameters; each run binds values taken from the rows it made instead."}
+      }
+    },
+    "table": {"type": "string", "description": "The table that grows: one of definitions (by its last name part)."},
+    "sizes": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"type": "integer", "minimum": 1, "maximum": 10000000000},
+              "description": "Rows of the table that grows at each size (the largest is scaled down to settings.sizes_max_rows and said)."},
+    "definitions": {
+      "type": "array", "minItems": 1, "maxItems": 200,
+      "items": {"type": "object", "required": ["name", "create_sql"],
+                "properties": {"name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_$]{0,126}(\\.[A-Za-z_][A-Za-z0-9_$]{0,126}){0,2}$"},
+                               "create_sql": {"type": "string", "maxLength": 200000}}},
+      "description": "The tables the statement reads, as the repository's schema files define them."
+    },
+    "profile": {
+      "type": "object", "required": ["tables"],
+      "properties": {"tables": {"type": "array", "maxItems": 200, "items": {"type": "object", "required": ["name"],
+        "properties": {"name": {"type": "string"}, "rows": {"type": "number"}, "columns": {"type": "array", "maxItems": 2000,
+          "items": {"type": "object", "required": ["name"]}}}}}},
+      "description": "How the rows are generated (the scan's profile shape): per table its rows and each column's kind."
+    },
+    "candidates": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"tables": {"type": "array", "items": {"type": "string"}},
+                   "variants": {"type": "array", "items": {"type": "object", "properties": {"kind": {"type": "string"}}}}}},
+                   "description": "The tables each candidate of the statement reads and the kinds of its variants (a variant that re-keys a table makes the load size room for a copy)."},
+    "list_len": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Values a list the statement takes holds ([prove] sizes_list_len, or what the code writes out)."},
+    "list_len_from_code": {"type": "string", "description": "file:line of the list the code writes out, when list_len comes from it."},
+    "settings": {
+      "type": "object",
+      "properties": {
+        "sizes_max_rows": {"type": "number", "exclusiveMinimum": 0}, "sizes_max_gb": {"type": "number", "exclusiveMinimum": 0},
+        "sizes_max_s": {"type": "number", "exclusiveMinimum": 0}, "sizes_timeout_s": {"type": "number", "exclusiveMinimum": 0},
+        "sizes_threads": {"type": "number", "minimum": 0}
+      },
+      "description": "The run's bounds; on a runner each is capped by the console's assist.sizes_* setting."
+    },
+    "limit": {"type": "object", "description": "The row's limit spec (what grows, the expected value, the budgets). Not used to measure: the limit is computed where the row lives."},
+    "notes": {"type": "object", "properties": {"switched": {"type": "string"}, "scaled": {"type": "string"}}}
+  },
+  "$defs": {
+    "answer": {
+      "type": "object",
+      "description": "What sizes.measure returns, and a sizes ask record's `answer` ({schema_version: 1, id, kind: sizes, status: running|done|failed|cancelled, answer | cannot | error, created_at, updated_at, finished_at, seconds}). `cannot`: why the sandbox could not measure this statement (said to the agent as it is); `error`: the run broke.",
+      "required": ["points", "info"],
+      "properties": {
+        "points": {"type": "array", "items": {"type": "object", "required": ["size", "p50_ms"],
+          "properties": {"size": {"type": "integer"}, "rows": {"type": "object"}, "runs": {"type": "integer"}, "p50_ms": {"type": "number"},
+                         "p95_ms": {"type": "number"}, "rows_returned": {"type": "integer"}, "plan": {"type": "string"},
+                         "read_rows": {"type": "integer"}, "read_bytes": {"type": "integer"}, "memory_bytes": {"type": "integer"},
+                         "spilled": {"type": "integer"}, "cpu_ms": {"type": "number"}, "best_ms": {"type": "number"}}}},
+        "info": {"type": "object", "description": "engine, version, server, table, sizes_planned, pinned, rows_per_group, values, read_rows, seconds, ran."},
+        "stopped": {"type": "string"},
+        "scaled": {"type": "string"}
+      }
+    }
+  }
+}

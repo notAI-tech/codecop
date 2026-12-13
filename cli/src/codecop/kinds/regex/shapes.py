@@ -316,22 +316,30 @@ class _Words(ast.NodeVisitor):
     visit_AsyncFor = visit_For
 
 
+def _python_file(rel: str, text: str) -> list[dict]:
+    """The shapes of one file: from its text alone."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    mods, funcs = _re_aliases(tree)
+    if not mods and not funcs:
+        return []
+    out: list[dict] = []
+    consts = _py_module_consts(tree, mods, funcs)
+    _Tables(rel, tree, mods, funcs, consts, out).visit(tree)
+    _Words(rel, mods, funcs, consts, out).visit(tree)
+    return out
+
+
 def python(root, files: list[str]) -> list[dict]:
+    from ... import filecache
     out: list[dict] = []
     for rel in files:
         text = read_text(root / rel)
         if not text or "re" not in text or "import" not in text:
             continue
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        mods, funcs = _re_aliases(tree)
-        if not mods and not funcs:
-            continue
-        consts = _py_module_consts(tree, mods, funcs)
-        _Tables(rel, tree, mods, funcs, consts, out).visit(tree)
-        _Words(rel, mods, funcs, consts, out).visit(tree)
+        out.extend(filecache.cached("regex.shapes.py", rel, text, lambda rel=rel, text=text: _python_file(rel, text)))
     return out
 
 

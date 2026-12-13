@@ -10,6 +10,10 @@ codecop scan .                    # discover, rank, benchmark, report
 codecop coverage <out-dir>        # how many reads and writes were judged, and why the rest were not
 ```
 
+While a coding agent builds, in Claude Code: install the CLI as above, then the plugin (`/plugin marketplace add
+notAI-tech/codecop`, `/plugin install codecop@codecop`), or `claude mcp add codecop -- codecop mcp`. Build as usual;
+optionally `codecop login` for the console. See docs/mcp.md.
+
 The PostgreSQL driver (pg8000, pure Python) is installed with CodeCop: the transaction and connection sandboxes and
 `codecop db` use it. `codecop[postgres]` still works and adds nothing more. Sandboxes need Docker or Podman.
 

@@ -1,11 +1,15 @@
 {
   "name": "codecop",
-  "description": "CodeCop's hosted MCP server (OAuth sign-in) and the codecop skill: when and how a coding agent uses CodeCop's measured evidence.",
-  "version": "0.1.0",
+  "description": "CodeCop's local MCP server (the codecop CLI, on the repository you work in) and the codecop skill: a coding agent reads what is known before editing, proves what its change must prove, and answers CodeCop's questions. Signed in (codecop login), the same server also reaches your CodeCop console.",
+  "version": "0.3.0",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "privacyPolicyUrl": "https://app.codecop.dev/privacy",
   "mcpServers": {
-    "codecop": { "type": "http", "url": "https://app.codecop.dev/api/v1/mcp" }
+    "codecop": {
+      "command": "codecop",
+      "args": ["mcp"],
+      "env": { "PATH": "${PATH}:${CLAUDE_PLUGIN_ROOT}/bin" }
+    }
   }
 }

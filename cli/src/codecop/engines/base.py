@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import os
 import subprocess
 from dataclasses import dataclass, field
 
@@ -34,12 +35,38 @@ class QueryError(SandboxError):
     """The server rejected a statement. Carries the server's own message."""
 
 
+# where Docker and Podman install themselves when they are not on PATH: a process started by a coding agent (the local
+# MCP server) often has a short PATH (/usr/bin:/bin), and the macOS Podman installer puts podman in /opt/podman/bin
+RUNTIME_DIRS = ("/opt/podman/bin", "/usr/local/bin", "/opt/homebrew/bin", "~/.docker/bin", "/Applications/Docker.app/Contents/Resources/bin",
+                "~/.rd/bin", "/usr/bin", "/snap/bin")
+
+
+def runtime_on_path(name: str) -> bool:
+    """Whether `name` (docker, podman) can be run: on PATH, or in one of RUNTIME_DIRS, whose folder is then put first on
+    this process's PATH so every later call by name finds it. CODECOP_CONTAINER_RUNTIME may name the program's full path."""
+    given = os.environ.get("CODECOP_CONTAINER_RUNTIME", "").strip()
+    if given and os.path.basename(given) == name and os.access(given, os.X_OK):
+        os.environ["PATH"] = os.path.dirname(given) + os.pathsep + os.environ.get("PATH", "")
+    if shutil.which(name):
+        return True
+    for d in RUNTIME_DIRS:
+        p = os.path.join(os.path.expanduser(d), name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            os.environ["PATH"] = os.path.dirname(p) + os.pathsep + os.environ.get("PATH", "")
+            return True
+    return False
+
+
+RUNTIME_MISSING = ("No container runtime is running. Install and start Docker or Podman; when it is installed in a folder this "
+                   "process does not search, set CODECOP_CONTAINER_RUNTIME to the program's full path (for example /opt/podman/bin/podman).")
+
+
 def find_runtime() -> str:
-    """docker first, then podman: the first one whose daemon answers."""
+    """docker first, then podman: the first one whose daemon answers (on PATH or where they install themselves)."""
     for name in ("docker", "podman"):
-        if shutil.which(name) and subprocess.run([name, "info"], capture_output=True).returncode == 0:
+        if runtime_on_path(name) and subprocess.run([name, "info"], capture_output=True).returncode == 0:
             return name
-    raise SandboxError("No container runtime is running. Install and start Docker or Podman.")
+    raise SandboxError(RUNTIME_MISSING)
 
 
 QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\$(\w*)\$.*?\$\1\$|--[^\n]*|/\*.*?\*/", re.S)

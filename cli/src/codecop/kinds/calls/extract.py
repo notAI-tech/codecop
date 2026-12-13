@@ -87,7 +87,16 @@ class _Aliases:
     """Local names of imported modules and objects -> dotted canonical names."""
 
     def __init__(self, tree):
+        # read once per parsed file: the kinds' passes build it for the same tree many times (never changed after)
+        known = getattr(tree, "_codecop_aliases", None)
+        if known is not None:
+            self.names = known
+            return
         self.names: dict[str, str] = {}
+        try:
+            tree._codecop_aliases = self.names
+        except AttributeError:
+            pass
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
                 for a in n.names:
@@ -174,15 +183,38 @@ def _py_loop_kind(node) -> str:
     return "each"
 
 
+class _Trees:
+    """The Python files of a run, parsed on first use: a file whose every result comes from the per-file cache is never
+    parsed. `get` is None for a file that does not parse."""
+
+    def __init__(self, texts: dict[str, str]):
+        self.texts, self.trees = texts, {}
+
+    def get(self, rel: str):
+        if rel not in self.trees:
+            try:
+                self.trees[rel] = ast.parse(self.texts[rel]) if rel in self.texts else None
+            except (SyntaxError, ValueError, RecursionError):
+                self.trees[rel] = None
+        return self.trees[rel]
+
+    def with_aliases(self, rel: str):
+        tree = self.get(rel)
+        return tree, _Aliases(tree)
+
+
 def python_sites(root: Path, files: list[str]) -> list[dict]:
+    from ... import filecache
     out: list[dict] = []
     process_timeout = None          # socket.setdefaulttimeout anywhere: every requests/urllib call has a deadline
     adapters_with_timeout = None
     parsed, sources = [], []
+    trees = _Trees({})
     for rel in files:
         src = read_text(root / rel)
         if src:
             sources.append((rel, src))
+            trees.texts[rel] = src
         if not src or not any(k in src for k in ("requests", "httpx", "aiohttp", "redis", "urllib", "subprocess", "sleep", "boto3",
                                                    "psycopg", "create_engine", "Mongo", "asyncpg", "Elasticsearch", "os.system",
                                                    "clickhouse", "openai", "anthropic", "OpenAI", "Anthropic", "imaplib", "smtplib",
@@ -191,36 +223,36 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
                 pass
             else:
                 continue
-        try:
-            tree = ast.parse(src)
-        except (SyntaxError, ValueError, RecursionError):
+        if not filecache.cached("calls.py.parses", rel, src, lambda rel=rel: trees.get(rel) is not None):
             continue
         if "setdefaulttimeout(" in src and process_timeout is None:
-            for n in ast.walk(tree):
+            for n in ast.walk(trees.get(rel)):
                 if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("setdefaulttimeout") and n.args and \
                         not (isinstance(n.args[0], ast.Constant) and n.args[0].value is None):
                     process_timeout = f"{rel}:{n.lineno}"
                     break
         if "HTTPAdapter" in src and "timeout" in src and adapters_with_timeout is None:
-            for n in ast.walk(tree):
+            for n in ast.walk(trees.get(rel)):
                 if isinstance(n, ast.ClassDef) and any("HTTPAdapter" in ast.unparse(b) for b in n.bases) and "timeout" in ast.unparse(n):
                     adapters_with_timeout = f"{rel}:{n.lineno}"
-        parsed.append((rel, src, tree))
+        parsed.append((rel, src))
     from .inloop import py_loop_sites
     from .onehop import py_onehop_sites
     from .syncinasync import py_sync_sites
-    with_aliases = []
-    for rel, src, tree in parsed:
-        out.extend(_py_file(rel, src, tree, process_timeout, adapters_with_timeout))
-        out.extend(py_loop_sites(rel, src, tree))
-        al = _Aliases(tree)
-        with_aliases.append((rel, src, tree, al))
-        out.extend(py_sync_sites(rel, src, tree, al))        # a sync SDK or HTTP client's call inside async def
-    out.extend(py_onehop_sites(with_aliases))                # a loop whose helper makes the call or opens the connection
+    for rel, src in parsed:
+        def one(rel=rel, src=src):
+            """The sites read from this file alone (and the two repository-wide timeout settings, part of the key)."""
+            tree = trees.get(rel)
+            return [_py_file(rel, src, tree, process_timeout, adapters_with_timeout), py_loop_sites(rel, src, tree),
+                    py_sync_sites(rel, src, tree, _Aliases(tree))]      # the last: a sync SDK or HTTP client's call inside async def
+        got = filecache.cached("calls.py.file", rel, src, one, extra=[process_timeout, adapters_with_timeout])
+        for part in got:
+            out.extend(part)
+    out.extend(py_onehop_sites(parsed, trees.with_aliases))        # a loop whose helper makes the call or opens the connection
     from .unlisted import py_unlisted_sites
-    out.extend(py_unlisted_sites(sources, {rel: tree for rel, _, tree in parsed}, {p for f in files for p in f.removesuffix(".py").split("/")[:2]}))
+    out.extend(py_unlisted_sites(sources, trees, {p for f in files for p in f.removesuffix(".py").split("/")[:2]}))
     from .sdkloop import py_sdk_loop_sites
-    out.extend(py_sdk_loop_sites(sources, {rel: tree for rel, _, tree in parsed}))     # a call per item on an external SDK object
+    out.extend(py_sdk_loop_sites(sources, trees))     # a call per item on an external SDK object
     return out
 
 

@@ -405,6 +405,8 @@ class Ctx:
         self.wrappers: dict[str, list[Wrapper]] = defaultdict(list)
         self.field_sinks: set[tuple[str, str, str]] = set()      # (file, impl type, field) passed to a sink
         self.field_ctors: set[tuple[str, str]] = set()           # (type, constructor) that fills such a field
+        self.builder_seen: set[tuple[str, int, str]] = set()      # (file, function, variable) a builder statement was read for
+        self.inner_builders: set[str] = set()       # builder functions that are pieces of another one (_inner_builders)
         self.test_prefixes: set[str] = set()
         self.memo: dict[tuple[int, int], Res | None] = {}
         self.resolving: set[tuple[int, int]] = set()
@@ -412,6 +414,7 @@ class Ctx:
         self.consumed: set[tuple[str, int]] = set()
         self.include_cache: dict[str, str | None] = {}
         self.budget = 0
+        self.left_out = 0       # optional pieces a builder statement was read without (_apply_muts read=True)
         self._queries: dict[frozenset, tuple[re.Pattern, Query]] = {}
         self._sqlx_manifest: dict[str, str | None] = {}
         self.method_sinks: dict[str, str] = {}
@@ -457,6 +460,12 @@ class Ctx:
             """)
             hit = self._queries[key] = (pre, query)
         return hit
+
+    @property
+    def builder_types(self) -> set[str]:
+        """Types that build one statement from pieces: a struct whose text field reaches a database call (`Sql` with
+        `client.query(&self.text)`), and sqlx's QueryBuilder. Read by shape, not by name."""
+        return {t for t, _ in self.field_ctors} | {"QueryBuilder"}
 
     def is_test_file(self, rel: str) -> bool:
         if is_test_path(rel) or TEST_FILE.search(rel):
@@ -766,6 +775,101 @@ class RsFile:
                 cond = True
             child, n = n, n.parent
         return cond, skip
+
+    def _optional_piece(self, node: Node, top: Node | None) -> str:
+        """"closure" when `node` sits in a closure below `top`; "optional" in an `if` with no `else` (or a later arm of
+        an if / else or a match); "" otherwise (loops and the first arm of an if / else are kept)."""
+        child, n = node, node.parent
+        found = ""
+        while n is not None and (top is None or n.id != top.id) and n.type != "function_item":
+            t = n.type
+            if t == "closure_expression":
+                return "closure"
+            if t == "if_expression":
+                c = n.child_by_field_name("condition")
+                if (c is None or child.id != c.id) and n.child_by_field_name("alternative") is None:
+                    found = found or "optional"
+            elif t == "else_clause":
+                found = found or "optional"
+            elif t == "match_arm":
+                block = n.parent
+                if block is not None and block.named_children and block.named_children[0].id != n.id:
+                    found = found or "optional"
+            child, n = n, n.parent
+        return found
+
+    def _through_mut(self, call: Node, name: str, env: dict | None, depth: int) -> Res | None:
+        """What `f(&mut sql, ..)` or a local closure `list(&mut sql, ..)` appends to `sql`, read from its body with the
+        other arguments bound. None when the callee is not found here."""
+        if depth > MAX_DEPTH - 4 or call.type != "call_expression":
+            return None
+        c = callee_of(call)
+        if c is None or c.is_method:
+            return None
+        argv = self._args(call)
+        idx = -1
+        for i, a in enumerate(argv):
+            if a.type == "reference_expression" and any(ch.type == "mutable_specifier" for ch in a.children):
+                v = a.child_by_field_name("value")
+                if v is not None and v.type == "identifier" and _txt(v) == name:
+                    idx = i
+        if idx < 0:
+            return None
+        closure = self._local_closure(c.segs[0], call) if len(c.segs) == 1 else None
+        if closure is not None:
+            params = closure.child_by_field_name("parameters")
+            if params is None:
+                return None
+            pnames = []
+            for p in params.named_children:
+                inner = p.child_by_field_name("pattern") if p.type == "parameter" else p
+                pnames.append(_txt(inner).split()[-1] if inner is not None else "")
+            tfile, scope_func, body_end, fid = self, self._enclosing(closure, FUNC_STOP), closure.end_byte, params.id
+        else:
+            target = self._find_fn(c.name, c.segs[:-1], call)
+            if target is None:
+                return None
+            tfile, tfunc = target
+            params = tfunc.child_by_field_name("parameters")
+            pnames, has_self = tfile._params(tfunc)
+            if params is None or has_self:
+                return None
+            scope_func, body_end, fid = tfunc, tfunc.end_byte, tfunc.id
+        if scope_func is None or idx >= len(pnames) or not pnames[idx]:
+            return None
+        key = (id(tfile), fid, "mut")
+        if key in self.ctx.resolving:
+            return None
+        self.ctx.resolving.add(key)
+        try:
+            bound = {pn: (self, a, env) for pn, a in zip(pnames, argv) if pn and pn != pnames[idx]}
+            r = tfile._apply_muts(pnames[idx], Res(""), None, scope_func, params, body_end, {"fn": fid, "args": bound, "parent": env},
+                                  depth + 1, builder=True, read=True)
+        finally:
+            self.ctx.resolving.discard(key)
+        return r if r is not None else Res("")
+
+    LATER_ROUND = re.compile(r"^\(?\s*(?:[a-z_]\w*\s*(?:>|!=)\s*0|0\s*(?:<|!=)\s*[a-z_]\w*|!\s*(?:first|is_first)|![a-z_]\w*\.is_empty\(\))\s*\)?$")
+
+    def _later_rounds(self, node: Node, top: Node | None) -> bool:
+        """A push only a loop's later rounds make (a separator under `if i > 0`, `if !first`): not in the statement the
+        first round builds."""
+        n, child, cond_if = node.parent, node, None
+        while n is not None and (top is None or n.id != top.id) and n.type != "function_item":
+            if n.type == "if_expression" and cond_if is None:
+                c = n.child_by_field_name("condition")
+                cons = n.child_by_field_name("consequence")
+                if c is not None and cons is not None and self._is_ancestor(cons, node) and self.LATER_ROUND.match(" ".join(_txt(c).split())):
+                    cond_if = n
+            elif n.type in LOOP_TYPES and cond_if is not None:
+                c = cond_if.child_by_field_name("condition")
+                t = _txt(c) if c is not None else ""
+                # `!parts.is_empty()` only counts when `parts` is the very builder being pushed to (a separator)
+                if ".is_empty()" not in t or t.strip("! ").split(".")[0] in _txt(node):
+                    return True
+                return False
+            child, n = n, n.parent
+        return False
 
     # ---- resolution -----------------------------------------------------
     def resolve(self, node: Node | None, env: dict | None = None, depth: int = 0) -> Res | None:
@@ -1088,7 +1192,8 @@ class RsFile:
                             base = Res(base.text, True)
                         else:
                             return base
-                    r = self._apply_muts(name, base, value, func, best, at.start_byte, env, depth)
+                    r = self._apply_muts(name, base, value, func, best, at.start_byte, env, depth,
+                                         builder=self._builder_value(value), read=self._builder_value(value))
                     return r.named() if r is not None else None
                 finally:
                     self.ctx.resolving.discard(key)
@@ -1112,8 +1217,13 @@ class RsFile:
         return None
 
     def _apply_muts(self, name: str, base: Res | None, value: Node | None, func: Node, decl: Node, before: int,
-                    env: dict | None, depth: int, after: int | None = None, builder: bool = False) -> Res | None:
-        """Append `name.push_str(..)`, `name += ..`, `write!(name, ..)` between a binding and a use."""
+                    env: dict | None, depth: int, after: int | None = None, builder: bool = False, read: bool = False) -> Res | None:
+        """Append `name.push_str(..)`, `name += ..`, `write!(name, ..)` between a binding and a use.
+
+        `read`: a statement builder read whole (builder_statement): a piece an `if` with no `else` adds is an optional
+        filter and is left out (counted in ctx.left_out: bound to made-up values it would match nothing and hide what the
+        statement reads); an `else` arm is another variant, left out the same way; a function or closure that takes the
+        builder as `&mut` is read into it."""
         _, muts = self._scope(func)
         start = decl.end_byte if after is None else after
         events = [e for e in muts.get(name, ()) if e[0].start_byte >= start and e[0].end_byte <= before
@@ -1146,6 +1256,21 @@ class RsFile:
                 arms.append(_join(parts[n0:]))
 
         for node, kind, payload in events:
+            if self._later_rounds(node, top):
+                continue        # `if i > 0 { sql.push(" OR ") }` in a loop: the first round's statement has no separator
+            if read:
+                where = self._optional_piece(node, top)
+                if where == "closure":
+                    continue        # a closure's own parameter of the same name: read where the closure is called
+                if where:
+                    self.ctx.left_out += 1
+                    continue
+                if kind == "opaque":
+                    got = self._through_mut(node, name, env, depth)
+                    if got is not None:
+                        if got.text:
+                            parts.append(got)
+                        continue
             flush()
             cond, skip = self._branch_state(node, top)
             dynamic = dynamic or cond
@@ -1561,7 +1686,7 @@ class RsFile:
             return None
         tfile, tfunc = target
         ret = tfunc.child_by_field_name("return_type")
-        if ret is None or not STR_TYPE.search(_txt(ret)):
+        if ret is None or not (STR_TYPE.search(_txt(ret)) or self._builder_type(ret, tfile, tfunc)):
             return None
         names, has_self = self._params(tfunc)
         if has_self and not on_self:
@@ -1707,6 +1832,12 @@ class RsFile:
             return self.resolve(argv[0], env, depth) if len(argv) == 1 else None
         if tail2 in ("String::new", "String::with_capacity", "String::default"):
             return Res("")
+        if len(c.segs) >= 2 and (c.segs[-2] in self.ctx.builder_types or (c.segs[-2] == "Self" and self._impl_type(node) in self.ctx.builder_types)):
+            if c.name in ("default", "new", "with_capacity") and not argv:
+                return Res("")                  # an empty builder: its pushes follow (_name, _apply_muts)
+            ty = c.segs[-2] if c.segs[-2] != "Self" else self._impl_type(node)
+            if (ty, c.name) in self.ctx.field_ctors and argv:
+                return self.resolve(argv[0], env, depth + 1)
         if len(c.segs) == 1 and not c.segs[0][:1].isupper():
             closure = self._local_closure(c.segs[0], node)
             if closure is not None:           # let build = |x: &str| format!(..); build(a)
@@ -1872,7 +2003,7 @@ class RsFile:
             return None
         tfile, tfunc = target
         ret = tfunc.child_by_field_name("return_type")
-        if ret is None or not STR_TYPE.search(_txt(ret)):
+        if ret is None or not (STR_TYPE.search(_txt(ret)) or self._builder_type(ret, tfile, tfunc)):
             return None
         names, has_self = self._params(tfunc)
         if has_self and not c.is_method:
@@ -1882,6 +2013,69 @@ class RsFile:
             if nm:
                 bound[nm] = (self, a, env)
         return tfile, tfunc, {"fn": tfunc.id, "args": bound}
+
+    def _builder_type(self, ret: Node | None, tfile: "RsFile", tfunc: Node) -> bool:
+        """A function returning a statement builder (`-> Sql`, `-> Self` in its impl): its returned builder is read."""
+        if ret is None:
+            return False
+        name = _type_name(ret)
+        if name == "Self":
+            name = tfile._impl_type(tfunc)
+        return name in self.ctx.builder_types
+
+    def _builder_value(self, value: Node | None) -> bool:
+        """Whether a `let` value is a statement builder: `Sql::default()`, `Sql::new(..)`, or a call to a function that
+        returns one (`filtered_rows(..)`, `span.rows(..)`)."""
+        if value is None:
+            return False
+        while value.type in ("try_expression", "await_expression", "parenthesized_expression") and value.named_children:
+            value = value.named_children[0]
+        if value.type != "call_expression":
+            return False
+        c = callee_of(value)
+        if c is None:
+            return False
+        types = self.ctx.builder_types
+        if not c.is_method and len(c.segs) >= 2 and (c.segs[-2] in types or (c.segs[-2] == "Self" and self._impl_type(value) in types)):
+            return True
+        for f, fn in self.ctx.fns.get(c.name, ()):
+            if self._builder_type(fn.child_by_field_name("return_type"), f, fn):
+                return True
+        return False
+
+    def builder_statement(self, call: Node) -> tuple[Res, Node] | None:
+        """The whole statement a local builder holds at the end of its function, when `call` appends to it
+        (`sql.push_bound("SELECT ..", ..)` after `let mut sql = Sql::default()`): its value, then every push, append and
+        call that takes it as `&mut`, in order; the pieces an `if` adds are kept (the fullest variant). None when `call`
+        is not such a push."""
+        c = callee_of(call)
+        if c is None or not c.is_method or c.receiver is None or c.receiver.type != "identifier" or not BUILDER_APPEND.match(c.name):
+            return None
+        name = _txt(c.receiver)
+        func = self._enclosing(call, FUNC_STOP)
+        if func is None:
+            return None
+        lets, _ = self._scope(func)
+        decl = None
+        for d in lets.get(name, ()):
+            if d.start_byte > call.start_byte:
+                break
+            decl = d
+        if decl is None or decl.type != "let_declaration" or not self._builder_value(decl.child_by_field_name("value")):
+            return None
+        key = (self.rel, func.id, name)
+        if key in self.ctx.builder_seen:
+            return Res(""), decl
+        self.ctx.builder_seen.add(key)
+        end = func.end_byte
+        for d in lets.get(name, ()):
+            if d.start_byte > decl.end_byte:
+                end = d.start_byte
+                break
+        value = decl.child_by_field_name("value")
+        base = self.resolve(value, None, 1)
+        r = self._apply_muts(name, self._inline(base, value), value, func, decl, end, None, 1, builder=True, read=True)
+        return (r if r is not None else base), decl
 
     def _through_fn(self, c: Callee, argv: list[Node], call: Node, env: dict | None, depth: int, method: bool,
                     on_self: bool = False) -> Res | None:
@@ -2055,6 +2249,7 @@ class RsFile:
 
         def emit(node: Node, end: Node, kind: str, sink_text: str, engine: str, known: bool, res: Res | None, expr: str,
                  resolution: str | None = None) -> None:
+            left = ctx.left_out
             if res is not None and len(res.alts) > 1:       # one statement per if / else arm
                 for text in dict.fromkeys(res.alts):
                     one = Res(text, True, res.via_name, res.from_file)
@@ -2069,6 +2264,7 @@ class RsFile:
                 # a generic method name (`conn.query`) in a file whose crates name one other engine is that engine's
                 engine_hint=self.sqlx_engine(node, (file_engine if engine == "clickhouse" and file_engine else engine) or file_engine),
                 is_test=file_test or self.is_test_node(node), known_sink=known,
+                built={"optional_left_out": left} if left else None,
             ))
 
         work: list[tuple[Node, Callee, str, list[int], bool, bool]] = []
@@ -2086,11 +2282,14 @@ class RsFile:
                 arg = argv[i]
                 ctx.touched = []
                 ctx.budget = 20000
+                ctx.left_out = 0
                 res = self.resolve(arg, None, 0)
                 if res is None and any(i < j < len(argv) for j in idxs):
                     continue                  # sqlx::query_as!(Type, "..", binds): the statement is the next argument
                 if res is not None and not res.param and not c.is_method and len(c.segs) >= 2 and \
                         ((c.name == "new" and "QueryBuilder" in c.segs) or (c.segs[-2], c.name) in ctx.field_ctors):
+                    if self._appended_elsewhere(call):
+                        break           # a fragment another builder takes in (`sql.append(rows)`): read there, not sent alone
                     res = self._builder_pushes(call, res)
                 touched, ctx.touched = ctx.touched, None
                 line_node = call
@@ -2209,8 +2408,31 @@ class RsFile:
             if d.start_byte > n.end_byte:
                 end = d.start_byte           # the name is bound again: stop there
                 break
-        r = self._apply_muts(name, base, None, func, n, end, None, 1, builder=True)
+        r = self._apply_muts(name, base, None, func, n, end, None, 1, builder=True, read=self._builder_value(n.child_by_field_name("value"))
+                             and "QueryBuilder" not in _txt(n.child_by_field_name("value"))[:200])
         return r if r is not None else base
+
+    def _appended_elsewhere(self, call: Node) -> bool:
+        """`let mut rows = Sql::new(..)` whose builder is later appended to another one in the same function
+        (`sql.append(rows)`, `sql.push(&rows.text)`), or built in a function that is itself a piece of another builder
+        function (_inner_builders): a piece of that statement, not a statement of its own."""
+        fn0 = self._enclosing(call, FUNC_STOP)
+        nm0 = fn0.child_by_field_name("name") if fn0 is not None else None
+        if nm0 is not None and _txt(nm0) in self.ctx.inner_builders and \
+                self._builder_type(fn0.child_by_field_name("return_type"), self, fn0):
+            return True
+        n = call.parent
+        while n is not None and n.type in ("try_expression", "await_expression", "parenthesized_expression"):
+            n = n.parent
+        if n is None or n.type != "let_declaration":
+            return False
+        pat = n.child_by_field_name("pattern")
+        func = self._enclosing(n, FUNC_STOP)
+        if pat is None or func is None:
+            return False
+        name = _txt(pat).split()[-1]
+        rest = self.src[n.end_byte:func.end_byte].decode("utf-8", "replace")
+        return bool(re.search(rf"\b(?!{re.escape(name)}\b)\w+\s*\.\s*(?:append|extend|push\w*)\s*\(\s*&?\s*(?:mut\s+)?{re.escape(name)}\b(?:\s*\)|\.text|\.as_str)", rest))
 
     def _plausible_unresolved(self, c: Callee, arg: Node, rule_path: bool, has_engine: bool, has_db: bool) -> bool:
         """Keep an unresolved call only when it plausibly is a database call."""
@@ -2262,6 +2484,39 @@ class RsFile:
             return arg_ok or receiver_ok
         return arg_ok and (receiver_ok or has_db)
 
+    def builder_functions(self, have: set, inner: set) -> list[RawSite]:
+        """A function that returns one whole statement built in a builder (`fn sessions_sql(..) -> Sql`, called by the code
+        that sends it) and is not itself a piece of another builder function: its statement, read through the helpers it
+        calls with their arguments bound. Only where no site of that function was found another way."""
+        out: list[RawSite] = []
+        ctx = self.ctx
+        file_engine = self.file_engine()
+        file_test = ctx.is_test_file(self.rel) or self.cfg_test
+        for name, items in self.fns.items():
+            if name in inner:
+                continue
+            for fn in items:
+                if not self._builder_type(fn.child_by_field_name("return_type"), self, fn) or fn.child_by_field_name("body") is None:
+                    continue
+                pnames, has_self = self._params(fn)
+                if has_self:
+                    continue        # a method of a builder or a filter type: a piece, read where it is called
+                sym = self.symbol(fn.child_by_field_name("body"))
+                if (self.rel, sym) in have or (self.rel, name) in have:
+                    continue
+                ctx.budget = 20000
+                ctx.left_out = 0
+                r = self._fn_body(fn, {"fn": fn.id, "args": {}}, 0)
+                if r is None or not SINK_SQL.match(r.text or ""):
+                    continue
+                left = ctx.left_out
+                out.append(RawSite(
+                    file=self.rel, line=fn.start_point[0] + 1, end_line=fn.end_point[0] + 1, language="rust", kind="call",
+                    sink=name, symbol=sym or name, sql=r.text, resolution=r.resolution, expr=trim(name), in_loop=False,
+                    engine_hint=file_engine, is_test=file_test or self.is_test_node(fn), known_sink=True,
+                    built={"optional_left_out": left} if left else {"function": True}))
+        return out
+
     # ---- SQL strings not attached to a known sink -----------------------
     def loose_strings(self) -> list[RawSite]:
         out: list[RawSite] = []
@@ -2294,6 +2549,7 @@ class RsFile:
                     continue          # assert!, println!, log macros, ...
             ctx.budget = 20000
             res = self.resolve(node, None, 0)
+            whole, left = None, 0
             if res is None or not looks_like_sql(res.text):
                 continue
             # climb through conversions: "..".to_string(), String::from(".."), &"..", "..".replace(..)
@@ -2329,13 +2585,47 @@ class RsFile:
                 sink_text = _txt(fn) if fn is not None else ""
                 if NOT_A_SINK.search(sink_text.split("::<")[0]):
                     continue
+                if self._appended_elsewhere(call):
+                    continue          # a piece another builder takes in: read with that statement
+                ctx.budget = 20000
+                ctx.left_out = 0
+                whole = self.builder_statement(call)
+                left = ctx.left_out
+                if whole is not None:
+                    if not whole[0].text:
+                        continue      # the builder's statement was read already, from an earlier piece of it
+                    res = whole[0]
             out.append(RawSite(
                 file=self.rel, line=node.start_point[0] + 1, end_line=node.end_point[0] + 1, language="rust",
                 kind="call" if call is not None else "sql_string", sink=trim(sink_text, 80), symbol=self.symbol(node),
                 sql=res.text, resolution=res.resolution, expr=trim(_txt(node)), in_loop=self.in_loop(node),
                 engine_hint=file_engine, is_test=file_test or self.is_test_node(node), known_sink=False,
+                built={"optional_left_out": left} if whole is not None and left else None,
             ))
         return out
+
+
+def _inner_builders(ctx: Ctx) -> set[str]:
+    """Names of functions that return a statement builder and are called inside another function that returns one: a
+    piece of that statement (its base or an appended part), read there with its arguments, not a statement alone."""
+    out: set[str] = set()
+    names = {n for n, items in ctx.fns.items() if any(f._builder_type(fn.child_by_field_name("return_type"), f, fn) for f, fn in items)}
+    if not names:
+        return out
+    pre = re.compile(rb"\b(" + b"|".join(re.escape(n.encode()) for n in sorted(names)) + rb")\s*\(")
+    for f in ctx.files.values():
+        if not pre.search(f.src):
+            continue
+        for items in f.fns.values():
+            for fn in items:
+                if not f._builder_type(fn.child_by_field_name("return_type"), f, fn):
+                    continue
+                body = fn.child_by_field_name("body")
+                if body is None:
+                    continue
+                for m in pre.finditer(f.src[body.start_byte:body.end_byte]):
+                    out.add(m.group(1).decode())
+    return out
 
 
 def _dedent(text: str) -> str:
@@ -2393,6 +2683,7 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
         frontier = new
 
     out: list[RawSite] = []
+    ctx.inner_builders = _inner_builders(ctx) if ctx.builder_types - {"QueryBuilder"} else set()
     for f in ctx.files.values():
         try:
             out.extend(f.sites(names))
@@ -2404,6 +2695,13 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
             out.extend(f.loose_strings())
         except RecursionError:
             continue
+    if ctx.builder_types - {"QueryBuilder"}:
+        have = {(r.file, r.symbol) for r in out}
+        for f in ctx.files.values():
+            try:
+                out.extend(f.builder_functions(have, ctx.inner_builders))
+            except RecursionError:
+                continue
     from . import orm_rust      # Diesel: the table! schema and query DSL chains as SQL
     return orm_rust.extend(root, ctx, out)
 

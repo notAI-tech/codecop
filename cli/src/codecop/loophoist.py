@@ -178,9 +178,11 @@ class Code:
         if pat is None:
             return None
         hits = []
+        m = re.match(r"^\(\*?(\w+)\)\.(\w+)$", str(symbol or ""))
+        name = m.group(2) if m else re.split(r"[.:]", str(symbol or ""))[-1]       # the name `_def` wrote into the pattern
         for rel in ([prefer] if prefer else []) + [f for f in self.files(lang) if f != prefer]:
             ls = self.lines(rel) or []
-            hits += [(rel, i) for i, t in enumerate(ls) if pat.search(t)]
+            hits += [(rel, i) for i, t in enumerate(ls) if name in t and pat.search(t)]     # a line without the name cannot match
             if prefer and rel == prefer and hits:
                 break               # a symbol of the statement's own file is that one
         if len(hits) != 1:

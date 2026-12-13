@@ -13,6 +13,11 @@ The runner seeds an out dir with the last scan's files, writes asks into an inbo
 
 <dir> is --out, or --out/<engine> when the scan wrote one out dir per engine.
 
+`--sizes` (a runner's sizes job, no scan): <dir> is --out and the inbox takes asks of kind `sizes` only, one at a time,
+each measured in a fresh sandbox of its own (proofs/sizes.measure: the request is data, checked and capped by the
+[assist] sizes_* keys). Their records are {schema_version, id, kind: sizes, status, answer | cannot | error}; the
+process ends once no ask came for [assist] sandbox_idle_s seconds, or at the stop file.
+
 The main thread is the sandbox keeper (assist_sandbox.keep, in this process: no second process is spawned). A thread
 answers each inbox ask at once with the instant level and queues the measured one for the keeper (wait_s 0).
 `[assist] sandbox_idle_s = 0` means: answer once, then stop (when every ask taken is final). Settings come from the
@@ -161,12 +166,115 @@ def serve(out: Path, engine: str = "") -> int:
         t.join(timeout=5)
 
 
+# ---- sizes asks: a new read's three sizes in a fresh sandbox (no scan, no repository) -------------------------------------
+
+SIZES_KEYS = ("sizes_max_rows", "sizes_max_gb", "sizes_max_s", "sizes_timeout_s", "sizes_threads")
+SIZES_IDLE_S = 60
+
+
+def sizes_caps() -> dict:
+    """The [assist] keys a sizes job runs under (the runner writes them from the console's settings)."""
+    table = (assist.config_of(None).get("assist") or {})
+    out = {k: table[k] for k in SIZES_KEYS if isinstance(table.get(k), (int, float)) and not isinstance(table.get(k), bool)}
+    idle = table.get("sandbox_idle_s")
+    out["idle_s"] = float(idle) if isinstance(idle, (int, float)) and not isinstance(idle, bool) and idle > 0 else SIZES_IDLE_S
+    return out
+
+
+def _sizes_record(ask_id: str, status: str, created: str, **kw) -> dict:
+    return {"schema_version": 1, "id": ask_id, "kind": "sizes", "status": status, "created_at": created, **kw}
+
+
+def take_sizes(out: Path, path: Path, caps: dict) -> str | None:
+    """Measure one sizes ask of the inbox; the ask id, or None when the file is not one (moved to inbox/bad/)."""
+    from .proofs import sizes as SZ
+    try:
+        doc = json.loads(path.read_text())
+    except OSError:
+        return None
+    except ValueError:
+        if time.time() - path.stat().st_mtime < 10:
+            return None
+        doc = None
+    ask_id = str((doc or {}).get("id") or "") if isinstance(doc, dict) else ""
+    if not assist.ID_RE.match(ask_id) or (not doc.get("cancel") and doc.get("kind") != "sizes"):
+        bad = path.parent / "bad"
+        bad.mkdir(exist_ok=True)
+        os.replace(path, bad / path.name)
+        print(f"{time.strftime('%H:%M:%S')} inbox: {path.name} is not a sizes ask: moved to bad/", flush=True)
+        return None
+    created = assist.now()
+    if doc.get("cancel") or assist.load(out, ask_id) is not None:
+        if doc.get("cancel") and assist.load(out, ask_id) is None:
+            assist.save(out, _sizes_record(ask_id, "cancelled", created, finished_at=created))
+        path.unlink(missing_ok=True)
+        return ask_id
+    req = (doc.get("inputs") or {}).get("request") if isinstance(doc.get("inputs"), dict) else None
+    assist.save(out, _sizes_record(ask_id, "running", created))
+    path.unlink(missing_ok=True)
+    print(f"{time.strftime('%H:%M:%S')} sizes {ask_id}: measuring", flush=True)
+    t0 = time.monotonic()
+    try:
+        got = SZ.measure(req, lambda line: print(f"{time.strftime('%H:%M:%S')} {ask_id} {line}", flush=True), caps)
+        rec = _sizes_record(ask_id, "done", created, answer=got)
+    except SZ.Cannot as e:
+        rec = _sizes_record(ask_id, "failed", created, cannot=str(e)[:600])
+    except Exception as e:      # noqa: BLE001 -- said on its record; the next ask is still measured
+        rec = _sizes_record(ask_id, "failed", created, error=f"{type(e).__name__}: {str(e)[:300]}")
+    rec.update(finished_at=assist.now(), seconds=round(time.monotonic() - t0, 1))
+    assist.save(out, rec)
+    print(f"{time.strftime('%H:%M:%S')} sizes {ask_id}: {rec['status']} in {rec['seconds']}s", flush=True)
+    return ask_id
+
+
+def serve_sizes(out: Path) -> int:
+    """The sizes inbox of a runner's sizes job, until it is idle or stopped. 0."""
+    caps = sizes_caps()
+    d = Path(out)
+    adir = d / assist.DIR
+    inbox = adir / INBOX
+    inbox.mkdir(parents=True, exist_ok=True)
+    stop = adir / assist_sandbox.STOP
+    stop.unlink(missing_ok=True)
+    started = assist.now()
+
+    def state(st: str, why: str = "") -> None:
+        doc = {"state": st, "engine": "", "started_at": started, "warm_at": started, "tables": [],
+               **({"stopped_at": assist.now(), "stopped_reason": why} if why else {})}
+        tmp = adir / f"{assist_sandbox.STATE}.tmp"
+        tmp.write_text(json.dumps(doc))
+        os.replace(tmp, adir / assist_sandbox.STATE)
+    state("warm")       # nothing is kept warm: each ask has a fresh sandbox of its own
+    print(f"{time.strftime('%H:%M:%S')} serving {d} (inbox {inbox}; sizes asks)", flush=True)
+    last = time.monotonic()
+    why = "idle"
+    while True:
+        if stop.exists():
+            why = "stopped"
+            break
+        try:
+            files = sorted((p for p in inbox.glob("*.json") if p.is_file()), key=lambda p: p.stat().st_mtime)
+        except OSError:
+            files = []
+        for p in files:
+            if stop.exists():
+                break
+            if take_sizes(d, p, caps):
+                last = time.monotonic()
+        if not files and time.monotonic() - last > float(caps["idle_s"]):
+            break
+        time.sleep(0.2)
+    state("stopped", why)
+    return 0
+
+
 @assist_app.command("serve")
 def serve_cmd(out: Path = typer.Option(..., "--out", help="The out dir holding the last scan's files."),
-              engine: Optional[str] = typer.Option(None, "--engine", help="The engine to serve (default: the scan's first).")) -> None:
+              engine: Optional[str] = typer.Option(None, "--engine", help="The engine to serve (default: the scan's first)."),
+              sizes: bool = typer.Option(False, "--sizes", help="Answer sizes asks only, each in a fresh sandbox (no scan needed).")) -> None:
     """Keep the last scan's tables warm and answer the asks written to <out>/assist/inbox (a runner's assist job)."""
     try:
-        code = serve(out.resolve(), engine or "")
+        code = serve_sizes(out.resolve()) if sizes else serve(out.resolve(), engine or "")
     except ValueError as e:
         print(f"CodeCop: {e}", file=sys.stderr)
         raise typer.Exit(2)

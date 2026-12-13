@@ -57,6 +57,15 @@ WRITE_TOOL = {
                                  "model": {"type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"}},
                   "additionalProperties": {"type": "number", "minimum": 0}},
         "ask": {"type": "string", "description": "The open question (Q- and 4 hex) this expect answers; `learnings {questions: true}` lists them."},
+        "expected": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 8}],
+                     "description": "Expected values (kind expect) for one item: lines `<what>: <number with unit>`, exact numbers, e.g. "
+                                    "`assets per album: up to 100,000`, `export API: 5 calls at once`, `export API: 2 s`. With `item`, "
+                                    "`item_kind`, `path`, `source`."},
+        "item": {"type": "string", "description": "The item the expected values are about: a table, an API, a job, a query, a list."},
+        "item_kind": {"type": "string", "enum": ["table", "api", "job", "query", "list", "input", "queue", "model_call", "outbound", "cache", "other"]},
+        "path": {"type": "string", "description": "Where the item is: a file, or file#symbol."},
+        "source": {"type": "string", "enum": ["user", "developer"], "description": "user: your user gave these numbers in this session; "
+                   "developer (default): your own estimate, kept as a guess until a person confirms it."},
         "id": {"type": "string", "description": "Edit this note (a revision)."},
         "replaces": {"type": "string", "description": "Supersede this note with the new text."},
         "retire": {"type": "string"}, "restore": {"type": "string"}, "keep": {"type": "string"},
@@ -126,6 +135,77 @@ def _areas_line(entries: list[dict]) -> str:
     return ("\nAreas in use (reuse them in about: area:<tag>): " + ", ".join(tags)) if tags else ""
 
 
+EXPECTED_GUESS = ("Your own numbers are kept as a guess until a person confirms them in the console; numbers your user gave are "
+                  "recorded with source user. CodeCop sizes the new queries' limits by these values.")
+EXPECTED_USER = "Recorded as your user's numbers. CodeCop sizes the new queries' limits by these values."
+
+
+def expected_value(args: dict, by: str) -> dict:
+    """{"expected": {item, kind, where, lines}} from a note's `expected` lines. Raises L.Refused naming what to fix."""
+    from .proofs import rules
+    raw = args.get("expected")
+    raw = [raw] if isinstance(raw, (str, dict)) else list(raw or [])
+    if not raw:
+        raise L.Refused("expected: one or more lines `<what>: <number with unit>`")
+    src = str(args.get("source") or "developer")
+    if src not in ("user", "developer"):
+        raise L.Refused("source is user (your user gave the number) or developer (your own estimate)")
+    lines = []
+    for x in raw[:rules.EXPECTED_LINES_MAX]:
+        try:
+            lines.append(rules.expected_line(x, source=src, by=by))
+        except ValueError as e:
+            raise L.Refused(f"not saved: {e}") from e
+    where = str(args.get("path") or "").strip().lstrip("./")
+    about = args.get("about")
+    if not where:
+        first = (about if isinstance(about, list) else [about] if about else [""])[0] or ""
+        k, _, v = str(first).partition(":")
+        where = v if k in ("file", "symbol", "dir") else ""
+    item = " ".join(str(args.get("item") or "").split()) or (where.split("#")[-1].split("/")[-1] if where else "")
+    kind = str(args.get("item_kind") or "other")
+    value = rules.clean_expected({"expected": {"item": item, "kind": kind, "where": where.replace("#", "#"), "lines": lines}})
+    if value is None:
+        raise L.Refused("not saved: name the `item` (a table, an API, a job, a query or a list) and `where` it is (file or file#symbol)")
+    return value
+
+
+def _about_of(value: dict, about) -> list:
+    if about:
+        return about
+    e = value["expected"]
+    out = []
+    w = e.get("where") or ""
+    if w:
+        out.append(("symbol:" if "#" in w else "file:") + w)
+    if e.get("kind") == "table" and re.fullmatch(r"[A-Za-z0-9_.$-]{1,128}", e.get("item") or ""):
+        out.append(f"table:{e['item']}")
+    return out[:3] or [f"area:{re.sub(r'[^a-z0-9-]+', '-', e['item'].lower()).strip('-')[:40] or 'expected'}"]
+
+
+def write_expected(st: L.Store, args: dict, by: str, why: str) -> tuple[str, dict]:
+    """A note's expected values: added to the item's own expect note (a line of the same `what` replaced, a confirmed one
+    never by a guess), or a new note."""
+    from .proofs import rules
+    value = expected_value(args, by)
+    e_new = value["expected"]
+    cur = next((e for e in st.entries() if e["status"] == "active" and e["kind"] == "expect" and rules.clean_expected(e.get("value"))
+                and e["value"]["expected"]["item"].lower() == e_new["item"].lower()
+                and (e["value"]["expected"].get("where") or "") in ("", e_new.get("where") or "")), None)
+    if cur is not None:
+        merged, kept = rules.merge_expected(cur["value"], value)
+        e = st.revise(cur["id"], by=by, why=why or "expected values", text=rules.expected_text(merged, cur.get("basis") or ""), value=merged,
+                      basis=cur["basis"] if cur["basis"] == "user" else "claimed")
+        reply = f"Updated {e['id']}: {rules.expected_text(merged, e.get('basis') or '')}."
+        if kept:
+            reply += " Kept as confirmed (a guess does not replace it): " + "; ".join(kept) + "."
+    else:
+        e, _notes = st.add(kind="expect", about=_about_of(value, args.get("about")), text=rules.expected_text(value), value=value,
+                           basis="claimed", by=by, why=why, title=f"Expected: {e_new['item']}"[:80])
+        reply = f"Saved {e['id']} [claimed]: {rules.expected_text(value)}."
+    return reply + " " + (EXPECTED_USER if args.get("source") == "user" else EXPECTED_GUESS), L.to_doc(e)
+
+
 def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
     """One `learn` call. Raises ValueError (L.Refused) with the reason; the server turns it into an error result."""
     st = store_of(stage)
@@ -155,6 +235,8 @@ def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
                 raise L.Refused("say why the note is no longer true: `why`")
             e = getattr(st, action)(eid, by=by, why=why)
             return f"{e['id']}: {e['status']}.", L.to_doc(e)
+    if args.get("expected") and not args.get("id"):
+        return write_expected(st, args, by, why)
     value = {"rows": int(args["rows"])} if args.get("rows") is not None else None
     if isinstance(args.get("value"), dict):
         value = L.clean_value(args["value"])

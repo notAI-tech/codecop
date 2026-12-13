@@ -394,6 +394,19 @@ def _in_own_process(fn, **kw) -> None:
         raise typer.Exit(p.exitcode if p.exitcode > 0 else 1)
 
 
+def _scope_once(path: Path, out_dir: Path, ref: str, include: list[str] | None) -> None:
+    """A pull request's scope (changed.compute) and its hunt places (huntscope.compute), computed once here, before the
+    engines start: each engine (forked, or run after the first) finds them computed and does not build the call graph of
+    the whole repository again. A change that cannot be read is left to the engines, which say so."""
+    from . import changed, huntscope
+    try:
+        inventory = json.loads((out_dir / "inventory.json").read_text())
+        scope = changed.compute(Path(path).resolve(), inventory, ref, include)
+        huntscope.compute(Path(path).resolve(), scope, inventory)
+    except Exception:       # noqa: BLE001 -- each engine computes it itself, as before
+        changed.last_graph()
+
+
 def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir: Path, engine: str, engine_version: str | None,
                  include: list[str], resume: bool, offline: bool, console, options: dict, pool=None) -> None:
     """Discover once, then call `run_one` (the single-engine scan) for every engine, each in its own directory: one after
@@ -457,6 +470,8 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
         _print_coverage(out_dir)        # the compact coverage line, as a scan of several engines prints at its end
         return
     version_of = versions(engine_version, names)
+    if options.get("changed_since") and not offline:
+        _scope_once(path, out_dir, str(options["changed_since"]), include)
     # One scan, however many engines: every engine's run carries the same id, so the console lists them as one row.
     scan_id = (live.load_scan_id(out_dir) if resume else "") or live.new_scan_id()
     live.save_scan_id(out_dir, scan_id)

@@ -92,6 +92,15 @@ def _has(deps: dict, group: str) -> list[str]:
     return [n for n in PKGS[group] if n in deps]
 
 
+VIEWPORT = re.compile(r"""<meta[^>]+name=["']viewport|export\s+const\s+viewport\b|\bviewport\s*:\s*[{"']""")
+
+
+def _in(text: str, rx: re.Pattern, *words: str):
+    """`rx.search(text)`, asked only of a text that holds one of `words`: the plain text every match of `rx` has one of.
+    Finding a word is far cheaper than the pattern, and most files hold none."""
+    return any(w in text for w in words) and rx.search(text)
+
+
 def gather(source: Source) -> dict:
     """The raw counts the verdicts rest on (kept in the profile file, so a person can check them)."""
     deps = _deps(source)
@@ -126,25 +135,25 @@ def gather(source: Source) -> dict:
             continue        # plain JavaScript: not a UI file
         if p in ui_set:
             s["files"] += 1
-            if BREAKPOINT.search(t) or MEDIA.search(t):
+            if _in(t, BREAKPOINT, "sm:", "md:", "lg:", "xl:") or MEDIA.search(t):
                 s["responsive"] += 1
-            if DARK_CLASS.search(t):
+            if _in(t, DARK_CLASS, "dark:"):
                 if VENDORED.search(p):
                     s["dark_vendored"] += 1
                 else:
                     s["dark_files"] += 1
-            if KEY_HANDLER.search(t):
+            if _in(t, KEY_HANDLER, "key", "Key"):
                 s["key_files"] += 1
             vendored = bool(VENDORED.search(p))     # a UI kit copied in (shadcn): it carries dark: classes and mobile
-            if THEME_TOGGLE.search(t) and len(s["toggle"]) < 5 and not vendored:     # code whether the product uses them
+            if len(s["toggle"]) < 5 and not vendored and _in(t, THEME_TOGGLE, "Theme", "theme", "Mode", "Dark"):     # code whether the product uses them
                 s["toggle"].append(p)
-            if MOBILE_NAV.search(t) and len(s["mobile_nav"]) < 5 and not vendored:
+            if len(s["mobile_nav"]) < 5 and not vendored and _in(t, MOBILE_NAV, "Mobile", "Bottom", "Hamburger", "MenuToggle", "orientation:"):
                 s["mobile_nav"].append(p)
-        if DARK_CSS.search(t) and len(s["dark_css"]) < 5:
+        if len(s["dark_css"]) < 5 and DARK_CSS.search(t):
             s["dark_css"].append(p)
-        if RTL.search(t) and len(s["rtl"]) < 5:
+        if len(s["rtl"]) < 5 and _in(t, RTL, "rtl"):
             s["rtl"].append(p)
-        if re.search(r"""<meta[^>]+name=["']viewport|export\s+const\s+viewport\b|\bviewport\s*:\s*[{"']""", t) and len(s["viewport"]) < 3:
+        if len(s["viewport"]) < 3 and _in(t, VIEWPORT, "viewport"):
             s["viewport"].append(p)
         if p not in ui_set and re.search(r"@media[^{]*\((?:max|min)-width", t):
             s.setdefault("css_media", []).append(p)

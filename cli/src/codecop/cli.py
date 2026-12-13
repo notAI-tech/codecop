@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from . import statedir
 import re
@@ -298,6 +299,8 @@ def discover(
                                                  "[discover] in codecop.toml, else 64,000,000. Larger files are listed, never dropped silently."),
     kinds: Optional[str] = typer.Option(None, "--kinds", hidden=True, help="The other kinds of finding whose call sites to record "
                                         "(comma list). Default: every kind on by default. Set by `codecop scan --only/--skip`."),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Read every file again: do not use or keep what earlier runs read from "
+                                  "unchanged files (the same as CODECOP_FILE_CACHE=off)."),
 ) -> None:
     """Inventory every database call in the repo. No agent, no sandbox, no network.
 
@@ -328,6 +331,9 @@ def discover(
     """
     from .discover import discover as run
 
+    if no_cache is True:
+        from . import filecache
+        os.environ[filecache.ENV] = "off"
     root = path.resolve()
     if not root.is_dir():
         err.print(f"[red]Not a directory:[/red] {root}")
@@ -1400,6 +1406,9 @@ def scenarios(
                   "(`--scenarios-only` for those alone); `codecop rank --scenario-variants --dry-run` prints the paid step's estimate.")
 
 
+_PATTERNS_DETECTED: dict[tuple, str] = {}     # _patterns_stage: the last detection of this process, as JSON
+
+
 def _patterns_stage(root: Path, out_dir: Path) -> dict | None:
     """patterns.json from the inventory and, when a real database was pulled, its matched workload. Local and cheap
     (no agent, no network), so every scan and every report recomputes it. None when there is no inventory."""
@@ -1412,8 +1421,18 @@ def _patterns_stage(root: Path, out_dir: Path) -> dict | None:
     db_dir = out_dir if (out_dir / "db_match.json").exists() or (out_dir / WORKLOAD_FILE).exists() else out_dir.parent
     if (db_dir / WORKLOAD_FILE).exists():
         _facts(out_dir)         # refreshes db_match.json against the inventory as it is now
-    data = pat_mod.detect(json.loads(inv_path.read_text()), load_config(root).get("patterns"), pat_mod.workloads_in(db_dir),
-                          root=root if root.is_dir() else None)
+    # the scan asks for patterns from many stages (the plan, the bench, the loops, the report): detected once per inventory,
+    # settings and workload in this process (detection reads the repository's functions, seconds to minutes), then the
+    # measurements of this out dir merged in as before
+    workloads = pat_mod.workloads_in(db_dir)
+    st = inv_path.stat()
+    key = (str(inv_path.resolve()), st.st_mtime_ns, st.st_size, str(root),
+           hashlib.sha256(json.dumps([load_config(root).get("patterns"), workloads], sort_keys=True, default=str).encode()).hexdigest())
+    if key not in _PATTERNS_DETECTED:
+        _PATTERNS_DETECTED.clear()
+        _PATTERNS_DETECTED[key] = json.dumps(pat_mod.detect(json.loads(inv_path.read_text()), load_config(root).get("patterns"), workloads,
+                                                            root=root if root.is_dir() else None))
+    data = json.loads(_PATTERNS_DETECTED[key])
     # the loop benchmark's results (loops.json, written by `codecop bench`), joined by fingerprint (loopbench.py)
     from . import loopbench
     loopbench.merge(data, loopbench.load(out_dir), load_config(root).get("loops"))
@@ -1489,6 +1508,8 @@ def _with_writes(root: Path, out_dir: Path, rank_data: dict | None, prof: dict |
     if not inv_path.exists() or not engine:
         return rank_data, prof
     cfg = load_config(root)
+    # all writes, also on a pull request: a write brings its table's unique keys into the sandbox's definition, and the
+    # reads in scope are measured on that definition (narrowing the writes changed what a read in the change measured)
     inv_w = json.loads(inv_path.read_text())
     from . import loopbench as loopbench_mod
     agent_sql = {sid: st["sql"] for sid, st in ((loopbench_mod.load(out_dir) or {}).get("agent_statements") or {}).items()
@@ -2128,18 +2149,19 @@ def mcp(
     path: Path = typer.Argument(Path("."), help="Repository that was scanned (for the line saying how far HEAD moved since the scan)."),
     out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     print_config: bool = typer.Option(False, "--print-config", help="Print the JSON for Claude Code (.mcp.json) or Cursor (.cursor/mcp.json) and exit."),
-    remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", help="Also serve the console tools of the server you are signed in to. Default: [mcp] remote, true."),
-    server: Optional[str] = typer.Option(None, "--server", help="The CodeCop server for the console tools. Default: the one of `codecop login`."),
-    org: Optional[str] = typer.Option(None, "--org", help="Default organisation for the console tools. Default: the one chosen at login."),
-    project: Optional[str] = typer.Option(None, "--project", help="Default project for the console tools. Default: this repository's name."),
+    remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", help="Also reach the server you are signed in to (request_review, report, the hosted inbox and scan). Default: [mcp] remote, true."),
+    server: Optional[str] = typer.Option(None, "--server", help="The CodeCop server for the hosted tools. Default: the one of `codecop login`."),
+    org: Optional[str] = typer.Option(None, "--org", help="Default organisation for the hosted tools. Default: the one chosen at login."),
+    project: Optional[str] = typer.Option(None, "--project", help="Default project for the hosted tools. Default: this repository's name."),
+    repo_name: Optional[str] = typer.Option(None, "--repo", help="The console repository this checkout is (owner/name), when its name there differs from origin's. Default: [mcp] repo, else origin's owner/name."),
     http: bool = typer.Option(False, "--http", help="With --print-config: the config that reaches the server directly over HTTP."),
 ) -> None:
-    """A local MCP server (stdio) for coding agents: CodeCop's measured evidence from the stage files of one out
-    dir. Tools: priorities, statement, table, call_patterns, not_asked, learnings; the assist tools check_query, plan_query,
-    result, sandbox, which measure statements on a warm sandbox of generated data on this laptop; and learn, which writes
-    one note to .codecop-learnings/ (basis claimed). These touch no network. When you are signed in (`codecop login` or
-    CODECOP_TOKEN), the console_* tools of the server are listed too and called with that login; only their arguments
-    leave the laptop. --no-remote or [mcp] remote = false turns them off. See docs/mcp.md."""
+    """A local MCP server (stdio) for coding agents. Ten tools: what_to_prove, prove, check_query, request_review,
+    context, inbox, answer, note, report, scan. They read the stage files of one out dir and the repository; check_query
+    measures on a warm sandbox of generated data on this laptop; note writes one note to .codecop-learnings/ (basis
+    claimed). When you are signed in (`codecop login` or CODECOP_TOKEN) the same names also reach the server (request_review,
+    report, the hosted inbox and scan); only their arguments leave the laptop. --no-remote or [mcp] remote = false turns
+    that off. See docs/mcp.md."""
     import shutil
     from . import agentfacts, client, mcpremote, mcpserver
 
@@ -2154,8 +2176,11 @@ def mcp(
     settings = mcpremote.settings_of(load_config(root))
     if remote is not None:
         settings["remote"] = remote
-    has_stage = out_dir.is_dir()
-    if not has_stage and not settings["remote"]:
+    if repo_name:
+        settings["repo"] = repo_name
+    # a scan's out dir; one that holds only notes (`note` with no scan writes them there) is not a scan
+    has_stage = out_dir.is_dir() and (out is not None or any((out_dir / f).exists() for f in agentfacts.Stage.FILES))
+    if not has_stage and not settings["remote"] and repo is None:
         err.print(f"[red]No out dir {out_dir}.[/red] Run `codecop scan` first, or pass --out.")
         raise typer.Exit(2)
     stage = None
@@ -2164,9 +2189,13 @@ def mcp(
         stage.learn_root = root
     console = None
     if settings["remote"]:
+        from .proofs.sync import repo_of
+        # the same name the upload uses when one is set; else the scan's, else origin's (a checkout with no scan)
+        named = str(settings.get("repo") or "").strip()
         console = mcpremote.Remote(server, org, project, settings,
-                                   repo_name=mcpremote.project_of(out_dir if has_stage else None))
-    mcpserver.serve(stage, remote=console)
+                                   repo_name=named or mcpremote.project_of(out_dir if has_stage else None)
+                                   or (repo_of(settings, repo) if repo is not None else None))
+    mcpserver.serve(stage, remote=console, root=repo, settings=settings)
 
 
 def _tier(out_dir: Path, rank_data: dict, measured_tier: str) -> str:
@@ -4134,7 +4163,7 @@ def _print_kinds(data: dict) -> None:
         console.print(nr["line"], markup=False, highlight=False)
     mix =((data.get("heat") or {}).get("by_kind") or {})
     for name, k in (data.get("kinds") or {}).items():
-        states = " · ".join(f"{n} read from code, not tested" if name == "llm" and s == "not_judged" else fixgroups.state_count(n, s)
+        states = " · ".join(f"{n} read from code, not tested" if name in ("llm", "listed") and s == "not_judged" else fixgroups.state_count(n, s)
                             for s, n in (k.get("states") or {}).items() if n)     # model calls are flagged from the code by design
         wrong = sum(n for h, n in (k.get("harm") or {}).items() if h in ("correctness", "both"))
         by = k.get("wrong_by") if isinstance(k.get("wrong_by"), dict) else None     # by what they are (kinds.family_of)
@@ -4499,6 +4528,8 @@ def scan(
                                           "repositories). Default: name under [project] in codecop.toml, else the directory name."),
     sibling: list[Path] = typer.Option([], "--sibling", help="Another repository of the project, read for its table definitions "
                                        "(discovery only, its code never runs). Repeatable; [project] repos in codecop.toml too."),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Read every file again: discovery does not use or keep what it read "
+                                  "from unchanged files in earlier scans (the same as CODECOP_FILE_CACHE=off)."),
 ) -> None:
     """Run the full pipeline under one budget: discover, measure, plan, ask, prove, follow up, report.
 
@@ -4541,6 +4572,9 @@ def scan(
         _os.environ["CODECOP_PROJECT"] = project.strip()
     if isinstance(sibling, list) and sibling:
         _os.environ["CODECOP_SIBLINGS"] = _os.pathsep.join(str(p) for p in sibling)
+    if no_cache is True:
+        from . import filecache as _filecache
+        _os.environ[_filecache.ENV] = "off"     # discovery runs in its own process: it inherits the switch
     if llm_agent is True:
         _os.environ["CODECOP_LLM_AGENT"] = "1"      # load_config: [kinds.llm] agent_on, in this process and the engines'
     if isinstance(exec_level, str) and exec_level.strip():
@@ -5637,6 +5671,11 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     # Steps that do not need each other's answers run side by side under the one gate and budget ([scan] steps_side_by_side):
     # the other kinds of finding (their questions, their verifier, then heat) beside the whole query pipeline; the loop
     # questions beside the table sizes. Each writes its own files; what they measure takes the sandbox's turn (_measuring).
+    if not changed_since and not TOP_UP and not AREA and (not sharedkinds.active() or sharedkinds.owner()):
+        # what keeps going wrong here, from the fix history (history.py): new commits read, the learnings built when due by
+        # one capped read-only pass of the scan's agent, before the kinds read their rules (kinds/listed); never fails
+        from . import history as history_mod
+        history_mod.run(root, out_dir, allow_agent=not no_agent, log=lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True))
     beside = bool(_scan_cfg_of(root).get("steps_side_by_side"))
     kinds_lane = _lane(lambda: _kinds_lane(root, out_dir, own_kinds, taken_kinds, chosen, over, no_agent, fresh_spec, agent, model,
                                            early=early_lane, early_kinds=early_kinds),
@@ -6199,7 +6238,15 @@ def _kind_stages(root: Path, out_dir: Path, names: list[str], chosen: dict, over
                 _MeasuredKind(k), ctx, chosen=chosen.get(k.queue_kind) if over else None, runner=runner)), out_dir=out_dir, on_fail=stopped):
             continue
         sm = got["doc"]["summary"]
-        states = " · ".join(f"{n} read from code, not tested" if k.name == "llm" and st == "not_judged" else fixgroups.state_count(n, st)
+        if getattr(k, "lists_only", False):     # hints, never findings (kinds/smaller)
+            n = len(got["doc"].get("candidates") or [])
+            console.print(f"  {fixgroups.plural(n, 'item')}" + (" (read from code, not tested; never counted as findings)" if n else
+                          ": nothing here clears the bar") + (f"; {got['doc']['coverage']['line']}" if (got["doc"].get("coverage") or {}).get("line") else ""),
+                          markup=False, highlight=False)
+            _event("run", "progress", f"kind.{k.name}", f"{k.label}: {n} items", {"kind": k.name, "items": n,
+                                                                                   "duration_s": round(time.monotonic() - started, 1)})
+            continue
+        states = " · ".join(f"{n} read from code, not tested" if k.name in ("llm", "listed") and st == "not_judged" else fixgroups.state_count(n, st)
                             for st, n in sm["states"].items() if n)
         console.print(f"  {fixgroups.plural(sm['sites'], sm.get('unit') or 'call site')}, {fixgroups.plural(sm['findings'], 'finding')}"
                       + (f": {states}" if states else "")
@@ -6661,8 +6708,9 @@ def doctor(
         console.print(f"  {'[green]ok[/green]  ' if good else '[red]fail[/red]'} {label}: {detail}")
 
     runtime = None
+    from .engines.base import runtime_on_path
     for name in ("docker", "podman"):
-        if shutil.which(name):
+        if runtime_on_path(name):
             running = subprocess.run([name, "info"], capture_output=True).returncode == 0
             line(running, name, "running" if running else "installed but not running")
             runtime = runtime or (name if running else None)
@@ -6969,6 +7017,9 @@ app.command("likely")(likely_cmd)
 from .attributioncli import attribution_cmd  # noqa: E402
 
 app.command("attribution")(attribution_cmd)
+from .historycli import history_cmd  # noqa: E402
+
+app.command("history")(history_cmd)
 
 app.add_typer(heat_app, name="heat")
 from .archmap.cli import arch_app  # noqa: E402
@@ -6984,7 +7035,7 @@ from .censuscli import census_cmd  # noqa: E402
 
 app.command("census")(census_cmd)
 
-app.command("prove")(prove_cmd)
+__import__(f"{__package__}.proofs.cli", fromlist=["register"]).register(app)  # prove list|run|block|status; else the lead prover (prove_cmd)
 from .learncli import learn_app  # noqa: E402
 
 app.add_typer(learn_app, name="learn")

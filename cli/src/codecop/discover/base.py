@@ -66,6 +66,8 @@ class RawSite:
     # where engine_hint came from when it was not the file's own imports: {basis: handle | package, detail?},
     # {unsure: why no engine was given} when the evidence names two, {binds: "qmark"} for `?` placeholders (Go)
     engine_evidence: dict | None = None
+    # a statement read whole from a builder (rust.builder_statement): {"optional_left_out": n} pieces an `if` adds
+    built: dict | None = None
 
 
 @dataclass

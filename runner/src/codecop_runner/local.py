@@ -48,8 +48,11 @@ def build_prove_doc(bundle: bytes, command: list[str], engine: str, limits: Limi
 
 def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget: float | None, engine: str,
               git_token: str = "", agent_key: str = "", limits: Limits | None = None, paths: list[str] | None = None,
-              map_steps: str | None = None) -> tuple[dict, str]:
-    """(job document, local source path or "")."""
+              map_steps: str | None = None, change: str | None = None, proofs: list[dict] | None = None,
+              proof: dict | None = None) -> tuple[dict, str]:
+    """(job document, local source path or ""). `change`: the change check of a branch that has no pull request (the same
+    job as a pull request's, against the default branch). `proofs`: the proof records that came with the change;
+    `proof`: {mode: off | report | required, only_codecop_proof, required}, the proof step and its gate."""
     local_source = ""
     upstream = ""
     if re.match(r"^https?://", repo):
@@ -61,7 +64,9 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
             raise SystemExit(f"{repo} is not a git repository")
         full_name = "local/" + repo_name(repo)
     name = repo_name(repo)
-    kind = "map" if map_steps is not None else "pr_scan" if pr else "scan"
+    kind = "map" if map_steps is not None else "pr_scan" if pr or change else "scan"
+    if change and not pr:
+        ref = change if change.startswith("refs/") else f"refs/heads/{change}"
     job_id = "job_local_" + pysecrets.token_hex(6)
     # the same shape as a claimed job (schemas/runner_job.schema.json); base_ref "@default": fetch resolves the
     # remote's default branch
@@ -70,10 +75,12 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
         "org": {"id": 0, "slug": "local"},
         "repo": {"id": 0, "full_name": full_name, "name": name, "default_branch": "", "private": bool(git_token)},
         "project": name, "ref": f"refs/pull/{pr}/head" if pr else (ref or "HEAD"), "head_sha": "",
-        "base_ref": "@default" if pr else "", "base_sha": "", "pr_number": pr,
+        "base_ref": "@default" if kind == "pr_scan" else "", "base_sha": "", "pr_number": pr,
         "agent_mode": "free" if free else "agent", "billing_source": "none" if free else "runner_key",
         "budget_usd": None if free else budget, "engine": engine, "limits": (limits or Limits()).to_dict(),
-        "pr": {"fail_on": "never", "suggest": True, "suggest_max": 20, "fork": False} if pr else None,
+        "pr": {"fail_on": "never", "suggest": True, "suggest_max": 20, "fork": False, **({"proof": proof} if proof else {})}
+        if kind == "pr_scan" else None,
+        "proofs": {"records": proofs} if proofs and kind == "pr_scan" else None,
         "db": {"connections": []}, "console": {"url": "", "job_url": ""}, "input": None,
         # the execution level (docs/kinds.md section 11): the console's default unless CODECOP_EXEC_LEVEL says otherwise
         "exec": {"level": os.environ.get("CODECOP_EXEC_LEVEL") if os.environ.get("CODECOP_EXEC_LEVEL") in ("replay", "snippets", "functions")
@@ -93,11 +100,26 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
     return {"schema_version": 1, "job": job, "secrets": sec, "images": images}, local_source
 
 
+def learnings_of(path: str | None) -> list[dict] | None:
+    """The learnings a local job is seeded with, as the console would seed it: a JSON list in the CLI's form, or
+    {"entries": [...]}; None when no file is given or it holds no list."""
+    if not path or not Path(path).is_file():
+        return None
+    try:
+        got = json.loads(Path(path).read_text(errors="replace"))
+    except ValueError:
+        return None
+    got = got.get("entries") if isinstance(got, dict) else got
+    return [e for e in got if isinstance(e, dict)] if isinstance(got, list) else None
+
+
 def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None = None, free: bool = False,
               budget: float | None = None, engine: str = "auto", out: str | None = None, audit_exec: bool = False,
               git_credential_stdin: bool = False, agent_key_env: str = "ANTHROPIC_API_KEY",
               prove_bundle: str | None = None, prove_command: list[str] | None = None, paths: list[str] | None = None,
-              map_steps: str | None = None) -> int:
+              map_steps: str | None = None, change: str | None = None, proofs_file: str | None = None,
+              proof: dict | None = None, pick_file: str | None = None, history_state_file: str | None = None,
+              learnings_file: str | None = None, file_cache_file: str | None = None) -> int:
     git_token = sys.stdin.readline().strip() if git_credential_stdin else ""
     agent_key = "" if free else os.environ.get(cfg.agent_key_env or agent_key_env, "")
     if not free and not agent_key:
@@ -107,11 +129,42 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
     limits = adm.fit(Limits(timeout_seconds=cfg.timeout_seconds))
     limits.sandbox_cpuset = slot_cpuset(cfg, int(os.environ.get("CODECOP_RUNNER_SLOT", "0") or 0))
     bundle = Path(prove_bundle).read_bytes() if prove_bundle else b""
+    came = None
+    if proofs_file and Path(proofs_file).is_file():     # one record a line (records.jsonl); no file: none came
+        came = []
+        for line in Path(proofs_file).read_text(errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                came.append(rec)
     if prove_bundle:
         doc, local_source = build_prove_doc(bundle, prove_command or ["codecop", "bench", "/work", "--out", "/out"], engine, limits), ""
     else:
         doc, local_source = build_doc(repo, pr=pr, ref=ref, free=free, budget=budget, engine=engine,
-                                      git_token=git_token, agent_key=agent_key, limits=limits, paths=paths, map_steps=map_steps)
+                                      git_token=git_token, agent_key=agent_key, limits=limits, paths=paths, map_steps=map_steps,
+                                      change=change, proofs=came, proof=proof)
+        got = learnings_of(learnings_file)
+        if got is not None:     # what the console seeds a job with (job.learnings)
+            doc["job"]["learnings"] = got
+        if pick_file and Path(pick_file).is_file() and doc["job"].get("kind") == "pr_scan":
+            try:        # the questions an agent picked for this change (job.proofs.pick)
+                pick = json.loads(Path(pick_file).read_text(errors="replace"))
+            except ValueError:
+                pick = None
+            if isinstance(pick, dict):
+                doc["job"]["proofs"] = {**(doc["job"].get("proofs") or {}), "pick": pick}
+        if history_state_file and Path(history_state_file).is_file() and doc["job"].get("kind") == "scan":
+            from .phases.scan import history_state     # the fix-history state an earlier job returned (job.history_state)
+            doc["job"]["history_state"] = history_state(Path(history_state_file).read_bytes())
+    seeded = b""
+    if file_cache_file and Path(file_cache_file).is_file() and doc["job"].get("kind") in ("scan", "pr_scan"):
+        from .phases.scan import file_cache     # the per-file discovery cache an earlier job returned (job.file_cache)
+        seeded = file_cache(Path(file_cache_file).read_bytes()) or b""
+        if seeded:
+            import hashlib
+            doc["job"]["file_cache"] = {"name": "file_cache.json.gz", "bytes": len(seeded), "sha256": hashlib.sha256(seeded).hexdigest()}
     del git_token, agent_key
     jid = doc["job"]["id"]
     out_dir = Path(out or (cfg.work_path / "local" / jid)).expanduser().resolve()
@@ -132,6 +185,8 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
     job = Job(doc, limits, opts, dk.Docker(cfg.docker_bin), sink, redactor)
     if bundle:
         job.ctx.input_bundle = lambda: bundle
+    if seeded:
+        job.ctx.file_cache = lambda: seeded
     import signal
 
     def stop(signum, frame):
@@ -147,7 +202,7 @@ def run_local(cfg: Config, repo: str, *, pr: int | None = None, ref: str | None 
         sink.close()
     for name, data in job.artifacts.items():
         (out_dir / name).write_bytes(data)
-    print(json.dumps({k: summary.get(k) for k in ("state", "state_reason", "spent_usd", "exit_code", "steps", "map")}, indent=1))
+    print(json.dumps({k: summary.get(k) for k in ("state", "state_reason", "spent_usd", "spent_on", "exit_code", "steps", "map")}, indent=1))
     if (summary.get("fetched") or {}).get("scope"):
         print(json.dumps({"scope": summary["fetched"]["scope"]}, indent=1))
     return 0 if summary["state"] == "succeeded" else 1

@@ -152,6 +152,7 @@ class Transaction(Kind):
 
     # --- discover ----------------------------------------------------------------------------------------------------
     def discover(self, ctx):
+        from ... import filecache
         out = []
         cap = int(self.cfg(ctx)["max_sites"])
         hint = re.compile(r"(?i)begin|transaction|atomic|commit|sqlite|\.save\(|Transactional")
@@ -165,16 +166,10 @@ class Transaction(Kind):
                     continue
                 if not hint.search(text):
                     continue
-                for b in shapes.blocks(text, lang):
-                    b.update(file=rel, language=lang, shape="tx", calls=shapes.block_calls(text, lang, b), callees=shapes.callees(text, b),
-                             text=f"tx:{b['form']}:{(text.splitlines()[b['line'] - 1] if b['line'] <= len(text.splitlines()) else '').strip()[:120]}")
-                    out.append(b)
-                for o in shapes.sqlite_opens(text, lang, _go_mod_driver(ctx.root, rel) if lang == "go" else ""):
-                    o.update(file=rel, language=lang, shape="sqlite_open", symbol="", text=f"sqlite:{o['text']}")
-                    out.append(o)
-                for r in shapes.orm_rmw(text, lang):
-                    r.update(file=rel, language=lang, shape="orm_rmw", text=f"rmw:{r['model']}.{r['field']}")
-                    out.append(r)
+                # a Go file's SQLite driver may come from the nearest go.mod: part of the key
+                driver = _go_mod_driver(ctx.root, rel) if lang == "go" else ""
+                out.extend(filecache.cached("transaction.file", rel, text, lambda rel=rel, text=text, lang=lang, driver=driver:
+                                            _file_shapes(rel, text, lang, driver), extra=[lang, driver]))
                 if len(out) >= cap:
                     ctx.say(f"transaction: stopped at {cap} shapes (setting max_sites)")
                     return out
@@ -275,6 +270,22 @@ def _save_counts(ctx, counts: dict, sites: int) -> None:
         p.write_text(json.dumps({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "shapes": sites, **counts}, indent=1))
     except OSError:
         pass
+
+
+def _file_shapes(rel: str, text: str, lang: str, driver: str) -> list[dict]:
+    """A file's transaction blocks, SQLite opens and read-modify-writes: from its text (and a Go file's go.mod driver)."""
+    out = []
+    for b in shapes.blocks(text, lang):
+        b.update(file=rel, language=lang, shape="tx", calls=shapes.block_calls(text, lang, b), callees=shapes.callees(text, b),
+                 text=f"tx:{b['form']}:{(text.splitlines()[b['line'] - 1] if b['line'] <= len(text.splitlines()) else '').strip()[:120]}")
+        out.append(b)
+    for o in shapes.sqlite_opens(text, lang, driver):
+        o.update(file=rel, language=lang, shape="sqlite_open", symbol="", text=f"sqlite:{o['text']}")
+        out.append(o)
+    for r in shapes.orm_rmw(text, lang):
+        r.update(file=rel, language=lang, shape="orm_rmw", text=f"rmw:{r['model']}.{r['field']}")
+        out.append(r)
+    return out
 
 
 def _go_mod_driver(root, rel: str) -> str:

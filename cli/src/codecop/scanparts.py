@@ -48,6 +48,8 @@ KIND_PART = {
     "setup": "code",            # something built on every call
     "llm": "code",              # requests to language models: prompt cache, output limits (read from code)
     "resultset": "database",    # whole result sets read into memory: a read of PostgreSQL rows is measured on a throwaway PostgreSQL
+    "listed": "code",           # an entry missing from a list the fix history shows is forgotten (read from code)
+    "smaller": "code",          # where the repository could lose code (read from its call graph; hints, never findings)
     "testkind": "code",
     "ui": "frontend",           # interactive elements, rendered and probed in the render sandbox (kinds/ui)
 }

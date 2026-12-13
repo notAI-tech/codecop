@@ -214,6 +214,12 @@ def test_compare_finds_new_and_worse_and_nothing_else():
     assert len(cicmd.threshold([own], "new_code")) == 1
     assert cicmd.threshold([cicmd.compare(scan[1:], base, lines=diff)], "new_code") == []
     assert cicmd.threshold([cicmd.compare(scan, base, lines={})], "new_code") == []      # a diff that touches none of them
+    # No base run but the diff known: judged on the changed lines alone. A problem on a changed line is the change's and
+    # can fail the gate; one on untouched lines is not; nothing is worse or no longer reported.
+    alone = cicmd.compare(scan, None, lines=diff)
+    assert (alone["compared"], alone["judged_by"], [f["id"] for f in alone["new"]], alone["worse"], alone["gone"]) == \
+        (True, "changed_lines", ["n", "p"], [], [])
+    assert len(cicmd.threshold([alone], "new_code")) == 1 and cicmd.threshold([cicmd.compare(scan, None, lines={})], "any") == []
 
 
 def run_compare(*args):
@@ -237,7 +243,7 @@ def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path, monkeypa
     assert "### CodeCop · 1 new · 1 worse · 2 verified fixes" in body and "`abc1234` vs `main` scan of `base000` · 3 call sites in scope of 40 · cost $1.25" in body
     assert "| Q-003 | high | `app/x\\|y.py:10` `fn_n` | Slow query Q-003 | Fixed: reads 10% of the rows |" in body
     assert "| Q-002 | high | `app/store.py:10` `fn_b` | 1.0K rows of 100.0K (1.0%), 80.0K bytes | 90.0K rows of 100.0K (90%), 80.0K bytes | 90.0x rows |" in body
-    assert "3 of 40 call sites (2 in 2 changed files, 1 reached from 1 changed functions)" in body
+    assert "Scanned what this change touches" not in body and "No longer reported" not in body, "the comment is short: the console has the rest"
     assert "Agent cost $1.25, billed to the API key." in body and "est." not in body, "an API key was billed: not an estimate"
     assert "--fail-on" not in body
     result = json.loads(js.read_text())
@@ -259,6 +265,16 @@ def test_ci_compare_writes_the_comment_and_sets_the_exit_code(tmp_path, monkeypa
     # Nothing new, nothing worse: one short comment, exit 0 even with a threshold.
     clean = run_compare(repo, "--out", head, "--base-out", base, "--fail-on", "any")
     assert clean.exit_code == 0 and "### CodeCop · No new findings" in clean.output
+    assert "Not complete" not in clean.output
+    # A step of the scan that could not finish (a full disk in the baseline pass) is said in the comment, not hidden.
+    from codecop import crashlog
+    crashlog.mark(head, "baseline pass", "stopped (exit 1): OSError: [Errno 28] No space left on device")
+    stopped = run_compare(repo, "--out", head, "--base-out", base, "--markdown", md, "--json", js, "--quiet")
+    assert "**Not complete:** 1 step of the scan could not finish (baseline pass: stopped (exit 1): OSError: [Errno 28] No space " \
+           "left on device)." in md.read_text()
+    assert json.loads(js.read_text())["incomplete"] == [{"step": "baseline pass", "reason": "stopped (exit 1): OSError: [Errno 28] "
+                                                          "No space left on device"}] and stopped.exit_code == 0
+    (head / crashlog.INCOMPLETE_FILE).unlink()
     # A function that gives a different result than before is a question: counted in the heading, never a failure. One
     # with no difference found is not mentioned anywhere; one the author marks intended is not asked about.
     ex = {"input": "'1,5'", "old": "1.5", "new": "15.0", "old_raised": False, "new_raised": False}
@@ -551,3 +567,66 @@ def test_action_and_example_parse_and_agree():
     required = {name for name, spec in action["inputs"].items() if spec.get("required")}
     assert required <= set(uses["with"]) <= set(action["inputs"])
     assert next(s for s in steps if "checkout" in str(s.get("uses")))["with"]["fetch-depth"] == 0
+
+
+def test_changed_since_narrows_the_other_kinds_to_what_the_change_reaches(tmp_path):
+    """A pull request's scope for the other kinds of finding (changed.kind_scope): a site in a changed file, in a function
+    the changed code calls, in a function that calls the changed code (a finding at a wrapper lists its callers), and every
+    other site of those files; an unrelated file's sites are left out. A change of no code file builds no call graph."""
+    root = tmp_path / "repo"
+    files = {
+        "app/helper.py": "from app.low import fetch\n\n\ndef helper(x):\n    return fetch(x)\n",
+        "app/low.py": "def fetch(x):\n    return x.read()\n\n\ndef other(y):\n    return y.read()\n",
+        "app/caller.py": "from app.helper import helper\n\n\ndef caller(z):\n    return helper(z)\n",
+        "app/far.py": "def far(w):\n    return w.read()\n",
+        "README.md": "notes\n",
+    }
+    sample_pr_repo.write(root, files)
+    sample_pr_repo.git(root, "init", "-q", "-b", "main")
+    sample_pr_repo.git(root, "add", "-A")
+    sample_pr_repo.git(root, "commit", "-qm", "base")
+    sample_pr_repo.git(root, "checkout", "-q", "-b", "feature")
+    sample_pr_repo.write(root, {"app/helper.py": files["app/helper.py"].replace("return fetch(x)", "return fetch(x) or None")})
+    sample_pr_repo.git(root, "commit", "-qam", "change")
+
+    def site(i, file, line):
+        return {"id": i, "file": file, "line": line, "language": "python"}
+    inv = {"call_sites": [], "tables": [], "kinds": {
+        "llm": {"sites": [site("h", "app/helper.py", 5), site("lo", "app/low.py", 2), site("lo2", "app/low.py", 6),
+                          site("ca", "app/caller.py", 5), site("fa", "app/far.py", 2)]},
+        "ui": {"sites": [site("u", "app/far.py", 2)]}}}
+    changed.clear()
+    try:
+        scope = changed.activate(root, inv, "main")
+        assert scope["kind_site_ids"] == {"llm": ["ca", "h", "lo", "lo2"]}, "ui reads the change itself: not narrowed"
+        from codecop.kinds import Context
+        assert [s["id"] for s in Context(root=root, out_dir=tmp_path, kind="llm", inventory=inv).sites()] == ["h", "lo", "lo2", "ca"]
+        assert [s["id"] for s in Context(root=root, out_dir=tmp_path, kind="ui", inventory=inv).sites()] == ["u"]
+        # a kind's candidates (one that also reads the query sites): kept when a file they cite is in scope
+        cands = [{"id": "a", "file": "app/far.py"}, {"id": "b", "file": "app/far.py", "via": {"file": "app/helper.py"}}, {"id": "c"}]
+        assert [c["id"] for c in changed.kind_candidates("llm", cands)] == ["b", "c"]
+        assert changed.kind_candidates("ui", cands) == cands
+        # the context layer reads the size of the loops the change reaches only (a loop left out is read when asked)
+        from codecop import context
+        assert not context._in_scope({"members": [{"site_id": "q9"}], "loops": [{"file": "app/far.py"}]})
+        assert context._in_scope({"members": [{"site_id": "q9"}], "loops": [{"file": "app/caller.py"}]})
+        assert context._scope_key().startswith(scope["base"])
+        assert "kind_site_ids" not in changed.stamp({})["scope"] and changed.stamp({})["scope"]["kind_sites"] == {"llm": 4}
+    finally:
+        changed.clear()
+    assert [s["id"] for s in __import__("codecop.kinds", fromlist=["Context"]).Context(
+        root=root, out_dir=tmp_path, kind="llm", inventory=inv).sites()] == ["h", "lo", "lo2", "ca", "fa"], "a full scan: every site"
+
+    # docs only: nothing in scope, and the call graph is never built
+    sample_pr_repo.git(root, "checkout", "-q", "-b", "docs", "main")
+    sample_pr_repo.write(root, {"README.md": "more notes\n"})
+    sample_pr_repo.git(root, "commit", "-qam", "docs")
+    built = []
+    real = changed.graph
+    changed.graph = lambda *a, **k: built.append(1) or real(*a, **k)
+    try:
+        scope = changed.activate(root, inv, "main")
+        assert scope["kind_site_ids"] == {"llm": []} and scope["call_graph"] and built == []
+    finally:
+        changed.graph = real
+        changed.clear()

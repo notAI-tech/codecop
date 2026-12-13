@@ -128,19 +128,26 @@ def _path_of(e, consts: dict, rel: str):
 
 
 def python_sites(root: Path, files: list[str]) -> list[dict]:
+    from ... import filecache
     out: list[dict] = []
+    # the one thing a file's sites read outside it: the size of a file its code parses (looked up again before reuse)
+    probes = {"setup.file_facts": lambda rel, path: _file_facts(Path(root), rel, path)}
+
+    def one(rel: str, src: str) -> list[dict]:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError):
+            return []
+        try:
+            return _file(Path(root), rel, src, tree)
+        except RecursionError:
+            return []
+
     for rel in files:
         src = read_text(Path(root) / rel)
         if not src or not TRIGGER.search(src):
             continue
-        try:
-            tree = ast.parse(src)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        try:
-            out.extend(_file(Path(root), rel, src, tree))
-        except RecursionError:
-            continue
+        out.extend(filecache.cached("setup.py.file", rel, src, lambda rel=rel, src=src: one(rel, src), probes=probes))
     return out
 
 
@@ -272,7 +279,8 @@ def _file(root: Path, rel: str, src: str, tree) -> list[dict]:
         code = lines[ln - 1].strip()[:160] if 0 < ln <= len(lines) else ""
         loop = loop_of(n, fn)
         if what.startswith("file.") and shape.get("path"):
-            shape.update(_file_facts(root, rel, shape["path"]))
+            from ... import filecache
+            shape.update(filecache.probe("setup.file_facts", lambda r, p: _file_facts(root, r, p), rel, shape["path"]))
         expr = src_expr = ""
         if state == "snippet":
             # level b: the constructor as the code writes it (lifted with the class or constant it names, lift.py)

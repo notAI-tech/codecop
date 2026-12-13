@@ -73,7 +73,13 @@ def cmd_local(args) -> int:
                      engine=args.engine, out=args.out, audit_exec=args.audit_exec,
                      git_credential_stdin=args.git_credential_stdin, prove_bundle=args.prove,
                      prove_command=shlex.split(args.command) if args.command else None, paths=args.path or [],
-                     map_steps=args.map)
+                     map_steps=args.map, change=args.change, proofs_file=args.proofs,
+                     proof={"mode": "off" if args.no_proof else "required" if args.require_proof else "report",
+                            "only_codecop_proof": bool(args.only_codecop_proof),
+                            **({"required": [x.strip() for x in args.required.split(",") if x.strip() and x.strip() != "none"]}
+                               if args.required is not None else {})},
+                     pick_file=args.pick, history_state_file=args.history_state, learnings_file=args.learnings,
+                     file_cache_file=args.file_cache)
 
 
 def cmd_gateway(args) -> int:
@@ -144,6 +150,24 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--map", default=None, help="a map job (`codecop arch`): '' free, or the paid steps (areas,lines,values)")
     r.add_argument("--pr", type=int, help="scan this pull request (GitHub URL) against the default branch")
     r.add_argument("--ref", help="branch or ref to scan (default: the remote's HEAD)")
+    r.add_argument("--change", metavar="BRANCH", help="check this branch's change against the default branch, like a pull "
+                                                      "request's check (no pull request needed)")
+    r.add_argument("--proofs", metavar="FILE", help="with --pr or --change: the proof records that came with the change, one "
+                                                    "a line (the CLI's prove/records.jsonl); no file: none came. A line saying `by: codecop` is "
+                                                    "not taken from a file: CodeCop runs that row again")
+    r.add_argument("--require-proof", action="store_true", help="the check fails while a changed item CodeCop can prove has no proof (approved, not-needed and not-checked rows never fail it)")
+    r.add_argument("--no-proof", action="store_true", help="no proof step (proof on pull requests: off)")
+    r.add_argument("--required", metavar="LIST", help="comma-separated: the asks that fail the check when proof is required and they "
+                                                      "are not answered (query_figures, event_loop, pattern, timeout, per_item, filter, case, long_run; \"none\")")
+    r.add_argument("--pick", metavar="FILE", help="with --proofs: the questions an agent picked for this base and head, as JSON "
+                                                  "({base, head, rows}); the proof step uses them instead of asking a model")
+    r.add_argument("--learnings", metavar="FILE", help="the project's learnings as the console seeds a job with them (a JSON list "
+                                                         "in the CLI's form, `codecop learn list --json`): expected values and notes")
+    r.add_argument("--history-state", metavar="FILE", help="a full scan: the fix-history state an earlier job returned (its "
+                                                            "history_state.json), carried as the console would carry it")
+    r.add_argument("--file-cache", metavar="FILE", help="a scan or pull request: the per-file discovery cache an earlier scan "
+                                                         "returned (out/filecache/filecache.json.gz), carried as the console would carry it")
+    r.add_argument("--only-codecop-proof", action="store_true", help="only CodeCop's own proof counts: a recording or an answer the agent made is not done")
     r.add_argument("--free", action="store_true", help="no agent: rules, the advisor and sandbox proof only")
     r.add_argument("--budget", type=float, default=None, help="agent budget in US dollars (estimate)")
     r.add_argument("--engine", default="auto")

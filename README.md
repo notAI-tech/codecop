@@ -35,6 +35,16 @@ Each finding ends in one of four states: Fixed, Problem found, no fix yet, Could
 
 ## With a coding agent
 
+In Claude Code, while the agent builds:
+
+1. Install the CLI: `pipx install codecop`.
+2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
+   `/plugin install codecop@codecop` (or `claude mcp add codecop -- codecop mcp` and `codecop skill install`).
+3. Build as usual: the agent asks CodeCop what the change must prove and proves it on your working tree.
+4. Optionally `codecop login`, for the console.
+
+Other commands:
+
 ```sh
 codecop scan .                          # the whole repository
 codecop scan . --changed-since main     # what a branch changes
@@ -42,8 +52,8 @@ codecop mcp --print-config              # evidence for the agent over MCP (Claud
 codecop ci compare . --base-branch main # new and worse findings against the base branch, for CI
 ```
 
-`codecop mcp` is a local, read-only MCP server over the last scan: what production runs most, what a change measured
-in the sandbox, what a table holds. See [docs/mcp.md](docs/mcp.md). For GitHub Actions, see
+`codecop mcp` is a local MCP server on the repository: what a change must prove and its proof, what production runs
+most (from the last scan), what a change measured in the sandbox, what a table holds. See [docs/mcp.md](docs/mcp.md). For GitHub Actions, see
 [docs/ci-github-actions.md](docs/ci-github-actions.md).
 
 ## In this repository

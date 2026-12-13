@@ -92,6 +92,20 @@ def sites(root: Path, by_lang: dict, log=None, max_callers: int = 50) -> list[di
 EXCEPT_BARE = re.compile(r"(?m)^(\s*except\*?\s+)([\w.]+(?:\s*,\s*[\w.]+)+)\s*:")
 
 
+_SCOPES = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _walk(node):
+    """`ast.walk(node)`, in the same order. The nodes of a module, a class or a function are listed once and kept on the
+    node: the readers below walk the same function for every name and every call they follow."""
+    if isinstance(node, _SCOPES):
+        got = node.__dict__.get("_nodes")
+        if got is None:
+            got = node._nodes = tuple(ast.walk(node))
+        return got
+    return ast.walk(node)
+
+
 class Repo:
     """Parsed files on demand, and dotted module names to files."""
 
@@ -125,10 +139,13 @@ class Repo:
                 if cand in self._set:
                     return cand
             return ""
-        tail = dotted.replace(".", "/")
-        hits = [f for f in self.files if f.endswith(f"{tail}.py") or f.endswith(f"{tail}/__init__.py")]
-        hits = [f for f in hits if f == f"{tail}.py" or f == f"{tail}/__init__.py" or f.endswith(f"/{tail}.py") or f.endswith(f"/{tail}/__init__.py")]
-        return hits[0] if len(hits) == 1 else ""
+        found = self.__dict__.setdefault("_by_dotted", {})       # asked for every import of every call it follows: once each
+        if dotted not in found:
+            tail = dotted.replace(".", "/")
+            hits = [f for f in self.files if f.endswith(f"{tail}.py") or f.endswith(f"{tail}/__init__.py")]
+            hits = [f for f in hits if f == f"{tail}.py" or f == f"{tail}/__init__.py" or f.endswith(f"/{tail}.py") or f.endswith(f"/{tail}/__init__.py")]
+            found[dotted] = hits[0] if len(hits) == 1 else ""
+        return found[dotted]
 
     @property
     def _set(self):
@@ -141,8 +158,9 @@ class _Mod:
     def __init__(self, repo: Repo, rel: str, src: str, tree):
         self.repo, self.rel, self.src, self.tree = repo, rel, src, tree
         self.al = _Aliases(tree)
+        self._has: dict[str, bool] = {}
         self.parents: dict = {}
-        for p in ast.walk(tree):
+        for p in _walk(tree):
             for c in ast.iter_child_nodes(p):
                 self.parents[c] = p
         self.consts: dict[str, ast.expr] = {}
@@ -158,13 +176,20 @@ class _Mod:
             elif isinstance(st, ast.ClassDef):
                 self.classes[st.name] = st
         self.imports: dict[str, tuple[str, str, int]] = {}      # local name -> (module, attr, level)
-        for n in ast.walk(tree):
+        for n in _walk(tree):
             if isinstance(n, ast.ImportFrom):
                 for a in n.names:
                     self.imports[a.asname or a.name] = (n.module or "", a.name, n.level or 0)
             elif isinstance(n, ast.Import):
                 for a in n.names:
                     self.imports[a.asname or a.name.split(".")[0]] = (a.name if a.asname else a.name.split(".")[0], "", 0)
+
+    def has(self, word: str) -> bool:
+        """Whether the file's text holds `word`: asked for every call of the file, searched once."""
+        got = self._has.get(word)
+        if got is None:
+            got = self._has[word] = word in self.src
+        return got
 
     def chain(self, n):
         p = self.parents.get(n)
@@ -264,7 +289,7 @@ def _init_set(m, e):
     cls = m.class_of(e)
     if cls is None:
         return None
-    sets = [a for a in ast.walk(cls) if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None and any(
+    sets = [a for a in _walk(cls) if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None and any(
         isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr == e.attr
         for t in (a.targets if isinstance(a, ast.Assign) else [a.target]))]
     fn = m.func_of(sets[0]) if len(sets) == 1 else None
@@ -304,7 +329,7 @@ def _write_index(m, fn) -> dict:
     if id(fn) in cache:
         return cache[id(fn)]
     by: dict[str, list] = {}
-    for n in ast.walk(fn):
+    for n in _walk(fn):
         if not getattr(n, "lineno", 0):
             continue
         for name, w in _writes_of(n):
@@ -448,7 +473,7 @@ class Render:
         """An expression the reader does not follow: changing per call when it reads a parameter or a local of the
         function (a comprehension over the request, a call on it), else not read."""
         w = self.m.where(e)
-        names = {n.id for n in ast.walk(e) if isinstance(n, ast.Name)}
+        names = {n.id for n in _walk(e) if isinstance(n, ast.Name)}
         if names & (self.params | set(self.bind)) or any(self._writes(n) for n in names if n not in ("self", "cls")):
             if self._same_expr(e):
                 return P.same(ast.unparse(e)[:80], w)
@@ -464,7 +489,7 @@ class Render:
             return False
         if isinstance(e, ast.Call) and self._loads_config(e):
             return True
-        names = {n.id for n in ast.walk(e) if isinstance(n, ast.Name)} - BUILTIN_NAMES - {"self", "cls"}
+        names = {n.id for n in _walk(e) if isinstance(n, ast.Name)} - BUILTIN_NAMES - {"self", "cls"}
         names = {n for n in names if self._writes(n) or n in self.params or n in self.bind}
         return bool(names) and all(self._same_name(n, depth + 1) for n in names)
 
@@ -476,7 +501,7 @@ class Render:
 
     def _fixed(self, e, depth: int = 0) -> bool:
         """No value that changes per call: constants, module names, builtins, and locals set only from such values."""
-        for n in ast.walk(e):
+        for n in _walk(e):
             if not isinstance(n, ast.Name) or n.id in BUILTIN_NAMES:
                 continue
             if n.id in self.params or n.id in self.bind:
@@ -496,7 +521,7 @@ class Render:
             return True
         got = _repo_def(self.m, call.func) if isinstance(call.func, ast.Name) else None
         return got is not None and any(isinstance(n, ast.Call) and LOADERS.match(got[0].al.resolve(n.func) or ast.unparse(n.func))
-                                       for n in ast.walk(got[1]))
+                                       for n in _walk(got[1]))
 
     def _first_item(self, e) -> list[P.Part] | None:
         """The first of a fixed list (`for model in ["a", "b"]`, `for model in MODELS`)."""
@@ -526,7 +551,7 @@ class Render:
                     first = self._first_item(val) if self.work.get("defaults") else None
                     return first if first is not None else P.var(name, w)      # a model tried first, then fallbacks
                 # in a loop: built across turns, unless set afresh from values that do not read it (`prompt = build(x)` in a retry loop)
-                fresh = verb == "set" and not any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(val))
+                fresh = verb == "set" and not any(isinstance(n, ast.Name) and n.id == name for n in _walk(val))
                 piece = P.var(f"{name} (built in a loop)", self.m.where(st)) if not fresh and _in_loop(self.m, st, self.fn) else None
                 if verb == "set":
                     out = piece or self._before(st, self.text, val)
@@ -736,7 +761,7 @@ class Render:
         for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
             if d is not None:
                 bind.setdefault(a.arg, Render(m, None, 10**9, {}, self.depth + 1, self.work).text(d))
-        rets = [r for r in ast.walk(fn) if isinstance(r, ast.Return) and r.value is not None and m.func_of(r) is fn]
+        rets = [r for r in _walk(fn) if isinstance(r, ast.Return) and r.value is not None and m.func_of(r) is fn]
         tried = [r for r in rets if not any(isinstance(a, ast.ExceptHandler) for a in m.chain(r))]
         rets = tried or rets        # a value returned when the work failed (`except: return "{}"`) does not stand for it
         if not rets:
@@ -777,11 +802,15 @@ class Render:
     def json_of(self, e) -> list[P.Part]:
         """A dict or list literal sent as JSON (tools, a schema): fixed when every leaf is."""
         w = self.m.where(e)
-        try:
-            import json
-            return P.lit(json.dumps(ast.literal_eval(e)), w)
-        except (ValueError, SyntaxError, TypeError, RecursionError):
-            pass
+        done = e.__dict__.get("_json")       # the literal's JSON text, kept on the node: a named constant is read at every use
+        if done is None:
+            try:
+                import json
+                done = e._json = json.dumps(ast.literal_eval(e))
+            except (ValueError, SyntaxError, TypeError, RecursionError):
+                done = e._json = False
+        if done is not False:
+            return P.lit(done, w)
         leaves, named = [], []
         for v in (e.values if isinstance(e, ast.Dict) else getattr(e, "elts", [])):
             got = self.text(v)
@@ -798,7 +827,7 @@ class Render:
         """The text of a prompt file read by a fixed path (`Path(__file__).parent / "x.md"`, `open("prompts/x.txt")`)."""
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "open" and e.args:
             e = e.args[0]
-        bits = [n.value for n in ast.walk(e) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        bits = [n.value for n in _walk(e) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
         if not bits:
             if isinstance(e, ast.Name):
                 for verb, _st, val in self._writes(e.id):
@@ -870,7 +899,7 @@ class Render:
         out: list[P.Message] = []
         for verb, st, val in writes:
             if verb in ("set", "first") and _in_loop(self.m, st, self.fn) and \
-                    not any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(val)):
+                    not any(isinstance(x, ast.Name) and x.id == name for x in _walk(val)):
                 out = self._before(st, self.messages, val) if verb == "set" else \
                     self._before(st, self._passed, val) or [P.Message("history", P.var(name, self.m.where(st)))]
                 continue        # set again on each turn from other values: what it is set to
@@ -948,6 +977,19 @@ BUILDER = re.compile(r"(?i)(payload|body|request|params|kwargs|args|options)\w*$
 FOREIGN: dict = {}
 
 
+def _key_sets(fn) -> dict:
+    """Every `name["key"] = value` of a function, by name, in the order its nodes are walked: built once per function."""
+    got = fn.__dict__.get("_key_sets")
+    if got is None:
+        got = fn._key_sets = {}
+        for n in _walk(fn):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript):
+                t = n.targets[0]
+                if isinstance(t.value, ast.Name) and isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str):
+                    got.setdefault(t.value.id, []).append((n.lineno, t.slice.value, n.value))
+    return got
+
+
 def _dict_fields(r: Render, e) -> dict:
     """The keys of a request dict (`json=payload`): a dict literal, or a local built as one and then set key by key."""
     if isinstance(e, ast.Call) and (ast.unparse(e.func).split(".")[-1][:1].isupper() or ast.unparse(e.func) == "dict"):
@@ -972,12 +1014,12 @@ def _dict_fields(r: Render, e) -> dict:
         got = _repo_def(r.m, e.func)      # `await self._build_payload(prompt)`: the dict a builder of the repository returns
         if got is not None:
             hm, hfn = got
-            rets = [n.value for n in ast.walk(hfn) if isinstance(n, ast.Return) and n.value is not None]
+            rets = [n.value for n in _walk(hfn) if isinstance(n, ast.Return) and n.value is not None]
             if len(rets) == 1:
                 ret = rets[0]
                 cls = hm.class_of(hfn)
                 if isinstance(ret, ast.Attribute) and isinstance(ret.value, ast.Name) and ret.value.id == "self" and cls is not None:
-                    sets = [a for a in ast.walk(cls) if isinstance(a, ast.Assign) and any(isinstance(t, ast.Attribute) and isinstance(
+                    sets = [a for a in _walk(cls) if isinstance(a, ast.Assign) and any(isinstance(t, ast.Attribute) and isinstance(
                         t.value, ast.Name) and t.value.id == "self" and t.attr == ret.attr for t in a.targets)]
                     if len(sets) == 1:      # `return self.generation_config`, set once in the class
                         ret, hfn = sets[0].value, hm.func_of(sets[0]) or hfn
@@ -999,11 +1041,9 @@ def _dict_fields(r: Render, e) -> dict:
                     out = _dict_fields(r, _unser(val))
         finally:
             busy.discard((id(r.fn), e.id))
-        for n in ast.walk(r.fn):
-            if isinstance(n, ast.Assign) and n.lineno < r.at and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript):
-                t = n.targets[0]
-                if isinstance(t.value, ast.Name) and t.value.id == e.id and isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str):
-                    out[t.slice.value] = n.value
+        for line, key, val in _key_sets(r.fn).get(e.id, ()):
+            if line < r.at:
+                out[key] = val
         return out
     return {}
 
@@ -1128,6 +1168,11 @@ def _api(m: _Mod, call: ast.Call) -> tuple[str, str]:
     if isinstance(par, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and call in par.decorator_list:
         return "", ""           # `@app.post("/api/chat")`: the program's own route, which serves requests rather than sends them
     r = None
+    if not HTTPISH.search(ast.unparse(f)) and (call.args or call.keywords):
+        # every URL rule below needs a function named like a send or a request body: a call with neither is no model
+        # request, and reading each of its arguments as text (through the repository's functions) is the slow part
+        if _payload(Render(m, m.func_of(call), call.lineno), call) is None:
+            return "", ""
     urlish = [a for a in list(call.args) + [k.value for k in call.keywords if k.arg in ("url", "path", "endpoint", None)]
               if isinstance(a, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute, ast.Call))]
     for a in urlish:
@@ -1191,7 +1236,7 @@ def _opaque_dict(r: "Render", v) -> bool:
         return False
     kw = r.fn.args.kwarg.arg
     for verb, st, val in r._writes(v.id):
-        if verb == "set" and kw in {n.id for n in ast.walk(val) if isinstance(n, ast.Name)} and \
+        if verb == "set" and kw in {n.id for n in _walk(val) if isinstance(n, ast.Name)} and \
                 isinstance(val, (ast.Call, ast.DictComp, ast.Name)):
             return True
     return False
@@ -1209,7 +1254,7 @@ def _held_urls(r: "Render", a) -> list[str]:
         exprs += [val for verb, st, val in r._writes(a.id) if verb == "set"]
     keys, attrs = set(), set()
     for e in exprs:
-        for n in ast.walk(e):
+        for n in _walk(e):
             if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("self", "cls"):
                 attrs.add(n.attr)
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and n.args \
@@ -1223,7 +1268,7 @@ def _held_urls(r: "Render", a) -> list[str]:
     family = [c for c in r.m.classes.values() if c.name in names or any(isinstance(b, ast.Name) and b.id == cls.name for b in c.bases)]
     out = []
     for c in family:
-        for n in ast.walk(c):
+        for n in _walk(c):
             vals = []
             if isinstance(n, ast.Dict):
                 vals = [v for k, v in zip(n.keys, n.values) if isinstance(k, ast.Constant) and k.value in keys]
@@ -1307,7 +1352,7 @@ def _keeps(m: _Mod, call: ast.Call, depth: int = 0) -> bool:
     if got is None or depth > 2:
         return False
     hm, hfn = got
-    for n in ast.walk(hfn):
+    for n in _walk(hfn):
         if isinstance(n, ast.Call) and (SEND.search(ast.unparse(n.func)) or HTTPISH.search(ast.unparse(n.func)) or _api_name(hm, n)):
             return False
         if isinstance(n, ast.Call) and n is not call and _repo_def(hm, n.func) is not None and not _keeps(hm, n, depth + 1):
@@ -1343,7 +1388,7 @@ def _sends_of(m: _Mod, fn, call: ast.Call) -> list:
     if fn is None or not (isinstance(st, ast.Assign) and st.value is call and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)):
         return []
     name = st.targets[0].id
-    return sorted((n for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno > call.lineno and SEND.search(ast.unparse(n.func))
+    return sorted((n for n in _walk(fn) if isinstance(n, ast.Call) and n.lineno > call.lineno and SEND.search(ast.unparse(n.func))
                    and any(isinstance(a, ast.Name) and a.id == name for a in n.args)), key=lambda n: n.lineno)
 
 
@@ -1354,7 +1399,7 @@ def _helper_send(m: _Mod, call: ast.Call):
     if got is None:
         return None
     hm, hfn = got
-    sends = sorted((n for n in ast.walk(hfn) if isinstance(n, ast.Call) and SEND.search(ast.unparse(n.func))
+    sends = sorted((n for n in _walk(hfn) if isinstance(n, ast.Call) and SEND.search(ast.unparse(n.func))
                     and not (isinstance(n.func, ast.Attribute) and n.func.attr == "Request")), key=lambda n: n.lineno)
     return (hm, hfn, sends[0]) if sends else None
 
@@ -1385,7 +1430,7 @@ def _unique_method(m: _Mod, f):
     hm = repo.mod(hits[0])
     if hm is None:
         return None
-    fn = next((n for n in ast.walk(hm.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == f.attr), None)
+    fn = next((n for n in _walk(hm.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == f.attr), None)
     return (hm, fn) if fn is not None else None
 
 
@@ -1621,7 +1666,7 @@ def _request(r: Render, m: _Mod, call: ast.Call, api: str, how: str) -> dict:
             model = mm.group(1) if mm else model
     cap_key = next((k for k in CAP_KEYS if k in fields), "")
     cap = _int(own.get(cap_key, r), fields[cap_key]) if cap_key else None
-    given = {n.id for k in ("model", cap_key) if k and k in fields and k not in own for n in ast.walk(fields[k]) if isinstance(n, ast.Name)}
+    given = {n.id for k in ("model", cap_key) if k and k in fields and k not in own for n in _walk(fields[k]) if isinstance(n, ast.Name)}
     if isinstance(cfg, ast.Name):
         given.add(cfg.id)       # a config object the caller hands in: its limit and options are the caller's
     r.knobs = given & r.params
@@ -1673,7 +1718,7 @@ def _agent_sdk(m: _Mod, call: ast.Call):
     f = call.func
     if isinstance(f, ast.Attribute) and f.attr == "query":
         held = ast.unparse(f.value)
-        for n in ast.walk(m.tree):      # `async with ClaudeSDKClient(options=o) as client:` / `self.client = ClaudeSDKClient(o)`
+        for n in _walk(m.tree):      # `async with ClaudeSDKClient(options=o) as client:` / `self.client = ClaudeSDKClient(o)`
             pairs = [(it.optional_vars, it.context_expr) for it in n.items] if isinstance(n, (ast.With, ast.AsyncWith)) else \
                 [(t, n.value) for t in n.targets] if isinstance(n, ast.Assign) else []
             for tgt, val in pairs:
@@ -1706,7 +1751,7 @@ def _agent_request(r: Render, m: _Mod, prompt, opts) -> dict:
         cap_e = ast.Constant(int(cap_e.value))
     tkeys = [k for k in ("thinking", "max_thinking_tokens", "effort") if k in fields]
     thinking = [k for k in tkeys if not _think_off(m, fields[k])]
-    r.knobs = {n.id for k in ("model",) if k in fields for n in ast.walk(fields[k]) if isinstance(n, ast.Name)} & r.params
+    r.knobs = {n.id for k in ("model",) if k in fields for n in _walk(fields[k]) if isinstance(n, ast.Name)} & r.params
     of = fields.get("output_format")
     return {"msgs": msgs, "model": _model_of(r, fields["model"]) if "model" in fields else "", "cap": _int(r, cap_e) if cap_e is not None else None,
             "cap_key": AGENT_CAP if cap_e is not None else "", "cap_given": cap_e is not None, "structured": ["output_format"] if of is not None else [],
@@ -1734,7 +1779,7 @@ def _lc_name(m: _Mod, f) -> str:
 
 
 def _lc_typed(m: _Mod, ann) -> bool:
-    return ann is not None and any(LC_MODEL.match(_lc_name(m, n)) for n in ast.walk(ann) if isinstance(n, ast.Name))
+    return ann is not None and any(LC_MODEL.match(_lc_name(m, n)) for n in _walk(ann) if isinstance(n, ast.Name))
 
 
 def _lc_obj(m: _Mod, fn, e, at: int, depth: int = 0):
@@ -1782,7 +1827,7 @@ def _lc_obj(m: _Mod, fn, e, at: int, depth: int = 0):
         target = _repo_def(m, f)
         if target is not None:
             tm, tfn = target
-            for ret in [x for x in ast.walk(tfn) if isinstance(x, ast.Return) and x.value is not None and tm.func_of(x) is tfn]:
+            for ret in [x for x in _walk(tfn) if isinstance(x, ast.Return) and x.value is not None and tm.func_of(x) is tfn]:
                 got = _lc_obj(tm, tfn, ret.value, ret.lineno, depth + 1)
                 if got and got.get("model"):
                     if got.get("ctor") and got["ctor"][1] is tfn:
@@ -1793,7 +1838,7 @@ def _lc_obj(m: _Mod, fn, e, at: int, depth: int = 0):
         return _lc_var(m, fn, e.id, at, depth)
     if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id in ("self", "cls"):
         cls = m.class_of(e)
-        for st in ast.walk(cls) if cls is not None else ():
+        for st in _walk(cls) if cls is not None else ():
             tgt = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else st.target if isinstance(st, ast.AnnAssign) else None
             if isinstance(tgt, ast.Attribute) and tgt.attr == e.attr and isinstance(tgt.value, ast.Name) and tgt.value.id == "self" or \
                     isinstance(st, ast.AnnAssign) and isinstance(tgt, ast.Name) and tgt.id == e.attr and m.parents.get(st) is cls:
@@ -1856,7 +1901,7 @@ def _lc_var(m: _Mod, fn, name: str, at: int, depth: int):
 
 def _lc_param(m: _Mod, fn, arg, depth: int):
     ann = arg.annotation
-    dep = next((n for n in ast.walk(ann) if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "Depends"
+    dep = next((n for n in _walk(ann) if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "Depends"
                 and n.args), None) if ann is not None else None
     if dep is not None:         # `llm: Annotated[BaseChatModel, Depends(get_llm)]`: what the dependency returns
         got = _lc_obj(m, fn, ast.copy_location(ast.Call(func=dep.args[0], args=[], keywords=[]), dep), fn.lineno, depth + 1)
@@ -1881,7 +1926,7 @@ def _lc_caller_arg(m: _Mod, fn, pname: str, depth: int):
         cm = m.repo.mod(rel) if fn.name in texts[rel] else None
         if cm is None:
             continue
-        for call in ast.walk(cm.tree):
+        for call in _walk(cm.tree):
             if not isinstance(call, ast.Call):
                 continue
             args = call.args
@@ -2095,7 +2140,7 @@ def _li_obj(m: _Mod, fn, e, depth: int = 0) -> dict | None:
 
 def _li_assigned(m: _Mod, scope, want: str, depth: int, top: bool = False) -> dict | None:
     """The LlamaIndex object a name is set to in a scope (top: the module's own statements, not its functions')."""
-    for st in ast.walk(scope):
+    for st in _walk(scope):
         tgt = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else st.target if isinstance(st, ast.AnnAssign) else None
         if tgt is not None and ast.unparse(tgt) == want and getattr(st, "value", None) is not None:
             if top and m.func_of(st) is not None:
@@ -2108,7 +2153,7 @@ def _li_assigned(m: _Mod, scope, want: str, depth: int, top: bool = False) -> di
 
 def _li_site(m: _Mod, call: ast.Call):
     """(info) when a call runs a LlamaIndex engine or LLM, or builds or inserts into an index whose extractors ask the LLM."""
-    if "llama_index" not in m.src:
+    if not m.has("llama_index"):
         return None
     f = call.func
     if not isinstance(f, ast.Attribute):
@@ -2158,7 +2203,7 @@ def _li_setting(m: _Mod, key: str):
     if key not in setters:      # the files that set it, read once per repository
         setters[key] = [rel for rel in m.repo.files if rel.endswith(".py") and key in (read_text(m.repo.root / rel) or "")]
     for mm in [m] + [x for x in (m.repo.mod(rel) for rel in setters[key] if rel != m.rel) if x]:
-        for st in ast.walk(mm.tree):
+        for st in _walk(mm.tree):
             if isinstance(st, ast.Assign) and len(st.targets) == 1 and ast.unparse(st.targets[0]) == key:
                 if isinstance(st.value, ast.Call):
                     return mm, st.value
@@ -2247,14 +2292,14 @@ def _strands_ctor(m: _Mod, fn, e, depth: int = 0):
         got = _repo_def(m, e.func)
         if got is not None:
             hm, hfn = got
-            rets = [n.value for n in ast.walk(hfn) if isinstance(n, ast.Return) and n.value is not None and hm.func_of(n) is hfn]
+            rets = [n.value for n in _walk(hfn) if isinstance(n, ast.Return) and n.value is not None and hm.func_of(n) is hfn]
             for x in rets:
                 hit = _strands_ctor(hm, hfn, x, depth + 1)
                 if hit:
                     return hit
         return None
     if isinstance(e, ast.Name) and fn is not None:
-        for n in ast.walk(fn):
+        for n in _walk(fn):
             if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == e.id:
                 hit = _strands_ctor(m, m.func_of(n), n.value, depth + 1)
                 if hit:
@@ -2263,7 +2308,7 @@ def _strands_ctor(m: _Mod, fn, e, depth: int = 0):
 
 
 def _strands_site(m: _Mod, call: ast.Call):
-    if "strands" not in m.src:
+    if not m.has("strands"):
         return None
     f, fn = call.func, m.func_of(call)
     if isinstance(f, ast.Attribute) and f.attr in STRANDS_RUN:
@@ -2293,7 +2338,7 @@ def _strands_request(r: Render, m: _Mod, call: ast.Call, got) -> dict:
     mx = akw.get("model")
     mc = mx if isinstance(mx, ast.Call) else None
     if isinstance(mx, ast.Name) and am.func_of(actor) is not None:     # `model = BedrockModel(..)` above it
-        mc = next((n.value for n in ast.walk(am.func_of(actor)) if isinstance(n, ast.Assign) and len(n.targets) == 1
+        mc = next((n.value for n in _walk(am.func_of(actor)) if isinstance(n, ast.Assign) and len(n.targets) == 1
                    and isinstance(n.targets[0], ast.Name) and n.targets[0].id == mx.id and isinstance(n.value, ast.Call)), None)
     if mc is not None and re.search(r"Model$", ast.unparse(mc.func)):
         mkw = _kw(mc)
@@ -2351,18 +2396,18 @@ def _usage(m: _Mod, fn, call: ast.Call, text: bool = False) -> dict:
         target = st.targets[0].id
     if isinstance(st, (ast.With, ast.AsyncWith)):       # `with client.messages.stream(...) as stream:`
         target = next((it.optional_vars.id for it in st.items if isinstance(it.optional_vars, ast.Name)
-                       and any(x is call for x in ast.walk(it.context_expr))), None)
+                       and any(x is call for x in _walk(it.context_expr))), None)
     returns_reply = isinstance(st, ast.Return) and (st.value is call or (isinstance(st.value, ast.Await) and st.value.value is call))
     if target and fn is not None:
         returns_reply = returns_reply or any(isinstance(r, ast.Return) and r.value is not None and _is_reply(r.value, target)
-                                             for r in ast.walk(fn))
+                                             for r in _walk(fn))
     if fn is not None and not returns_reply:        # the reply's text handed back with why it stopped: the caller decides
         returns_reply = any(isinstance(r, ast.Return) and r.value is not None and m.func_of(r) is fn and FINISH.search(ast.unparse(r.value))
-                            for r in ast.walk(fn))
+                            for r in _walk(fn))
     returns_text = fn is not None and not returns_reply and any(
         isinstance(x, ast.Return) and x.value is not None and m.func_of(x) is fn and TEXT_USE.search(ast.unparse(x.value))
-        and (any(y is call for y in ast.walk(x.value)) or target and re.search(rf"\b{re.escape(target)}\b", ast.unparse(x.value)))
-        for x in ast.walk(fn))
+        and (any(y is call for y in _walk(x.value)) or target and re.search(rf"\b{re.escape(target)}\b", ast.unparse(x.value)))
+        for x in _walk(fn))
     return {"finish_checked": P.finish_checked(body, FINISH) or _checked_by_helper(m, fn), "text_used": bool(TEXT_USE.search(after)), "parsed": bool(PARSE.search(after)),
             "returns_reply": returns_reply, "returns_text": returns_text, "reply_name": target or "", "on_cut": _on_cut(m, fn, call), "json": _json_text(m, fn, call, target, text)}
 
@@ -2373,17 +2418,17 @@ def _json_text(m: _Mod, fn, call, target, text: bool = False) -> dict | None:
     if fn is None or not isinstance(call, ast.Call):
         return None
     lines = m.src.splitlines()
-    for n in sorted((x for x in ast.walk(fn) if isinstance(x, ast.Call) and getattr(x, "lineno", 0) >= call.lineno and x is not call),
+    for n in sorted((x for x in _walk(fn) if isinstance(x, ast.Call) and getattr(x, "lineno", 0) >= call.lineno and x is not call),
                     key=lambda x: (x.lineno, x.col_offset)):
         callee = ast.unparse(n.func)
         if not n.args or not (J.is_json_call(callee) or _parse_helper(m, n.func)) or _asks_model(m, n.func):
             continue
-        if n.lineno == call.lineno and not any(x is call for x in ast.walk(n.args[0])):
+        if n.lineno == call.lineno and not any(x is call for x in _walk(n.args[0])):
             continue
         before = "\n".join(lines[fn.lineno - 1:n.lineno - 1])
         arg = ast.unparse(n.args[0])
         seen = arg + " " + J.assignments(before, set(re.findall(r"\b[A-Za-z_]\w*\b", arg)[:6]))
-        if not (any(x is call for x in ast.walk(n.args[0])) or (target and re.search(rf"\b{re.escape(target)}\b", seen)) or TEXT_USE.search(seen)):
+        if not (any(x is call for x in _walk(n.args[0])) or (target and re.search(rf"\b{re.escape(target)}\b", seen)) or TEXT_USE.search(seen)):
             continue
         got = J.info(m.rel, n.lineno, arg, before, "", callee, target or "", text)
         if got is not None:
@@ -2393,7 +2438,7 @@ def _json_text(m: _Mod, fn, call, target, text: bool = False) -> dict | None:
 
 def _checked_by_helper(m: _Mod, fn) -> bool:
     """Why the reply stopped handed to a function of the repository that tests it (`validate(text, reply.stop_reason)`)."""
-    for n in ast.walk(fn) if fn is not None else []:
+    for n in _walk(fn) if fn is not None else []:
         if isinstance(n, ast.Call) and any(FINISH.search(ast.unparse(a)) for a in list(n.args) + [k.value for k in n.keywords]):
             got = _repo_def(m, n.func)
             if got is not None and P.finish_checked(ast.get_source_segment(got[0].src, got[1]) or "", FINISH):
@@ -2432,16 +2477,16 @@ def _on_cut(m: _Mod, fn, call: ast.Call, depth: int = 0) -> str:
     if fn is None:
         return ""
     worst = ""
-    for n in ast.walk(fn):
+    for n in _walk(fn):
         if isinstance(n, ast.Call) and getattr(n, "lineno", 0) >= call.lineno and not PARSE_CALL.search(ast.unparse(n.func)) \
                 and depth < 2 and n.args and _parse_helper(m, n.func) and not _asks_model(m, n.func):
             hm, hfn = _repo_def(m, n.func)          # `parse_diagnosis(text)`: a helper of the repository that parses JSON
-            inner = next((x for x in ast.walk(hfn) if isinstance(x, ast.Call) and PARSE_CALL.search(ast.unparse(x.func))), None)
+            inner = next((x for x in _walk(hfn) if isinstance(x, ast.Call) and PARSE_CALL.search(ast.unparse(x.func))), None)
             if inner is None:
                 continue
             got = _on_cut(hm, hfn, ast.Call(func=ast.Name("_"), args=[], keywords=[], lineno=hfn.lineno), depth + 1)
-            tries = [t for t in m.chain(n) if isinstance(t, ast.Try) and any(n in ast.walk(b) for b in t.body) and fn in m.chain(t)]
-            if got == "fails" and tries and not any(isinstance(x, ast.Raise) for h in tries[0].handlers for x in ast.walk(h)):
+            tries = [t for t in m.chain(n) if isinstance(t, ast.Try) and any(n in _walk(b) for b in t.body) and fn in m.chain(t)]
+            if got == "fails" and tries and not any(isinstance(x, ast.Raise) for h in tries[0].handlers for x in _walk(h)):
                 got = "default"     # the helper raises, the caller catches and goes on
             if got == "fails":
                 return "fails"
@@ -2452,12 +2497,12 @@ def _on_cut(m: _Mod, fn, call: ast.Call, depth: int = 0) -> str:
         arg = ast.unparse(n.args[0]) if n.args else ""
         if J.RAW_BODY.search(arg) and not J.REPLY_PATH.search(arg):
             continue        # `json.loads(response["body"].read())`: the response envelope, not the reply's text
-        tries = [a for a in m.chain(n) if isinstance(a, ast.Try) and any(n in ast.walk(b) for b in a.body)]
+        tries = [a for a in m.chain(n) if isinstance(a, ast.Try) and any(n in _walk(b) for b in a.body)]
         tries = [t for t in tries if fn in m.chain(t)]
         if not tries:
             return "fails"
         handled = tries[0]
-        if any(isinstance(x, ast.Raise) for h in handled.handlers for x in ast.walk(h)):
+        if any(isinstance(x, ast.Raise) for h in handled.handlers for x in _walk(h)):
             return "fails"
         worst = "default"
     return worst
@@ -2490,7 +2535,7 @@ def python_sites(root: Path, files: list[str], max_callers: int = 50) -> list[di
         m = repo.mod(rel)
         if m is None:
             continue
-        for call in ast.walk(m.tree):
+        for call in _walk(m.tree):
             if not isinstance(call, ast.Call):
                 continue
             try:
@@ -2590,7 +2635,7 @@ def _class_asks_structure(m: _Mod, fn, call: ast.Call) -> bool:
     for k in call.keywords if not handed else []:      # `client.converse(**kw)`, kw's fields read from a dict handed in
         vals = list(_dict_fields(r, k.value).values()) if k.arg is None else [k.value]
         handed = handed or any(isinstance(n, ast.Name) and n.id in ps and re.search(rf"\b{n.id}\s*(\.get\(|\[)", ast.unparse(v))
-                               for v in vals for n in ast.walk(v))
+                               for v in vals for n in _walk(v))
     if not handed:
         return False
     cls = m.class_of(fn)
@@ -2655,7 +2700,7 @@ def _system_sites(repo: Repo, texts: dict, taken: set) -> list[dict]:
         m = repo.mod(rel)
         if m is None:
             continue
-        for n in ast.walk(m.tree):
+        for n in _walk(m.tree):
             expr, how = None, ""
             if isinstance(n, ast.Call):
                 for k in n.keywords:
@@ -2738,7 +2783,7 @@ def _callers(repo: Repo, texts: dict, wrappers: list[tuple], defs: dict, max_cal
         m = repo.mod(rel)
         if m is None:
             continue
-        for call in ast.walk(m.tree):
+        for call in _walk(m.tree):
             if not isinstance(call, ast.Call):
                 continue
             f = call.func
@@ -2916,7 +2961,7 @@ def _far(repo: Repo, texts: dict, defs: dict, seeds: list) -> None:
     def calls_in(m):
         if m.rel not in calls_of:
             calls_of[m.rel] = [(c.func.attr if isinstance(c.func, ast.Attribute) else c.func.id if isinstance(c.func, ast.Name) else "", c)
-                               for c in ast.walk(m.tree) if isinstance(c, ast.Call)]
+                               for c in _walk(m.tree) if isinstance(c, ast.Call)]
         return calls_of[m.rel]
 
     def callers(k):
@@ -2994,7 +3039,7 @@ def _typed_tie(m: _Mod, fn, call: ast.Call, wm: _Mod, wfn) -> bool:
     if isinstance(v, ast.Call):
         made.append(v)
     elif isinstance(v, ast.Name):
-        for n in ast.walk(fn):
+        for n in _walk(fn):
             if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == v.id for t in n.targets):
                 made.append(n.value)
             elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == v.id:
@@ -3004,7 +3049,7 @@ def _typed_tie(m: _Mod, fn, call: ast.Call, wm: _Mod, wfn) -> bool:
                 made.append(ast.Call(func=a.annotation, args=[], keywords=[]))
     elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "self":
         own = m.class_of(fn)
-        for n in ast.walk(own) if own is not None else []:
+        for n in _walk(own) if own is not None else []:
             if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == v.attr and isinstance(t.value, ast.Name)
                                                  and t.value.id == "self" for t in n.targets):
                 made.append(n.value)
@@ -3036,7 +3081,7 @@ def _taint_target(t, names: dict) -> None:
 
 def _mentions(m: _Mod, e, names: dict) -> bool:
     """`e` reads one of `names` (None: the whole value; a set: the fields that hold the reply)."""
-    for n in ast.walk(e):
+    for n in _walk(e):
         if isinstance(n, ast.Name) and n.id in names:
             flds = names[n.id]
             if flds is None:
@@ -3069,19 +3114,19 @@ def _reply_names(m: _Mod, fn, call) -> tuple[dict, bool]:
     st = _stmt_of(m, call)
     if isinstance(st, ast.Return):
         return names, m.func_of(st) is fn
-    for n in ast.walk(st):
+    for n in _walk(st):
         ts, v = _assigns(n)
-        if v is not None and any(x is call for x in ast.walk(v)):
+        if v is not None and any(x is call for x in _walk(v)):
             for t in ts:
                 if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) and len(t.elts) == len(v.elts):
                     for tt, vv in zip(t.elts, v.elts):
-                        if any(x is call for x in ast.walk(vv)):
+                        if any(x is call for x in _walk(vv)):
                             _taint_target(tt, names)
                 else:
                     _taint_target(t, names)
     if not names:
         return names, False
-    stmts = [n for n in ast.walk(fn) if _assigns(n)[1] is not None and getattr(n, "lineno", getattr(_assigns(n)[1], "lineno", 0)) >= call.lineno]
+    stmts = [n for n in _walk(fn) if _assigns(n)[1] is not None and getattr(n, "lineno", getattr(_assigns(n)[1], "lineno", 0)) >= call.lineno]
     for _ in range(8):
         before = {k: (None if v is None else set(v)) for k, v in names.items()}
         for n in stmts:
@@ -3092,7 +3137,7 @@ def _reply_names(m: _Mod, fn, call) -> tuple[dict, bool]:
         if names == before:
             break
     rets = False
-    for r in ast.walk(fn):
+    for r in _walk(fn):
         if not isinstance(r, ast.Return) or r.value is None or r.lineno < call.lineno or m.func_of(r) is not fn:
             continue
         vals = r.value.elts if isinstance(r.value, ast.Tuple) else [r.value]
@@ -3112,7 +3157,7 @@ def _asks_model(m: _Mod, f) -> bool:
     if key not in _ASKS:
         _ASKS[key] = False
         try:
-            _ASKS[key] = any(isinstance(n, ast.Call) and (_api_name(hm, n) or _lc_site(hm, n)) for n in ast.walk(hfn))
+            _ASKS[key] = any(isinstance(n, ast.Call) and (_api_name(hm, n) or _lc_site(hm, n)) for n in _walk(hfn))
         except RecursionError:
             pass
     return _ASKS[key]
@@ -3132,21 +3177,21 @@ def _parse_helper(m: _Mod, f) -> bool:
 
 def _bad(m: _Mod, fn, n) -> str:
     """What a failed parse at `n` does: `fails` (no handler, or one that raises), `default` (a handler that goes on)."""
-    tries = [a for a in m.chain(n) if isinstance(a, ast.Try) and any(n in ast.walk(b) for b in a.body)]
+    tries = [a for a in m.chain(n) if isinstance(a, ast.Try) and any(n in _walk(b) for b in a.body)]
     tries = [t for t in tries if fn in m.chain(t)]
     if not tries:
         return "fails"
-    return "fails" if any(isinstance(x, ast.Raise) for h in tries[0].handlers for x in ast.walk(h)) else "default"
+    return "fails" if any(isinstance(x, ast.Raise) for h in tries[0].handlers for x in _walk(h)) else "default"
 
 
 def _far_parse(m: _Mod, fn, call, names: dict) -> dict | None:
     """The first parse as JSON of a value named in `names` after `call` in `fn` (a JSON reader, or a helper of the
     repository named for parsing that parses), as jsontext.info with function, on_bad and src; None if none."""
     lines = m.src.splitlines()
-    for n in sorted((x for x in ast.walk(fn) if isinstance(x, ast.Call) and getattr(x, "lineno", 0) >= call.lineno and x is not call),
+    for n in sorted((x for x in _walk(fn) if isinstance(x, ast.Call) and getattr(x, "lineno", 0) >= call.lineno and x is not call),
                     key=lambda x: (x.lineno, x.col_offset)):
         args = list(n.args) + [k.value for k in n.keywords]
-        arg = next((a for a in args if any(x is call for x in ast.walk(a)) or _mentions(m, a, names)), None)
+        arg = next((a for a in args if any(x is call for x in _walk(a)) or _mentions(m, a, names)), None)
         if arg is None:
             continue
         callee = ast.unparse(n.func)

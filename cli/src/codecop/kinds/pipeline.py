@@ -4,6 +4,7 @@ the sandbox verifier, and the merge into findings.json. One stage file per kind:
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,7 @@ def raw_sites(root: Path, by_lang: dict, names: list[str] | None, settings: dict
     out: dict[str, list[dict]] = {}
     for k in selected_kinds(names):
         ctx = Context(root=root, out_dir=root, kind=k.name, settings=(settings or {}).get(k.name) or {}, by_lang=by_lang, log=log)
+        began = time.monotonic()
         try:
             sites = [s for s in k.discover(ctx) or [] if isinstance(s, dict) and s.get("file") and s.get("line")]
         except Exception as e:      # noqa: BLE001
@@ -67,6 +69,8 @@ def raw_sites(root: Path, by_lang: dict, names: list[str] | None, settings: dict
             s.setdefault("symbol", "")
             s.setdefault("id", site_id(k.name, s["file"], s.get("symbol") or "", str(s.get("text") or s["line"])))
         out[k.name] = sites
+        if log and time.monotonic() - began >= 5:      # where discover's time goes on a large repository
+            log(f"{k.name}: {len(sites)} call sites ({time.monotonic() - began:.0f} s)")
     return out
 
 
@@ -125,6 +129,8 @@ def candidates(k, ctx: Context) -> list[dict]:
             if f not in c and f in s:
                 c[f] = s[f]
         out.append(c)
+    from .. import changed      # a --changed-since scan: what cites a file the change can reach (changed.kind_candidates)
+    out = changed.kind_candidates(k.name, out)
     from .. import hunt         # the hunt's leads a verifier of this kind can measure (hunt.py): tagged or built, measured first
     return hunt.candidates(k, ctx, out)
 
@@ -393,6 +399,8 @@ def merge(data: dict, out_dir: Path, names: list[str] | None = None, heat_facts=
                            "unit": doc.get("unit") or doc_unit(k),
                            **({"elsewhere": elsewhere} if elsewhere else {}),
                            **({"not_looked_at": doc["coverage"]["line"]} if (doc.get("coverage") or {}).get("line") else {})}
+        if callable(getattr(k, "section", None)):      # a kind that lists hints, not findings (kinds/smaller): its list
+            section[k.name].update(crashlog.guard(f"report: {k.name} list", lambda k=k, doc=doc: k.section(out_dir, doc), {}, out_dir))
     if "rls" in section:
         from .. import precision
         try:        # a policy's index a proven statement finding proposes too is one fix

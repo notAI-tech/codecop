@@ -1032,3 +1032,29 @@ def test_ent_reads_are_translated_with_their_eager_loads(tmp_path: Path):
     assert all(s["engine"] == "postgres" for s in ent), [s["engine"] for s in ent]
     notes = " ".join((s.get("orm") or {}).get("notes", "") for s in ent)
     assert "WithTasks: the eager load" in notes and "asks for two rows" in notes and "optional part" in notes
+
+
+XORM_UNTAGGED_ID = '''package actions
+
+type ActionRun struct {
+	ID      int64
+	RepoID  int64  ~xorm:"index"~
+	Title   string
+}
+
+type ActionTaskStep struct {
+	Name   string ~xorm:"pk"~
+	TaskID int64  ~xorm:"index"~
+	ID     int64
+}
+'''
+
+
+def test_xorm_takes_an_untagged_integer_id_as_the_primary_key(tmp_path):
+    """xorm makes a numeric `id` column the primary key (autoincrement) when the struct tags none: Gitea's action tables
+    say only `ID int64`. CodeCop built them with no key, so its sandbox measured their lookups by id as full scans and the
+    pull-request comment called three primary-key reads a problem."""
+    inv = run(tmp_path, {"models/db/db.go": XORM_DB, "models/actions/run.go": XORM_UNTAGGED_ID, "main.go": MAIN})
+    tables = {t["name"]: t for t in inv["tables"]}
+    assert tables["action_run"]["primary_key"] == "id"
+    assert tables["action_task_step"]["primary_key"] == "name"      # a tagged key stands; `id` is then a plain column

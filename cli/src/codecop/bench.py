@@ -1379,16 +1379,30 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         return out
     # the typical run returns nothing (or, an aggregate's one row, was made a run that finds nothing: fidelity.empty_runs):
     # sameness can only be shown on the heavy run, so every variant is measured there too
-    if base.result_rows == 0 and heavy_base is None and not miss:
+    found_nothing = base.result_rows == 0 or (base.read_rows == 0 and not typical_empty)
+    if found_nothing and heavy_base is None and not miss:
         # values drawn column by column that meet on no row: sameness is shown on values from one row it can return
         from . import matchrow
-        mp = matchrow.matched(sb, cand["baseline_sql"], params)
+        mp = matchrow.matched(sb, cand["baseline_sql"], params) if base.result_rows == 0 else None
+        source = "values from one row the statement returns"
         hb = sb.measure(cand["baseline_sql"], mp, 1) if mp else None
-        if hb is not None and hb.ok and hb.result_rows > 0:
+        if (hb is None or not hb.ok or hb.result_rows == 0) and not typical_empty:
+            # values the generated rows hold for what each is compared with (an expression, a list of ids: rowvalues.py),
+            # on any engine; an aggregate's one row of zeros read nothing, so a run that reads nothing counts as empty
+            from .proofs import rowvalues
+            try:
+                rp, _ = rowvalues.bind(sb, cand["baseline_sql"], params, str((cand.get("tables") or [""])[0]).split(".")[-1],
+                                       getattr(sb, "engine", "postgres"))
+            except Exception:       # noqa: BLE001 -- no values drawn: the run stays as it was
+                rp = params
+            rb = sb.measure(cand["baseline_sql"], rp, 1) if rp != params else None
+            if rb is not None and rb.ok and rb.result_rows > 0 and rb.read_rows > 0:
+                mp, hb, source = rp, rb, "values the generated rows hold"
+        if hb is not None and hb.ok and hb.result_rows > 0 and (hb.read_rows > 0 or base.result_rows == 0):
             heavy_base, heavy = hb, {"params": mp}
-            out["matched_run"] = {"params_from": "one row the statement returns", "result_rows": hb.result_rows,
+            out["matched_run"] = {"params_from": source, "result_rows": hb.result_rows,
                                   "read_rows": hb.read_rows, "read_bytes": hb.read_bytes, "params": {k: str(v)[:80] for k, v in mp.items()}}
-        else:
+        elif base.result_rows == 0:
             from . import nomatchwhy
             because = nomatchwhy.why(sb, cand["baseline_sql"])
             if because:

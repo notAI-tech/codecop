@@ -168,3 +168,52 @@ def test_heat_reads_a_calls_per_day_note_and_codecop_toml_wins(tmp_path):
     fx = heat.load(tmp_path / "out", root=tmp_path, config={"heat": {"entries": {"POST /documents": "cold"}}},
                    inventory={"kinds": {"loop": {"sites": [site]}}})
     assert heat.compute(f, fx)["level"] == "cold", "codecop.toml [heat.entries] wins over a note"
+
+
+def test_console_expected_values_merge_with_the_local_ones_and_need_a_connection(tmp_path, monkeypatch):
+    """The console's expected values (proofs/expectremote.py, expect.with_console): a confirmed value on either side wins
+    over a guess on the other; with both confirmed or both guesses, the one recorded here. Not connected (--no-remote) or
+    not signed in: no request at all."""
+    from codecop import client as api
+    from codecop.proofs import expect as EX, expectremote as ER, rules
+    ln = rules.expected_line
+
+    def note(lines, item="list_orders", where="app/orders.py#list_orders", mark=False):
+        v = rules.clean_expected({"expected": {"item": item, "kind": "query", "where": where, "lines": lines}})
+        if mark:
+            v["expected"]["lines"] = [{**x, "from": "console"} for x in v["expected"]["lines"]]
+        return {"id": "L-0000000" + str(len(lines)), "kind": "expect", "status": "active", "basis": "claimed", "about": [], "value": v}
+    here = [note([ln("a per day: 10"), ln("b per call: 20 (user)"), ln("c per call: 30"), ln("d per call: 40 (user)")])]
+    there = [note([ln("a per day: 11 (user)"), ln("b per call: 21"), ln("c per call: 31"), ln("d per call: 41 (user)")], mark=True),
+             note([ln("e per shop: 5 (user)")], item="refunds", where="app/refunds.py", mark=True)]
+    got = EX.with_console(here, there)
+    n = {x["what"]: (x["n"], x.get("from")) for e in got for x in e["value"]["expected"]["lines"]}
+    assert n == {"a per day": (11.0, "console"), "b per call": (20.0, None), "c per call": (30.0, None), "d per call": (40.0, None),
+                 "e per shop": (5.0, "console")}
+    assert EX.note_lines(got)[0].endswith("(from the console: a per day)") and EX.note_lines(got)[1].endswith(" (from the console)")
+    assert EX.with_console(here, []) is here
+
+    calls = []
+
+    class Never:
+        def __init__(self, *a, **k):
+            calls.append(a)
+
+        def request(self, *a, **k):
+            calls.append(a)
+            return {}
+    monkeypatch.setattr(api, "Client", Never)
+    monkeypatch.setattr(api, "load_token", lambda url=None: None)
+
+    class Remote:
+        server, org, project, settings, message = "http://console.test", "acme", "shop", {"remote_refresh_s": 300}, ""
+
+        def state(self):
+            calls.append("state")
+            return "ok"
+    root = tmp_path / "repo"
+    root.mkdir()
+    ER.attach(root, Remote())
+    assert EX.entries_with_console(root) == [] and calls == [], "not signed in: nothing asked"
+    ER.attach(root, None)
+    assert ER.of(root) is None, "--no-remote: never attached"

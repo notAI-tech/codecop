@@ -929,6 +929,12 @@ class Types:
                   table_basis="TableName" if named else "convention", defined_at=f"{gf.rel}:{spec.start_point[0] + 1}")
         groups: dict[tuple[str, bool], list[str]] = {}
         self._xorm_fields(ref, m, groups, mapper, 0)
+        if not any(c.pk for c in m.cols):
+            # xorm: a struct that tags no primary key gets its integer `id` column as one (autoincrement), so an
+            # untagged `ID int64` is the key (without this the sandbox built such tables with no key at all)
+            idc = next((c for c in m.cols if c.name.lower() == "id"), None)
+            if idc is not None and re.fullmatch(r"\*?u?int(8|16|32|64)?", (idc.under or idc.type or "").strip()):
+                idc.pk = idc.autoincr = True
         for (name, unique), cols in groups.items():
             m.indexes.append({"name": name, "columns": cols, "unique": unique})
         m.indexes.extend(self._table_indices(key))

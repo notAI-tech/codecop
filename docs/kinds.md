@@ -1729,6 +1729,75 @@ cannot measure it (no stand-in for the library, independence not shown), it leav
   `cache_order`, `cache_unused` (the cache rules have too few labels to judge), `timeout_waiting` (most of its
   findings were negligible or wrong on a clean hold-out). `[]` lists every rule first.
 
+## 9j2. The listed kind (an entry missing from a list)
+
+`cli/src/codecop/kinds/listed/`. A repository's fix history shows lists that keep being forgotten: a migration file that
+runs only when it is registered, a page path that must be in an allowlist. Where a learning from that history
+(docs/learnings.md, "From the fix history") carries a rule "every A must also be listed in B", this kind reads both
+sides on every scan and reports each A that B does not name. It has no call sites, asks no agent and runs nothing.
+
+- One finding per missing entry, at the entry (the unlisted file, or the line of the entry): "`<name>` is not listed in
+  `<B>`", with "Similar to a past fix: <the learning's title> (<n> fixes: ...)" and how many are listed.
+- State `not_judged`, reason `listed.missing_flag_only`, harm correctness: read from the code, never a proven fix. It
+  counts as "read from code, not tested", not as "couldn't be tested".
+- The rule is evaluated from the files each time; the model that wrote the learning only proposed it. A rule under which
+  more than 10% of the A's would be missing (or with fewer than 5 A's) is not used, so nothing is reported from it.
+- A scan of a change (`--changed-since`) reports only the entries of the files the change adds or touches.
+- Part: code. Off with `--skip listed`, or `[learnings] history = false`.
+
+## 9j3. The smaller kind ("Could be smaller": code the repository could lose)
+
+`cli/src/codecop/kinds/smaller/`. Prefix `CS`. A short list of the places where a repository could lose code, read from
+its call graph with no model: hints, never findings. Nothing here fails a check, raises a severity or is counted with
+the slow or wrong findings; the list rides in findings.json under `kinds.smaller.items` (the whole document in
+`<out>/smaller.json`) and the console shows it on the Full repo scan page.
+
+**The call graph** (`cli/src/codecop/callgraph.py`, `callgraph.json`): written in a scan's out dir by this kind, and
+beside `archmap.json` by `codecop arch build`. Every function and method of a language with a call graph (Python,
+TypeScript and JavaScript, Go, Rust, Java): file, name, lines, flags (`t` test, `e` entry point, `x` exported, `m`
+method, `i` inline, `a` abstract, `M` module code, `f` called by a framework), callers and callees by id, and for a
+body of 60 tokens or more a duplicate fingerprint (a one-permutation MinHash of its 6-token shingles, comments left out,
+every literal one token). Also the commits that touched each file in the last 180 days, and the files set aside (built
+or bundled output by the same rule the other kinds use, generated headers, files over 1.5 MB). `.vue`, `.svelte` and
+`.astro` files are not parsed (their script blocks are read as text only); the kind's coverage line counts them.
+Bounded: at most 400,000 functions, ids instead of names for the edges; a repository of about a million lines writes
+tens of megabytes at most and takes well under a minute.
+
+**Four finders** (`kinds/smaller/finders.py`):
+
+| Item | What | Lines it removes |
+|---|---|---|
+| Two files that are copies | 3 or more near-same functions between the same two files | the second file's copied functions |
+| Near-duplicate functions | bodies 70% the same or more (Jaccard of shingles), clustered; test helpers included | all copies but the largest |
+| Unused function or export | no caller in the graph and the name read nowhere else (source, templates, configs) | the function |
+| Long file or function, edited often | a file at the repository's 98th percentile (300 code lines at least) or a function at its 99th (80 lines of its own at least) | none: a split moves code |
+
+Guards, each from a measured false positive: a copy declared on purpose (a header saying byte-identical, kept in sync,
+vendored or copied from; or a test that names both files near "identical", "differs" or `cp`) is never listed; for
+unused code, nothing a framework or the language calls (dunder and framework names, decorated or attributed functions,
+trait and interface methods, Go methods, non-private Java methods, object-literal keys, `visit_`/`handle_`/`on_`
+handlers, methods looked up with `getattr(self, f"...")`, methods of classes that implement a library's interface),
+entry points, tests, built or bundled files, names in `__all__`, and the public API of a package others install (a
+`package.json` that is not private and names an entry, a `Cargo.toml` with a description and a licence, a Go package
+outside `internal/` of a module named for a host).
+
+**Ranking**: lines removable × the kind's measured precision × (1 + log2(1 + edits in 180 days)); a split counts 3% of
+its lines over the percentile and at most 3 splits are listed. At most 15 items; an item scoring under the floor (50) is
+not listed, so an empty list ("Nothing here clears the bar") is a normal result for a clean repository.
+
+Each item: where (path:lines), what in plain words, what to do in one line, about how many lines it removes, how often
+the file was edited, and a task for a coding agent: the files, the action, the lines expected to go, and the check
+"the repository's tests still pass". A deletion or a merge is a small task; a split is marked as a larger one. The MCP
+`scan` tool lists the items with their tasks; the console copies a task with one button.
+
+Not listed on purpose (each was mostly wrong when measured): wrappers, single-implementation interfaces, options nobody
+passes, back-compat code, repeated literals, comment classifiers, test-assertion checks.
+
+- A scan of a change lists nothing here; a change gets two hints from `what_to_prove` instead (docs/mcp.md, "Could be
+  smaller").
+- Part: code. Off with `--skip smaller` or `[kinds.smaller] enabled = false`; `max_items` (15) and `floor` (50) under
+  the same table.
+
 ## 9k. The ui kind (the frontend part: interactive elements, rendered)
 
 `cli/src/codecop/kinds/ui/`. The scan's `frontend` part (`--parts frontend`; not in the default parts yet). Prefix `U`.

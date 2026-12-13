@@ -204,6 +204,15 @@ def local_engine_setup(statement: str) -> str:
     return plain_engine(statement) if CREATED.match(statement or "") and CLUSTER_ENGINE.search(statement or "") else statement
 
 
+def inline_aggregate_params(sql: str, params: dict) -> str:
+    """A parameter in a parametric aggregate's parameters (`groupArraySorted({p1:String})(..)`) as a number literal: the
+    server takes only a constant there (the app's driver binds `?` into the text, so it never sees a parameter)."""
+    def swap(m: re.Match) -> str:
+        v = params.get(m.group(2))
+        num = v if isinstance(v, (int, float)) or (isinstance(v, str) and v.isdigit()) else 100
+        return f"{m.group(1)}({num})("
+    return re.sub(r"(\b[A-Za-z_]\w*)\(\s*\{(p\d+):[^}]+\}\s*\)\s*\(", swap, sql)
+
 class ClickHouseSandbox:
     engine = "clickhouse"
     label = "ClickHouse"
@@ -382,6 +391,8 @@ class ClickHouseSandbox:
     # ---- statements -----------------------------------------------------
     def _http(self, sql: str, params: dict | None = None, settings: dict | None = None, timeout: int = 600) -> str:
         query = {"database": self.database, **getattr(self, "session_settings", {}), **(settings or {})}
+        if params:
+            sql = inline_aggregate_params(sql, params)
         for k, v in (params or {}).items():
             query[f"param_{k}"] = v
         url = f"{self.base_url()}/?{urllib.parse.urlencode(query)}"

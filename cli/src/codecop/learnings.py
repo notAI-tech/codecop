@@ -32,6 +32,7 @@ from typing import Any, Iterable
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
+    "history": True,                   # learnings from the repository's own fix history (history.py); false: none are mined or built
     "dir": ".codecop-learnings",       # relative to the repository root; CODECOP_LEARNINGS_DIR wins (a hosted job)
     "capture": True,                   # the capture rules at the end of a scan
     "upkeep": "scan",                  # "scan": the rule pass after every scan; "off"
@@ -501,6 +502,9 @@ def clean_value(value: Any) -> dict | None:
     largest, at least the value). None when it is not that."""
     if not isinstance(value, dict):
         return None
+    if "expected" in value:     # an expected-values record (proofs/rules.py: item, where, lines "<what>: <number with unit>")
+        from .proofs import rules as proof_rules
+        return proof_rules.clean_expected(value)
     if "model" in value:
         m = value.get("model")
         ok = isinstance(m, str) and MODEL_ID.match(m) and not refuse_reason(m) and set(value) == {"model"}
@@ -556,7 +560,11 @@ def clean_definition(value: Any) -> dict | None:
 
 
 def value_of(kind: str, value: Any) -> dict | None:
-    """The value an entry of this kind may hold: an expect's number, a decision's tenancy rule or value definition."""
+    """The value an entry of this kind may hold: an expect's number, a decision's tenancy rule or value definition, a
+    caveat's fix history (history.py: the fixes a learning from the repository's history rests on, and its rule)."""
+    if kind == "caveat" and isinstance(value, dict) and "history" in value:
+        from . import history
+        return history.clean_value(value)
     return clean_value(value) if kind == "expect" else (clean_rule(value) or clean_definition(value)) if kind == "decision" else None
 
 
@@ -574,6 +582,8 @@ def value_key(value: Any) -> str:
 
 def expect_title(value: dict, about: list[str]) -> str:
     """A code-scope expect entry's title, from a template and the about's name: never repository text."""
+    if isinstance(value, dict) and isinstance(value.get("expected"), dict):
+        return f"Expected: {value['expected'].get('item') or 'item'}"[:80]
     k = value_key(value)
     target = (about or ["the repository"])[0].split(":", 1)[-1]
     return f"Expected {VALUE_WORDS.get(k, k)} of {target}"[:80]
@@ -815,7 +825,7 @@ class Store:
             if v is not None:
                 e[k] = v
         if e["kind"] not in ("expect", "decision"):
-            e["value"] = None
+            e["value"] = value_of(e["kind"], e.get("value"))        # a caveat keeps its fix history, nothing else
         if e["status"] != "stale":
             e["stale_why"] = ""
         if e["status"] != "retired":
@@ -1004,7 +1014,10 @@ def index_line(e: dict, settings: dict, state: dict | None = None) -> str:
     if len(text) > cut:
         text = text[:cut - 1].rstrip() + "…"
     bits = [f"{e['id']} {e['kind']:9} [{e['basis']}] {e['updated']} {about_text(e)}: {text}"]
-    if e.get("value"):
+    if isinstance((e.get("value") or {}).get("history"), dict):
+        from . import history
+        bits.append("from the fix history: " + history.fixes_words(e["value"]["history"]))
+    elif e.get("value"):
         bits.append(", ".join(f"{k} {fmt_value(v)}" for k, v in e["value"].items()))
     if st.get("seen"):
         bits.append(f"seen {st['seen']} scan{'s' if st['seen'] != 1 else ''}")
@@ -1113,7 +1126,7 @@ def fmt_value(v: Any) -> str:
 
 
 def note_line(e: dict) -> str:
-    val = f" [{', '.join(f'{k} {fmt_value(v)}' for k, v in e['value'].items())}]" if e.get("value") else ""
+    val = f" [{', '.join(f'{k} {fmt_value(v)}' for k, v in e['value'].items())}]" if e.get("value") and "history" not in e["value"] else ""
     head = f"{e['title']}: " if e.get("title") and not e["text"].startswith(e["title"]) else ""
     return f"- [{e['basis']}] {about_text(e)}: {head}{e['text']}{val} ({e['id']}, {e['updated']})"
 
@@ -1126,8 +1139,8 @@ def prompt_block(entries: list[dict], tables: Iterable[str], settings: dict, eng
     picked = []
     files = [f for f in files if f]
     for e in entries:
-        if e["status"] != "active" or e["basis"] not in allowed:
-            continue
+        if e["status"] != "active" or e["basis"] not in allowed or (e.get("source") or {}).get("rule") == "history":
+            continue                # a learning from the fix history is a model's words: never in CodeCop's own prompts
         if e.get("scope") == "code":
             if files and any(covers(e, f) for f in files):
                 picked.append(e)          # code notes about the batch's files, after the data notes (sorted below)
@@ -1815,8 +1828,8 @@ def _code_rules(store: Store, entries: list[dict], act, dry_run: bool) -> None:
         return
     need = int(store.settings["check_after_commits"])
     for e in entries:
-        if e.get("scope") != "code":
-            continue
+        if e.get("scope") != "code" or (e.get("source") or {}).get("rule") == "history":
+            continue                # a learning from the fix history has its own stale rule (history.upkeep)
         paths = about_path(e)
         if not paths:
             continue

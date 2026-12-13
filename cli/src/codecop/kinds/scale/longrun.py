@@ -330,16 +330,27 @@ def _spans(root: Path, held: list[dict], py: "PyIndex | None") -> list[tuple[str
             m = re.match(r"(.+):(\d+)-(\d+) (.*)$", x)
             if m:
                 spans.append((m.group(1), int(m.group(2)), int(m.group(3))))
+    # every path repeats the functions near the loop (50 paths up a deep call tree held the same few hundred times): each
+    # function's code is read once, and the names it calls are found in one pass, not one search per function of its file
+    # what a function calls is kept on the index, for every path and every loop after this one
+    spans = list(dict.fromkeys(spans))
     more = []
+    memo = py.__dict__.setdefault("_called", {}) if py is not None else {}
     for rel, a, b in spans:
         if py is not None and rel.endswith(".py"):
-            code = _code_of(root, rel, a, b)
-            for f in py.fns.get(rel) or []:     # a method by self./cls., a function by its bare name (never its def)
-                call = rf"\b(?:self|cls)\s*\.\s*{re.escape(f['name'])}\s*\(" if f.get("method") else \
-                    rf"(?<!\bdef )(?<![\w.] )(?<![\w.])\b{re.escape(f['name'])}\s*\("
-                if not (a <= f["start"] <= b) and re.search(call, code):
-                    more.append((rel, f["start"], f["end"]))
+            if (rel, a, b) not in memo:
+                code = _code_of(root, rel, a, b)
+                bare = set(BARE_CALL.findall(code))
+                by_self = set(SELF_CALL.findall(code))
+                # a method by self./cls., a function by its bare name (never its def)
+                memo[(rel, a, b)] = [(rel, f["start"], f["end"]) for f in py.fns.get(rel) or []
+                                     if not (a <= f["start"] <= b) and f["name"] in (by_self if f.get("method") else bare)]
+            more += memo[(rel, a, b)]
     return list(dict.fromkeys(spans + more))
+
+
+BARE_CALL = re.compile(r"(?<!\bdef )(?<![\w.] )(?<![\w.])\b([^\W\d]\w*)\s*\(")
+SELF_CALL = re.compile(r"\b(?:self|cls)\s*\.\s*([^\W\d]\w*)\s*\(")
 
 
 def _reads_file(root: Path, spans: list[tuple[str, int, int]]) -> str:
@@ -353,20 +364,28 @@ def _reads_file(root: Path, spans: list[tuple[str, int, int]]) -> str:
 
 # --- caps -----------------------------------------------------------------------------------------------------------
 
-def _guards(root: Path, spans: list[tuple[str, int, int]]):
+def _guards(root: Path, spans: list[tuple[str, int, int]], cache: dict | None = None):
     """(bound text, file, line) of each input cap in the code of the path's functions: a cap passed by keyword
     (`parse_rows(f, max_rows=MAX_X)`), or a length check that refuses past a bound
-    (`if len(rows) > MAX_X: raise`, `not 1 <= len(rows) <= MAX_X`, `if (items.length > 500) throw`)."""
+    (`if len(rows) > MAX_X: raise`, `not 1 <= len(rows) <= MAX_X`, `if (items.length > 500) throw`). `cache` keeps
+    each file's lines and each function's guards for the next path and the next loop."""
+    cache = cache if cache is not None else {}
+    lines_of, memo = cache.setdefault("lines", {}), cache.setdefault("guards", {})
     for rel, a, b in spans:
-        lines = L._read(root, rel).splitlines()
-        for i in range(a - 1, min(b, len(lines))):
-            text = lines[i]
-            for m in CAP_KW.finditer(text):
-                yield m.group(2), m.group(2) if m.group(2)[0].isalpha() else m.group(1), rel, i + 1
-            for m in LEN_GUARD.finditer(text):
-                bound = m.group(1) or m.group(2)
-                if REFUSE.search("\n".join(lines[i:i + 6])):
-                    yield bound, bound if bound[0].isalpha() else "a length check", rel, i + 1
+        if (rel, a, b) not in memo:
+            if rel not in lines_of:
+                lines_of[rel] = L._read(root, rel).splitlines()
+            lines, got = lines_of[rel], []
+            for i in range(a - 1, min(b, len(lines))):
+                text = lines[i]
+                for m in CAP_KW.finditer(text):
+                    got.append((m.group(2), m.group(2) if m.group(2)[0].isalpha() else m.group(1), rel, i + 1))
+                for m in LEN_GUARD.finditer(text):
+                    bound = m.group(1) or m.group(2)
+                    if REFUSE.search("\n".join(lines[i:i + 6])):
+                        got.append((bound, bound if bound[0].isalpha() else "a length check", rel, i + 1))
+            memo[(rel, a, b)] = got
+        yield from memo[(rel, a, b)]
 
 
 def _cap(root: Path, files: list[str], cache: dict, per_path: list[list[tuple[str, int, int]]] | None = None) -> dict | None:
@@ -383,8 +402,11 @@ def _cap(root: Path, files: list[str], cache: dict, per_path: list[list[tuple[st
                 if cand not in texts and (root / cand).is_file():
                     texts[cand] = L._read(root, cand)
                     break
-    for t in texts.values():
-        names |= set(CAP_NAME.findall(t))
+    cap_names = cache.setdefault("cap_names", {})
+    for f, t in texts.items():
+        if f not in cap_names:
+            cap_names[f] = set(CAP_NAME.findall(t))
+        names |= cap_names[f]
     best = None
     for name in sorted(names):
         v, where = _const_value(root, name, texts, cache)
@@ -393,7 +415,7 @@ def _cap(root: Path, files: list[str], cache: dict, per_path: list[list[tuple[st
     loosest = None
     for spans in per_path or []:
         least = None
-        for bound, name, rel, line in _guards(root, spans):
+        for bound, name, rel, line in _guards(root, spans, cache):
             v = _const_value(root, bound, {rel: L._read(root, rel)}, cache)[0] if bound[0].isalpha() else L.number(bound)
             if v and v >= 2 and (least is None or v < least["rows"]):
                 least = {"rows": int(v), "name": name, "file": rel, "line": line}

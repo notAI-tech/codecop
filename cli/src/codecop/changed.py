@@ -26,6 +26,21 @@ up to MAX_HOPS calls down from the changed one.
 
 The scope is recorded in rank.json (`scope`), so coverage counts the call sites
 it left out as `unchanged`, and a partial run can be told from a full one.
+
+The baseline pass measures the reads in scope. The writes and loop members it
+benchmarks stay whole: a write brings its table's unique keys into the sandbox's
+definition, so narrowing them changed what a read in scope measured. The other kinds of finding (regex, calls, loop, llm, ...)
+judge only their sites in scope (`kind_scope`): in a changed file, in a function
+reached from changed code or reaching it (a finding at a wrapper lists its
+callers), or whose entry point is in a changed file, and then every site of a
+file that holds one of those; their candidates must cite a file in scope
+(`kind_candidates`). Nothing outside these can be the change's in `ci compare`,
+so the comment's rows are the same; what is no longer judged is the rest of the
+repository, which a pull request never listed. The kinds that read a change
+themselves (ui, migration, listed, smaller) are not narrowed.
+
+The scope is computed once per scan (multi.py, before the engines start), and a
+change of no code file builds no call graph.
 """
 
 from __future__ import annotations
@@ -128,12 +143,44 @@ def last_graph():
     return got
 
 
-def _reached(root: Path, files: list[str], changed: dict[str, list[tuple[int, int]]], sites: list[dict]) -> tuple[set[str], int, bool]:
-    """(ids of sites inside functions reached from changed functions, changed functions, whether a graph was built)."""
+def _walk(start: set[int], edges: dict[int, list[int]]) -> set[int]:
+    """The functions `edges` leads to from `start`, up to MAX_HOPS steps, `start` included."""
+    depth = {fid: 0 for fid in start}
+    todo = deque(start)
+    while todo:
+        fid = todo.popleft()
+        if depth[fid] >= MAX_HOPS:
+            continue
+        for nxt in edges.get(fid, ()):
+            if nxt not in depth:
+                depth[nxt] = depth[fid] + 1
+                todo.append(nxt)
+    return set(depth)
+
+
+def _in_functions(ix, langs, sites: list[dict], fns: set[int]) -> set[str]:
+    """Ids of the sites that sit in one of `fns` (or in a closure inside one)."""
+    hit: set[str] = set()
+    for s in sites:
+        if s.get("language") not in langs or not s.get("id"):
+            continue
+        fn = ix.at_line(s["file"], s["line"])
+        while fn is not None:           # a query in a closure belongs to the function around it too
+            if fn.id in fns and not fn.module:
+                hit.add(s["id"])
+                break
+            fn = fn.lex
+    return hit
+
+
+def _reached(root: Path, files: list[str], changed: dict[str, list[tuple[int, int]]], sites: list[dict],
+             kind_sites: list[dict] | None = None) -> tuple[set[str], int, bool, set[str]]:
+    """(ids of sites inside functions reached from changed functions, changed functions, whether a graph was built,
+    ids of the other kinds' sites inside functions reached from changed functions or reaching them)."""
     try:
         ix, langs, callers = graph(root, files)
     except Exception:       # no grammar, or a parse the graph cannot survive: fall back to changed files alone, and say so
-        return set(), 0, False
+        return set(), 0, False, set()
     start: set[int] = set()
     for name, ranges in changed.items():
         for fn in ix.by_file.get(name, ()):
@@ -145,27 +192,34 @@ def _reached(root: Path, files: list[str], changed: dict[str, list[tuple[int, in
     for callee, who in callers.items():
         for caller in who:
             callees.setdefault(caller, []).append(callee)
-    depth = {fid: 0 for fid in start}
-    todo = deque(start)
-    while todo:
-        fid = todo.popleft()
-        if depth[fid] >= MAX_HOPS:
+    down = _walk(start, callees)
+    hit = _in_functions(ix, langs, sites, down)
+    kinds_hit: set[str] = set()
+    if kind_sites:
+        # the other kinds' findings group sites across calls (one finding at a wrapper lists its callers): the callers of
+        # changed code are in too, so a group the change touches is judged whole
+        up = _walk(start, {k: list(v) for k, v in callers.items()})
+        kinds_hit = _in_functions(ix, langs, kind_sites, down | up)
+    return hit, len(start), True, kinds_hit
+
+
+def kind_scope(inventory: dict, changed: dict[str, list[tuple[int, int]]], reached: set[str]) -> dict[str, list[str]]:
+    """{kind: ids of its sites in scope}: a site in a changed file, in a function reached from changed code or reaching it
+    (`reached`), or whose entry point sits in a changed file; then every site of a file that holds one of those (a kind
+    groups the sites of one file into one finding). Kinds that scope a change themselves are not listed."""
+    from .kinds import OWN_CHANGE_SCOPE
+    out: dict[str, list[str]] = {}
+    for name, sec in ((inventory or {}).get("kinds") or {}).items():
+        if name in OWN_CHANGE_SCOPE:
             continue
-        for nxt in callees.get(fid, ()):
-            if nxt not in depth:
-                depth[nxt] = depth[fid] + 1
-                todo.append(nxt)
-    hit: set[str] = set()
-    for s in sites:
-        if s.get("language") not in langs or not s.get("id"):
-            continue
-        fn = ix.at_line(s["file"], s["line"])
-        while fn is not None:           # a query in a closure belongs to the function around it too
-            if fn.id in depth and not fn.module:
-                hit.add(s["id"])
-                break
-            fn = fn.lex
-    return hit, len(start), True
+        sites = [s for s in (sec or {}).get("sites") or [] if isinstance(s, dict) and s.get("id")]
+        files = set()
+        for s in sites:
+            if s.get("file") in changed or s["id"] in reached or any(
+                    isinstance(o, dict) and o.get("file") in changed for o in s.get("origins") or []):
+                files.add(s.get("file"))
+        out[name] = sorted({s["id"] for s in sites if s.get("file") in files})
+    return out
 
 
 def tables_changed(inventory: dict, changed: dict[str, list[tuple[int, int]]]) -> set[str]:
@@ -190,6 +244,13 @@ def tables_changed(inventory: dict, changed: dict[str, list[tuple[int, int]]]) -
     return hit
 
 
+def has_code(changed) -> bool:
+    """Whether a changed file is code of a language the call graph reads."""
+    from .discover import LANG_BY_EXT
+    from .discover.origins import LANGS
+    return any(LANG_BY_EXT.get(os.path.splitext(f)[1]) in LANGS for f in changed or ())
+
+
 REASONS = ("changed_file", "reached_from_changed_code", "table_definition_changed")
 
 
@@ -208,7 +269,11 @@ def compute(root: Path, inventory: dict, ref: str, include: list[str] | None = N
     files = list_files(root)
     if include:
         files = [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in include)]
-    reached, functions, graph = _reached(root, files, changed, sites) if changed else (set(), 0, True)
+    kind_sites = [s for sec in (inventory.get("kinds") or {}).values() for s in (sec or {}).get("sites") or [] if isinstance(s, dict)]
+    # the call graph only follows code: a change of no code file (docs, configuration) has no function to follow from, and
+    # the whole repository is not parsed to find that out
+    reached, functions, graph, kinds_reached = _reached(root, files, changed, sites, kind_sites) if has_code(changed) \
+        else (set(), 0, True, set())
     reasons = {i: "changed_file" for i in in_files}
     for i in reached - in_files:
         reasons[i] = "reached_from_changed_code"
@@ -227,7 +292,15 @@ def compute(root: Path, inventory: dict, ref: str, include: list[str] | None = N
         "call_graph": graph, "max_hops": MAX_HOPS, "sites_total": len(sites), "sites": len(reasons),
         "by_reason": {r: sum(1 for v in reasons.values() if v == r) for r in REASONS},
         "site_ids": sorted(reasons), "reasons": reasons,
+        # the other kinds' sites in scope (kind_scope): their rules, questions and verifiers judge only these
+        "kind_site_ids": kind_scope(inventory, changed, kinds_reached),
     }
+    # the files a finding of another kind may cite and still be the change's: a kind that also reads the query sites
+    # (transaction pairs a read and a write) keeps only the candidates in these files (kind_candidates)
+    by_id = {s.get("id"): s.get("file") for s in sites}
+    kind_files = {s.get("file") for sec in (inventory.get("kinds") or {}).values() for s in (sec or {}).get("sites") or []
+                  if isinstance(s, dict) and s.get("id") in {i for ids in scope["kind_site_ids"].values() for i in ids}}
+    scope["scope_files"] = sorted({*changed, *(by_id.get(i) for i in reasons), *kind_files} - {None, ""})
     _CACHE[key] = scope
     return scope
 
@@ -253,15 +326,54 @@ def restrict(inventory: dict) -> dict:
     return {**inventory, "call_sites": [s for s in inventory.get("call_sites") or [] if s.get("id") in keep]}
 
 
+_KEPT: tuple = (None, frozenset())       # (the scope, its site ids as a set): keeps() is asked once per loop member
+
+
 def keeps(site_id) -> bool:
     """Whether a call site is in this scan's scope: always, unless a --changed-since scan left it out."""
-    return ACTIVE is None or site_id in set(ACTIVE["site_ids"])
+    global _KEPT
+    if ACTIVE is None:
+        return True
+    if _KEPT[0] is not ACTIVE:
+        _KEPT = (ACTIVE, frozenset(ACTIVE["site_ids"]))
+    return site_id in _KEPT[1]
+
+
+def kind_sites(kind: str, sites: list[dict]) -> list[dict]:
+    """A kind's sites this scan judges: all of them, unless a --changed-since scan left some out (kind_scope)."""
+    keep = (ACTIVE or {}).get("kind_site_ids")
+    if keep is None or kind not in keep:
+        return sites
+    ids = set(keep[kind])
+    return [s for s in sites if s.get("id") in ids]
+
+
+def kind_candidates(kind: str, cands: list[dict]) -> list[dict]:
+    """A kind's rule candidates this scan goes on with: all of them, unless a --changed-since scan is on; then those that
+    cite a file in scope (scope_files: a changed file, or one holding a call site in scope). A candidate that names no file
+    is kept."""
+    files = (ACTIVE or {}).get("scope_files")
+    if files is None or kind not in (ACTIVE.get("kind_site_ids") or {}):
+        return cands
+    files = set(files)
+
+    def cited(c: dict) -> set:
+        out = {c.get("file")}
+        for key in ("via", "site", "origin_site"):
+            if isinstance(c.get(key), dict):
+                out.add(c[key].get("file"))
+        for row in c.get("callers") or []:
+            if isinstance(row, dict):
+                out.add(row.get("file"))
+        return out - {None, ""}
+    return [c for c in cands if not cited(c) or cited(c) & files]
 
 
 def stamp(rank_result: dict) -> dict:
     """Record the scope in rank.json, so everything read from it later knows the run was partial."""
     if ACTIVE is not None:
-        rank_result["scope"] = {k: v for k, v in ACTIVE.items() if k != "reasons"}
+        rank_result["scope"] = {k: v for k, v in ACTIVE.items() if k not in ("reasons", "kind_site_ids", "scope_files")}
+        rank_result["scope"]["kind_sites"] = {k: len(v) for k, v in (ACTIVE.get("kind_site_ids") or {}).items()}
     return rank_result
 
 

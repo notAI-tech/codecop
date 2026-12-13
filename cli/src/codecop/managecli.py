@@ -806,7 +806,7 @@ def repos_list(unassigned: bool = typer.Option(False, "--unassigned", help="Only
 
 @repos_app.command("add")
 def repos_add(connection_id: int = typer.Argument(...), external_id: str = typer.Argument(...),
-              project: Optional[str] = typer.Option(None, "--project"), scan_now: bool = typer.Option(False, "--scan-now", help="A free scan now."),
+              project: Optional[str] = typer.Option(None, "--project"), scan_now: bool = typer.Option(False, "--scan-now", help="Also queue a Full repo scan of the default branch. Without it, connecting starts no job."),
               org: Optional[str] = ORG, as_json: bool = JSON) -> None:
     """Connect a repository a connection can see."""
     body = {"connection_id": connection_id, "external_id": external_id, **({"project": project} if project else {}),

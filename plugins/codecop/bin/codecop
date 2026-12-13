@@ -1,0 +1,21 @@
+#!/bin/sh
+# The plugin's stand-in for the `codecop` command. The plugin starts `codecop mcp` with this folder last on PATH, so this
+# runs only when the CLI is not on Claude Code's PATH. It runs the CLI from where pipx and uv install it, else from PyPI
+# with uvx or pipx; with none of them it ends the MCP start-up with one line saying what to install.
+# Claude Code replaces the command's own name in the error it shows, so that line does not use the name.
+for dir in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+  [ -x "$dir/codecop" ] && exec "$dir/codecop" "$@"
+done
+for tool in uvx pipx; do
+  for path in "$(command -v $tool)" "$HOME/.local/bin/$tool" "$HOME/.cargo/bin/$tool" "/opt/homebrew/bin/$tool" "/usr/local/bin/$tool"; do
+    if [ -n "$path" ] && [ -x "$path" ]; then
+      if [ "$tool" = uvx ]; then exec "$path" codecop "$@"; else exec "$path" run codecop "$@"; fi
+    fi
+  done
+done
+echo "CodeCop's command line tool is not installed: pipx install codecop (or install uv), then restart Claude Code." >&2
+msg="The command line tool is not installed: install it with pipx (or install uv, https://docs.astral.sh/uv), then restart Claude Code."
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "${id:-0}" "$msg"
+exit 127

@@ -170,6 +170,7 @@ The action is four small scripts around three commands, usable in any CI system:
 export CODECOP_SERVER=https://app.codecop.dev CODECOP_TOKEN=… ANTHROPIC_API_KEY=…
 codecop scan . --out "$OUT" --engine auto --yes --changed-since origin/main --no-upload
 codecop ci questions . --out "$OUT" --changed-since origin/main      # optional: asks when a changed function gives a different result
-codecop ci compare . --out "$OUT" --base-branch main --fail-on high --markdown "$OUT/comment.md" --json "$OUT/compare.json"
+codecop ci proofs . --out "$OUT" --base origin/main                  # optional: what the change must prove; runs the rows that have no proof (no agent)
+codecop ci compare . --out "$OUT" --base-branch main --fail-on high --markdown "$OUT/comment.md" --json "$OUT/compare.json"   # --require-proof: fail while a row has none
 GITHUB_TOKEN=… codecop ci comment --file "$OUT/comment.md" --repo owner/name --pr 123
 ```

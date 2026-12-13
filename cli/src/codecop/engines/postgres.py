@@ -78,6 +78,7 @@ class PgMeasurement(Measurement):
     shared_read_blocks: int = 0
     temp_blocks: int = 0                  # temp blocks read + written: a sort or hash that spilled to disk
     rows_removed: int = 0                 # rows fetched and then thrown away by a filter or recheck
+    local_blocks: int = 0                 # local buffers (temporary tables) hit + read
     planning_ms: float = 0.0
     execution_ms: float = 0.0
     node_types: list[str] = field(default_factory=list)      # distinct scan node types, e.g. ["Index Only Scan", "Seq Scan"]
@@ -1081,6 +1082,7 @@ class PostgresSandbox:
             m.shared_hit_blocks = int(root.get("Shared Hit Blocks") or 0)
             m.shared_read_blocks = int(root.get("Shared Read Blocks") or 0)
             m.temp_blocks = int(root.get("Temp Read Blocks") or 0) + int(root.get("Temp Written Blocks") or 0)
+            m.local_blocks = int(root.get("Local Hit Blocks") or 0) + int(root.get("Local Read Blocks") or 0)
             m.read_bytes = (m.shared_hit_blocks + m.shared_read_blocks) * self.block_size
             m.result_rows = int(round(_total(root, "Actual Rows")))
             m.memory_bytes = int(extra.get("memory_kb", 0)) * 1024

@@ -299,6 +299,8 @@ class Worker:
         sink.on_lost = lambda: job.ctx.cancel("lease_lost")
         if doc["job"].get("kind") in ("prove", "build") or (doc["job"].get("kind") == "map" and doc["job"].get("input")):
             job.ctx.input_bundle = lambda: self.client.get_artifact(jid, "input.tar.gz")
+        if doc["job"].get("kind") in ("scan", "pr_scan") and isinstance(doc["job"].get("file_cache"), dict):
+            job.ctx.file_cache = lambda: self.client.get_artifact(jid, "file_cache.json.gz")
         if doc["job"].get("kind") == "assist":
             job.ctx.assist_client = self.client         # asks in, records out (phases/assist.py)
         self.jobs[jid] = job

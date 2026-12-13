@@ -6,7 +6,7 @@
     {
       "name": "codecop",
       "source": "./plugins/codecop",
-      "description": "CodeCop's hosted MCP server (OAuth sign-in) and the codecop skill: measured verdicts on queries, ORM calls, loops, regexes and outbound calls."
+      "description": "CodeCop's local MCP server (the codecop CLI) and the codecop skill: what a change must prove, proof of it, and CodeCop's questions answered while building."
     }
   ]
 }

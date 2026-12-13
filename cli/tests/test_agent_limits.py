@@ -309,7 +309,7 @@ def test_the_report_shows_the_budget_strip_and_the_pr_comment_names_what_was_not
     assert agent["cost_usd"] == 4.2 and agent["not_asked"]["loop"]["items"] == 7 and agent["not_asked_limit"] == 3
     body = cicmd.render([{"engine": "postgres", "new": [], "worse": [], "gone": [], "compared": False, "head_findings": 0}], base_branch="main",
                         bases={}, scope=None, agent=agent, fail_on="never", reasons=[], project="p")
-    assert "Not asked yet: 7 items · est. $0.21–0.42" in body and "loop members" in body and "usage limit" in body
+    assert "Not asked yet" not in body and "est. $0.21" not in body, "what the budget left unasked is on the report and the console, not the comment"
 
 
 def test_a_follow_up_proof_keeps_every_member_it_did_not_measure(tmp_path, monkeypatch):

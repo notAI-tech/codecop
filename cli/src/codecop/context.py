@@ -378,6 +378,24 @@ def _hash(out_dir: Path) -> str:
     return h.hexdigest()[:16]
 
 
+def _scope_key() -> str:
+    """'' for a full scan; a --changed-since scan's base and head: its context holds only the loops the change reaches."""
+    from . import changed
+    a = changed.ACTIVE
+    return f"{a.get('base') or ''}..{a.get('head') or ''}" if a is not None else ""
+
+
+def _in_scope(pattern: dict) -> bool:
+    """A loop pattern this scan reads the size of: every one, unless a --changed-since scan leaves it out (none of its
+    member call sites in scope and its loop in no file in scope). A loop left out is read when a check asks for it."""
+    from . import changed
+    if changed.ACTIVE is None:
+        return True
+    files = set(changed.ACTIVE.get("scope_files") or ())
+    return any(changed.keeps(m.get("site_id")) for m in pattern.get("members") or []) \
+        or any(lp.get("file") in files for lp in pattern.get("loops") or [])
+
+
 def build(root, out_dir) -> dict:
     """Every section from the readers; each one that fails is left out and named under `unknown`."""
     root, out_dir = Path(root), Path(out_dir)
@@ -386,7 +404,7 @@ def build(root, out_dir) -> dict:
     inv = _load(out_dir / "inventory.json") or {}
     pats = _load(out_dir / "patterns.json") or {}
     unknown: list[dict] = []
-    ctx = {"version": VERSION, "commit": (inv.get("repo") or {}).get("commit") or "", "inventory_hash": _hash(out_dir),
+    ctx = {"version": VERSION, "commit": (inv.get("repo") or {}).get("commit") or "", "inventory_hash": _hash(out_dir), "scope": _scope_key(),
            "engines": [], "files": {}, "entries": {}, "loops": {}, "tables": {}, "locks": {}, "handlers": [], "intent": [], "unknown": unknown}
 
     def section(name, fn):
@@ -404,7 +422,7 @@ def build(root, out_dir) -> dict:
                 ctx["engines"].append(fact(eng, "config", f"{ex[0]}:1" if ex else None, "discover"))
 
     sites = inv.get("call_sites") or []
-    loops = [lp for p in pats.get("patterns") or [] for lp in (p.get("loops") or [])[:1] if lp.get("file")]
+    loops = [lp for p in pats.get("patterns") or [] if _in_scope(p) for lp in (p.get("loops") or [])[:1] if lp.get("file")]
     files = sorted({str(s.get("file")) for s in sites if s.get("file")} | {str(lp["file"]) for lp in loops}
                    | {str(e.get("file")) for e in inv.get("entry_points") or [] if e.get("file")})
     tests = {str(s.get("file")) for s in sites if s.get("is_test")}
@@ -505,13 +523,14 @@ def get(root, out_dir, write: bool = True) -> dict | None:
         return None
     out_dir = Path(out_dir)
     st = (out_dir / "inventory.json").stat()
-    stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    stamp = f"{st.st_mtime_ns}:{st.st_size}:{_scope_key()}"
     got = _MEMO.get(str(out_dir))
     if got and got[0] == stamp:
         return got[1]
     h = _hash(out_dir)
     doc = _load(out_dir / FILE)
-    if not isinstance(doc, dict) or doc.get("inventory_hash") != h or doc.get("version") != VERSION:
+    if not isinstance(doc, dict) or doc.get("inventory_hash") != h or doc.get("version") != VERSION \
+            or (doc.get("scope") or "") != _scope_key():
         doc = build(root, out_dir)
         if write:
             (out_dir / FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False, default=str))

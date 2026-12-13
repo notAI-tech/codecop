@@ -302,7 +302,15 @@ class _Mod:
 
 
 def _own(fn):
-    """(node, in an except branch) of fn's own body: not inside nested functions, lambdas or classes."""
+    """(node, in an except branch) of fn's own body: not inside nested functions, lambdas or classes. Listed once per
+    function and kept on its node: every call of a function asks for them again."""
+    got = fn.__dict__.get("_own_nodes")
+    if got is None:
+        got = fn._own_nodes = tuple(_own_walk(fn))
+    return got
+
+
+def _own_walk(fn):
     stack = [(c, False) for c in reversed(fn.body)]
     while stack:
         n, exc = stack.pop()
@@ -591,8 +599,11 @@ class Repo:
     def _local_import(self, mod: _Mod, fn, name: str):
         """(file, def) of a function fn imports in its own body from a module of the repository (`from app.x import f`
         inside a method, the usual way round an import cycle)."""
-        for n, _ in _own(fn):
-            if isinstance(n, ast.ImportFrom) and any((a.asname or a.name) == name for a in n.names):
+        froms = fn.__dict__.get("_own_froms")
+        if froms is None:
+            froms = fn._own_froms = [n for n, _ in _own(fn) if isinstance(n, ast.ImportFrom)]
+        for n in froms:
+            if any((a.asname or a.name) == name for a in n.names):
                 attr = next(a.name for a in n.names if (a.asname or a.name) == name)
                 try:
                     if not (n.level or self.hx.lf.is_repo_top((n.module or "").split(".")[0], mod.rel)):

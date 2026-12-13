@@ -252,6 +252,7 @@ class JobContext:
         self.oom_roles: list[str] = []      # phase containers the kernel stopped for memory (State.OOMKilled)
         self.out_is_state = False           # /out is the repository's state volume: it outlives the job
         self.input_bundle = None            # prove: a callable returning input.tar.gz (the worker downloads it)
+        self.file_cache = None              # scan, pr_scan: a callable returning the repository's file_cache.json.gz
         self.assist_client = None           # assist: the RunnerClient for asks/next and the records (the worker sets it)
         self.testdata = None                # testdata.JobTestData: the repository's saved test data for this job
         if opts.testdata_dir and self.job.get("kind") in ("scan", "pr_scan", "assist") and self.job.get("repo"):
@@ -700,9 +701,24 @@ class Job:
         if not oc:
             return PhaseResult(True, message="nothing to publish")
         self.out_files = self.docker_out(oc)
-        for name in ("compare.json", "comment.md", "suggestions.json", "db_audit.jsonl", "db_check.json", "verify.json"):
+        for name in ("compare.json", "comment.md", "suggestions.json", "db_audit.jsonl", "db_check.json", "verify.json", "proofs.json"):
             if name in self.out_files:
                 self.artifacts[name] = self.out_files[name]
+        # a full scan's fix-history mining state (the CLI's history.py), for the console to send with the next one
+        from .phases.scan import HISTORY_STATE_PATH, history_state
+        if ctx.job.get("kind") == "scan" and self.out_files.get(HISTORY_STATE_PATH) is not None:
+            if history_state(self.out_files[HISTORY_STATE_PATH]) is not None:
+                self.artifacts["history_state.json"] = self.out_files[HISTORY_STATE_PATH]
+        # a scan's per-file discovery cache, after a scan step that finished: the console keeps the one of the default branch
+        # (it ignores the others), so a pull request never returns its own
+        from .phases.scan import FILE_CACHE_PATH, file_cache
+        if ctx.job.get("kind") == "scan" and (getattr(ctx, "step_exits", None) or {}).get("scan") == 0 \
+                and file_cache(self.out_files.get(FILE_CACHE_PATH)) is not None:
+            self.artifacts["file_cache.json.gz"] = self.out_files[FILE_CACHE_PATH]
+        # the recordings CodeCop made for the change's proof (proofs/files/<sha256><ext>, named by proofs.json's records)
+        shots = {k.rsplit("/", 1)[-1]: v for k, v in self.out_files.items() if k.startswith("proofs/files/") and k.count("/") == 2}
+        if shots:
+            self.artifacts["proof_files.tar.gz"] = tar_gz(shots)
         # the CLI's own tracebacks (crashlog.py: out/errors.log, <engine>/errors.log), redacted, the newest end kept
         logs = [(k, v) for k, v in sorted(self.out_files.items()) if k.rsplit("/", 1)[-1] == "errors.log" and k.count("/") <= 1]
         if logs:
@@ -729,6 +745,7 @@ class Job:
                    **({"bump": self.bump} if getattr(self, "bump", None) else {}),
                    **({"budget_short": self.short} if getattr(self, "short", None) else {}),
                    **({"retry": True} if getattr(self, "retry", False) and state == "failed" else {}),
+                   **({"spent_on": spent_on(spent, getattr(self, "out_files", None) or {})} if self.ctx.job.get("kind") == "pr_scan" else {}),
                    "exit_code": exit_code, "fetched": self.ctx.fetched, "agent_mode": self.ctx.agent_mode,
                    "limits": self.ctx.limits.to_dict(), "steps": self.ctx.step_exits,
                    "warnings": warning_count(getattr(self, "out_files", None) or {}),
@@ -738,6 +755,37 @@ class Job:
         self.artifacts["summary.json"] = json.dumps(summary, indent=1).encode()
         self.sink.event("publish", f"job.{state}", message=reason)
         return summary
+
+
+def tar_gz(files: dict[str, bytes]) -> bytes:
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def spent_on(spent: float, out_files: dict[str, bytes]) -> dict:
+    """What a pull-request job spent on what, of the ledgers' total `spent` (an estimate): the proof step (the model's
+    pick of the questions, when one ran: proofs.json `summary.ran.spent_usd`; else 0) and the agent's review (the
+    rest); `proof` null when no proof list was built."""
+    try:
+        summary = json.loads(out_files["proofs.json"]).get("summary") or {}
+        ran = summary.get("ran")
+    except (KeyError, ValueError, AttributeError):
+        summary, ran = {}, None
+    if not isinstance(ran, dict):
+        return {"review_usd": spent, "proof_usd": None, "proof": None}
+    pick = ran.get("spent_usd")
+    pick = min(float(pick), spent) if isinstance(pick, (int, float)) and not isinstance(pick, bool) and pick > 0 else 0.0
+    picked = summary.get("picked") if isinstance(summary.get("picked"), dict) else {}
+    return {"review_usd": round(spent - pick, 4), "proof_usd": round(pick, 4),
+            "proof": {**{k: ran.get(k) for k in ("rows", "records", "seconds", "agent_calls")},
+                      **({"picked_by": str(picked.get("by") or "")[:20]} if picked else {})}}
 
 
 EXEC_LINE = re.compile(r'execve\("([^"]*)"')

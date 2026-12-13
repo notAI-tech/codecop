@@ -30,6 +30,20 @@ worker (trusted: Docker socket, the job's secrets in memory only)
             learnings: the job document's `learnings` (the console's notes: text, about, basis; never rows or connection
             details) written to /out/learnings/seed.json; CODECOP_LEARNINGS_DIR=/out/learnings, so the scan never reads
             the checkout's .codecop-learnings/ (a pull request could add one); the upload brings the scan's notes back
+            fix history: a full scan of the default branch gets the job document's `history_state` (what the
+            repository's last such scan read of its fix history) in /out/learnings/history_state.json, so it reads only
+            the commits since and builds the learnings again only when new fixes arrived; the updated file comes back
+            as the artifact `history_state.json` (at most 512 KB), kept by the console for the next one
+            proof: a pull-request job runs `codecop ci proofs` after the scan: the job document's `proofs.records`
+            (what an agent or a person recorded for the change) are written to /out/proofs/came.jsonl, `proofs.own`
+            (what CodeCop's own earlier jobs recorded) to /out/proofs/own.jsonl and `proofs.pick` (the questions an
+            agent picked for this base and head) to /out/proofs/pick.json; a line saying `by: codecop` counts only
+            from the second file, and every line is judged against the checkout. A job with a model set up keeps the
+            agent's placeholder settings for this step, for one thing: the pick of the change's questions
+            (CODECOP_PROOF_PICK=model, CODECOP_PROOF_PICK_USD its cap); any other job runs it with no agent settings
+            (it cannot spend). Rows without proof are run, and /out/proofs.json comes back as the artifact
+            `proofs.json`; the recordings CodeCop made as `proof_files.tar.gz`. `summary.json` `spent_on` says what the
+            job spent on the review and on proof (the pick's cost, else 0)
   publish   artifacts read from the out volume through the archive API (nothing runs), the job summary
   cleanup   every container, network and volume labelled codecop.job=<id>; the state volume stays
 ```
@@ -243,11 +257,17 @@ codecop-runner local --repo https://github.com/OWNER/REPO [--pr N] [--free] [--b
 codecop-runner local --repo ./a/local/checkout --free --audit-exec
 codecop-runner local --repo ./a/local/checkout --free --path app --path lib   # a scoped scan
 codecop-runner local --repo ./a/local/checkout --map ''                       # the free architecture map
+codecop-runner local --repo ./a/local/checkout --change my-branch --free      # a branch's change check, no pull request
+codecop-runner local --repo ./a/local/checkout --change my-branch --proofs records.jsonl --require-proof
 ```
 
 The same phases, containers and gateway; events, the job log, `summary.json` and a copy of the out dir go to `--out`.
 A private repository's token is read from stdin with `--git-credential-stdin` (held in memory, given only to the
 gateway). The Anthropic key comes from `ANTHROPIC_API_KEY` (or `agent_key_env`); without one the job runs free.
+`--change BRANCH` checks a branch's change against the default branch like a pull request's check. `--proofs FILE` gives it
+the proof records that came with the change (one a line, the CLI's `prove/records.jsonl`; no file: none came);
+`--require-proof` fails the check while a changed item CodeCop can prove has no proof (approved, not-needed and not-checked rows never fail it), `--no-accept-claimed` stops counting recordings
+CodeCop did not make.
 `--audit-exec` traces every `execve` of the scan containers and writes `exec_audit.json`: the trap-repository check.
 
 A `prove` job (a sandbox for a CLI that has no container runtime of its own) runs the same way without a repository:

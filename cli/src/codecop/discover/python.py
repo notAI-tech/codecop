@@ -585,43 +585,93 @@ def _helper_engine(pf: "PyFile", engines: dict[str, str]) -> str:
     return next(iter(found)) if len(found) == 1 else ""
 
 
+def _first_pass(rel: str, src: bytes, rules: LangRules) -> dict:
+    """What the second pass of every file needs of this one, from this file alone (and the sink rules of the settings): its
+    driver engine, module constants, wrapper functions, imports. A RecursionError keeps what was read before it, as the
+    loop over files always did."""
+    got: dict = {"engine": "", "consts": [], "wrappers": [], "imports": None, "from_modules": None}
+    try:
+        pf = PyFile(rel, src, {})
+        got["imports"], got["from_modules"] = sorted(pf.imports), [list(m) for m in pf.from_modules]
+        if pf.file_engine(rules):        # rel -> the one driver engine the module imports (`import sqlite3`)
+            got["engine"] = pf.file_engine(rules)
+        for name, value in pf.module_constants().items():
+            if len(value) < 20_000:
+                got["consts"].append([name, value])
+        for fname, index, param, engine in pf.wrappers(rules):
+            got["wrappers"].append([fname, index, param, engine])
+    except RecursionError:
+        pass
+    return got
+
+
+class _Consts:
+    """The repository's module constants as one file's second pass reads them: each name it looks up is a probe of the
+    per-file cache (filecache.py), so a constant changed in another file reads this file again."""
+
+    def __init__(self, values: dict[str, set[str]]):
+        self.values = values
+
+    def look(self, name: str) -> list[str]:
+        return sorted(self.values.get(name) or ())
+
+    def get(self, name: str):
+        from .. import filecache
+        return filecache.probe("python.const", self.look, name) or None
+
+
 def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
-    """Two passes: collect constants and wrapper functions from every file, then find call sites."""
+    """Two passes: collect constants and wrapper functions from every file, then find call sites. Each pass of each file
+    is kept in the per-file cache: the first from the file alone, the second keyed by the wrappers found in the repository
+    and the engine of the modules it imports, with the constants it takes from other files as probes."""
+    from types import SimpleNamespace
+    from dataclasses import asdict
+    from .. import filecache
     found_wrappers: dict[str, tuple[int, str, str]] = {}
     global_consts: dict[str, set[str]] = defaultdict(set)
     sources: dict[str, bytes] = {}
+    texts: dict[str, str] = {}
     engines: dict[str, str] = {}
+    first: dict[str, dict] = {}
     for rel in files:
         text = read_text(root / rel)
         if text is None:
             continue
         src = text.encode("utf-8")
-        sources[rel] = src
-        try:
-            pf = PyFile(rel, src, {})
-            if pf.file_engine(rules):        # rel -> the one driver engine the module imports (`import sqlite3`)
-                engines[rel] = pf.file_engine(rules)
-            for name, value in pf.module_constants().items():
-                if len(value) < 20_000:
-                    global_consts[name].add(value)
-            for fname, index, param, engine in pf.wrappers(rules):
-                if rules.sink_for(fname) is None and not fname.startswith("__"):
-                    found_wrappers.setdefault(fname, (index, param, engine))
-        except RecursionError:
-            continue
+        sources[rel], texts[rel] = src, text
+        got = first[rel] = filecache.cached("python.first", rel, text, lambda rel=rel, src=src: _first_pass(rel, src, rules))
+        if got["engine"]:
+            engines[rel] = got["engine"]
+        for name, value in got["consts"]:
+            global_consts[name].add(value)
+        for fname, index, param, engine in got["wrappers"]:
+            if rules.sink_for(fname) is None and not fname.startswith("__"):
+                found_wrappers.setdefault(fname, (index, param, engine))
     for fname, (index, param, engine) in found_wrappers.items():
         rules.sinks.append(Sink({fname}, engine, [index], {param}))
+    wrappers_key = [[k, *v] for k, v in found_wrappers.items()]
+    consts = _Consts(global_consts)
+    probes = {"python.const": consts.look}
     out: list[RawSite] = []
     used_globals: set[str] = set()
     for rel, src in sources.items():
-        try:
-            pf = PyFile(rel, src, global_consts)
-            if not any(m in rules.imports for m in pf.imports):     # a driver of its own (one or several) decides as before
-                pf.helper_engine = _helper_engine(pf, engines)
-            out.extend(pf.sites(rules))
-            used_globals |= pf.used_globals
-        except RecursionError:
-            continue
+        f1 = first[rel]
+        helper = None           # the engine of the repository's modules it imports from, or None: its own driver decides
+        if f1["imports"] is not None and not any(m in rules.imports for m in f1["imports"]):
+            helper = _helper_engine(SimpleNamespace(rel=rel, from_modules=[tuple(m) for m in f1["from_modules"]]), engines)
+
+        def second(rel=rel, src=src, helper=helper) -> dict:
+            try:
+                pf = PyFile(rel, src, consts)
+                if not any(m in rules.imports for m in pf.imports):     # a driver of its own (one or several) decides as before
+                    pf.helper_engine = _helper_engine(pf, engines)
+                return {"sites": [asdict(r) for r in pf.sites(rules)], "used": sorted(pf.used_globals)}
+            except RecursionError:
+                return {"sites": [], "used": []}
+        got = filecache.cached("python.sites", rel, texts[rel], second, extra=[wrappers_key, helper], probes=probes) \
+            if f1["imports"] is not None else second()
+        out.extend(RawSite(**d) for d in got["sites"])
+        used_globals.update(got["used"])
     # a constant used from another file is reported at its use sites, not again at its definition
     out = [s for s in out if not (s.kind == "sql_string" and s.sql in used_globals)]
     from . import orm_py       # ORM calls (Django, SQLAlchemy): sites whose SQL is synthesised from the call

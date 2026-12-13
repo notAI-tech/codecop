@@ -89,3 +89,24 @@ pub async fn f(pool: &PgPool, order: bool) {
             assert s["parse_ok"] and s["resolution"] == "template" and s["tables"] == ["t"]
 
 
+
+
+def test_include_and_exclude_name_the_same_files_as_one_test_per_pattern():
+    """The include and exclude lists are looked up by folder and by plain path; the answer is the per-pattern one."""
+    import fnmatch
+    import random
+
+    from codecop.discover import _path_filter
+
+    rnd = random.Random(7)
+    bits = ["a", "b", "src", "x.py", "y.go", "a[1]", "A", "b.py", "*", "?.py", "[ab]", "*.go", ""]
+
+    def path() -> str:
+        return "/".join(rnd.choice(bits) for _ in range(rnd.randint(1, 4))) + rnd.choice(["", "", "/", "//"])
+
+    for _ in range(300):
+        patterns = [path() for _ in range(rnd.randint(1, 6))]
+        include, exclude = _path_filter(patterns, exact=True), _path_filter(patterns)
+        for f in [path().rstrip("/") or "a" for _ in range(30)] + patterns:
+            assert include(f) == any(f == p or f.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(f, p) for p in patterns), (f, patterns)
+            assert exclude(f) == any(f.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(f, p) for p in patterns), (f, patterns)

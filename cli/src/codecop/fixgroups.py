@@ -143,7 +143,7 @@ def read_from_code(reason) -> bool:
     """A finding flagged from the code by design (a model call: the llm kind's `<rule>_flag_only` reasons): nothing was
     run, so it is counted as "read from code, not tested", never "couldn't be tested". Display only: its state stays
     not_judged (the server's plain.read_from_code)."""
-    return isinstance(reason, str) and reason.startswith("llm.") and reason.endswith("_flag_only")
+    return isinstance(reason, str) and reason.startswith(("llm.", "listed.")) and reason.endswith("_flag_only")
 
 
 def state_count(n, state: str) -> str:

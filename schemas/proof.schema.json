@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeCop proof record",
+  "description": "One line of <state dir>/repos/<repository>/prove/records.jsonl: a proof of one state of one changed item, a blocker (a skip, with its reason), an approval, or what the agent says a check led to (`said`). Version 1. Written by the CLI (codecop prove, the MCP tool prove); the newest record of an item and state stands. Rules every reader keeps: basis `claimed` (a recording someone else made) is shown as Claimed, never as Shown; outcome `trade_off` is a trade-off, never proven better; outcome `does_not_hold` is not proof; a record whose `at.fingerprint` no longer equals the item's fingerprint, or whose cited lines are gone, is stale, never proven. A blocker whose `at.base` is not the change's base commit is stale. A record may carry `found` and `because`: what checking the row or state led to, in the agent's (or a person's) words; never proof, never a status, shown as \"Agent says\"; `fixed` is flagged \"said fixed, code unchanged\" while the item's fingerprint equals `at.asked`. A Check again row (kind `check`, `$defs.check_item`) is answered by a proof record on its state `answer` whose `evidence.answer` holds exactly its form's fields (Claimed: \"Answered (Claimed)\"); CodeCop's own run of it again is a record of its own (`evidence.rerun`). A query row's figures from the agent are `evidence.figures` on its state `figures`: Claimed, never Shown. No row value of any table and no file content is in it.",
+  "oneOf": [{"$ref": "#/$defs/proof"}, {"$ref": "#/$defs/blocker"}, {"$ref": "#/$defs/approval"}, {"$ref": "#/$defs/said"}],
+  "$defs": {
+    "check_item": {
+      "type": "object",
+      "description": "A question of a what_to_prove list (kind check; the console's subtitle \"Check again\"): one pointed question on a changed line with a fixed answer form; its one state is `answer`. Required when its `check` is in [prove] required (hosted: proof.required); otherwise it is tagged Optional and never fails the pull-request check.",
+      "required": ["id", "kind", "check", "where", "what", "must_show", "fingerprint"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^k_[0-9a-f]{12}$"}, "kind": {"const": "check"},
+        "check": {"type": "string", "enum": ["event_loop", "pattern", "timeout", "per_item", "filter", "case"]},
+        "where": {"type": "string"}, "what": {"type": "string", "description": "The question: CodeCop's rule text, or reworded by the user's agent."},
+        "must_show": {"const": ["answer"]}, "fingerprint": {"type": "string"}, "required": {"type": "boolean"},
+        "form": {"type": "object", "additionalProperties": {"type": "string"},
+                 "description": "field -> what it means. event_loop: largest_input, time_at_that_size_ms, off_the_loop, how, ran, at. pattern: must_match, near_miss, ran, result, at. timeout: limit, where_set, on_expiry, ran, at. per_item: items_at_most, calls_per_item, batched, ran, at."},
+        "source": {"type": "string", "enum": ["From CodeCop's rules", "Reworded by your agent", "Reworded by CodeCop's model", "Asked by your agent", "Asked by CodeCop's model"]}, "why": {"type": "string"}, "cost": {"type": "string"}
+      }
+    },
+    "figures": {
+      "type": "object",
+      "description": "A new or edited query's answer: the agent's measurement at three sizes of what grows, or one at a confirmed expected value with 100x room (state `figures`; `prove {item, answer}`): Claimed, never Shown. CodeCop computes the limit from it (`evidence.limit`).",
+      "required": ["grows", "statement", "command", "sizes"],
+      "additionalProperties": false,
+      "properties": {
+        "grows": {"type": "string", "description": "What grows: CodeCop's reading (`as named`) or the agent's correction."},
+        "statement": {"type": "string", "enum": ["prepared", "literal"], "description": "How the app sends it."},
+        "command": {"type": "string"},
+        "sizes": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+          "type": "object", "required": ["size", "rows", "data", "runs", "p50_ms", "p95_ms", "rows_returned", "plan"], "additionalProperties": false,
+          "properties": {
+            "size": {"type": "number", "exclusiveMinimum": 0}, "rows": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}, "description": "{table: rows counted}."},
+            "data": {"type": "string", "enum": ["generated", "fixture", "copy"]}, "runs": {"type": "integer", "minimum": 1},
+            "p50_ms": {"type": "number", "minimum": 0}, "p95_ms": {"type": "number", "minimum": 0}, "rows_returned": {"type": "integer", "minimum": 0},
+            "result_bytes": {"type": "integer", "minimum": 0}, "temp_bytes": {"type": "integer", "minimum": 0},
+            "plan": {"type": "string", "description": "The plan's main step, or 'not obtained: <why>'."}}}}
+      }
+    },
+    "at": {
+      "type": "object",
+      "description": "Where the record was made.",
+      "required": ["commit", "dirty", "fingerprint"],
+      "properties": {
+        "commit": {"type": "string", "description": "The commit checked out."},
+        "dirty": {"type": "boolean", "description": "Whether the working tree had uncommitted edits."},
+        "fingerprint": {"type": "string", "description": "The item's fingerprint then (its statement text, or the code of its function or component)."},
+        "base": {"type": "string", "description": "The base commit the change was read against. A blocker made against another base no longer stands (stale)."},
+        "asked": {"type": "string", "description": "The item's fingerprint when CodeCop first listed it (an item it never listed: its fingerprint at the base, when known). A `fixed` said while the item still has this fingerprint is flagged: the code did not change."}
+      }
+    },
+    "common": {
+      "type": "object",
+      "required": ["schema_version", "type", "id", "item", "kind", "by", "at", "when"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "item": {"type": "string", "pattern": "^[sqlmck]_[0-9a-f]{12}$", "description": "The item's id: kind, file, function or element and the statement's text; no line number. What the agent found on its own may name an item the list does not hold (`path:symbol`): the id an `other code` row of that function gets."},
+        "slot": {"type": "string", "description": "The item's place without its text: a proof of the same place under another item id reads as stale."},
+        "kind": {"type": "string", "enum": ["screen", "query", "loop", "model_call", "code", "check"]},
+        "where": {"type": "string", "description": "file:line when recorded."},
+        "by": {"type": "string", "enum": ["codecop", "agent", "person"]},
+        "at": {"$ref": "#/$defs/at"},
+        "when": {"type": "string", "description": "UTC, ISO 8601."},
+        "found": {"type": "string", "enum": ["nothing", "fixed", "left"],
+                  "description": "What checking it led to: nothing (no problem), fixed (a problem, fixed), left (a problem, not fixed). Never proof, never a status. A row not worth doing is skipped with a reason (a blocker record)."},
+        "because": {"type": "string", "maxLength": 600, "description": "One line: the problem. Required unless `found` is nothing."}
+      }
+    },
+    "proof": {
+      "allOf": [{"$ref": "#/$defs/common"}],
+      "type": "object",
+      "required": ["state", "basis", "outcome", "evidence"],
+      "properties": {
+        "type": {"const": "proof"},
+        "id": {"type": "string", "pattern": "^prf_[0-9a-f]{12}$"},
+        "state": {"type": "string", "description": "The state shown, one of the item's must_show entries."},
+        "basis": {"type": "string", "enum": ["shown", "claimed", "read"],
+                  "description": "shown: CodeCop ran it (a sandbox measurement, a render). read: CodeCop read it in the code lines cited. claimed: a recording someone else made."},
+        "outcome": {"type": "string", "enum": ["holds", "does_not_hold", "trade_off"]},
+        "result": {"type": "string", "description": "What was measured or read, in words."},
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "ask": {"type": "string", "pattern": "^ask_[0-9a-f]{12}$", "description": "The ask record of the measurement (ask.schema.json)."},
+            "ask_path": {"type": "string"},
+            "verdict": {"type": "object", "properties": {"state": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}}},
+            "seconds": {"type": "number"},
+            "compared": {"type": "integer", "minimum": 0, "description": "A measurement that found nothing better: how many other forms of the statement were measured against it. 0: none was, so the row reads Shown with the result \"Measured: nothing better found\"."},
+            "under": {"type": "string", "description": "A new index: the statement it was measured under (file:line)."},
+            "answer": {"type": "object", "additionalProperties": {"type": ["string", "number"]},
+                       "description": "A question's answer: exactly the fields of its form ($defs.check_item.form), each text or a number; a yes/no field is \"yes\" or \"no\"; `at` and `where_set` are file:line. Unknown fields are refused with the list of fields."},
+            "rerun": {"type": "object", "properties": {"must_match": {"type": "boolean"}, "near_miss": {"type": "boolean"}},
+                      "description": "CodeCop ran the pattern as the tree has it on the answer's two texts (Python re, or a JS pattern in the shared subset). With basis shown: holds when must_match matched and near_miss did not."},
+            "figures": {"$ref": "#/$defs/figures"},
+            "limit": {"type": "object", "description": "CodeCop's limit from the figures (proofs/rules.limit_of): limit (a size, or null: holds / flat), by (time or size), how, k, verdict (holds, problem, unsure, open), budget_ms, result_mb, expected, x, expected_id, unsure."},
+            "cross": {"type": "object", "properties": {"codecop": {"type": "string"}, "flags": {"type": "array", "items": {"type": "string"}}},
+                      "description": "Beside the figures: CodeCop's own sandbox measurement of the row in words, and flags: a plan that disagrees with what the sandbox read, rows tested far below the stated table sizes."},
+            "file": {
+              "type": "object",
+              "required": ["path", "sha256", "bytes"],
+              "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer", "minimum": 1},
+                             "stored": {"type": "string", "description": "The copy kept beside the records."}}
+            },
+            "lines": {
+              "type": "array",
+              "items": {"type": "object", "required": ["file", "line"],
+                        "properties": {"file": {"type": "string"}, "line": {"type": "integer"}, "text": {"type": "string"},
+                                       "sha": {"type": "string", "description": "Of the line's text: the proof stands while a line with this text is in the file."}}}
+            }
+          }
+        }
+      },
+      "if": {"properties": {"basis": {"const": "claimed"}}},
+      "then": {"properties": {"by": {"enum": ["agent", "person"]}}},
+      "else": {"properties": {"by": {"const": "codecop"}}}
+    },
+    "blocker": {
+      "allOf": [{"$ref": "#/$defs/common"}],
+      "type": "object",
+      "required": ["state", "reason"],
+      "properties": {
+        "type": {"const": "blocker"},
+        "id": {"type": "string", "pattern": "^blk_[0-9a-f]{12}$"},
+        "state": {"type": ["string", "null"], "description": "One state, or null for the whole row."},
+        "reason": {"type": "string", "minLength": 1},
+        "resolution": {"type": "object", "description": "A person's answer on the server, sent along to a pull-request job: `not_needed` means the row needs no proof (it reads Approved: never counted as proof, never fails the pull-request check).",
+                       "required": ["action"],
+                       "properties": {"action": {"const": "not_needed"}, "why": {"type": "string"}, "by": {"type": "string"}}}
+      }
+    },
+    "approval": {
+      "allOf": [{"$ref": "#/$defs/common"}],
+      "type": "object",
+      "description": "A row (or one state) approved instead of proven, with the reason. By a person, or by an agent that says its user confirmed it (`user_confirmed` true; the agent's word is taken). Rules every reader keeps: an approval is never proof and is never shown as Shown or proven; it is never open; it does not fail the pull-request check; it is stale once `at.fingerprint` no longer equals the item's fingerprint and must be given again; a later proof of the same state replaces it.",
+      "required": ["state", "reason"],
+      "properties": {
+        "type": {"const": "approval"},
+        "id": {"type": "string", "pattern": "^apr_[0-9a-f]{12}$"},
+        "state": {"type": ["string", "null"], "description": "One state, or null for the whole row."},
+        "reason": {"type": "string", "minLength": 1},
+        "by": {"type": "string", "enum": ["agent", "person"]},
+        "user_confirmed": {"type": "boolean", "description": "An agent's approval: its user said yes when asked. Required true when `by` is agent."}
+      },
+      "if": {"properties": {"by": {"const": "agent"}}},
+      "then": {"required": ["user_confirmed"], "properties": {"user_confirmed": {"const": true}}}
+    },
+    "said": {
+      "allOf": [{"$ref": "#/$defs/common"}],
+      "type": "object",
+      "description": "What the agent (or a person) says checking a row or one state led to, with no file. Never proof and never a status: the state stands as its other records say. Its state may be any known state (a hint state too).",
+      "required": ["state", "found"],
+      "properties": {
+        "type": {"const": "said"},
+        "id": {"type": "string", "pattern": "^say_[0-9a-f]{12}$"},
+        "state": {"type": ["string", "null"], "description": "One state, or null for the whole row."},
+        "by": {"type": "string", "enum": ["agent", "person"]}
+      },
+      "if": {"properties": {"found": {"enum": ["fixed", "left"]}}},
+      "then": {"required": ["because"]}
+    }
+  }
+}

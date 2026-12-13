@@ -15,6 +15,11 @@ CODECOP_CONFIG names. Then three things run at once:
 
 The runner's sandbox-load slot is held from the start until sandbox.json says warm (or the CLI ends): the warm-up is a
 load like a scan's; a warm sandbox that only answers asks does not keep other jobs' loads waiting.
+
+A sizes job (job.assist.mode "sizes": no repository, no scan) runs `codecop assist serve --sizes --out /out` on an
+empty out volume: no seed, no saved test data. Its asks (kind sizes) carry a request that is data only (a statement,
+its tables' definitions and generation profile, the sizes); the CLI checks and caps it and measures each in a fresh
+sandbox container on the job's internal sandbox network, then ends once idle.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ DIR = re.compile(r"^/out(/[A-Za-z0-9_.-]+)?$")
 SERVING = re.compile(r"serving (/out(?:/[A-Za-z0-9_.-]+)?) \(inbox")
 KEY = re.compile(r"^[a-z_][a-z0-9_]{0,60}$")
 SETTLED = ("warm", "stopped", "failed")
+KINDS = ("check", "plan", "sizes")
 
 
 def config_toml(settings: dict) -> str:
@@ -166,7 +172,7 @@ class Serve:
             files = {}
             for a in ans.get("asks") or []:
                 aid = str(a.get("id") or "")
-                if not ID.match(aid) or a.get("kind") not in ("check", "plan"):
+                if not ID.match(aid) or a.get("kind") not in KINDS:
                     continue
                 files[f"assist/inbox/{aid}.json"] = json.dumps({"id": aid, "kind": a["kind"],
                                                                 "inputs": a.get("inputs") or {}}).encode()
@@ -255,11 +261,12 @@ class AssistPhase(Phase):
     name = "scan"       # the job page's phases: prepare, scan, publish, cleanup
 
     def applies(self, ctx) -> bool:
-        return ctx.job.get("kind") == "assist" and bool(ctx.job.get("repo"))
+        return ctx.job.get("kind") == "assist" and (bool(ctx.job.get("repo")) or (ctx.job.get("assist") or {}).get("mode") == "sizes")
 
     def run(self, ctx) -> PhaseResult:
         spec = ctx.job.get("assist") or {}
-        if not ctx.seed_from:
+        sizes = spec.get("mode") == "sizes"
+        if not ctx.seed_from and not sizes:
             return PhaseResult(False, None, "this runner no longer holds the last scan's out dir", state_reason="no_scan_here")
         if getattr(ctx, "assist_client", None) is None:
             return PhaseResult(False, None, "a query check needs a console to take asks from", state_reason="scan_failed")
@@ -267,10 +274,11 @@ class AssistPhase(Phase):
         if engine and not re.match(r"^[a-z0-9_]{1,30}$", engine):
             return PhaseResult(False, None, "the job's engine has unexpected characters", state_reason="scan_failed")
         out = [(ctx.volumes["out"], "/out", False)]
-        code = ctx.run_container("seed", ["sh", "-c", SEED_SCRIPT], mounts=[(ctx.seed_from, "/state", True), *out],
-                                 networks=[], user=ctx.SCAN_UID)
-        if code != 0:
-            return PhaseResult(False, code, "the last scan's out dir could not be copied", state_reason="scan_failed")
+        if not sizes:
+            code = ctx.run_container("seed", ["sh", "-c", SEED_SCRIPT], mounts=[(ctx.seed_from, "/state", True), *out],
+                                     networks=[], user=ctx.SCAN_UID)
+            if code != 0:
+                return PhaseResult(False, code, "the last scan's out dir could not be copied", state_reason="scan_failed")
         env = {k: v for k, v in scan_env(ctx).items()
                if not k.startswith((*agentenv.PREFIXES, "CODECOP_SERVER", "CODECOP_TOKEN"))}
         env.update({"CODECOP_CONFIG": CONFIG, "CODECOP_ASSIST_LOCATION": "hosted"})
@@ -285,7 +293,7 @@ class AssistPhase(Phase):
                 slot.sem, slot.held = slot_sem, True
             if not serve.put_files("/out", {CONFIG[len("/out/"):]: config_toml(spec.get("settings") or {}).encode()}):
                 return PhaseResult(False, None, "the assist settings could not be written", state_reason="scan_failed")
-            td = getattr(ctx, "testdata", None)
+            td = getattr(ctx, "testdata", None) if not sizes else None
             if td is not None:
                 try:
                     env.update(td.before_scan())
@@ -295,7 +303,7 @@ class AssistPhase(Phase):
                        threading.Thread(target=serve.sync_loop, name="assist-sync", daemon=True)]
             for t in threads:
                 t.start()
-            argv = ["codecop", "assist", "serve", "--out", "/out"] + (["--engine", engine] if engine else [])
+            argv = ["codecop", "assist", "serve", "--out", "/out"] + (["--sizes"] if sizes else ["--engine", engine] if engine else [])
             try:
                 code = ctx.run_container("assist", argv, env=env, mounts=out, networks=[ctx.networks["ctl"], ctx.networks["sbx"]],
                                          user=ctx.SCAN_UID, tail_events=True, audit=ctx.audit_exec, on_line=serve.on_line)
@@ -317,7 +325,7 @@ class AssistPhase(Phase):
         said = (f"exit {code}, stop {serve.stop or sb.get('stopped_reason') or '-'}, {len(serve.taken)} ask(s) taken, "
                 f"{len(sb.get('tables') or [])} of {sb.get('tables_total', '?')} tables warm"
                 + (f" in {serve.warm_s:.0f}s" if serve.warm_s is not None else ""))
-        if code == 2:
+        if code == 2 and not sizes:
             return PhaseResult(False, code, "no scan in the copied out dir: " + said, state_reason="no_scan_here")
         if code != 0:
             if serve.forced:
