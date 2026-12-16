@@ -469,16 +469,20 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
         have = [x for x in existing_indexes(f, inventory) if x["key"]["table"] == key["table"]]
         hit = next((x for x in have if served_by(key, x["key"])), None)
         how = "serves"
+        # SQLite counts only full-scan steps in read_rows. An unchanged
+        # outer scan can hide a large saving on repeated inner index probes.
+        ratio = (f["outcome"].get("evidence") or {}).get("bytes_ratio")
+        fewer_pages = engine == "sqlite" and isinstance(ratio, (float, int)) and 0 <= ratio < kept_share
         if hit is not None and key["where"] and hit["key"]["where"] != key["where"]:
             # a partial index proposed beside a full one on the same key: the predicate is the fix when the variant reads
             # far fewer rows than the existing index made the statement read
             kept = rows_kept(f)
-            if kept is None or kept < kept_share:
+            if fewer_pages or kept is None or kept < kept_share:
                 hit = None
         if hit is None:
             kept = rows_kept(f)
             ext = sorted((x for x in have if extends(key, x["key"])), key=lambda x: -len(x["key"]["columns"]))
-            if ext and kept is not None and kept >= kept_share:
+            if ext and not fewer_pages and kept is not None and kept >= kept_share:
                 hit, how = ext[0], "extended"
         if hit is None:
             # a write's equality key in another column order is the same index; an index the application itself creates
@@ -489,7 +493,8 @@ def apply(findings: list[dict], *, table_rows: list[dict[str, int]], plausible: 
             how = "same columns"
             if hit is None:
                 hit = next((x for x in have if x.get("at") and not str(x["at"]).rsplit(":", 1)[0].lower().endswith(".sql")
-                            and x["key"]["columns"] and {str(c).lower() for c in x["key"]["columns"]} <= cols), None)
+                            and x["key"]["columns"] and {str(c).lower() for c in x["key"]["columns"]} <= cols
+                            and not (fewer_pages and extends(key, x["key"]))), None)
                 how = "may exist (created by the application)"
         if hit:
             o = f["outcome"]

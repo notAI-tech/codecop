@@ -6,13 +6,13 @@ daemon; this filter lets it do exactly that and nothing else:
 - reads: /_ping, /version, /info, /images/{name}/json, and container and volume list/inspect/logs/stats, the lists
   narrowed to objects labelled codecop.job=<this job>, single objects refused unless they carry that label;
 - POST /images/create: only images in the job's sandbox_allow list and the isolated images (the exec container's stock
-  python, node and golang images);
+  python, node, golang, rust and maven images);
 - POST /containers/create: the body is rewritten, not trusted (labels, network, no ports, no privilege, no host
   paths, the job's CPU, memory and pids limits (a smaller memory limit the caller asked for is kept: the transaction and
   connection sandboxes ask for 512 MB and 256 MB), the runner's sandbox runtime); an isolated container (label
   codecop.isolated=1: the exec container, the families' builders) gets no network, a read-only root, no capabilities and
-  a non-root user; an install container (label codecop.install=1) runs only CodeCop's pip program (wheels only, one
-  requirement) or its Node install program on the job's install network with only its cache volume; a Node install of a
+  a non-root user; an install container (label codecop.install=1) runs only CodeCop's pip (wheels only), Go module, Cargo,
+  Maven or Node install program on the job's install network with only its cache volume; a Node install of a
   job with a private registry's .npmrc gets the file here (CODECOP_NPMRC, never from the caller) and the job's npm
   network instead, whose only way out is the gateway's proxy to the registry hosts the file names; such a container
   (label codecop.npmrc=1) is never inspected with its environment and never exec'd into;
@@ -62,7 +62,7 @@ class FilterContext:
                                             # connection sandbox and a throwaway `docker run` (saved test data)
     # images an isolated builder run (codecop families: pure slice, agent-written driver) may use; forced to no network
     isolated_allow: list[str] = field(default_factory=lambda: ["codecop-isolated-go", "codecop-isolated-rust", "codecop-isolated-python",
-                                                                "python", "node", "golang",   # the exec container's stock images
+                                                                "python", "node", "golang", "rust", "maven",   # the exec container's stock images
                                                                 "codecop-ui-render"])        # the frontend part's render image
     install_network: str = ""               # qj-<id>-pip: the exec container's install step (pip, wheels only); "" : no install
     npmrc: str = ""                         # a private registry's .npmrc (the job's secret): added to a Node install only
@@ -199,7 +199,7 @@ NODE_INSTALL_SCRIPT = (
     "const cp=require('child_process'),fs=require('fs');\n"
     "const [t,m,r]=process.argv.slice(1);\n"
     "process.chdir(t);\n"
-    "for(const f of ['.npmrc','.yarnrc','.yarnrc.yml','.pnpmfile.cjs','.pnpmfile.mjs'])fs.rmSync(f,{force:true});\n"
+    "for(const f of ['bunfig.toml','.npmrc','.yarnrc','.yarnrc.yml','.pnpmfile.cjs','.pnpmfile.mjs'])fs.rmSync(f,{force:true});\n"
     "const H=[new URL(r).host],S=[],R=process.env.CODECOP_NPMRC||'',U=R?require('os').homedir()+'/.npmrc':'';delete process.env.CODECOP_NPMRC;\n"
     "if(R){const x=Buffer.from(R,'base64').toString('utf8');fs.writeFileSync(U,x,{mode:0o600});"
     "for(const l of x.split(/\\r?\\n/)){const k=/^\\s*([^#;\\s=][^=]*?)\\s*=\\s*(.*?)\\s*$/.exec(l);if(!k)continue;"
@@ -207,30 +207,205 @@ NODE_INSTALL_SCRIPT = (
     "if(/^[\\x20-\\x7e]{4,}$/.test(d))S.push(d,...d.split(':').slice(1).filter(v=>v.length>3))}"
     "if(/(^|:)registry$/.test(k[1]))try{H.push(new URL(k[2]).host)}catch(e){}}}\n"
     "const pj=JSON.parse(fs.readFileSync('package.json','utf8'));\n"
-    "if(!/^(npm|pnpm|yarn)@\\d+\\.\\d+\\.\\d+([-+][A-Za-z0-9.]+)*$/.test(String(pj.packageManager||''))||!String(pj.packageManager).startsWith(m+'@')){"
+    "if(!/^(npm|pnpm|yarn|bun)@\\d+\\.\\d+\\.\\d+([-+][A-Za-z0-9.]+)*$/.test(String(pj.packageManager||''))||!String(pj.packageManager).startsWith(m+'@')){"
     "delete pj.packageManager;fs.writeFileSync('package.json',JSON.stringify(pj,null,2))}\n"
     "if(m==='npm')for(const f of ['package-lock.json','npm-shrinkwrap.json']){if(!fs.existsSync(f))continue;"
     "const l=JSON.parse(fs.readFileSync(f,'utf8'));let n=0;"
     "for(const v of Object.values(l.packages||{}))if(v&&v.integrity&&/^https?:\\/\\//.test(v.resolved||'')&&!H.includes(new URL(v.resolved).host)){delete v.resolved;n++}"
     "if(n)fs.writeFileSync(f,JSON.stringify(l,null,2))}\n"
-    "const berry=m==='yarn'&&/__metadata:/.test(fs.readFileSync('yarn.lock','utf8').slice(0,4000));\n"
+    "const locked={npm:['package-lock.json','npm-shrinkwrap.json'],pnpm:['pnpm-lock.yaml'],bun:['bun.lock','bun.lockb'],yarn:['yarn.lock']}[m].some(f=>fs.existsSync(f));\n"
+    "const berry=m==='yarn'&&(locked?/__metadata:/.test(fs.readFileSync('yarn.lock','utf8').slice(0,4000)):/^yarn@(?!1\\.)/.test(pj.packageManager||''));\n"
     "const c=t+'/.codecop-cache/';\n"
     "const env={...process.env,COREPACK_HOME:c+'corepack',COREPACK_ENABLE_DOWNLOAD_PROMPT:'0',COREPACK_ENABLE_AUTO_PIN:'0',"
     "...(U?{npm_config_userconfig:U,npm_config_logs_dir:U+'-logs'}:{}),npm_config_cache:c+'npm',npm_config_registry:r,npm_config_ignore_scripts:'true',npm_config_update_notifier:'false',"
     "YARN_NPM_REGISTRY_SERVER:r.replace(/\\/$/,''),YARN_NODE_LINKER:'node-modules',YARN_ENABLE_SCRIPTS:'0',"
     "YARN_ENABLE_GLOBAL_CACHE:'0',YARN_CACHE_FOLDER:c+'yarn',YARN_ENABLE_TELEMETRY:'0',NEXT_TELEMETRY_DISABLED:'1'};\n"
-    "const a={npm:['npm','ci','--ignore-scripts','--no-audit','--no-fund','--registry',r],"
-    "pnpm:['corepack','pnpm','install','--frozen-lockfile','--ignore-scripts','--ignore-pnpmfile','--config.confirmModulesPurge=false',"
+    "const a={npm:['npm',locked?'ci':'install','--include=dev','--ignore-scripts','--no-audit','--no-fund','--registry',r],"
+    "pnpm:['corepack','pnpm','install',...(locked?['--frozen-lockfile']:[]),'--ignore-scripts','--ignore-pnpmfile','--config.confirmModulesPurge=false',"
     "'--store-dir',c+'pnpm-store','--registry',r],"
-    "yarn:berry?['corepack','yarn','install','--immutable','--mode=skip-build']"
-    ":['corepack','yarn','install','--frozen-lockfile','--ignore-scripts','--non-interactive','--registry',r]}[m];\n"
+    "bun:['bun','install','--frozen-lockfile','--ignore-scripts','--cache-dir',c+'bun','--registry',r],"
+    "yarn:berry?['corepack','yarn','install',...(locked?['--immutable']:[]),'--mode=skip-build']"
+    ":['corepack','yarn','install',...(locked?['--frozen-lockfile']:[]),'--ignore-scripts','--non-interactive','--registry',r]}[m];\n"
     "const p=cp.spawnSync(a[0],a.slice(1),{stdio:['ignore','pipe','pipe'],env,maxBuffer:1<<28});\n"
+    "if(m==='bun'&&p.error)process.stderr.write('Bun unavailable. Rebuild the CodeCop render image.');"
     "let o=Buffer.concat([p.stdout||Buffer.alloc(0),p.stderr||Buffer.alloc(0)]).toString('utf8');for(const v of S)o=o.split(v).join('[redacted]');\n"
     "process.stdout.write(o);if(U)for(const f of [U,U+'-logs','yarn-error.log'])fs.rmSync(f,{force:true,recursive:true});\n"
     "const rc=p.status===null?1:p.status;\n"
     "fs.writeFileSync('.codecop-install.json',JSON.stringify({manager:m,berry,rc}));\n"
     "process.exit(rc);\n")
-NODE_MANAGERS = ("npm", "pnpm", "yarn")
+NODE_MANAGERS = ("npm", "pnpm", "yarn", "bun")
+WHEEL_SCRIPT = r"""
+import base64,json,os,subprocess,sys,tempfile,zlib
+from pip._vendor.packaging.requirements import Requirement
+target,index,data=sys.argv[1:]
+if os.path.isdir(target):
+    print("cached")
+    sys.exit(0)
+raw=zlib.decompressobj().decompress(base64.b64decode(data,validate=True),1048577)
+if len(raw)>1048576: sys.exit(2)
+args=[]
+constraints=[]
+for value in json.loads(raw):
+    s=value.removeprefix("-c ")
+    req=Requirement(s)
+    if req.url or not s.startswith(req.name) or any(c in s for c in "\r\n\\$#") or " --" in s:
+        sys.exit(2)
+    (args if s==value else constraints).append(str(req))
+if not args: sys.exit(2)
+with tempfile.TemporaryDirectory(dir="/cache") as tmp:
+    dest=tmp+"/site"
+    if constraints:
+        with open("/tmp/constraints.txt","w") as f: f.write("\n".join(constraints))
+        args.extend(["-c","/tmp/constraints.txt"])
+    env=dict(os.environ,PIP_INDEX_URL=os.environ.get("CODECOP_PIP_INDEX",index))
+    result=subprocess.run([sys.executable,"-I","-m","pip","install","--only-binary=:all:",
+        "--no-input","--no-cache-dir","--disable-pip-version-check","--target",dest,*args],
+        env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    if result.returncode:
+        err=result.stderr.lower()
+        print("auth" if b"401" in err or b"403" in err else "conflict" if b"resolutionimpossible" in err else "unavailable")
+        sys.exit(1)
+    os.makedirs(dest,exist_ok=True)
+    os.chmod(dest,0o755)
+    try: os.rename(dest,target)
+    except OSError:
+        if not os.path.isdir(target): raise
+"""
+
+GO_SCRIPT = r"""
+set -eu
+if test -d /cache/modules; then echo cached; exit 0; fi
+mkdir /tmp/project
+cd /tmp/project
+printf %s "$1" | base64 -d | gzip -dc >go.mod
+printf %s "$2" | base64 -d | gzip -dc >go.sum
+export HOME=/tmp GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off GOVCS='*:off'
+export GOPROXY="${CODECOP_GO_PROXY:-https://proxy.golang.org}"
+export GONOSUMDB="${CODECOP_GO_NOSUMDB:-}"
+export GOMODCACHE="$(mktemp -d /cache/stage.XXXXXXXX)"
+trap 'rm -rf "$GOMODCACHE"' EXIT
+go mod download
+go mod verify
+chmod 755 "$GOMODCACHE"
+mv -T "$GOMODCACHE" /cache/modules || test -d /cache/modules
+"""
+
+CARGO_SCRIPT = r"""
+set -eu
+if test -d /cache/cargo; then echo cached; exit 0; fi
+mkdir /tmp/project
+cd /tmp/project
+python3 -I - "$1" <<'PYTHON'
+import base64,json,re,sys,tomllib,zlib
+from pathlib import Path
+blob=zlib.decompressobj().decompress(base64.b64decode(sys.argv[1],validate=True),4194305)
+if len(blob)>4194304: sys.exit(2)
+def check(obj):
+    if isinstance(obj,list):
+        for v in obj: check(v)
+    elif isinstance(obj,dict):
+        if {"git","registry","registry-index"} & obj.keys(): sys.exit(2)
+        for v in obj.values(): check(v)
+for name,text in json.loads(blob).items():
+    if not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*Cargo\.toml|Cargo\.lock",name): sys.exit(2)
+    p=Path(name)
+    doc=tomllib.loads(text)
+    if name=="Cargo.lock":
+        for pkg in doc.get("package",[]):
+            if pkg.get("source","registry+https://github.com/rust-lang/crates.io-index")!="registry+https://github.com/rust-lang/crates.io-index": sys.exit(2)
+    else:
+        check(doc)
+        if "package" in doc:
+            (p.parent/"src").mkdir(parents=True,exist_ok=True)
+            (p.parent/"src/lib.rs").touch()
+            for kind,folder in (("bin","src/bin"),("bench","benches"),("example","examples"),("test","tests")):
+                for target in doc.get(kind,[]):
+                    if "path" in target: continue
+                    if not re.fullmatch(r"[A-Za-z0-9_-]+",target["name"]): sys.exit(2)
+                    (p.parent/folder).mkdir(parents=True,exist_ok=True)
+                    (p.parent/folder/(target["name"]+".rs")).touch()
+    p.parent.mkdir(parents=True,exist_ok=True)
+    p.write_text(text)
+PYTHON
+export HOME=/tmp CARGO_HOME="$(mktemp -d /cache/fetch.XXXXXXXX)"
+trap 'rm -rf "$CARGO_HOME"' EXIT
+set --
+if test -f Cargo.lock; then set -- --locked; fi
+cargo fetch "$@" --target "$(rustc -vV | sed -n 's/^host: //p')"
+cp Cargo.lock "$CARGO_HOME/project.lock"
+chmod 755 "$CARGO_HOME"
+mv -T "$CARGO_HOME" /cache/cargo || test -d /cache/cargo
+"""
+
+JAVA_SCRIPT = r"""
+set -eu
+if test -d /cache/jars; then echo cached; exit 0; fi
+cd /tmp
+printf %s "$1" | base64 -d >coordinates
+cat >Fetch.java <<'JAVA'
+import java.nio.file.*;
+import java.util.*;
+import org.apache.maven.repository.internal.MavenRepositorySystemUtils;
+import org.eclipse.aether.*;
+import org.eclipse.aether.artifact.DefaultArtifact;
+import org.eclipse.aether.collection.CollectRequest;
+import org.eclipse.aether.connector.basic.BasicRepositoryConnectorFactory;
+import org.eclipse.aether.graph.Dependency;
+import org.eclipse.aether.repository.*;
+import org.eclipse.aether.resolution.*;
+import org.eclipse.aether.spi.connector.RepositoryConnectorFactory;
+import org.eclipse.aether.spi.connector.transport.TransporterFactory;
+import org.eclipse.aether.transport.http.HttpTransporterFactory;
+
+class Fetch {
+    public static void main(String[] args) throws Exception {
+        var locator = MavenRepositorySystemUtils.newServiceLocator();
+        locator.addService(RepositoryConnectorFactory.class, BasicRepositoryConnectorFactory.class);
+        locator.addService(TransporterFactory.class, HttpTransporterFactory.class);
+        var system = locator.getService(RepositorySystem.class);
+        var session = MavenRepositorySystemUtils.newSession();
+        session.setLocalRepositoryManager(system.newLocalRepositoryManager(session, new LocalRepository("/tmp/repo")));
+        session.setIgnoreArtifactDescriptorRepositories(true);
+        session.setChecksumPolicy(RepositoryPolicy.CHECKSUM_POLICY_FAIL);
+        var central = new RemoteRepository.Builder("central", "default", "https://repo.maven.apache.org/maven2/").build();
+        var request = new CollectRequest().addRepository(central);
+        var deps = new ArrayList<String>();
+        var versions = new HashMap<String,String>();
+        for (String line : Files.readAllLines(Path.of("coordinates"))) {
+            if (!line.matches("(jar|pom)(:[A-Za-z0-9_][A-Za-z0-9_.+-]*){2,3}")) throw new IllegalArgumentException();
+            String id = line.substring(4);
+            if (line.startsWith("jar:")) { deps.add(id); continue; }
+            String[] p = id.split(":");
+            var pom = new DefaultArtifact(p[0], p[1], "pom", p[2]);
+            var descriptor = system.readArtifactDescriptor(session, new ArtifactDescriptorRequest(pom, List.of(central), ""));
+            for (var managed : descriptor.getManagedDependencies()) {
+                var a = managed.getArtifact();
+                versions.putIfAbsent(a.getGroupId()+":"+a.getArtifactId(),a.getVersion());
+                request.addManagedDependency(managed);
+            }
+        }
+        for (String id : deps) {
+            if (id.split(":").length == 2) {
+                if (!versions.containsKey(id)) throw new IllegalArgumentException("No managed version");
+                id += ":" + versions.get(id);
+            }
+            request.addDependency(new Dependency(new DefaultArtifact(id), "compile"));
+        }
+        var result = system.resolveDependencies(session, new DependencyRequest(request,null));
+        var stage = Files.createTempDirectory(Path.of("/cache"), "jars-");
+        int n = 0;
+        for (var item : result.getArtifactResults()) {
+            var a = item.getArtifact();
+            if (a.getExtension().equals("jar")) Files.copy(a.getFile().toPath(),stage.resolve((n++)+".jar"));
+        }
+        Files.setPosixFilePermissions(stage,java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"));
+        try { Files.move(stage,Path.of("/cache/jars")); } catch (FileAlreadyExistsException e) {}
+    }
+}
+JAVA
+exec java -Duser.home=/tmp -cp '/usr/share/maven/lib/*' Fetch.java
+"""
+
 INSTALL_TARGET = re.compile(r"^/cache/[A-Za-z0-9._=@+-]{1,160}$")
 INSTALL_SPEC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(==[0-9][A-Za-z0-9.+!-]{0,39})?$")
 INSTALL_INDEX = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._/-]*$")
@@ -239,9 +414,15 @@ NPMRC_LABEL = "codecop.npmrc"
 
 
 def install_cmd_ok(cmd) -> bool:
-    """The install container's command is exactly CodeCop's pip program with a cache target, an https index and one
-    requirement (a name and an optional exact version: no URL, path, VCS or option), or its Node program with a cache
-    target, a package manager and an https registry."""
+    """Accept only the fixed installers and their bounded arguments for snippets and repository packages."""
+    if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
+        if len(cmd) == 5 and cmd[:2] == ["sh", "-c"] and cmd[2:4] in ([CARGO_SCRIPT, "cargo"], [JAVA_SCRIPT, "deps"]):
+            return bool(re.fullmatch(r"[A-Za-z0-9+/=]{1,120000}", cmd[4]))
+        if len(cmd) == 7 and cmd[:4] == ["python", "-I", "-c", WHEEL_SCRIPT]:
+            return bool(re.fullmatch(r"/cache/wheels-[0-9a-f]{32}", cmd[4]) and INSTALL_INDEX.fullmatch(cmd[5])
+                        and re.fullmatch(r"[A-Za-z0-9+/=]{1,120000}", cmd[6]))
+        if len(cmd) == 6 and cmd[:4] == ["sh", "-c", GO_SCRIPT, "modules"]:
+            return all(re.fullmatch(r"[A-Za-z0-9+/=]{0,120000}", value) for value in cmd[4:])
     if not (isinstance(cmd, list) and len(cmd) == 6 and all(isinstance(x, str) for x in cmd)
             and bool(INSTALL_TARGET.match(cmd[3])) and ".." not in cmd[3]):
         return False
@@ -326,6 +507,10 @@ def rewrite_create(body: dict, ctx: FilterContext) -> tuple[dict, list[str]]:
             raise Denied(f"image {image_repo(image) or '?'} is not allowed for an install")
         if not install_cmd_ok(body.get("Cmd")) or body.get("Entrypoint") not in (None, [], ""):
             raise Denied("an install runs only CodeCop's install program")
+        program = body["Cmd"][2]
+        required = {CARGO_SCRIPT: "rust", JAVA_SCRIPT: "maven"}.get(program)
+        if required and image_repo(image) != image_repo(required):
+            raise Denied("the package installer requires its own build image")
         if len(volumes) != 1 or mounts or not all(str(b).split(":")[1:2] == ["/cache"] for b in host.get("Binds") or []):
             raise Denied("an install mounts only its cache volume at /cache")
         out["Env"] = [e for e in body.get("Env") or [] if isinstance(e, str) and e.startswith(INSTALL_ENV)]

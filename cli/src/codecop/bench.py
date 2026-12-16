@@ -183,7 +183,7 @@ def sandbox_rows(real_rows: int, max_rows: int, fraction: float, least: int = MI
     rows to filter, but never more than the real table holds. A configuration table of a few rows stays that small: as 1,000 it
     would make a query that reads it whole read far more than production reads."""
     real = max(int(real_rows or 0), 1)
-    return max(int(min(real, max_rows) * fraction), min(int(least), real), 1)
+    return max(int(min(real, max_rows) * fraction), min(int(least), real, max_rows), 1)
 
 
 def capped_max_rows(sb, name: str, max_rows: int) -> int:
@@ -543,12 +543,16 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
     Every entry says whether the table was built (`ok`) and, when not, why (`error`). A table that holds no rows
     after its load is not built: a query on it measures nothing."""
     loaded = []
-    by_name = {t["name"]: t for t in profile["tables"]}
-    placed = place_fixtures(profile["tables"])
     realism = tuple(getattr(sb, "realism", ()))
     # Invariants between tables (relations.py): parents are loaded first, and a child's rows follow its parents' rows.
     if relations is None:
         relations = relations_mod.resolve({**rank, "engine": rank.get("engine") or getattr(sb, "engine", "")}, profile)
+    tables = profile["tables"]
+    if getattr(sb, "engine", "") == "sqlite" and relations["relations"]:
+        from .sqlite_state import link_fixtures
+        tables = link_fixtures(tables, rank, relations)
+    by_name = {t["name"]: t for t in tables}
+    placed = place_fixtures(tables)
     following: dict[str, list[dict]] = {}
     for rel in relations["relations"]:
         following.setdefault(rel["table"], []).append(rel)
@@ -800,7 +804,7 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
             checks = sb.relation_check(name, applied) if applied else []
             for p, counted in zip(applied, checks):
                 kept.append({**_public(p["relation"]), "enforced": True, **counted})
-            kept += [{**_public(p["relation"]), "enforced": False, "reason": f"{p['relation']['parent']} holds no rows to follow"}
+            kept += [{**_public(p["relation"]), "enforced": False, "reason": p.get("reason") or f"{p['relation']['parent']} holds no rows to follow"}
                      for p in prepared if p["total"] <= 0]
             kept += [{**_public(r), "enforced": False, "reason": f"{r['parent']} could not be built: {not_built[r['parent']][:160]}"}
                      for r in mine if r["parent"] in not_built]
@@ -884,6 +888,12 @@ def load_tables(sb, rank: dict, profile: dict, max_rows: int, fraction: float, l
                   "done": len(loaded), "total": len(rank["table_definitions"]), **livescan.table_facts(entry, fraction)})
     if hasattr(sb, "drop_relation_maps"):
         sb.drop_relation_maps()
+    if getattr(sb, "engine", "") == "sqlite":
+        # Keep the same links for write parameters, including cached tables and partial reloads.
+        from .writes import bare
+        links = getattr(sb, "_write_links", {}) if only is not None else {}
+        links.update({bare(t["name"]): t.get("relations", []) for t in loaded})
+        sb._write_links = links
     loaded.sort(key=lambda t: position.get(t["name"], len(position)))       # reported in the order the definitions are listed
     return loaded
 
@@ -1016,6 +1026,10 @@ def reads_text(base: Measurement, var: Measurement, floor_bytes: int = 0, floor_
     Shares ("17% of the rows and 23% of the bytes") only when both baselines are large enough for a share to mean
     something: above zero, above the engine's noise floor, and the share itself no more than MAX_SHARE_SHOWN. Otherwise
     the absolute figures of both, so a baseline that read nothing or two pages never yields a percentage."""
+    if hasattr(base, "full_scan_rows") and hasattr(var, "full_scan_rows"):
+        # SQLite counts full-scan steps only. Indexed lookups can return rows with zero steps.
+        return (f"page accesses {base.pages:,} → {var.pages:,} ({_size(base.read_bytes)} → {_size(var.read_bytes)}), "
+                f"full-scan steps {base.full_scan_rows:,} → {var.full_scan_rows:,}")
     rows, size = read_ratio(var.read_rows, base.read_rows), read_ratio(var.read_bytes, base.read_bytes)
     small = base.read_rows <= max(floor_rows, 0) or base.read_bytes <= max(floor_bytes, 0)
     if small or max(rows, size) > MAX_SHARE_SHOWN:
@@ -1073,6 +1087,8 @@ def verdict(base: Measurement, var: Measurement, same_results: bool, compare_row
             reads = f"touches {pct(bytes_ratio)} of the pages, while scanning {pct(rows_ratio)} of the rows"
         best = worst = bytes_ratio
     if best <= WIN_RATIO and base.read_bytes <= floor_bytes and base.read_rows <= floor_rows:
+        if hasattr(base, "full_scan_rows"):
+            return "no_change", f"the baseline already reads little ({base.pages:,} page accesses, {base.full_scan_rows:,} full-scan steps)"
         return "no_change", f"the baseline already reads little: {base.read_rows} rows, {base.read_bytes // 1024} kB"
     if best <= WIN_RATIO and worst <= WORSE_RATIO:
         # Reading less only counts as a win when the results were shown to be the same.
@@ -1345,6 +1361,9 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         base, params, typical_empty = miss["measurement"], miss["params"], True
         log(f"{cand['finding']}: where nothing matches it reads {base.read_rows:,} rows (matched: {matched.read_rows:,}): judged on that run")
     out = {"finding": cand["finding"], "baseline": base.to_dict(), "variants": []}
+    if cand.get("reconstruction"):
+        from .reconstruction import signature
+        out["reconstruction"] = signature(cand)
     if miss:
         out["no_match_run"] = nomatch.evidence(miss, matched)
     if getattr(sb, "thread_override", None):
@@ -1379,11 +1398,19 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         return out
     # the typical run returns nothing (or, an aggregate's one row, was made a run that finds nothing: fidelity.empty_runs):
     # sameness can only be shown on the heavy run, so every variant is measured there too
-    found_nothing = base.result_rows == 0 or (base.read_rows == 0 and not typical_empty)
+    # SQLite reports full-scan steps as read_rows. An indexed hit can have zero steps.
+    sqlite = getattr(sb, "engine", "") == "sqlite"
+    empty_scalar = False
+    if sqlite and not production and not typical_empty and cand.get("tables") and base.result_rows == 1:
+        from .sqlite_fixtures import empty_aggregate
+        empty_scalar = empty_aggregate(sb, cand["baseline_sql"], params) is True
+        if empty_scalar:
+            out["baseline"]["matched_inputs"] = 0
+    found_nothing = empty_scalar or base.result_rows == 0 or (base.read_rows == 0 and not typical_empty and not sqlite)
     if found_nothing and heavy_base is None and not miss:
         # values drawn column by column that meet on no row: sameness is shown on values from one row it can return
         from . import matchrow
-        mp = matchrow.matched(sb, cand["baseline_sql"], params) if base.result_rows == 0 else None
+        mp = matchrow.matched(sb, cand["baseline_sql"], params) if base.result_rows == 0 or empty_scalar else None
         source = "values from one row the statement returns"
         hb = sb.measure(cand["baseline_sql"], mp, 1) if mp else None
         if (hb is None or not hb.ok or hb.result_rows == 0) and not typical_empty:
@@ -1396,12 +1423,17 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
             except Exception:       # noqa: BLE001 -- no values drawn: the run stays as it was
                 rp = params
             rb = sb.measure(cand["baseline_sql"], rp, 1) if rp != params else None
-            if rb is not None and rb.ok and rb.result_rows > 0 and rb.read_rows > 0:
+            if rb is not None and rb.ok and rb.result_rows > 0 and (rb.read_rows > 0 or sqlite):
                 mp, hb, source = rp, rb, "values the generated rows hold"
-        if hb is not None and hb.ok and hb.result_rows > 0 and (hb.read_rows > 0 or base.result_rows == 0):
+        # A second scalar is not proof of a match either. Recheck the original filters.
+        if empty_scalar and hb is not None and hb.ok and empty_aggregate(sb, cand["baseline_sql"], mp) is not False:
+            hb = None
+        if hb is not None and hb.ok and hb.result_rows > 0 and (hb.read_rows > 0 or base.result_rows == 0 or empty_scalar):
             heavy_base, heavy = hb, {"params": mp}
             out["matched_run"] = {"params_from": source, "result_rows": hb.result_rows,
                                   "read_rows": hb.read_rows, "read_bytes": hb.read_bytes, "params": {k: str(v)[:80] for k, v in mp.items()}}
+            if sqlite:
+                out["matched_run"]["pages"] = hb.pages
         elif base.result_rows == 0:
             from . import nomatchwhy
             because = nomatchwhy.why(sb, cand["baseline_sql"])
@@ -1410,7 +1442,7 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
     heavy_params = (heavy or {}).get("params") or {}
     if miss:
         heavy_base, heavy_params = matched, matched_params     # the matched run shows sameness, as a heavy run does
-    empty = base.result_rows == 0 or typical_empty
+    empty = base.result_rows == 0 or typical_empty or empty_scalar
     two_runs = empty and heavy_base is not None and heavy_base.ok and heavy_base.result_rows > 0
     heavy_compare = Comparison(sb, cand, heavy_base, heavy_params) if two_runs else None
     if two_runs:
@@ -1423,6 +1455,12 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
         out["parameters_match_no_rows"] = {"production_rows_returned": wanted, "sandbox_rows_returned": 0, "read_rows": base.read_rows}
         log(f"{cand['finding']}: [yellow]could not be judged[/yellow]: the parameters match no rows (production's typical run returns "
             f"{wanted:,.0f})")
+    if sqlite and not production and not typical_empty and not two_runs and cand.get("tables"):
+        if base.result_rows == 0 or empty_scalar:
+            # Keep the original measurement, but no claim of a cheap query (or a verified fix)
+            # until a populated case has been exercised. An aggregate can return one row over zero inputs.
+            no_rows = True
+            out["parameters_match_no_rows"] = {"sandbox_rows_returned": base.result_rows, "matched_inputs": 0}
     pages = getattr(sb, "pages_decide", False)
     res_cfg = getattr(sb, "resource_cfg", None) if base.ok and not no_rows else None
     pooled: list[dict] = []         # every resource run the baseline had beside its variants
@@ -1518,8 +1556,8 @@ def bench_candidate(sb, cand: dict, runs: int, log, on_event=lambda name, label,
                 # measured, and said, but not a verdict on the query: its run here finds nothing that production's finds
                 rec["measured_verdict"] = rec["verdict"]
                 rec["verdict"] = "untested"
-                rec["reason"] = (f"could not be judged: the parameters match no rows (production's typical run returns {wanted:,.0f}, this "
-                                 f"one none); measured: {rec['reason']}")
+                detail = f" (production's typical run returns {wanted:,.0f}, this one none)" if wanted else ""
+                rec["reason"] = f"could not be judged: the parameters match no rows{detail}; measured: {rec['reason']}"
             if note:
                 rec["projection_note"] = note
                 if rec["verdict"] in ("slower", "no_change", "mixed"):

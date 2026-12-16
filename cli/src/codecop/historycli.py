@@ -19,6 +19,8 @@ def history_cmd(path: Path = typer.Argument(Path("."), help="Repository root."),
                 build: bool = typer.Option(False, "--build", help="Read the new commits now and, when due, build the learnings with one "
                                            "read-only pass of your coding agent (repository reads only, capped at $2). A full "
                                            "`codecop scan` does the same."),
+                agent: Optional[str] = typer.Option(None, "--agent", help="Coding agent for --build, as in codecop scan."),
+                model: Optional[str] = typer.Option(None, "--model", help="Model for the history build."),
                 again: bool = typer.Option(False, "--again", help="With --build: build now even when no refresh is due."),
                 as_json: bool = typer.Option(False, "--json")) -> None:
     """Keeps going wrong here: recurring mistakes found in this repository's fix commits, each with its fixes, where it
@@ -26,12 +28,15 @@ def history_cmd(path: Path = typer.Argument(Path("."), help="Repository root."),
     into the repository."""
     root = path.resolve()
     out_dir = out or statedir.default_out(root)
-    say = lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True)       # noqa: E731
+    def say(line):
+        Console(stderr=as_json).print(line, markup=False, highlight=False, soft_wrap=True)
     if not history.enabled(root):
         say("Learnings from the fix history are switched off here ([learnings] history = false).")
         raise typer.Exit(0)
     if build:
-        history.run(root, out_dir, allow_agent=True, force=again, log=say)
+        from .cli import _agent_cfg
+        _agent_cfg(root)
+        history.run(root, out_dir, allow_agent=True, provider=agent, model=model, force=again, log=say)
     store = L.Store(root, out_dir)
     if as_json:
         rows = [{**L.to_doc(e, 0), "missing": []} for e in store.entries() if history.is_history(e) and e["status"] != "retired"]

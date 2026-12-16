@@ -25,31 +25,39 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const here = "/work/in"
-const prog = "/work/run/prog"
+
+var excludedTarget = fmt.Errorf("Go target excluded by native build constraints (%s/%s, cgo disabled).", runtime.GOOS, runtime.GOARCH)
 
 var fileName = regexp.MustCompile(`^-- ([A-Za-z0-9_.]+\.go) --$`)
 
 type plan struct {
-	Op         string            `json:"op"`
-	Inputs     []json.RawMessage `json:"inputs"`
-	TextChars  int               `json:"text_chars"`
-	Examples   int               `json:"examples"`
-	TimeoutS   float64           `json:"timeout_s"`
-	CallS      float64           `json:"call_timeout_s"`
-	MaxAnswerB int               `json:"max_answer_bytes"`
+	Generator    bool              `json:"generator"`
+	TargetImport string            `json:"target_import"`
+	TargetMarker int               `json:"target_marker"`
+	Target       string            `json:"target"`
+	Package      bool              `json:"package"`
+	Op           string            `json:"op"`
+	Inputs       []json.RawMessage `json:"inputs"`
+	TextChars    int               `json:"text_chars"`
+	Examples     int               `json:"examples"`
+	TimeoutS     float64           `json:"timeout_s"`
+	CallS        float64           `json:"call_timeout_s"`
+	MaxAnswerB   int               `json:"max_answer_bytes"`
 }
 
 type answer struct {
-	OK     bool   `json:"ok"`
-	Text   string `json:"text"`
-	Raised string `json:"raised"`
-	Net    int    `json:"net"`
+	Reached bool   `json:"reached"`
+	OK      bool   `json:"ok"`
+	Text    string `json:"text"`
+	Raised  string `json:"raised"`
+	Net     int    `json:"net"`
 }
 
 func printable(s string, n int) string {
@@ -87,13 +95,60 @@ func unpack(text string) (map[string]string, error) {
 }
 
 func goEnv() []string {
-	return []string{"PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/work/home", "GOCACHE=/work/gocache", "GOPATH=/work/gopath",
+	env := []string{"PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/work/home", "GOCACHE=/work/gocache", "GOPATH=/work/gopath",
 		"GOTMPDIR=/work/tmp", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOTOOLCHAIN=local", "GOSUMDB=off", "GOTELEMETRY=off", "GOWORK=off",
 		"CGO_ENABLED=0", "GOENV=off"}
+	if os.Getenv("CODECOP_GOMODCACHE") == "/deps/modules" {
+		env = append(env, "GOMODCACHE=/deps/modules")
+	}
+	return env
+}
+
+// Instrument the disposable source copy once. The scenario process samples
+// standard coverage counters around each call, excluding package initialization.
+func instrument(ctx context.Context, p plan, files map[string]string, samePackage bool) error {
+	if !filepath.IsLocal(p.Target) || p.TargetImport == "" || !strings.HasSuffix(p.Target, ".go") {
+		return fmt.Errorf("invalid package target")
+	}
+	file := filepath.Join(here, "repo", p.Target)
+	cmd := exec.CommandContext(ctx, "go", "tool", "cover", "-mode=atomic", "-var=CodeCopExecCoverage", file)
+	cmd.Env = goEnv()
+	data, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(file, data, 0o644); err != nil {
+		return err
+	}
+	imp, prefix := fmt.Sprintf("target %q", p.TargetImport), "target."
+	if samePackage {
+		imp, prefix = "", ""
+	}
+	files["codecop_target.go"] = fmt.Sprintf(`package main
+import (
+    %s
+    "sync/atomic"
+)
+func init() {
+    codecopCount = func() uint64 {
+        var n uint64
+        cov := &%sCodeCopExecCoverage
+        line := %d
+        for i := range cov.Count {
+            if line == 0 || (int(cov.Pos[3*i]) <= line && line <= int(cov.Pos[3*i+1])) {
+                n += uint64(atomic.LoadUint32(&cov.Count[i]))
+            }
+        }
+        return n
+    }
+}
+`, imp, prefix, p.TargetMarker)
+	return nil
 }
 
 // build writes the program and builds it; "" or the compiler's message.
-func build(ctx context.Context) (string, error) {
+func build(ctx context.Context, p plan) (string, error) {
+	realPackage, target := p.Package, p.Target
 	raw, err := os.ReadFile(filepath.Join(here, "codecop_snippet.txtar"))
 	if err != nil {
 		return "", err
@@ -101,6 +156,64 @@ func build(ctx context.Context) (string, error) {
 	files, err := unpack(string(raw))
 	if err != nil {
 		return "", err
+	}
+	prog := "/work/run/prog"
+	samePackage := false
+	env := goEnv()
+	if realPackage {
+		env = append(env, "GOFLAGS=-mod=readonly")
+		work := filepath.Join(here, "repo", "go.work")
+		if _, err := os.Stat(work); err == nil {
+			env = append(env, "GOWORK="+work)
+		}
+		if _, err := os.Stat(filepath.Join(here, "repo", "vendor", "modules.txt")); err == nil {
+			env = append(env, "GOFLAGS=-mod=vendor")
+		}
+
+		// Build a client inside the supplied module, or a test in a command package.
+		root := filepath.Join(here, "repo")
+		module := root
+		if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
+			if !filepath.IsLocal(target) {
+				return "", fmt.Errorf("invalid Go workspace target")
+			}
+			module = filepath.Dir(filepath.Join(root, target))
+			for module != root {
+				if _, err := os.Stat(filepath.Join(module, "go.mod")); err == nil {
+					break
+				}
+				module = filepath.Dir(module)
+			}
+		}
+		prog = filepath.Join(module, ".codecop-driver")
+		if len(files) != 1 || files["codecop_driver.go"] == "" {
+			return "", fmt.Errorf("invalid package driver")
+		}
+		if !filepath.IsLocal(target) {
+			return "", fmt.Errorf("invalid Go target")
+		}
+		// Ask Go about file suffixes, constraints and cgo before instrumentation.
+		dir := filepath.Dir(filepath.Join(root, target))
+		list := exec.CommandContext(ctx, "go", "list", "-find", "-e", "-json=Name,GoFiles", ".")
+		list.Dir, list.Env = dir, env
+		var pkg struct {
+			Name    string
+			GoFiles []string
+		}
+		data, err := list.Output()
+		if err != nil || json.Unmarshal(data, &pkg) != nil {
+			return "Could not inspect native Go package.", nil
+		}
+		if !p.Generator && !slices.Contains(pkg.GoFiles, filepath.Base(target)) {
+			return "", excludedTarget
+		}
+		samePackage = p.Generator || pkg.Name == "main"
+		if samePackage {
+			prog = dir
+		}
+		if err := instrument(ctx, p, files, samePackage); err != nil {
+			return "Could not instrument the package target for coverage.", nil
+		}
 	}
 	if err := os.MkdirAll(prog, 0o755); err != nil {
 		return "", err
@@ -110,7 +223,17 @@ func build(ctx context.Context) (string, error) {
 		return "", err
 	}
 	files["codecop_main.go"] = string(main)
-	network := false
+	if samePackage {
+		// Go test supplies its own entrypoint, leaving the application's main callable.
+		files["codecop_testmain.go"] = "package main\nimport \"testing\"\nfunc TestMain(m *testing.M) { codecopRun() }\n"
+	} else {
+		files["codecop_main.go"] += "\nfunc main() { codecopRun() }\n"
+	}
+	if realPackage {
+		// The client must also compile when the supplied go.mod predates Go 1.18.
+		files["codecop_any.go"] = "package main\ntype any = interface{}\n"
+	}
+	network := realPackage
 	for _, t := range files {
 		network = network || strings.Contains(t, "\"net/http\"") || strings.Contains(t, "\"net\"")
 	}
@@ -125,14 +248,34 @@ func build(ctx context.Context) (string, error) {
 	if parts := strings.SplitN(ver, ".", 3); len(parts) >= 2 {
 		ver = parts[0] + "." + parts[1]
 	}
-	files["go.mod"] = "module codecop\n\ngo " + ver + "\n"
+	if !realPackage {
+		files["go.mod"] = "module codecop\n\ngo " + ver + "\n"
+	}
+	args := []string{"build", "-o", "/work/run/codecop_prog", "."}
+	if samePackage {
+		args = []string{"test", "-c", "-vet=off", "-o", "/work/run/codecop_prog"}
+		if p.Generator {
+			args = append(args, "./"+filepath.Base(target))
+		} else {
+			args = append(args, ".")
+		}
+	}
 	for name, text := range files {
+		if samePackage {
+			name = strings.TrimSuffix(name, ".go") + "_test.go"
+			if _, err := os.Stat(filepath.Join(prog, name)); !os.IsNotExist(err) {
+				return "Go test harness name conflict.", nil
+			}
+			if p.Generator {
+				args = append(args, "./"+name)
+			}
+		}
 		if err := os.WriteFile(filepath.Join(prog, name), []byte(text), 0o644); err != nil {
 			return "", err
 		}
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", "/work/run/codecop_prog", ".")
-	cmd.Dir, cmd.Env = prog, goEnv()
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir, cmd.Env = prog, env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.ReplaceAll(string(out), "./", "")
@@ -234,7 +377,11 @@ func main() {
 	deadline := began.Add(total - 5*time.Second)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	msg, err := build(ctx)
+	msg, err := build(ctx, p)
+	if err == excludedTarget {
+		result["code"], result["exc"], result["build"] = "import_failed", "GoTargetExcluded", map[string]any{"text": err.Error()}
+		return
+	}
 	if err != nil {
 		result["code"] = map[bool]string{true: "timeout", false: "other"}[ctx.Err() != nil]
 		return
@@ -281,6 +428,10 @@ func main() {
 				return
 			}
 			audit["network_calls"] += got.Net
+			if p.Package && !got.Reached {
+				result["code"] = "target_not_reached"
+				return
+			}
 			outs[k] = got
 		}
 		if outs[0].OK != outs[1].OK || outs[0].Text != outs[1].Text || outs[0].Raised != outs[1].Raised {

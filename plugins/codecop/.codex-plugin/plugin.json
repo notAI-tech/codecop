@@ -1,0 +1,14 @@
+{
+  "name": "codecop",
+  "version": "0.4.0",
+  "description": "Discover project architecture, remember decisions and verify changes with CodeCop in the current checkout.",
+  "author": { "name": "CodeCop" },
+  "homepage": "https://app.codecop.dev",
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "interface": {
+    "displayName": "CodeCop",
+    "shortDescription": "Map your project and verify code changes locally.",
+    "defaultPrompt": ["Help me get started with CodeCop in this repository."]
+  }
+}

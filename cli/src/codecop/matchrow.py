@@ -6,7 +6,7 @@ can show it returns the same rows ("sameness not shown"), and a plain index that
 
 `matched` asks the sandbox for one row of the statement's own FROM and JOINs that its other conditions keep, and takes
 every equality parameter's value from that row (`SELECT a.c AS v1, ... FROM <same> WHERE <the rest> LIMIT 1`). PostgreSQL
-only; a statement it cannot rewrite (not a SELECT, a parameter outside a top-level `col = param`) keeps its values.
+and SQLite. A statement it cannot rewrite (not a SELECT, a parameter outside a top-level `col = param`) keeps its values.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ PLACEHOLDER = re.compile(r"\{(\w+):([^{}]+)\}")
 MARK = "__ccp_{}__"
 
 
-def _query(sql: str) -> tuple[str, list[str]] | None:
+def _query(sql: str, dialect: str = "postgres") -> tuple[str, list[str]] | None:
     """(the row query with `{name:type}` placeholders for the parameters it keeps, the parameters it reads from the row)."""
     import sqlglot
     from sqlglot import exp
@@ -27,9 +27,15 @@ def _query(sql: str) -> tuple[str, list[str]] | None:
         types[m.group(1)] = m.group(2)
         return "'" + MARK.format(m.group(1)) + "'"
     try:
-        tree = sqlglot.parse_one(re.sub(r"(?m)^\s*--.*$", "", PLACEHOLDER.sub(mark, sql)), read="postgres")
+        tree = sqlglot.parse_one(re.sub(r"(?m)^\s*--.*$", "", PLACEHOLDER.sub(mark, sql)), read=dialect)
     except Exception:       # noqa: BLE001 -- not understood: the values stay as drawn
         return None
+    # ORM counts often wrap the filtered SELECT in a derived table. Draw a
+    # witness from that SELECT and let the caller check the full statement.
+    if dialect == "sqlite" and isinstance(tree, exp.Select) and not tree.args.get("where") and not tree.args.get("joins"):
+        source = tree.args.get("from_") or tree.args.get("from")
+        if source and isinstance(source.this, exp.Subquery):
+            tree = source.this.this
     if not isinstance(tree, exp.Select) or tree.args.get("where") is None:
         return None
 
@@ -57,17 +63,20 @@ def _query(sql: str) -> tuple[str, list[str]] | None:
     for k in ("order", "limit", "offset", "group", "having", "distinct", "locks"):
         q.set(k, None)
     q.set("expressions", [exp.cast(col.copy(), "text").as_(f"v_{name}") for name, col in picked.items()])
+    if dialect == "sqlite":
+        rest.extend(col.copy().is_(exp.Null()).not_() for col in picked.values())
     q.set("where", exp.Where(this=exp.and_(*[c.copy() for c in rest])) if rest else None)
-    text = q.limit(1).sql(dialect="postgres")
+    text = q.limit(1).sql(dialect=dialect)
     text = re.sub("'" + MARK.format(r"(\w+)") + "'", lambda m: "{" + f"{m.group(1)}:{types.get(m.group(1), 'text')}" + "}", text)
     return text, list(picked)
 
 
 def matched(sb, sql: str, params: dict) -> dict | None:
     """The parameters with each equality value taken from one row the statement can return, or None."""
-    if getattr(sb, "engine", "postgres") != "postgres" or not params:
+    dialect = getattr(sb, "engine", "postgres")
+    if dialect not in ("postgres", "sqlite") or not params:
         return None
-    got = _query(sql)
+    got = _query(sql, dialect)
     if not got:
         return None
     text, names = got

@@ -1,6 +1,6 @@
 """Smaller finders, each about one library or idiom.
 
-per_row_display: a Django admin list (list_display) whose columns or row text (`__str__`) follow relations; a DRF or
+per_row_display: a Django admin list (list_display) whose columns or row text follow relations; a DRF or
 Django serializer field that follows a relation per row.
 text_key: an email or username stored or looked up without the case normalisation another path applies; text cut by
 bytes (Go `s[:n]` after a length check, Elixir binary_part, Python `.encode()[:n]`).
@@ -13,45 +13,115 @@ slow_hash: a password hash or compare (bcrypt, argon2, scrypt, pbkdf2) inside a 
 
 from __future__ import annotations
 
+import ast
 import re
 
 from . import place
 
-ADMIN = re.compile(r"^class\s+(\w+)\(\s*(?:admin\.)?ModelAdmin\s*\)\s*:", re.M)
-STR_FK = re.compile(r"def\s+__str__\(self\)[^\n]*\n((?:\s+[^\n]*\n){1,6})")
+
+def _strings(value):
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        return {item.value for item in value.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)}
+    return set()
+
+
+def _display_reads(cls, cols, known):
+    """Only methods displayed by this admin, and only attributes on their actual row argument."""
+    reads = {c.rsplit("__", 1)[0] for c in cols if "__" in c and not c.startswith("__")}
+    for method in cls.body:
+        if not isinstance(method, ast.FunctionDef) or method.name not in cols:
+            continue
+        position = 0 if method.name == "__str__" else 1
+        if len(method.args.args) <= position:
+            continue
+        row = method.args.args[position].arg
+        called = {call.func for call in ast.walk(method) if isinstance(call, ast.Call)}
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Attribute):
+                continue
+            if isinstance(node.value, ast.Name) and node.value.id == row and node.attr in known:
+                reads.add(node.attr)
+            # A direct method call (row.name.upper()) isn't enough evidence of a relation.
+            if node in called and node.attr not in {"all", "count", "exists", "filter", "get", "first", "last"}:
+                continue
+            inner = node.value
+            if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) and inner.value.id == row:
+                reads.add(inner.attr)
+    return reads
+
+
+def _classes(sources, marker):
+    for s in sources:
+        if marker not in s.text:
+            continue
+        try:
+            tree = ast.parse(s.text)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for cls in tree.body:
+            if isinstance(cls, ast.ClassDef):
+                yield s, cls
+
+
+def _foreign_keys(cls):
+    """Map explicitly declared forward keys to whether select_related() follows them."""
+    keys = {}
+    for st in cls.body:
+        if not isinstance(st, ast.Assign) or not isinstance(st.value, ast.Call):
+            continue
+        if not isinstance(st.value.func, ast.Attribute) or st.value.func.attr != "ForeignKey":
+            continue
+        nullable = next((kw.value for kw in st.value.keywords if kw.arg == "null"), None)
+        for name in st.targets:
+            if isinstance(name, ast.Name):
+                keys[name.id] = nullable is None or isinstance(nullable, ast.Constant) and nullable.value is False
+    return keys
 
 
 def find_display(ctx) -> list[dict]:
     out = []
-    srcs = list(ctx.sources(("python",)))
-    str_follow = {}
-    for s in srcs:
-        for cm in re.finditer(r"^class\s+(\w+)\([^)]*\)\s*:", s.nocom, re.M):
-            nxt = re.search(r"^class\s", s.nocom[cm.end():], re.M)
-            body = s.nocom[cm.end():cm.end() + (nxt.start() if nxt else len(s.nocom))]
-            sm = STR_FK.search(body)
-            if sm and re.search(r"self\.\w+\.\w+", sm.group(1)):
-                str_follow[cm.group(1)] = re.search(r"self\.\w+\.\w+(?:\.\w+)*", sm.group(1)).group(0)
-    for s in srcs:
-        for am in ADMIN.finditer(s.nocom):
-            nxt = re.search(r"^class\s", s.nocom[am.end():], re.M)
-            body = s.nocom[am.end():am.end() + (nxt.start() if nxt else len(s.nocom))]
-            if "list_display" not in body:
+    sources = list(ctx.sources(("python",)))
+    # A model's __str__ is relevant only when this admin actually displays that model's row text.
+    row_text = {cls.name: _display_reads(cls, {"__str__"}, set()) for _, cls in _classes(sources, "def __str__")}
+    foreign_keys = {cls.name: _foreign_keys(cls) for _, cls in _classes(sources, "ForeignKey")}
+    for s, cls in _classes(sources, "ModelAdmin"):
+        bases = [b.value if isinstance(b, ast.Subscript) else b for b in cls.bases]
+        if not any(isinstance(b, ast.Name) and b.id == "ModelAdmin" or
+                   isinstance(b, ast.Attribute) and b.attr == "ModelAdmin" for b in bases):
+            continue
+        attrs = {target.id: st.value for st in cls.body if isinstance(st, (ast.Assign, ast.AnnAssign))
+                 for target in (st.targets if isinstance(st, ast.Assign) else [st.target]) if isinstance(target, ast.Name)}
+        cols = _strings(attrs.get("list_display"))
+        selected = attrs.get("list_select_related")
+        if not cols or isinstance(selected, ast.Constant) and selected.value is True:
+            continue
+        loaded = _strings(selected)
+        for method in cls.body:
+            if isinstance(method, ast.FunctionDef) and method.name == "get_queryset":
+                for call in ast.walk(method):
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in {"select_related", "prefetch_related"}:
+                        loaded.update(arg.value for arg in call.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
+        known = {c.split("__")[0] for key in ("search_fields", "list_filter", "ordering")
+                 for c in _strings(attrs.get(key)) if "__" in c}
+        reads = _display_reads(cls, cols, known)
+        models = [b.slice for b in cls.bases if isinstance(b, ast.Subscript)]
+        models += [arg for dec in cls.decorator_list if isinstance(dec, ast.Call)
+                   and isinstance(dec.func, ast.Attribute) and dec.func.attr == "register" for arg in dec.args]
+        for model in models:
+            if not isinstance(model, ast.Name):
                 continue
-            facts = []
-            ld = re.search(r"list_display\s*=\s*[\[(]([^\])]*)", body)
-            cols = re.findall(r"['\"](\w+)['\"]", ld.group(1)) if ld else []
-            if any("__" in c for c in cols):
-                facts.append("list_display follows a relation with __")
-            meths = [c for c in cols if re.search(rf"def\s+{c}\(self,\s*\w+\)[^\n]*\n(?:\s+[^\n]*\n){{0,6}}?\s+[^\n]*\w+\.\w+\.\w+", body)]
-            if meths:
-                facts.append(f"display methods read related rows: {', '.join(meths[:4])}")
-            if str_follow:
-                facts.append(f"row text (__str__) follows relations in: {', '.join(f'{k} ({v})' for k, v in list(str_follow.items())[:4])}")
-            sel = re.search(r"list_select_related\s*=\s*([^\n]+)", body)
-            facts.append(f"list_select_related = {sel.group(1).strip()[:80]}" if sel else "no list_select_related")
-            if len(facts) > 1 or not sel:
-                out.append(place("per_row_display", s, s.line_of(am.start()), facts, function=am.group(1)))
+            if "__str__" in cols:
+                reads.update(row_text.get(model.id, ()))
+            # Django's default ChangeList calls select_related() for a direct FK
+            # column. That implicitly loads the non-null forward foreign keys.
+            keys = foreign_keys.get(model.id, {})
+            if cols.intersection(keys) and (selected is None or isinstance(selected, ast.Constant) and selected.value is False):
+                loaded.update(field for field, required in keys.items() if required)
+        missing = sorted(r for r in reads if not any(p == r or p.startswith(r + "__") for p in loaded))
+        if missing:
+            out.append(place("per_row_display", s, cls.lineno, [
+                f"list columns follow {', '.join(missing[:4])} without a matching eager load in this admin"
+            ], function=cls.name))
     return out
 
 

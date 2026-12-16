@@ -106,7 +106,7 @@ def test_learn_expect_sizes_ask_and_questions(tmp_path):
     got = r.invoke(cli.app, ["learn", "expect", "--about", "entry:POST /documents", "--body-bytes", "200k", "--max", "10m", "--ask", "Q-41c2",
                              "--path", str(root)])
     assert got.exit_code == 0, got.output
-    e = next(e for e in L.Store(root, root / ".codecop").entries() if e["kind"] == "expect")
+    e = next(e for e in L.Store(root, None).entries() if e["kind"] == "expect")
     assert e["value"] == {"body_bytes": 200_000, "max": 10_000_000} and e["source"]["ask"] == "Q-41c2" and e["basis"] == "user"
     assert r.invoke(cli.app, ["learn", "expect", "--about", "entry:POST /x", "--body-bytes", "lots", "--path", str(root)]).exit_code == 2
     assert r.invoke(cli.app, ["learn", "expect", "--about", "entry:POST /x", "--body-bytes", "1", "--items", "2", "--path", str(root)]).exit_code == 2

@@ -36,12 +36,18 @@ def of(f: dict, settings: dict | None = None) -> dict | None:
     roles = {str(r).lower() for r in cfg.get("rare_path_roles", ROLES)}
     rx = _words_re(cfg.get("rare_path_words", WORDS))
     origin = f.get("origin") if isinstance(f.get("origin"), dict) else {}
+    frequency = origin.get("frequency") if isinstance(origin.get("frequency"), dict) else {}
     eps = [e for e in origin.get("entry_points") or [] if isinstance(e, dict) and (e.get("name") or e.get("kind"))]
     why = []
     if eps:
         for e in eps:
             kind, name = str(e.get("kind") or "").lower(), str(e.get("name") or "")
-            if kind in kinds:
+            # A repeated interaction inside an application can run on
+            # every input even though the CLI itself is launched manually.
+            interactive = (kind == "cli" and origin.get("role") == "app"
+                           and frequency.get("in_loop") is True
+                           and re.search(r"(?i)(?:^|\s)(?:--)?(?:interactive|repl|tui)(?:\s|$)", name))
+            if kind in kinds and not interactive:
                 why.append({"place": f"{kind} {name}".strip(), "signal": f"{kind} entry point"})
                 continue
             hit = _rare_text(name, rx) or _rare_text(str(e.get("file") or ""), rx)

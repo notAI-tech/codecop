@@ -19,7 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, engines, formerly
+from . import __version__, engines
 
 DEFAULT_SERVER = "https://app.codecop.dev"
 KEYRING_SERVICE = "codecop"
@@ -39,14 +39,12 @@ def config_dir() -> Path:
 
 
 def load_settings() -> dict:
-    path = formerly.config_file_to_read(config_dir(), "config.toml")
+    path = config_dir() / "config.toml"
     return tomllib.loads(path.read_text()) if path.exists() else {}
 
 
 def org_setting(settings: dict) -> str | None:
-    """The organisation chosen at `codecop login`. A config.toml written before organisations says `team`:
-    read for one release, and replaced by `org` the next time the file is saved."""
-    return settings.get("org") or settings.get("team") or None
+    return settings.get("org") or None
 
 
 def save_settings(settings: dict) -> None:
@@ -90,17 +88,10 @@ def load_token(server: str) -> str | None:
         token = keyring.get_password(KEYRING_SERVICE, server)
         if token:
             return token
-        token = keyring.get_password(formerly.OLD_KEYRING_SERVICE, server)    # stored before the rename
-        if token:
-            return token
     except Exception:
         pass
-    for path in (config_dir() / "credentials.json", formerly.old_credentials(config_dir())):
-        if path is not None and path.exists():
-            token = json.loads(path.read_text()).get(server)
-            if token:
-                return token
-    return None
+    path = config_dir() / "credentials.json"
+    return json.loads(path.read_text()).get(server) if path.exists() else None
 
 
 def forget_token(server: str) -> None:
@@ -109,16 +100,11 @@ def forget_token(server: str) -> None:
         keyring.delete_password(KEYRING_SERVICE, server)
     except Exception:
         pass
-    try:     # a token stored before the rename would otherwise still be found by load_token
-        import keyring
-        keyring.delete_password(formerly.OLD_KEYRING_SERVICE, server)
-    except Exception:
-        pass
-    for path in (config_dir() / "credentials.json", formerly.old_credentials(config_dir())):
-        if path is not None and path.exists():
-            data = json.loads(path.read_text())
-            if data.pop(server, None) is not None:
-                path.write_text(json.dumps(data))
+    path = config_dir() / "credentials.json"
+    if path.exists():
+        data = json.loads(path.read_text())
+        if data.pop(server, None) is not None:
+            path.write_text(json.dumps(data))
 
 
 # ---- upload consent: asked once per repository and server, shared by `push` and `scan` ----
@@ -498,7 +484,7 @@ PUSH_DEFAULTS = {"observed_text": True, "observed_text_max_chars": 20_000, "lear
 def push_settings(config: dict | None) -> dict:
     """The `[push]` table of codecop.toml: observed_text (upload the normalized text of the statements production ran, default
     true), observed_text_max_chars (each text is cut at this many characters in the upload, default 20000), learnings (upload
-    the repository's learnings, .codecop-learnings/, default true), artifacts (upload the evidence files findings name, such
+    the repository's learnings, default true), artifacts (upload the evidence files findings name, such
     as the frontend part's screenshots and probes, default true), max_artifact_bytes (a larger file stays local, default 20 MB)."""
     out = dict(PUSH_DEFAULTS)
     for key, default in PUSH_DEFAULTS.items():
@@ -840,7 +826,7 @@ def describe_upload(bundle: dict, packed: "Packed | None" = None) -> list[str]:
                      "load, the combined statements' normalized text and the group benchmark's numbers; no parameter values")
     if bundle.get("learnings"):
         n = len(bundle["learnings"]["entries"])
-        lines.append(f"{n} learning{'s' if n != 1 else ''} of .codecop-learnings/ (the notes' text, about, basis, source and the last "
+        lines.append(f"{n} learning{'s' if n != 1 else ''} from local knowledge (the notes' text, about, basis, source and the last "
                      "history lines; never rows or connection details): [push] learnings = false keeps them here")
     packed = packed or pack(bundle)
     lines.append(f"About {packed.raw_bytes / 1e6:.1f} MB, sent compressed as {len(packed.body) / 1e6:.1f} MB")

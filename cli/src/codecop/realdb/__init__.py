@@ -674,8 +674,7 @@ def load_connections(env_file: Path | None, *, maps: list[str] | None = None, co
 
 
 def load_toml_db(root: Path) -> dict:
-    from .. import formerly
-    path = formerly.repo_config(root)
+    path = Path(root) / "codecop.toml"
     return tomllib.loads(path.read_text()) if path.exists() else {}
 
 

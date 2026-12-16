@@ -33,6 +33,15 @@ class PushError(RuntimeError):
     pass
 
 
+def team_remote_name(root: Path) -> str:
+    """Only auto-associate an explicit GitHub origin. Local paths and mirrors can share the same suffix."""
+    url = CH.git(root, "remote", "get-url", "origin", ok=True).strip()
+    match = re.fullmatch(
+        r"(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com(?::22)?/)"
+        r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:[.]git)?/?", url, re.I | re.ASCII)
+    return match.group(1) if match else ""
+
+
 def remote_name(root: Path) -> str:
     """owner/name of the checkout's `origin` (else its first remote), or '' when it has none."""
     url = CH.git(root, "remote", "get-url", "origin", ok=True).strip()
@@ -107,14 +116,17 @@ def payload(doc: dict, records: list[dict], *, repo: str, branch: str, pr_number
               # the row's standing here, where the code is: the server takes from it which records' cited lines still stand
               "proof": [{"state": p["state"], "status": p["status"], **({"record": p["record"]} if p.get("record") else {})} for p in it.get("proof") or []]}
              for it in doc["items"]]
+    from . import advice
     body = {"repo": repo, "via": "cli",
             "change": {"branch": branch, "head": ch["commit"], "base_ref": ch["base_ref"], "base": ch["base"], "dirty": bool(ch["dirty"]),
                        **({"pr_number": pr_number} if pr_number is not None else {})},
             "list": {"items": items, "coverage": {"files": cov["files"], "notes": cov["notes"], "other_code": cov.get("other_code") or 0},
-                     "hints": list(doc.get("hints") or []), **({"said": doc["said"]} if doc.get("said") else {}),
+                     "hints": advice.shared_hints(doc), **({"said": doc["said"]} if doc.get("said") else {}),
                      **({"expected": doc["expected"]} if (doc.get("expected") or {}).get("recorded") or (doc.get("expected") or {}).get("missing") else {}),
                      "check_again": {k: v for k, v in (doc.get("check_again") or {}).items()
-                                     if k in ("picked_by", "words", "cost_usd", "seconds", "of", "fallback")}},
+                                     if k in ("picked_by", "words", "cost_usd", "seconds", "of", "fallback")},
+                     # the change's logic (`codecop arch change`, archmap/change.py) when it was computed for this head
+                     **({"logic": doc["logic"]} if isinstance(doc.get("logic"), dict) else {})},
             "records": [_record(r) for r in mine], **({"agent": agent} if agent else {}),
             **({"expected_notes": expected} if expected else {})}
     return body, files
@@ -128,6 +140,14 @@ def push(client, org: str, root: Path, doc: dict, *, repo: str, branch: str, pr_
         notes = expected_notes(root, doc)
     except Exception:       # noqa: BLE001 -- the list and its records go without them
         notes = []
+    if not isinstance(doc.get("logic"), dict) and (doc.get("change") or {}).get("commit") and not (doc.get("change") or {}).get("dirty"):
+        try:        # the logic change last computed here for this head (`codecop arch change`) goes with the list
+            from ..archmap import change as logic_change
+            got = logic_change.stored_for(root, doc["change"]["commit"])
+            if got and not got.get("dirty") and got.get("base") == doc["change"].get("base"):
+                doc = {**doc, "logic": got}
+        except Exception:   # noqa: BLE001 -- the list goes without it
+            pass
     body, local = payload(doc, store.load(root), repo=repo, branch=branch, pr_number=pr_number, agent=agent, expected=notes)
     out = {"sent": {"items": len(body["list"]["items"]), "records": len(body["records"]), "expected_notes": len(notes)}, "files": [], "table": None}
     if dry_run:

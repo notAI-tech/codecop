@@ -56,3 +56,51 @@ def test_engine_evidence_skips_agent_tooling_and_env_files_are_not_read(tmp_path
     assert [v["source"] for v in inv["version_evidence"]] == [".env.example:1"]
 
 
+
+
+def test_key_column_is_distinct_from_a_mysql_secondary_index():
+    from codecop.discover.schema import find_tables
+
+    a, b, c = find_tables("schema.sql", """
+        CREATE TABLE usage (key TEXT NOT NULL PRIMARY KEY, total BIGINT);
+        CREATE TABLE attrs (key VARCHAR(64) UNIQUE, value TEXT);
+        CREATE TABLE counters (id BIGINT, total INT, KEY totals (total), KEY more USING BTREE (id, total));
+    """)
+    assert a.primary_key == "key" and a.columns[0] == {"name": "key", "type": "TEXT"}
+    assert b.columns[0] == {"name": "key", "type": "VARCHAR(64)"}
+    assert b.indexes[0]["columns"] == ["key"]
+    assert [col["name"] for col in c.columns] == ["id", "total"]
+
+
+def test_local_driver_takes_priority_over_shared_base_import(tmp_path):
+    _write(tmp_path, "store/base.py", "import sqlite3\nclass Base: pass\n")
+    for i, driver in enumerate(("import pymysql as db", "from mysql.connector import connect",
+                                "import MySQLdb", "import aiomysql")):
+        _write(tmp_path, f"store/impl{i}.py", f"""from .base import Base
+class Remote(Base):
+    def open(self):
+        {driver}
+    def read(self, cur):
+        cur.execute("SELECT name FROM records")
+""")
+    _write(tmp_path, "store/local.py", """from .base import Base
+from helpers import pymysql
+import logging as aiomysql
+def read(cur):
+    cur.execute("SELECT name FROM records")
+""")
+    sites = discover(tmp_path)["call_sites"]
+    actual = {s["file"]: s["engine"] for s in sites}
+    assert actual == {**{f"store/impl{i}.py": "mysql" for i in range(4)}, "store/local.py": "sqlite"}
+
+
+def test_local_driver_does_not_spill_into_sibling_functions(tmp_path):
+    _write(tmp_path, "app/store.py", "import sqlite3\ndef local(): return sqlite3.connect('db')\n")
+    _write(tmp_path, "app/read.py", """from .store import local
+def load():
+    return local().execute("SELECT id FROM records")
+def remote():
+    import pymysql
+    return pymysql.connect().cursor().execute("SELECT id FROM archive")
+""")
+    assert {s["symbol"]: s["engine"] for s in discover(tmp_path)["call_sites"]} == {"load": "sqlite", "remote": "mysql"}

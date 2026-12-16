@@ -525,8 +525,7 @@ def _finding_block(st: Stage, f: dict) -> list[str]:
             out.append(f"Estimate in production with the fix (production x sandbox ratio, graded {est.get('grade')}; NOT a measurement, NOT a saving): " + "; ".join(parts))
     elif est.get("judged") is False and est.get("why") in ("graded_off", "not_graded"):
         out.append("Estimate in production: not judged (the sandbox is not like production for this query)")
-    from .formerly import code as _code
-    nxt = _code(o.get("next_step"))
+    nxt = o.get("next_step")
     if nxt:
         out.append(f"Next step: {str(nxt).replace('_', ' ')}")
     out.append("Hand-off: " + _handoff(f, judged))
@@ -553,6 +552,7 @@ def _handoff(f: dict, judged: bool) -> str:
 
 def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, agent: str = "", show_all: bool = False) -> str:
     """Findings of one kind (query, regex, transaction, ...) or of every kind, with their state, harm and best measure."""
+    from . import reproduction
     from .kinds import HIGH_THROUGHPUT, STATE_WORDS, harm_words, high_throughput, proof_lines, reason_words
     from . import attribution, fixgroups, precision, showless
     st.refresh()
@@ -591,6 +591,8 @@ def findings_list(st: Stage, kind: str = "", state: str = "", limit: int = 20, a
                      f"{precision.good_practice_words(f)} (not counted as a fix)" if ps == "good_practice"
                 else "Minor fix: same results, a small saving; worth doing only if you are already editing this code" if ps in fixgroups.MINOR
                 else STATE_WORDS.get(o.get('state'), 'no state') + (f" ({reason_words(k, o['reason'])})" if o.get("reason") else ""))
+        if status := reproduction.result(f):
+            said = reproduction.label(status) + " · " + reproduction.method(f)
         out.append(f"- {f.get('finding')} [{k}] {site.get('file')}:{site.get('line')} | {f.get('title', '')} | {said}"
                    + (f" | {harm_words(k, f['harm'], f.get('rule') or f.get('scenario') or '')}" if f.get("harm") in ("correctness", "both") else "")
                    + (f" | {best}" if best else "")

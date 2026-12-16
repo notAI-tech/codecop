@@ -1174,7 +1174,12 @@ class RsFile:
                                     parts.append(Res(";\n"))
                                 parts.append(it)
                             r = _join(parts)
-                            return Res(r.text, True, True)
+                            result = Res(r.text, True, True)
+                            # Preserve boundaries from the source list. Splitting SQL on
+                            # semicolons would also split string literals and triggers.
+                            if all(SINK_SQL.match(it.text) for it in items[0]):
+                                result.alts = tuple(it.text for it in items[0])
+                            return result
                     return None
                 key = (id(self), best.id)
                 if key in self.ctx.resolving:
@@ -2250,7 +2255,7 @@ class RsFile:
         def emit(node: Node, end: Node, kind: str, sink_text: str, engine: str, known: bool, res: Res | None, expr: str,
                  resolution: str | None = None) -> None:
             left = ctx.left_out
-            if res is not None and len(res.alts) > 1:       # one statement per if / else arm
+            if res is not None and len(res.alts) > 1:       # one statement per branch or loop item
                 for text in dict.fromkeys(res.alts):
                     one = Res(text, True, res.via_name, res.from_file)
                     emit(node, end, kind, sink_text, engine, known, one, expr, resolution)
@@ -2529,6 +2534,22 @@ class RsFile:
             if (self.rel, s.id) in ctx.consumed or s.end_byte - s.start_byte < 14:
                 continue
             raw = decode_literal(_txt(s))
+            # vec! stores migration constructor calls as nested token trees.
+            # Only the first argument to a forward step is schema evidence.
+            parent = s.parent
+            if raw and "rusqlite_migration" in self.crates and parent and parent.type in ("token_tree", "arguments"):
+                callee = parent.prev_named_sibling
+                name = _txt(callee).split("::")[-1] if callee else ""
+                if name in ("down", "down_with_hook"):
+                    continue
+                if name in ("up", "up_with_hook") and re.match(r"\s*(?:create|alter|drop)\b", raw, re.I) and next(
+                        (n for n in parent.named_children if n.type not in ("line_comment", "block_comment")), None) == s:
+                    out.append(RawSite(
+                        file=self.rel, line=s.start_point[0] + 1, end_line=s.end_point[0] + 1, language="rust",
+                        kind="call", sink="rusqlite_migration::" + name, symbol=self.symbol(s), sql=raw,
+                        resolution="literal", expr=trim(raw), in_loop=False, engine_hint="sqlite",
+                        is_test=file_test or self.is_test_node(s), known_sink=True))
+                    continue
             if raw is None or not looks_like_sql(raw):
                 continue
             node = s

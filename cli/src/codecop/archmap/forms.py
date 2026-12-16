@@ -84,6 +84,24 @@ class Ctx:
 
     def __init__(self, src: Source, file: str, lo: int, hi: int, holes: list[str]):
         self.src, self.file, self.lo, self.hi, self.holes = src, file, lo, max(hi, lo), holes
+        self._aliases: dict[int, tuple[exp.Select, dict[str, str]]] = {}
+
+    def qualify(self, node, sel: exp.Select):
+        """Columns named `table.column`: an alias replaced by its table, an unqualified column given the only table."""
+        # Each statement owns its SELECTs. Reuse their aliases across projections and filter
+        # terms without retaining syntax trees beyond this statement or mixing nested scopes.
+        key = id(sel)
+        if key not in self._aliases:
+            self._aliases[key] = (sel, _sources(sel))
+        _, srcs = self._aliases[key]
+        tables = set(srcs.values())
+        c = node.copy()
+        for col in c.find_all(exp.Column):
+            if col.table and col.table.lower() in srcs:
+                col.set("table", exp.to_identifier(srcs[col.table.lower()]))
+            elif not col.table and len(tables) == 1 and not col.name.startswith("__qp"):
+                col.set("table", exp.to_identifier(next(iter(tables))))
+        return c
 
     def cite(self, node_or_tokens, lo: int | None = None, hi: int | None = None) -> str:
         if isinstance(node_or_tokens, list):
@@ -121,19 +139,6 @@ def _sources(sel: exp.Select) -> dict[str, str]:
     return out
 
 
-def _qualify(node, sel: exp.Select):
-    """Columns named `table.column`: an alias replaced by its table, an unqualified column given the only table."""
-    srcs = _sources(sel)
-    tables = set(srcs.values())
-    c = node.copy()
-    for col in c.find_all(exp.Column):
-        if col.table and col.table.lower() in srcs:
-            col.set("table", exp.to_identifier(srcs[col.table.lower()]))
-        elif not col.table and len(tables) == 1 and not col.name.startswith("__qp"):
-            col.set("table", exp.to_identifier(next(iter(tables))))
-    return c
-
-
 class Builder:
     def __init__(self, m: Map, src: Source, views: dict[str, dict], functions: dict[str, dict]):
         self.m, self.src, self.views, self.functions = m, src, views, functions
@@ -150,7 +155,7 @@ class Builder:
             if j is not None:
                 c["kind"] = (j.side or j.kind or "inner").lower()
                 if j.args.get("on") is not None:
-                    c["on"] = _sql(_qualify(j.args["on"], sel), h)
+                    c["on"] = _sql(ctx.qualify(j.args["on"], sel), h)
             if isinstance(src, exp.Table) and src.name.lower() in ctes and not src.db:
                 cte = ctes[src.name.lower()]
                 c.update(cte=src.name, clauses=self.select_clauses(cte, ctx, ctes))      # a CTE is cited where it is written
@@ -173,7 +178,7 @@ class Builder:
             a, b = lo or ctx.lo, hi or ctx.hi
             wlo = next((n for n in range(a, b + 1) if WHERE_RX.search(ctx.src.line(ctx.file, n))), None)
             for term in conjuncts(where):
-                t = _qualify(term, sel)
+                t = ctx.qualify(term, sel)
                 cols = [col.name for col in t.find_all(exp.Column) if not col.name.startswith("__qp")]
                 c = {"c": "where", "expr": _sql(t, h), "at": ctx.cite(term, wlo or lo, hi)}
                 if any(TIME_WORDS.search(n) for n in cols) and isinstance(term, (exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between)):
@@ -182,15 +187,15 @@ class Builder:
         group = sel.args.get("group")
         if group is not None:
             for g in group.expressions:
-                out.append({"c": "per", "expr": _sql(_qualify(g, sel), h), "at": ctx.cite(g, lo, hi)})
+                out.append({"c": "per", "expr": _sql(ctx.qualify(g, sel), h), "at": ctx.cite(g, lo, hi)})
         having = sel.args.get("having")
         if having is not None:
-            out.append({"c": "having", "expr": _sql(_qualify(having.this, sel), h), "at": ctx.cite(having.this, lo, hi)})
+            out.append({"c": "having", "expr": _sql(ctx.qualify(having.this, sel), h), "at": ctx.cite(having.this, lo, hi)})
         limit = sel.args.get("limit")
         offset = sel.args.get("offset")
         order = sel.args.get("order")
         if order is not None and (limit is not None or offset is not None):        # which rows a cap keeps
-            out.append({"c": "order", "expr": ", ".join(_sql(_qualify(o, sel), h) for o in order.expressions),
+            out.append({"c": "order", "expr": ", ".join(_sql(ctx.qualify(o, sel), h) for o in order.expressions),
                         "at": ctx.cite([c.name for c in order.find_all(exp.Column)], lo, hi)})
         if limit is not None and limit.expression is not None:
             out.append({"c": "limit", "expr": _sql(limit.expression, h),
@@ -214,7 +219,7 @@ class Builder:
         for p in sel.expressions:
             e = p.unalias() if isinstance(p, exp.Alias) else p
             if _has(e, _is_agg) or _has(e, _arith):
-                out.append({"c": "measure", "expr": _sql(_qualify(e, sel), ctx.holes), "as": p.alias_or_name,
+                out.append({"c": "measure", "expr": _sql(ctx.qualify(e, sel), ctx.holes), "as": p.alias_or_name,
                             "at": ctx.cite(e, lo, hi), "found": "parsed"})
         return out + self.clauses(sel, ctx, ctes, lo, hi)
 
@@ -288,7 +293,7 @@ class Builder:
     def record(self, e, sel: exp.Select, ctx: Ctx, ctes: dict, lo: int, hi: int) -> dict:
         h = ctx.holes
         e = e.unalias() if isinstance(e, exp.Alias) else e
-        q = _qualify(e, sel)
+        q = ctx.qualify(e, sel)
         top = q
         while isinstance(top, (exp.Coalesce, exp.Cast, exp.Paren)) and not isinstance(top.this, exp.Column):
             top = top.this

@@ -47,7 +47,8 @@ PG = findings("postgres", [
     ("asked", blockers.outcome("not_judged", "parameters_match_no_rows", "sandbox")),
 ])
 CH = findings("clickhouse", [("ch_judged", blockers.outcome("nothing_to_gain", "small_table", "agent"))])
-LOOPS = {"patterns": [{"outcome": {"state": "fixed"}, "members": [{"site_id": "loopmember"}]}]}
+LOOPS = {"patterns": [{"outcome": {"state": "fixed"}, "members": [{"site_id": "loopmember", "outcome": {"state": "fixed"},
+    "result": {"runs": {"typical": {"baseline": {"time_ms": 1}}}}}]}]}
 BENCH = {"scales": [{"findings": [{"finding": "Q-0", "baseline": {"ok": True, "read_rows": 10}}]}]}
 
 
@@ -106,3 +107,39 @@ def test_regression_check_flags_a_drop_of_more_than_a_point():
     assert check.TABLE.exists(), "the stored table is committed beside the script"
 
 
+
+
+def test_loop_coverage_requires_member_evidence():
+    from codecop.coverage import EngineRun, repository
+
+    def member(sid, state, **extra):
+        return {"site_id": sid, "outcome": {"state": state},
+                "result": {"runs": {"typical": {"baseline": {"time_ms": 2}}}, **extra}}
+
+    members = [member("a", "fixed"), member("b", "not_judged", skip="loop_member_not_runnable"),
+               member("c", "nothing_to_gain", runs={}), member("d", "blocked"),
+               member("e", "not_judged"), member("f", "fixed", site_id="a")]
+    loops = {"patterns": [{"members": members, "outcome": {"state": "fixed"}}]}
+    report = repository({"call_sites": [site(s) for s in "abcdef"]},
+                        [EngineRun("postgres", loops=loops)], with_sites=True)
+    rows = {s["id"]: s for s in report["site_rows"]}
+    assert {k: v["state"] for k, v in rows.items() if v.get("via_loop")} == {"a": "fixed", "d": "blocked"}
+    assert report["judged_measured"] == 2
+    assert rows["e"]["stage"] == "runs" and rows["e"]["reason"] == "loop_awaiting_outcome"
+    assert all(rows[k]["stage"] != "runs" for k in "bcf")
+
+
+def test_measured_problem_waiting_for_review_is_not_a_fix():
+    from codecop import coverage, sceptic
+
+    s = site("w", statement="update", sql="UPDATE items SET state = ?", obtained="partial", resolution="template")
+    outcome = sceptic.outcome_for({"outcome": blockers.outcome("blocked", "no_variant_reads_less", "sandbox")}, None)
+    assert outcome["next_step"] == "review_the_measurement"
+    assert "fix" not in sceptic.line({"findings": 1, "not_reviewed": 1})
+    run = coverage.EngineRun("postgres", findings("postgres", [("w", outcome)]))
+    for ok in (False, True):
+        run.bench = {"scales": [{"findings": [{"finding": "Q-0", "baseline": {"ok": ok, "read_rows": 20}}]}]}
+        cov = coverage.repository({"call_sites": [s]}, [run], with_sites=True)
+        assert cov["judged"] == 0 and cov["outcomes"]["improved"] == 0
+        assert ("1 more benchmarked, awaiting review" in coverage.one_line(cov)) == ok
+        assert (cov["site_rows"][0]["stage"] == "runs") == ok

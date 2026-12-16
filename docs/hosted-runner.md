@@ -181,14 +181,11 @@ databases from the job's sandbox limits (forced by the Docker filter; only a sma
 is kept), the gateway 1 CPU /
 512 MB, the events sidecar 0.25 CPU / 64 MB.
 
-**The exec container** (docs/kinds.md section 11): the only container that runs a line of the repository (a lifted
-snippet). The CLI in the scan container asks the Docker filter for it with the labels `codecop.isolated=1` and
-`codecop.exec=1`; the filter allows only the stock `python` image (pulled through the filter on first use), and forces no
-network, a read-only root, no capabilities, user 65534 and the job's limits (a smaller pids cap the CLI asks for is kept).
-Its install step (`codecop.install=1`: pip, wheels only, one requirement, CodeCop's own program and nothing else) runs on
-the job's install network `qj-<job>-pip`, created only for a scan whose `job.exec.level` is `snippets` or `functions` and
-that is not a fork; it mounts only the job's cache volume `qj-<job>-pip`. The level and the exec limits come from
-`job.exec` (the console's Code execution settings); a fork pull request is `replay` and gets no install network.
+**The exec container** runs snippets and package checks using Python, Node, Go, Rust or Java. The Docker filter enforces
+offline execution, a read-only root, dropped capabilities, user 65534 and the job's resource limits.
+The separate installation container runs a fixed wheel, Node, Go, Cargo or Maven installer and mounts one job-owned cache
+volume. The runner creates the install network only for eligible scans with downloads enabled. Private npm
+installs use the registry proxy. A fork merge request stays at `replay` with no install network.
 
 **Why there are no byte-rate I/O caps by default.** On some block devices a write throttle such as
 `--device-write-bps` can stall writeback for the whole disk and with it the Docker daemon. The runner therefore

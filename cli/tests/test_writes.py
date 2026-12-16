@@ -113,3 +113,54 @@ def test_write_names_kept_across_passes():
     writes.keep_names(now, doc, prev)
     assert [c["finding"] for c in now] == ["W-002", "W-003"]
     assert doc["sites"][0]["finding"] == "W-002" and doc["sites"][1] == {"site_id": "c", "finding": "W-003", "shape_findings": ["W-002"]}
+
+
+def test_reserved_table_in_generated_postgres_writes():
+    sql = "INSERT INTO user (note) VALUES ('FROM user') RETURNING user.id"
+    site = {"resolution": "orm", "tables": ["user"], "sql": sql, "statement": "insert"}
+    result, _, reason = W.write_text(site, "postgres")
+    assert not reason
+    assert result == """INSERT INTO "user" (note) VALUES ('FROM user') RETURNING "user".id"""
+    assert W.write_text({**site, "sql": result}, "postgres")[0] == result
+    assert W.write_text({**site, "resolution": "literal"}, "postgres")[0] == sql
+    assert W.write_text(site, "sqlite")[0] == sql
+
+
+def test_sqlite_nullable_filter_samples_same_row():
+    info = W.analyse("DELETE FROM t WHERE team = $1 AND ($2 OR profile IS $3) AND done IS NULL", "sqlite")
+    assert info["slots"]["p3"] == {"role": "where", "table": "t", "column": "profile", "op": "eq"}
+    assert "$3" not in info["probe_sql"] and "done IS NULL" in info["probe_sql"]
+
+
+def test_sqlite_retention_retries_a_large_group_without_lowering_the_limit():
+    from codecop.engines.sqlite import SqliteSandbox
+
+    with SqliteSandbox() as db:
+        db.execute("CREATE TABLE calls(id INTEGER PRIMARY KEY, caller_id INTEGER)")
+        db.execute("INSERT INTO calls VALUES (1,1), (2,2), (3,3), (4,3), (5,3), (6,3)")
+        sql = ("DELETE FROM calls WHERE caller_id = $1 AND id NOT IN "
+               "(SELECT id FROM calls WHERE caller_id = $1 ORDER BY id ASC LIMIT $2)")
+        wd = W.analyse(sql, "sqlite")
+        wd["probe_sql"] = "SELECT * FROM calls ORDER BY id"
+        wd["settings"] = {"probe_rows": 1, "limit_value": 3, "array_items": 3}
+        c = {"finding": "one", "baseline_sql": sql, "tables": ["calls"], "write": wd, "variants": []}
+        result = bench.bench_candidate(db, c, 1, lambda _: None)["baseline"]
+        assert result["write"]["affected_rows"] == 1 and result["write"]["tried"] == 2
+        assert result["write"]["params_how"]["p1"].startswith("largest generated group")
+        assert db.rows("SELECT count(*) AS n FROM calls")[0]["n"] == 6
+        wd["settings"]["limit_value"] = 4
+        result = bench.bench_candidate(db, c, 1, lambda _: None)["baseline"]
+        assert result["write"]["affected_rows"] == 0 and result["write"]["tried"] == 1
+
+
+def test_sqlite_hidden_row_identifier_is_drawn_from_the_probed_row():
+    from codecop.engines.sqlite import SqliteSandbox
+
+    with SqliteSandbox() as db:
+        db.execute("CREATE TABLE calls(note TEXT)")
+        db.execute("INSERT INTO calls(rowid,note) VALUES (75,'one')")
+        sql = "UPDATE calls SET note = 'two' WHERE rowid = $1"
+        c = {"finding": "one", "baseline_sql": sql, "tables": ["calls"], "write": W.analyse(sql, "sqlite"), "variants": []}
+        result = bench.bench_candidate(db, c, 1, lambda _: None)["baseline"]
+        assert result["write"]["affected_rows"] == 1
+        assert db.rows("SELECT note FROM calls")[0]["note"] == "one"

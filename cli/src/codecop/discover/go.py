@@ -89,6 +89,9 @@ BUILDER_WRITES = {"WriteString", "WriteByte", "WriteRune", "Write", "Reset"}
 FPRINT = {"Fprintf", "Fprint", "Fprintln"}
 STRONG_SKIP_ARG = ("composite_literal", "int_literal", "float_literal", "nil", "true", "false", "func_literal", "unary_expression",
                    "rune_literal")
+PREPARE = {"Prepare", "PrepareContext", "PrepareNamed", "PrepareNamedContext", "Preparex", "PreparexContext"}
+STMT_METHODS = {name + suffix for name in ("Exec", "MustExec", "Get", "Select", "Query", "QueryRow", "Queryx", "QueryRowx")
+                for suffix in ("", "Context")}
 
 
 class Res:
@@ -413,12 +416,42 @@ class Ctx:
         return self.file_cache[rel]
 
 
+GENERIC_CONVERSION = Query(LANG, "(type_conversion_expression type: (generic_type type_arguments: (type_arguments) @args))")
+METHOD_PARAMS = re.compile(rb"func[ \t]+\([^()\n]+\)[ \t]+\w+(\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])(?=\()")
+
+
+def _parse(src: bytes):
+    """Recover generic method declarations and calls misparsed by older tree-sitter grammars.
+
+    A single-argument f[T](x) is syntactically ambiguous with a conversion. Treat it
+    as a candidate call, still requiring the usual receiver and sink evidence. Keep
+    offsets and line numbers intact, including inside multiline signatures.
+    """
+    parser = Parser(LANG)
+    tree = parser.parse(src)
+    if b"[" not in src:
+        return tree
+    spans = []
+    if tree.root_node.has_error:
+        for n in tree.root_node.named_children:
+            if n.has_error and (match := METHOD_PARAMS.match(src, n.start_byte)):
+                spans.append(match.span(1))
+    for args in QueryCursor(GENERIC_CONVERSION).captures(tree.root_node).get("args", ()):
+        spans.append((args.start_byte, args.end_byte))
+    if not spans:
+        return tree
+    repaired = bytearray(src)
+    for start, end in spans:
+        repaired[start:end] = re.sub(rb"[^\r\n]", b" ", src[start:end])
+    return parser.parse(bytes(repaired))
+
+
 class GoFile:
     def __init__(self, rel: str, src: bytes, ctx: Ctx):
         self.rel = rel
         self.dir = os.path.dirname(rel)
         self.ctx = ctx
-        self.tree = Parser(LANG).parse(src)
+        self.tree = _parse(src)
         self.root = self.tree.root_node
         self.imports: dict[str, str] = {}          # alias -> import path
         self.side_imports: list[str] = []          # every `_` and `.` import (one alias, several paths)
@@ -694,6 +727,20 @@ class GoFile:
             return self.resolve(node.child_by_field_name("operand"), at, depth)
         if t == "call_expression":
             return self._call(node, at, depth)
+        if t == "slice_expression":
+            # Go string slices count bytes. Preserve the query prefix when
+            # trimming a known ASCII separator after a dynamic list.
+            src = node.child_by_field_name("operand")
+            if src is None or src.type != "identifier":
+                return None
+            name = re.escape(_txt(src))
+            trim = re.fullmatch(rf"{name}\s*\[\s*0?\s*:\s*len\(\s*{name}\s*\)\s*-\s*([1-9]\d?)\s*\]", _txt(node))
+            if trim:
+                size = int(trim[1])
+                value = self.resolve(src, at, depth + 1)
+                if value and not value.alts and len(value.text) >= size and re.fullmatch(r"[,; \t\r\n]+", value.text[-size:]):
+                    return Res(value.text[:-size], value.dynamic, value.via_name, value.from_file)
+            return None
         if t == "index_expression":
             index = node.child_by_field_name("index")
             if index is not None and index.type == "int_literal" and _txt(index).isdigit():
@@ -984,7 +1031,8 @@ class GoFile:
         r = _join(parts)
         return Res(r.text, r.dynamic or dynamic, True, r.from_file)
 
-    def _list(self, node: Node | None, at: Node | None, depth: int) -> tuple[list[Res], bool] | None:
+    def _list(self, node: Node | None, at: Node | None, depth: int, ret_index: int = 0,
+              *, skip: set[int] | None = None) -> tuple[list[Res], bool] | None:
         """Elements of a []string expression, and whether the list depends on run-time branches."""
         node = _strip_parens(node)
         if node is None or depth > MAX_DEPTH:
@@ -1031,7 +1079,24 @@ class GoFile:
                     else:
                         items.append(self.resolve(a, at, depth + 1) or _ph(a))
                 return items, dyn
-            return None
+            # A filter helper may return both a []string and its []any. Follow only
+            # a unique return and the requested slot, never guess between paths.
+            if recv is not None or self._local(name, at or node):
+                return None
+            hit = self._find_fn(name, recv)
+            if hit is None:
+                return None
+            owner, func = hit
+            body = func.child_by_field_name("body")
+            if body is None:
+                return None
+            returns = [n for n in _walk(body, stop=("func_literal",)) if n.type == "return_statement"]
+            if len(returns) != 1 or not returns[0].named_children:
+                return None
+            exprs = returns[0].named_children[0].named_children
+            if len(exprs) <= ret_index:
+                return None
+            return owner._list(exprs[ret_index], returns[0], depth + 1)
         if node.type != "identifier":
             return None
         name = _txt(node)
@@ -1066,16 +1131,16 @@ class GoFile:
                 size = call_args(v)[1:2]   # make([]string, n) is filled by index: not followed
                 state = ([], False) if not size or _txt(size[0]) == "0" else None
             else:
-                state = self._list(decl.value, decl.node, depth + 1)
+                state = self._list(decl.value, decl.node, depth + 1, max(0, decl.index))
         if decl.value is not None:
             self._consume(decl.value)
         for e in later:
-            if e.kind != "assign" or e.value is None:
+            if e.kind != "assign" or e.value is None or (skip and e.node.id in skip):
                 continue
             cond = self._conditional(e.node, anchor, top)
             self._ovr[(e.node.id, "[]" + name)] = state   # type: ignore[assignment]
             try:
-                value = self._list(e.value, e.node, depth + 1)
+                value = self._list(e.value, e.node, depth + 1, max(0, e.index))
             finally:
                 self._ovr.pop((e.node.id, "[]" + name), None)
             self._consume(e.value)
@@ -1148,17 +1213,9 @@ class GoFile:
             if dotted in UNWRAP_CALLS and args:
                 return self.resolve(args[0], at, depth + 1)
             if dotted == "strings.Join" and len(args) == 2:
-                items = self._list(args[0], at, depth + 1)
+                from .go_fragments import joined
                 sep = self.resolve(args[1], at, depth + 1)
-                if items is None or sep is None:
-                    return None
-                parts: list[Res] = []
-                for i, it in enumerate(items[0]):
-                    if i:
-                        parts.append(sep)
-                    parts.append(it)
-                r = _join(parts) if parts else Res("")
-                return Res(r.text, r.dynamic or items[1], r.via_name, r.from_file)
+                return joined(self, args[0], sep, at, depth + 1) if sep is not None else None
             if dotted in ("strings.ReplaceAll", "strings.Replace") and len(args) >= 3:
                 base = self.resolve(args[0], at, depth + 1)
                 if base is None:
@@ -1188,6 +1245,16 @@ class GoFile:
             # a helper that computes its result (quote(x), escape(x)) is a run-time part, not a template
             if not through.dynamic or sinkish_sql(through.text):
                 return through
+            if ret_index == 0:
+                from .go_fragments import numeric_fragment
+                fragment = numeric_fragment(self, node, name, recv, args)
+                if fragment is not None:
+                    return fragment
+            if recv is None and ret_index == 0 and through.text.startswith(("(", "«")):
+                from .go_binds import joined_binds
+                binds = joined_binds(self, name, args, at or node, depth, through.text)
+                if binds is not None:
+                    return Res(binds, dynamic=True, via_name=True)
             # a helper that appends filters, each under its own condition (buildFilterSQL(f): `if f.From != "" { AND
             # created_at >= ... }`): an optional part. Its text is kept, so a rule can tell what it may add
             if ret_index == 0 and re.match(r"\s*(?:AND|OR|WHERE)\b", through.text, re.I) and self._all_writes_conditional(name, recv):
@@ -1574,9 +1641,8 @@ class GoFile:
         self._consume(source)
         return found[0]
 
-    def _field_values(self, arg: Node) -> list[Res] | None:
-        """`stmt.insert` where the package builds structs with `insert: "INSERT ..."`: every such value.
-        The struct type is not checked, only the field name within the package."""
+    def _field_values(self, arg: Node) -> list[tuple[Res, str]] | None:
+        """SQL supplied by struct literals, plus any corroborated engine for each variant."""
         if arg.type != "selector_expression":
             return None
         operand, field = arg.child_by_field_name("operand"), arg.child_by_field_name("field")
@@ -1584,8 +1650,8 @@ class GoFile:
             return None
         name = _txt(field)
         want = self._expr_type(operand, arg)
-        out: list[Res] = []
-        seen: set[str] = set()
+        out: dict[str, Res] = {}
+        sources: dict[str, set[str]] = defaultdict(set)
         pool = self.ctx.dir_files.get(self.dir, ())
         # Without the variable's type, the field name alone decides. That is only safe when the package
         # gives that field name to one struct type: `Query:` in three unrelated literals is three things.
@@ -1599,11 +1665,21 @@ class GoFile:
                 if want and typ and want != typ:
                     continue
                 r = f.resolve(value, value, 1)
-                if r is not None and r.text not in seen and looks_like_sql(r.text, any_case=True):
-                    seen.add(r.text)
+                if r is not None and looks_like_sql(r.text, any_case=True):
                     f._consume(value)
-                    out.append(r.named())
-        return out if 0 < len(out) <= MAX_FIELD_VALUES else None
+                    out.setdefault(r.text, r.named())
+                    # The same caller may use either driver. Corroborate manager_postgres.go
+                    # with postgresSelect... AND another driver's definition of the same field.
+                    suffix = Path(f.rel).stem.rsplit("_", 1)[-1].lower()
+                    engine = PKG_ENGINES.get(suffix, "")
+                    if value.type != "identifier" or not re.match(re.escape(suffix) + r"[A-Z_]", _txt(value)):
+                        engine = ""
+                    sources[r.text].add(engine)
+        if not 0 < len(out) <= MAX_FIELD_VALUES:
+            return None
+        paired = len(set().union(*sources.values()) - {""}) >= 2
+        return [(r, next(iter(sources[sql])) if paired and len(sources[sql]) == 1 else "")
+                for sql, r in out.items()]
 
     def _value_type(self, value: Node | None, at: Node | None, depth: int = 0) -> str:
         value = _strip_parens(value)
@@ -1711,6 +1787,8 @@ class GoFile:
         if file_unsure:
             evidence["unsure"] = file_unsure
             evidence["engines"] = sorted(self.engines or self.ctx.handles.package_engines(self.dir))
+            if self.engines == {"postgres", "sqlite"} and self.ctx.handles.shared_store_call(self, call):
+                evidence["shared_store"] = True
         return "", evidence or None
 
     def _db_package(self, name: str) -> bool:
@@ -1730,8 +1808,27 @@ class GoFile:
             return named and db and recv is not None
         return db and (named or arg.type in ("identifier", "call_expression", "selector_expression", "binary_expression"))
 
+    def _prepared(self, recv: Node | None, call: Node, prepared: dict[int, list[RawSite]]) -> list[RawSite]:
+        """Follow local statement handles back to the exact Prepare call. No guesses by variable name."""
+        for _ in range(MAX_DEPTH):
+            if recv is None or recv.type != "identifier":
+                break
+            local = self._local(_txt(recv), call)
+            if not local:
+                break
+            top, decl, later = local
+            source = later[-1] if later else decl
+            if source.index > 0 or self._conditional(source.node, call, top):
+                break
+            recv = _strip_parens(source.value)
+            if recv is not None and recv.type == "call_expression":
+                return prepared.get(recv.id, [])
+            call = source.node
+        return []
+
     def sites(self) -> list[RawSite]:
         out: list[RawSite] = []
+        prepared: dict[int, list[RawSite]] = defaultdict(list)
         ctx = self.ctx
         test = self.test
         file_engine, file_basis, file_unsure = self.engine_source()
@@ -1745,12 +1842,27 @@ class GoFile:
                 expr=trim(_txt(arg)), in_loop=self.in_loop(call), engine_hint=hint,
                 is_test=test, known_sink=True, engine_evidence=evidence,
             ))
+            if name in PREPARE:
+                prepared[call.id].append(out[-1])
 
         for call in self.calls:
             fn = call.child_by_field_name("function")
             name, recv, dotted = callee_name(fn)
             if not name:
                 continue
+            if prepared and name in STMT_METHODS:
+                handles = self._prepared(recv, call, prepared)
+                if handles:
+                    # The arguments here are bind values or destinations, never SQL. Preserve the
+                    # execution locations for the independent probe and the loop evidence.
+                    for handle in handles:
+                        handle.built = handle.built or {}
+                        handle.built.setdefault("execution_lines", []).append(call.start_point[0] + 1)
+                        handle.in_loop |= self.in_loop(call)
+                    for arg in call_args(call):
+                        if arg.type in STRING_TYPES:
+                            self._consume(arg)
+                    continue
             args = call_args(call)
             closure = None
             if recv is None and self.closures:
@@ -1802,10 +1914,10 @@ class GoFile:
                     continue   # resolved, and it is not SQL
                 fields = self._field_values(arg) if res is None else None
                 if fields:
-                    hits = [r for r in fields if sinkish_sql(r.text, engine, True)]
-                    for r in hits:
-                        emit(call, arg, sink_text, engine, r, "template" if r.dynamic else "constant")
-                    if hits:
+                    field_hits = [(r, eng) for r, eng in fields if sinkish_sql(r.text, engine, True)]
+                    for r, eng in field_hits:
+                        emit(call, arg, sink_text, engine or eng, r, "template" if r.dynamic else "constant")
+                    if field_hits:
                         done = True
                         break
                 if fallback is None:

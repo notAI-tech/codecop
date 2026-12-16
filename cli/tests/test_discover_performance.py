@@ -160,3 +160,33 @@ def test_two_runs_of_a_repository_in_five_languages_give_the_same_inventory(tmp_
     assert repr(untimed(first)) == repr(untimed(second))
 
 
+
+
+def test_statement_walk_and_parent_index_preserve_breadth_first_order():
+    import ast
+    from codecop import pywalk
+    from codecop.kinds.scale.bindlimit import _own_calls
+
+    tree = ast.parse("""
+def outer():
+    try:
+        first(nested())
+        async def inner():
+            inner_only()
+    except Exception:
+        import re
+    else:
+        from re import match
+    finally:
+        class Handler:
+            pass
+    match last():
+        case True:
+            import httpx
+""")
+    assert [n for n in pywalk.statements(tree) if isinstance(n, ast.stmt)] == [
+        n for n in ast.walk(tree) if isinstance(n, ast.stmt)]
+    parents = pywalk.parents(tree)
+    assert parents == {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+    assert [n for n in parents if isinstance(n, ast.Call)] == [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    assert [n.func.id for n in _own_calls(tree.body[0])] == ["last", "first", "nested"]

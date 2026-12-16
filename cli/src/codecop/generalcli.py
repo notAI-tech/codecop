@@ -306,7 +306,7 @@ def checklist_stage(root: Path, out_dir: Path, chosen: dict, over: bool, agent: 
 
 
 @livescan.passing("code", "prove", "Proving what was found")     # the scan page's pass (livescan.py)
-def prove_stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str) -> None:
+def prove_stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: bool, agent: str, *, fresh=False) -> None:
     """The scan's general prover, after the replica prover. Stored runs whose files did not change are reused; the leads a
     hosted job was asked to prove (CODECOP_PROVE_LEADS) are proved whatever their rating."""
     from . import cli, generalhunt, generalprove, prover, sharedkinds
@@ -317,7 +317,7 @@ def prove_stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: b
         generalprove.attach(out_dir)
         return
     if not generalprove.pick(out_dir, st, [x for x in prover.asked(out_dir) if x.startswith(("G", "K", "F"))] or None)[0]:
-        _prove(root, out_dir, agent, st)        # nothing to prove (the why of each lead is kept): nothing asked, nothing spent
+        _prove(root, out_dir, agent, st, fresh=fresh)        # nothing to prove (the why of each lead is kept): nothing asked, nothing spent
         return
     if over and not chosen.get("prove_general"):
         _say("general prove: not asked (the budget's plan has no room for one of its proofs)")
@@ -326,12 +326,12 @@ def prove_stage(root: Path, out_dir: Path, chosen: dict, over: bool, no_agent: b
     if over:        # the proofs the plan chose, best first; their money was kept (budget.keep_first, keep_leads);
         st = {**st, "general_plan_cap": len(chosen["prove_general"])}  # more after both provers while the run has money (provemore.py)
     try:
-        _prove(root, out_dir, agent, st)
+        _prove(root, out_dir, agent, st, fresh=fresh)
     finally:
         cli.RUN.keep("prove_general", 0.0)      # what its proofs did not spend goes back to the scan
 
 
-def _prove(root: Path, out_dir: Path, agent: str, st: dict) -> None:
+def _prove(root: Path, out_dir: Path, agent: str, st: dict, *, fresh=False) -> None:
     from . import generalprove, prover
     asked = [x for x in prover.asked(out_dir) if x.startswith(("G", "K", "F"))]
     picked, left = generalprove.pick(out_dir, st, asked or None)
@@ -341,9 +341,13 @@ def _prove(root: Path, out_dir: Path, agent: str, st: dict) -> None:
         generalprove.save(out_dir, doc)
         generalprove.attach(out_dir, doc)
         return
-    console.rule("[bold]general prove: the function run as it is and fixed, stand-ins reviewed[/bold]", align="left")
+    from .exec import policy
+    level = policy(root)["level"]
+    console.rule("[bold]Reproduce failures and verify any proposed repairs[/bold]", align="left")
+    if level == "snippets":
+        _say("Isolated functions only. Use --exec-level functions to test real packages and browser interactions.")
     try:
-        generalprove.run(root, out_dir, _runner(agent, "prove_general"), st, only=asked or None, log=_say)
+        generalprove.run(root, out_dir, _runner(agent, "prove_general"), st, only=asked or None, fresh=fresh, log=_say)
         if asked:       # the on-demand leads, then the rated ones
             generalprove.run(root, out_dir, _runner(agent, "prove_general"), st, log=_say)
     except Exception as e:      # noqa: BLE001

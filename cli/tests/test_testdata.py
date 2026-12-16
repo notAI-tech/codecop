@@ -23,12 +23,13 @@ def test_public_record_holds_no_entries_state_or_volume():
     rec = {"schema": 1, "id": "td_1", "kind": "database", "engine": "postgres", "state": "sealed", "volume": "codecop-td-x",
            "tables": {"users": {"key": "k" * 64, "rows": 10, "bytes": 8192, "entry": {"ok": True, "fixtures": ["secret"]}}},
            "table_state": {"users": {"_checks": ["x > 0"]}},
-           "parked": {"p" * 64: {"name": "users", "rows": 100, "bytes": 81920, "park": "users__ccpppp", "entry": {}}}}
+           "parked": {"p" * 64: {"name": "users", "rows": 100, "bytes": 81920, "reused": True, "park": "users__ccpppp", "entry": {}}}}
     pub = td.public(rec)
     text = json.dumps(pub)
     assert "entry" not in text and "table_state" not in text and "codecop-td-x" not in text and "secret" not in text
     assert [(t["name"], t["rows"]) for t in pub["tables"]] == [("users", 10), ("users", 100)]
     assert len(pub["tables"][0]["key"]) == 16
+    assert pub["tables"][1]["reused"] is True
 
 
 def test_generating_statements_read_the_data_clock():
@@ -120,3 +121,29 @@ def test_volume_cap_removes_the_oldest_unused_test_data_volumes_only(monkeypatch
     assert removed == ["codecop-td-a-postgres-1", "codecop-td-d-postgres-1", "codecop-td-e-postgres-1", "codecop-td-f-postgres-1"]
     removed.clear()
     assert td.sweep_local("podman", None, {"max_volumes": 0})["over_count"] == 0 and removed == []
+
+
+def test_data_list_and_grow_count_baseline_only_tables(tmp_path, monkeypatch):
+    from codecop import datacli
+    monkeypatch.setattr(datacli.console, "width", 240)
+    out = tmp_path / "out"
+    for engine in ("clickhouse", "postgres"):
+        rec = {"schema": 1, "kind": "database", "id": "td_" + engine, "engine": engine,
+               "state": "sealed", "size_bytes": 10_000_000, "tables": {}}
+        if engine == "postgres":
+            rec["parked"] = {"h": {"name": "orders", "rows": 10000, "bytes": 1_000_000}}
+        td.write_record(out / "testdata" / f"database-{engine}.json", rec)
+    (tmp_path / "codecop.toml").write_text("[testdata]\nmax_bytes = 12000000\n")
+    runner = CliRunner()
+    args = [str(tmp_path), "--out", str(out)]
+    result = runner.invoke(app, ["data", "list", *args])
+    assert result.exit_code == 0 and "1 (10,000 rows)" in result.output
+    monkeypatch.setattr(datacli.console, "width", 80)
+    compact = runner.invoke(app, ["data", "list", *args])
+    assert "10,000 rows" in compact.output and "td_postgres" in compact.output
+    grow = ["data", "grow", *args, "--table", "orders"]
+    assert runner.invoke(app, grow + ["--scale", "2"]).exit_code == 2
+    assert runner.invoke(app, grow + ["--rows", "30000", "--scale", "2"]).exit_code == 2
+    assert runner.invoke(app, grow + ["--rows", "50000"]).exit_code == 3
+    result = runner.invoke(app, grow + ["--rows", "20000"])
+    assert result.exit_code == 0 and "td_postgres" in result.output and "11.0 MB" in result.output

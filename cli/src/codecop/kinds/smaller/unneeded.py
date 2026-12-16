@@ -804,7 +804,8 @@ def count_line(c: dict | None) -> str:
     if not c.get("taken"):
         return ""
     n, k, L = int(c.get("shown") or 0), int(c["taken"]), int(c.get("lines_removed") or 0)
-    return (f"Could be smaller: {n} hint{'s' if n != 1 else ''}, {k} taken, about {L} line{'s' if L != 1 else ''} removed"
+    return (f"Could be smaller: {n} hint{'s' if n != 1 else ''}, {k} taken"
+            + (f", about {L} line{'s' if L != 1 else ''} removed" if L else "")
             + (f", {c['declined']} declined" if c.get("declined") else ""))
 
 

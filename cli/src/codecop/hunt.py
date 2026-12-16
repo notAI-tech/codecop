@@ -685,8 +685,17 @@ def view(out_dir: Path) -> dict | None:
         if also.get(ld["id"]):
             ld = {**ld, "also": also[ld["id"]]}
         if f and o.get("state"):
+            from . import reproduction
+            status = reproduction.result({"outcome": o})
+            if isinstance(ld.get("proof"), dict) and "reproduced" in ld["proof"]:
+                proof = {**ld["proof"], "reproduced": False, "repair_verified": False, **status}
+                if ld["proof"].get("repair_verified") and not proof["repair_verified"]:
+                    ev = o.get("evidence") or {}
+                    proof["words"] = reproduction.label(status) if status else o.get("reason", "")
+                    proof["why"] = ev.get("not_measured") or ev.get("why") or proof["words"]
+                ld = {**ld, "proof": proof}
             m = ((f.get("proof") or {}).get("measures") or [{}])[0]
-            out = {"state": o["state"], "reason": o.get("reason") or "", "finding": f.get("id"), "title": f.get("title") or "",
+            out = {**status, "state": o["state"], "reason": o.get("reason") or "", "finding": f.get("id"), "title": f.get("title") or "",
                    "measure": {k: m.get(k) for k in ("name", "before", "after") if m.get(k) is not None}}
         else:
             why = ld.get("not_taken") or ("taken by the verifier, not run yet" if t else "")
@@ -749,6 +758,9 @@ def lines(v: dict | None) -> list[str]:
             m = o.get("measure") or {}
             res = f"{o['state']} ({o.get('reason')})" + (f": {m.get('name')} {m.get('before')} -> {m.get('after')}"
                                                           if m.get("name") and o["state"] != "not_judged" else "")
+            if o.get("reproduced"):
+                from . import reproduction
+                res = reproduction.label(o)
         elif (ld.get("likely") or {}).get("verdict") == "likely":
             res = "likely issue: reviewed, not run" + (" (rare)" if ld["likely"].get("rare") else "") + "; " + "; ".join(
                 f"{r.get('role')}: {r.get('reason')}" for r in ld["likely"].get("reviews") or [])

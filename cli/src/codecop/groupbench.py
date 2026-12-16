@@ -43,7 +43,6 @@ from sqlglot import exp
 
 from . import bench as bench_mod
 from .engines.base import Measurement, QueryError
-from .formerly import code as _code  # next-step codes stored before the rename
 
 
 def _dialect(engine: str) -> str:
@@ -1357,7 +1356,7 @@ def handoff(g: dict) -> str:
                 lines.append(f"Measured ({which} run): {b.get('read_bytes', 0):,} bytes read by the separate statements, "
                              f"{m.get('read_bytes', 0):,} by the combined one; every replaced member's rows reproduced.")
     else:
-        lines.append(f"Next step: {(_code(o.get('next_step')) or '').replace('_', ' ')}.")
+        lines.append(f"Next step: {(o.get('next_step') or '').replace('_', ' ')}.")
     lines.append("")
     lines.append("Check the change: run the members and the combined statement on the same parameters and compare each member's rows "
                  "(codecop bench does this in its sandbox).")

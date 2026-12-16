@@ -1,21 +1,27 @@
-# CodeCop over MCP: ten tools for a coding agent
+# CodeCop over MCP for coding agents
 
-A coding agent (Claude Code, Cursor, Codex, any [MCP](https://modelcontextprotocol.io) client) sees ten tools, the same
-names in two places: `codecop mcp`, a local server that is part of the CLI, and the CodeCop server's endpoint
-(`POST /api/v1/mcp`).
+The CLI's local server (`codecop mcp`) and the hosted endpoint (`POST /api/v1/mcp`) share ten tools.
+The local server also offers `create_pr` and `update_pr` for publishing from the current GitHub checkout.
 
 | Tool | Arguments | What |
 |---|---|---|
-| `what_to_prove` | `ref` or `pr_number`; default the working tree | One list per change in two parts. **Checks**: each changed screen, query, loop, model call or other code, with the states it must show and its `words`. **Questions** (the console's subtitle "Check again"): at most 5 pointed questions on the changed lines (`check`: Event loop, Pattern, Time limit, In a loop, Filters, Case, Long run), each with `why`, `cost`, `answer_form`, `answer_with` (the `prove` call to fill in) and `source` ("From CodeCop's rules" or "Reworded by your agent"); the header says "2 asked of 9 possible · Picked by your agent · $0.26". A row tagged Optional cannot fail the pull-request check. One count line, in rows: "N of M done · A approved · K open", and "X problems fixed · Y left". No rows is a normal result: "Nothing to check in this change, which is fine", with one line of what was looked at. A write asks "touches only the rows it should" (an update, a delete) or "writes once, not per item" (an insert); a changed line that writes a value from the request into SQL text (`format!`, an f-string, a template string; the value traced to a request accessor, a handler's parameter or a local read from one; never a constant, a number parsed first, a name in a table position or a tagged `sql` template) is one row "value pasted into SQL: bind it", state "value bound, not pasted", which CodeCop reads again when run (Problem found while the value is still pasted); a new or changed query is always a normal row and "A new query's timings" applies to it whether or not CodeCop can read the statement: one it could not read whole (a builder or a template it could not follow) asks for the statement as the app sends it first (below), and when that cannot be had the agent measures the sizes and names what grows; a skipped one reads "Not measured: <reason>" (open under Required until a person approves it) and the pull-request comment names every new query not measured. Only a string that merely looks like SQL, not known to reach a database, may be Optional. A new or edited read carries its limit ask ("Holds up to", below); a row with a recorded load and a limit the code has carries `load`, the pair in one line. `expected`: the expected values recorded for the change's files, and at most 3 missing ones (below). |
+| `what_to_prove` | `ref` or `pr_number`; default the working tree | One list per change in two parts. **Checks**: each changed screen, query, loop, model call or other code, with the states it must show and its `words`. **Questions** (the console's subtitle "Check again"): at most 5 pointed questions on the changed lines (`check`: Event loop, Pattern, Time limit, In a loop, Filters, Case, Long run, Security exception), each with `why`, `cost`, `answer_form`, `answer_with` (the `prove` call to fill in) and `source` ("From CodeCop's rules" or "Reworded by your agent"); the header says "2 asked of 9 possible · Picked by your agent · $0.26". A row tagged Optional cannot fail the pull-request check. One count line, in rows: "N of M done · A approved · K open", and "X problems fixed · Y left". No rows is a normal result: "Nothing to check in this change, which is fine", with one line of what was looked at. A write asks "touches only the rows it should" (an update, a delete) or "writes once, not per item" (an insert); a changed line that writes a value from the request into SQL text (`format!`, an f-string, a template string; the value traced to a request accessor, a handler's parameter or a local read from one; never a constant, a number parsed first, a name in a table position or a tagged `sql` template) is one row "value pasted into SQL: bind it", state "value bound, not pasted", which CodeCop reads again when run (Problem found while the value is still pasted); a new or changed query is always a normal row and "A new query's timings" applies to it whether or not CodeCop can read the statement: one it could not read whole (a builder or a template it could not follow) asks for the statement as the app sends it first (below), and when that cannot be had the agent measures the sizes and names what grows; a skipped one reads "Not measured: <reason>" (open under Required until a person approves it) and the pull-request comment names every new query not measured. Only a string that merely looks like SQL, not known to reach a database, may be Optional. A new or edited read carries its limit ask ("Holds up to", below); a row with a recorded load and a limit the code has carries `load`, the pair in one line. `expected`: the expected values recorded for the change's files, and at most 3 missing ones (below). |
 | `prove` | `item`; `state`; `answer` + `found` + `because`; `skip`; `approved` + `user_confirmed`; `file` (your own recording) | One of three things with a row. Answer it: `prove {item}` and CodeCop runs it (Shown, or Problem found; a new read at three sizes in its sandbox, below); a query row's statement as the app sends it, `answer: {sql}` (or `{sql: "", why}` when it cannot be had); a question's `answer` in its form (an unknown field is refused with the list, a missing one named), or a new query's sizes `{grows, statement: prepared\|literal, command, sizes: [{size, rows: {table: n}, data: generated\|fixture\|copy, runs, p50_ms, p95_ms, rows_returned, result_bytes, temp_bytes, plan}]}` from which CodeCop computes the limit: Claimed, or Problem found when the limit is below the expected value (CodeCop runs a pattern again on your two texts where it can: Shown or Problem found). On a check row you read instead of running: `answer: {ran: "no", at: "path:line"}` with `found` and `because`, recorded as "Read, not run: path:line" (a skip: done, never proven). Skip it: `skip` with the reason (it does not apply, or you could not run it): the row reads Skipped and counts as done, never as proven; a skipped Required answer reads Blocker recorded and stays open until a person approves it. Or your user's approval (only after asking): Approved, never proven. `found` (nothing, fixed, left) + `because` alone: what checking it led to, never proof; `item` may be `path:symbol` for a problem you found on your own. Answers the row's new words. |
 | `check_query` | `sql` and/or `at`, `candidates`; or `intent` / `spec` for a new query; `id` to read an ask again, `cancel`; `effort`, `wait_s` | Measures one SQL statement and your alternatives with a same-rows check; with `intent` and no `sql`, what you need to write a new query well (the earlier `plan_query`). See "check_query" below. |
+| `create_pr` | `title`, `summary`, optional `base`, `draft`, `push`, `logs` | Open a [managed GitHub pull request](#managed-github-pull-requests) from this checkout. |
+| `update_pr` | `number`, optional `summary`, `push`, `logs` | Refresh the managed PR description. Supplying a summary adds a paragraph. |
 | `request_review` | `pr_number` (a draft is enough) or `ref` (a branch with no pull request); `id` to read it; `budget_usd`, `confirm` | A review of a change's lines on the server (a pull request's, or a branch's against the default branch): problems it can prove, questions in place of doubtful findings. Reading it gives the proof counts and each row without proof with its reason. Paid: a preview with the estimate first, started only with `confirm` and a budget. |
-| `context` | `files`, `tables` | Before editing: the notes about them, what went wrong there before (from the repository's fix history, with the fixes), the expected values recorded for them and what the change adds with none (below), what earlier reviews said, the open problems there and the known table sizes, in one compact answer that says what it looked at. |
+| `context` | `files`, `tables` | Before editing: the notes about them, what went wrong there before (from the repository's fix history, with the fixes), the security exceptions recorded there (at most 3, confirmed first: "Known here: ..."), the expected values recorded for them and what the change adds with none (below), what earlier reviews said, the open problems there and the known table sizes, in one compact answer that says what it looked at. |
 | `inbox` | `files`, `pr_number`, `limit` | What waits for this caller: CodeCop's open checks and questions, the results of reviews it asked for, replies to its reports. Also says who the caller is. |
 | `answer` | `id`, and one of `size`, `no_limit`, `yes`, `intended`, `not_a_problem` with `reason`; `evidence` path:line; `commit` | Answers one inbox item. An answer citing a line CodeCop can read settles by itself; a size is measured by the next scan; a reason stays Claimed until a person accepts it. |
-| `note` | `kind`, `about`, `title`, `text`; or `id` with `text`, `retire`, `restore`, `keep`; or `kind: expect` with `item`, `item_kind`, `path`, `expected` (lines), `source` | Saves what the code cannot tell the next person. Kept as Claimed until a person accepts it. Expected values: below. With no scan and no server, the local tool keeps notes in CodeCop's state directory for the repository, never in the checkout. |
+| `note` | `kind`, `about`, `title`, `text`; or `id` with `text`, `retire`, `restore`, `keep`; or `kind: expect` with `item`, `item_kind`, `path`, `expected` (lines), `source`; or `kind: logic` with `about` (an entry point) and `text`; or `kind: exception` with `what`, `path`, `line`, `why`, `until`, `topic` (below) | Saves what the code cannot tell the next person. Kept as Claimed until a person accepts it. Expected values: below. With no scan and no server, the local tool keeps notes in CodeCop's state directory for the repository, never in the checkout. `kind: logic` (optional) is the agent's own statement of what an entry point does now that it did not before: kept for this change only (never a note for later), and compared with the logic change CodeCop computes (`codecop arch change`). |
 | `report` | `kind`, `title`, `body` to send; `id` to read; `id` with `body` or `close` to reply | Tells CodeCop it looks wrong (a wrong result, a failed review, an idea, a question) and reads the reply. |
 | `scan` | `id`; `budget_usd`, `confirm`, `parts`, `paths` | The full repository scan: its state, what it proved, what it did not check, its "Could be smaller" list (at most 15 places the repository could lose code, each with a task to hand a coding agent: the files, the action, the lines expected to go, and "the repository's tests still pass"; read from code, never counted as findings), and a preview of running it. Paid: started only with `confirm` and a budget. |
+
+When the change is big enough to have a logic change (at least 5 changed lines with a condition, a call, a return or
+a raise in non-test code), `what_to_prove` adds one line pointing at it ("Logic change: 3 entry points changed when
+last read; `codecop arch change` shows it"); the logic change itself, per entry point before and after, comes from the
+CLI and the console, never from a tool.
 
 Every tool answer ends with one line saying how many items wait in the inbox ("Inbox: 2 waiting. Read with `inbox`.",
 or "Inbox: nothing waiting."). Nothing runs until someone chooses it: connecting an agent starts no job, and the two
@@ -48,7 +54,8 @@ it cannot add any. A rewording that is not a question of its kind, or that carri
 shape or several lines, is dropped for CodeCop's own words. The pick is stable for the change (a question whose code
 changed stays listed and answerable, "No longer raised: the code changed"); your agent picks again when new possible
 questions appear, at most 6 times a change, and its picks together are capped at `[prove] agent_pick_max_usd` ($2 a
-change, a guard against a runaway). The list says the cost in one line ("Picked by your agent · $0.26"). A possible
+change of ordinary size, a guard against a runaway; a larger change gets more in step with its size, up to 4 times
+that, and a call that runs out of money is asked once more with twice its cap). The list says the cost in one line ("Picked by your agent · $0.26"). A possible
 question backed by CodeCop's own analysis (a slow regex shape) is kept by rule. `prove` never starts the pick. In the
 pull-request check the same pass is made by the model your organisation set up in CodeCop ("Picked by CodeCop's
 model"; capped at $1 a change, in the job's spend), unless your agent's pick for the same base and head commit
@@ -94,6 +101,71 @@ row reads Problem found and the pull-request comment names it. The answer: `{kee
 before the limit | input capped | limit above the worst case), at (path:line), worst_case}`. Whether the loop saves as
 it goes is not read from names; that is the answer. Long run is not in the default Required answers.
 
+A State kept question (quiet by default: `[prove] retention = true` turns it on; on open-source code fewer than half of its asks mattered) is raised by rule (Python) for state a changed path adds to once per request, message, session or
+stream and that leaves only by age, or never: a dict, set, list or deque an object or a module keeps (`self._streams[id] =
+...` in a function the change touched, with the key from the call's arguments or a fresh id, on a path an async function or
+a handler reaches), and a cache key with an id in it that is never given a lifetime and never deleted, or a stream, list or
+set key added to per message that only expires. It is not asked when an entry is removed when its call ends, when the
+collection is capped by size, or when the key names a kind of thing (an operation, a model) rather than one request. It
+reads "`self._channels` (path:line) gets an entry on each call of `open_stream` (path:line) and loses it only by age (kept
+30 min, path:line); `_prune` goes through all of it on each `open_stream`. How many are added per second at the busiest,
+and how long is each kept?" Its numbers are asked as expected values (`added per second: <number>`, `kept for: <number
+with unit>`; the lifetime is read from the code when the removal compares with a named one). With them CodeCop works out
+how many it holds ("Holds up to 180,000 entries (100 a second × kept 30 min)"); when a request path goes through all of
+it, CodeCop times one such pass over a dict of that size it builds itself (no code of the repository runs), and a pass of
+20 ms or more on the event loop reads Problem found. Never removed, with entries still added, reads "Grows without bound".
+The answer: `{removed_by (when done | by age | count cap | never), at (path:line), most_held}`. Not Required.
+
+The Event loop question can also follow calls the change did not touch (quiet by default: `[prove] event_loop_through = true`), for the question pick only: a changed async function
+that calls (one or two calls down, a line the change did not edit) a function of the repository that goes through every
+entry of a collection the object keeps and adds to, without yielding (said when a lock is held around it). CodeCop's own
+order never asks it; your agent's pick (or the pull-request check's model) may.
+
+A Key lifetimes question (quiet by default: `[prove] key_life = true`; its precision is not yet shown on open-source code) comes from a reader of cache keys, for the question pick only and at most one a change: for each
+key family the change writes (Redis: redis-py sync and asyncio and their pipelines, go-redis, ioredis and node-redis, the
+Rust `redis` crate, and Lua scripts run with `register_script` or `eval`), every place its lifetime is set or renewed
+(SET with EX or PX, SETEX, EXPIRE, PEXPIRE, GETEX). It asks about two keys with the same id written together that one
+path renews apart ("`append` renews `events` each time it runs and not `meta`, which `touch` renews along with it: can
+`meta` expire while `events` is still written to?"), a lease or lock key set with a lifetime when claimed that nothing
+renews ("what renews it while the work that holds it is still going?"; a script that lets a write through when the key is
+missing is said too), and a plain SET that clears a lifetime set elsewhere. The answer: `{renewed_at (path:line or
+"nowhere"), result (as intended | fixed | left), why}`. `context` on files shows the table of key families of their
+folders ("Cache keys here"): where each one is written, where its lifetime is set, where it is deleted.
+
+A Security exception question comes from one of two readers on the change's own added lines, never on other code:
+TLS, certificate, signature or token verification turned off with a literal (`InsecureSkipVerify: true`,
+`ssl.CERT_NONE`, `verify=False`, `rejectUnauthorized: false`, `danger_accept_invalid_certs(true)`, PyJWT
+`"verify_signature": False`, `ignoreExpiration: true`, ...), and sign-in turned off on one route by the opt-out its
+framework provides (django-ninja `auth=None`, Django REST framework `AllowAny` or an empty `authentication_classes`,
+Django `@login_not_required`, NestJS `@Public()`, ASP.NET `[AllowAnonymous]`, Spring `.permitAll()` on one path, Rails
+`skip_before_action ... only:`, Laravel `withoutMiddleware('auth')`). Tests, examples, docs, scripts, CLI code, CI and
+local-development files are not read; nor comments, docstrings, text inside strings, a value read from a setting, a
+literal on a branch over a setting or option word, routes that are public by design (login, signup, logout, password
+reset, health, webhooks, OAuth callbacks, tokens, invites, share links, docs, public) and base classes. It reads "This
+route is reachable without signing in (path:line). On purpose? Record why with note {kind: "exception", ...}, or add the
+check." (for verification: "TLS certificate checks are off for this connection" or "Token signature or expiry checks are
+off here"). It is asked only while no exception note covers the line, and closes by itself: Claimed once the agent
+recorded one, Approved once a person confirmed it; or the line goes away. Answering it with `on_purpose: yes` is refused
+with how to record it; a fix is answered `{on_purpose: "no", why, at}`. It counts inside the five Questions, is kept by
+rule (a pick may reword it, never drop it) and is never Required. `[prove] security_verify_off` and `security_auth_off`
+(true) turn each reader off.
+
+### Security exceptions
+
+Something left insecure on purpose (sign-in skipped on a route, a verification turned off, a default credential the app
+really runs with, an open origin, rows of every tenant), recorded with `note {kind: "exception", what, path, line, why,
+until, topic}`: `what` one plain sentence, `path` and `line` where (`path: "app/x.py:12"` works too), `why`, `until` (a
+date `YYYY-MM-DD` or free text; optional), `topic` one of `auth`, `verification`, `secret`, `origin`, `tenant`, `other`.
+Never the secret itself: a note whose words hold what looks like a credential's value (a key, a token, a connection
+string with a password, a quoted value next to a secret's name, a long key-like run) is refused and nothing is stored;
+name the setting that holds it. The same `what` at the same path written again replaces the agent's one; a person's is
+never changed by an agent. It reads "recorded by the agent, not yet confirmed" until a person confirms it on the
+console's Knowledge page (or `codecop learn accept`): then "confirmed by <who>, <date>". It is shown as Stale when the
+line it cites changes (a moved line still stands) and Past its date when `until` is a date that has passed; neither is
+deleted, and no rule retires one. `context` shows at most 3 for the folders being edited, confirmed first; the pull
+request's comment says "1 security exception added, not confirmed · view" while the change adds one nobody confirmed,
+and nothing otherwise. What a program reads: `codecop.exceptions.exceptions_for(root, paths, topic=None)` (docs/learnings.md).
+
 When you answer a question, CodeCop runs it itself where it can and records its own result beside yours: a Pattern
 on your two texts and, timed, on long near misses: yours (a Pattern answer names the part of its near miss to repeat
 and the time at two lengths) and those it makes from the pattern (Shown when its run agrees;
@@ -101,19 +173,85 @@ Problem found, with its figures, when it does not). A Time limit answer gets a n
 you cite. Event loop and In a loop answers stay Claimed: CodeCop does not time the repository's code for them, and the
 result says so.
 
-`[prove]` in codecop.toml, seven keys: `base` (the base ref), `check_again` (true: ask questions), `agent_pick`,
+`[prove]` in codecop.toml (also `retention`, `key_life` and `event_loop_through`, all false: the three questions above), `base` (the base ref), `check_again` (true: ask questions), `agent_pick`,
 `agent_pick_max_usd` (2.0), `required` (default `["query_figures"]`: which unanswered asks can fail the pull-request
 check when proof is required: `query_figures` a new query's timings (its sizes, "Holds up to"), `event_loop`, `pattern`, `timeout`, `per_item`, `filter`,
-`case`, `long_run`; a
+`case`, `long_run`, `tenant` (Rows of one tenant only, below); a
 new or edited query's timings are asked whether or not they are listed, the list only decides whether a missing answer
 can fail the check) and
 `scratch_globs` (untracked files you make while checking your own work, not part of the change) and `sizes_where`
-(`"hosted"`, the default, or `"local"`: where `prove` runs a new read's three sizes while signed in, below).
+(`"hosted"`, the default, or `"local"`: where `prove` runs a new read's three sizes while signed in, below), and
+`tenant_check` / `tenant_agent` (both true) and `tenant_report` (false): Rows of one tenant only, below.
+
+### Rows of one tenant only
+
+On a repository whose tables belong to tenants (an organisation, a workspace, an account or a user), each new or changed
+read, update or delete of such a table gets the state "rows of one tenant only" (a read of one row by its id, which the
+list does not otherwise hold, gets a row with this state alone). CodeCop proves it itself when the list is made, and the
+agent has something to do only when it reads Problem found:
+
+1. **Two tenants' rows.** The statement runs in CodeCop's sandbox (PostgreSQL) on rows of two tenants, made from the
+   repository's table definitions: once with the caller's values, once with the caller's tenant value and every other
+   value (an id, a parent id) taken from the other tenant's rows. Judged by difference (the result with and without the
+   other tenant's rows; a write's effect on them, rolled back). "Returns only the caller's rows (ran with two tenants'
+   data)" is Shown. A statement whose caller's own values already return another tenant's rows reads Problem found.
+2. **A recorded exception.** A read of every tenant on purpose (a nightly report, an admin page) is recorded with
+   `note {kind: "exception", topic: "tenant", path, line, what, why, until}`; it closes the row: "Meant to read all
+   tenants: <what> (recorded by the agent, not yet confirmed)".
+3. **The call path.** When the statement returns another tenant's row given its id, CodeCop reads its call graph from the
+   function holding it up to the entry points: a line on every path that compares the scope column with the caller's
+   value or the row's id, or that calls an ownership check (`require_*_access`, `check_*_permission`, or one learned for
+   the repository: a call most request handlers of a folder make, kept as a guess on the Knowledge page). Shown:
+   "Ownership is checked at app/routes.py:30 before this call." A path only administrators reach reads "not checked:
+   only administrators reach it". A query no request reaches (only jobs, commands, migrations) says nothing.
+4. **CodeCop's agent.** What is left goes to one read-only call of the same agent as the pick (locally your coding
+   agent, reading the repository only; on a pull request the model set up in CodeCop), inside the pick's money
+   (`agent_pick_max_usd`, at most `tenant_agent_max_usd` 0.60 for this call, more past 4 queries): for each query, the line on the way that
+   establishes the row belongs to the caller, or none. CodeCop believes a cited line only when it exists, lies in a
+   function on a call path to the query (or in one that calls such a function by name where the graph has no edge, in Go
+   inside the same package: the row says so), and names the scope column, the parent it is owned through, the session's
+   tenant or user, or an ownership check. Shown: "Ownership is checked at file:line (checked by CodeCop's agent)".
+   With no agent (or `tenant_agent = false`): "Not checked: no agent available to read the call path", Optional.
+
+**Problem found** only when both hold: a request reaches the query, and the run returned or changed another tenant's row,
+with no ownership check found and no exception. Even then it is said only with `tenant_report = true`; by default
+(`false`) it reads "not checked: no ownership check found on the way ..." (Optional, no pull-request line). A run that
+could not be made is never a problem.
+
+The state is Optional unless `tenant` is in `required`. The Filters question no longer asks about a tenant or owner
+filter on a file this state covers. The pull-request comment gets one line while a Problem found remains: "1 query can
+return another tenant's rows · view". Which column limits each table's rows is a scope fact (docs/learnings.md):
+mined on a full scan and when a list reads a table nobody placed, kept as a guess until a person confirms it on the
+Knowledge page ("Who owns each table's rows"), or asked once as a missing expected value: "Which column limits rows of
+`orders` to one tenant? Or are its rows shared?", answered with `note {kind: "expect", item: "orders", item_kind:
+"table", scope: "tenant_id" | "<column> -> <table>.<column>" | "shared", source: "user"}`. A repository with no tenants
+(no table limited by a column its queries compare) gets none of this. Not run on ClickHouse or other engines yet: there
+steps 2 to 4 decide.
+
+### Review suggestions before a merge request
+
+Use `what_to_prove {}` before creating or refreshing a merge request, including changes with no proof rows.
+Review `review_suggestions`, fix relevant problems and rerun after editing. Local descriptions show outstanding
+suggestions with code locations. Connected descriptions link to the console for details. These suggestions
+never change proof counts or gate a merge.
+
+The changed-code checks look at direct UI and API messages in Python, JavaScript, TypeScript and JSX/TSX.
+They flag some raw exception details and generic warnings such as “Something went wrong.” The agent should
+also check the final wording in context, including translations and shared components. Suggest a recovery
+step the product actually supports. CodeCop avoids quoting the flagged text in its advice.
+
+During an open MCP work session the report tracks one outcome per category. Use `maintainability` for
+splitting large functions or files, `simplify` for reuse or removal, and `customer_message` for user-facing
+messages. Mixed or unknown outcomes stay open. Publication does not imply acceptance.
 
 ### Could be smaller (hints on a change)
 
 After Checks and Questions, `what_to_prove` may add a small "Could be smaller" part (`could_be_smaller`): at most 5
-hints, never rows, never Required, no answer needed. Only two things are said, both read from code:
+hints, never rows, never Required, no answer needed. The static checks cover these cases.
+
+- A function reaches 80 substantive lines with at least 15 touched lines and substantial file growth, or a file
+  reaches 400 substantive lines while growing by at least 40. Splitting code carries no claim of lines saved.
+- Eight repeated lines of logic in changed production files, with a copy in the change.
 
 - a NEW function at least 80% the same as an existing one, or as another new one: "this new function `x` is 84% the
   same as `y` at path:line: call or extend it; about 24 lines" (the share is of the new function's 6-token shingles
@@ -265,7 +403,7 @@ A new or edited read asks for its sizes instead of one timing:
   value; "Holds to 8× the expected size." above it.
 - "A new query's timings" in Required answers is this answer.
 
-Settings, people, secrets, connections and deletes are not tools. They are done in the console, the API and the CLI; a
+Console settings, people, secrets, connections and deletes are outside the standard tools. They are done in the console, the API and the CLI; a
 tool that meets one says so with the console link.
 
 ## Local and hosted
@@ -276,14 +414,15 @@ tool that meets one says so with the console link.
 | `check_query` | a warm sandbox on this laptop, on the out dir's scan | the warm sandbox of the runner that holds the last full scan |
 | `context` | the out dir's last scan: notes, the statements in a file with what was measured, loops, a table's facts; `at` for one statement; no arguments: what to work on first, by measured production load | the project: notes, open findings, earlier pull-request reviews, table sizes |
 | `inbox`, `answer` | the last scan's checks and open questions | the project's checks and questions, review results, replies to reports, your blockers that were answered, questions on your changes, your claims a person rejected |
-| `note` | one file in `.codecop-learnings/` (with no scan: CodeCop's state dir); while connected, also the project's notes in the same call (`where: "local"` keeps it here) | the project's notes |
+| `note` | saved in local SQLite and synced with a connected project (`where: "local"` keeps it here) | the project's notes |
 | `scan` | reads the last local scan (proven fixes, what was not asked, the Could be smaller list); never starts one | reads the hosted scan (its Could be smaller list too); previews and, confirmed, starts one |
+| `create_pr`, `update_pr` | publish to GitHub using local credentials | unavailable |
 | `request_review`, `report` | forwarded to the server when signed in | yes |
 
-`codecop mcp` never touches the network for a local form. When you are signed in (`codecop login`, or `CODECOP_TOKEN`)
+A connected project refreshes team knowledge on context calls and retries outstanding writes on note calls. When you are signed in (`codecop login`, or `CODECOP_TOKEN`)
 the same ten names also reach the server: a tool with both forms uses the local scan, and the server with
 `where: "hosted"`, with an argument only the server's form takes (`project`, `confirm`, ...), or when the directory has no
-scan; `inbox` shows both. Only the tool's arguments go to the server; nothing from the out dir is sent. `--no-remote`,
+scan; `inbox` shows both. See [Team sync](learnings.md#team-sync) for note sharing and offline retries. `--no-remote`,
 or `remote = false` under `[mcp]` in codecop.toml, turns this off. `--org` and `--project` set the defaults; the project
 defaults to the console project of this repository.
 
@@ -319,22 +458,177 @@ recording up to its setting `proof.recording_max_mb` (500 MB by default, at most
 records up to `proof.upload_max_mb` (64 MB). Above them the answer names the limit and asks for a shorter clip (a
 smaller window or a lower frame rate does the same); the row reads Stale on the console until a file it can take arrives.
 
+In local mode, the coding agent includes [review results and recordings](ci-github-actions.md#local-pull-request-evidence)
+in the GitHub PR comment when it opens or updates a pull request. Use redacted test data for recordings.
+
+## Managed GitHub pull requests
+
+The local `context` response shows how agents should open GitHub PRs. At setup, choose once for this machine
+using `note {"manage_prs":true}` or `note {"manage_prs":false}`, or run `codecop pr preference on --global`.
+Use `codecop pr preference off` to override the default here and `inherit` to remove that override.
+An enabled team policy takes precedence. Run `codecop pr preference` to check the effective choice.
+These choices control routing. The developer still decides when to publish and whether to push.
+
+From a clean feature branch with a GitHub origin, authenticate with `gh auth login` or configure GitHub
+credentials in the environment. Both tools publish immediately. For example, after pushing the branch, call
+`create_pr {"title":"Reject empty orders","summary":"Return 422 before writing an empty order.","draft":true}`.
+On the next push, `update_pr {"number":42}` refreshes the CodeCop section while preserving human text.
+Set `push:true` only when authorized to push the branch. Never pass credentials to the tool.
+Check the returned URL and warnings. If creation succeeded but attaching evidence failed, retry with `update_pr`.
+
+Local evidence can include recordings on a separate GitHub branch accessible to repository readers.
+Use redacted data. Logs require `logs:true` and should be included only after review and explicit consent.
+Connected projects send evidence to the console and include a link in the PR. When a checkout has a saved
+team, `--no-remote` or `[mcp] remote = false` blocks both PR tools. Restart MCP with console access or
+deliberately switch the checkout to local mode with `codecop init --local` to publish evidence to GitHub.
+
+The [Claude Code](https://code.claude.com/docs/en/hooks) and [Codex](https://developers.openai.com/codex/hooks/)
+plugins bundle a Bash `PreToolUse` hook. In Codex review and trust it under `/hooks`. With managed PRs enabled,
+direct `gh pr create` calls are declined with guidance to use `create_pr`. The hook also recognizes common
+`git push && gh pr create` calls. It leaves edits, help, dry runs and ordinary shell commands alone.
+This convenience depends on a local hook-capable client and an installed CLI or cached `uvx` environment.
+A standalone MCP registration, an untrusted hook, shell wrappers and direct API calls can bypass it.
+
 ## Set up
+
+Run `codecop view` from a checkout to open a private, offline snapshot in your browser. Browse the saved
+architecture map and scan report, search active knowledge, review setup questions, and inspect the last ten
+local tasks and recorded evidence. Run it again to refresh. Use `codecop view --no-open` to print the path.
+The viewer does not start a server, run a scan or call a model. Keep the generated files private.
+
+Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
+
+```sh
+codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
+```
+
+Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
+The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
+`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
 First steps in Claude Code:
 
-1. Install the CLI: `pipx install codecop`.
+1. For a persistent CLI, run `pipx install codecop` or `uv tool install codecop`. With pip, run
+   `python -m pip install codecop` in a Python 3.11+ virtual environment. Verify `codecop --help` from the
+   shell that starts your agent. Both plugins can skip this step for MCP alone when uvx or pipx is available.
 2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
    `/plugin install codecop@codecop`. Or, without the plugin, run inside the repository
    `claude mcp add codecop -- codecop mcp` and `codecop skill install`.
 3. Build as usual: the agent calls the tools on your working tree. No scan and no console are needed.
-4. Optionally `codecop login` (or `CODECOP_TOKEN`): the same local server then also reaches the console (below).
+4. For a team, run `codecop init` and sign in. Restart the MCP session after changing the connection.
+   With the selected organisation, a unique enabled repository matching the Git remote's owner/name and having
+   a project connects automatically. An unmatched checkout stays local. Explicit MCP options such as
+   `--remote`, `--repo` and `--project` can override the default. Use `--no-remote` to disable it.
+
+Without the Codex plugin, install the CLI as in step 1, then run `codex mcp add codecop -- codecop mcp` once. In the repository,
+run `codecop skill install --agents-md` to write the guidance to AGENTS.md and install the Claude skill. Start a
+fresh Codex session. If a teammate already added the guidance, you only need the CLI and MCP registration.
+
+### Optional setup and work history
+
+The first local `context` call samples source files and offers setup once. No model or sandbox runs for discovery.
+`codecop init` offers login and asks a few questions. Type `?` to defer one. Supply a path relative to the repository
+when asked where a missing table is defined, or enter `external`. Add more checkouts with repeated `--sibling PATH`.
+The static map covers the selected checkouts. `--local` keeps the checkout local. `--yes` skips prompts, model
+calls and setup uploads. A single confirmation approves the suggested model pass. Setup estimates the work left after
+cached answers and sets a limit from the high estimate and the minimum cost of starting a call. It honours both
+`[archmap]` and `[agent]` budget limits. If the full pass exceeds either limit, setup offers to group entry points
+by purpose using the saved map. Cost estimates use API rates even on a subscription. `--no-map` skips mapping and `--rebuild` refreshes a saved map.
+
+Connected setup reads team answers and asks before sharing existing local notes. New project notes sync automatically.
+See [team sync](learnings.md#team-sync) for retries and conflict resolution.
+The local MCP server supports these additional arguments on its existing tools.
+
+| Request | Result |
+|---|---|
+| `context {setup:true}` | Project, related checkouts, discovery and open questions |
+| `context {knowledge:"orders"}` | Local notes matching orders. Supply a learning ID for history |
+| `context {architecture:"overview"}` | Areas and entry point counts by repository |
+| `context {architecture:"orders"}` | Matching entries in the saved map |
+| `context {work:"recent"}` | The latest ten sessions in this repository |
+| `context {work:"<id>"}` | One session with phase durations and test outcomes |
+| `context {work:"project"}` | Recent work items across the project's repositories |
+| `context {work:"item:<item_id>"}` | One feature or bug across sessions, repositories and pull requests |
+
+#### Recording work
+
+Start a feature, bug or other change with `note`. Each call below uses the previous response's session `id`.
+Keep the stable `item_id` when switching sessions, agents or repositories.
+
+```text
+note {work: {kind: "feature", title: "Export invoices"}}
+note {work: {id: "<id>", phase: "build"}}
+note {work: {id: "<id>", phase: "test"}}
+note {work: {id: "<id>", finish: "done", prs: [42], test_requests: 1,
+             scenarios: [{name: "empty export", origin: "developer", result: "passed"},
+                         {name: "large export", origin: "agent", result: "skipped"}]}}
+```
+
+For a follow-up, use `note {work: {resume: "<item_id>"}}` and keep the new session id. The original title and
+kind carry over. Include only known PR numbers for the current repository. Finish with `blocked` when unfinished.
+The default phase is `investigate`. Use `wait` for time spent waiting. CodeCop measures elapsed time between
+calls, including idle time. A work item counts overlapping time once and excludes gaps. Phase totals add
+session effort. Active time is omitted for overlapping sessions. Use `rework` while correcting prior work.
+Use `tags` for work types such as `bug_fix`, `feature`, `testing` and `refactor`.
+
+CodeCop saves the last known model ID per work session. If hooks cannot identify it, include
+`model` in `note {work: ...}` when the exact ID is known. Omit it when unknown. Resume in a new
+session to keep separate measurements for different models. A model ID describes the coding agent
+and excludes any models CodeCop calls for its own checks.
+
+The plugin records local prompt and stop times. Manual users can install these hooks with
+`codecop skill hooks codex` or `codecop skill hooks claude`. Append `--remove` to undo. Set
+`CODECOP_ACTIVITY=off` to disable the journal. It stores hashed identifiers, agent type, available model IDs, event types and timestamps,
+pruning entries older than seven days on write. Active time estimates prompt-to-stop intervals including tool
+and approval waits. Uncertain intervals stay unknown. Codex turn counts use observed events when available.
+When intervals are complete, CodeCop measures positive gaps from a stop to the next prompt within a session.
+Gaps of 30 minutes or longer count separately as interruptions. The average and longest pause exclude
+interruptions. Time after the last stop and between sessions never counts. These timings describe the
+interaction and cannot establish why the user paused. Older reports omit these measurements.
+Claude Code uses the agent's count. An agent can classify human turns by primary intent in `turns`.
+
+CodeCop compares local hashes of test definitions at start and finish in supported Python, JS/TS, Go, Rust
+and Java files. This measures all writers in the checkout. Parameterized declarations count once.
+Dynamic test generation and simultaneous renames and rewrites can affect counts. Unknown counts can
+fall back to agent-reported `tests_added`. Neither hashes nor prompts are uploaded.
+
+Use one short event per issue. Update the same kind and tag with the latest total attempt count and status.
+
+```text
+note {work: {id: "<id>", phase: "rework", tags: ["bug_fix"], events: [
+  {kind: "retry", tag: "fixture", summary: "Fixture missed refund state", attempts: 3, status: "resolved"}]}}
+```
+
+CodeCop records categories of suggestions during a linked MCP session and counts failed tool calls by operation.
+Repeated failures suggest investigation. They cannot establish a loop. The agent reports outcomes, including
+applied, dismissed, explicitly ignored or open. A missing response stays open. Selected setup diagnostics
+from `init` and `doctor` are attached on the next work update in the same checkout and destination within
+24 hours. For failures before installation, the agent can add a `setup` event after recovery. Use only
+short labels. Never submit transcripts or error output. A repeated incident means the same kind and tag
+occurred in more than one distinct work item in the selected sample.
+
+Count developer messages explicitly requesting tests, omitting the count when unknown. Report up to 20 distinct
+scenarios per session. Each has an origin (developer, agent or unknown) and result (passed, failed or skipped).
+A repeated scenario in a later session counts as another attempt. These are agent reports and carry no proof.
+Use short labels and never submit prompts, transcripts or secrets.
+
+Local history stays on this machine. Group checkouts with `codecop init --sibling PATH`. CodeCop records
+the local Git name when available, plus the checkout branch and commit. A connected session is shared on
+completion, with its branch and commit when available. The console records the authenticated uploader.
+Offline uploads retry on the next work call to the same organisation, project and repository.
+
+Browse with `codecop work`, `codecop work --item ID` or `codecop view`. For JSON use `codecop work --json`.
+Use `--local` with `codecop work` to read local-only items. The console Work page filters shared sessions by
+developer, coding agent or model. Hosted `context` also reads project items and completed repository sessions.
+
+### Plugin installation details
 
 The plugin brings the local server and the skill. Its server is `codecop mcp`, started in the directory the session
 runs in, over stdio (with no arguments it serves that repository and its out dir, kept in CodeCop's state dir outside
-the repository). It declares only the local server, not the hosted endpoint: signed in, the local server already
+the repository). It declares only the local server, not the hosted endpoint: when connected, the local server already
 forwards the hosted tools, uploads your proof, reads the console's expected values and measures on CodeCop's runner, and
-a second server would list the same ten tool names twice. In `/mcp` it shows as `plugin:codecop:codecop`. Use the plugin
+a second server would duplicate tools. In `/mcp` it shows as `plugin:codecop:codecop`. Use the plugin
 or `claude mcp add`, not both: a server added with exactly `claude mcp add codecop -- codecop mcp` is the same command,
 and Claude Code starts it once (the one you added wins); one added another way (`--print-config`, other arguments, the
 hosted URL under the name `codecop`) is a second server with the same tools, so remove it (`claude mcp remove codecop`).
@@ -392,10 +686,10 @@ checkout, every answer says how many commits HEAD moved since the scan.
 
 ## The older tool names
 
-Before the ten, `codecop mcp` listed one tool per question. Only the ten are listed now; the older local names still
+Earlier versions of `codecop mcp` listed one tool per question. The older local names still
 answer when an agent calls them:
 
-| The ten | The older local tools it covers |
+| Current tool | The older local tools it covers |
 |---|---|
 | `context` | `priorities` (no arguments), `statement` (`at`), `table` (`tables`), `call_patterns` and `learnings` (`files`), `findings` |
 | `check_query` | `check_query`, `plan_query` (`intent`), `result` (`id`), `sandbox` (`sandbox: status\|up\|down`) |
@@ -644,7 +938,7 @@ every answer is the inbox count.
 
 ## Not in scope
 
-No settings, people, secrets, connections or deletes; no proving on a pushed branch from the server yet; no starting a
+No console settings, people, secrets, connections or deletes; no proving on a pushed branch from the server yet; no starting a
 prove job from MCP (`codecop scan --sandbox hosted`), no thorough level (two
 sizes, CodeCop's agent at check time), no diff input, no writes in `check_query`, no code map or free-text "ask"
 (measured evidence changes an agent's verdict; a generic code map does not).

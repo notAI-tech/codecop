@@ -485,8 +485,8 @@ def test_pull_request_budget_scales_with_the_change(monkeypatch, cfg, typed, nee
 
 def test_budget_settings_and_the_budget_flag():
     s = budget.agent_settings({"budget_usd": 20, "items_per_call": {"rank": 10}, "concurrency": 2})
-    # a registered kind of finding (kinds/) adds its own step, `kind_<name>`, beside the built-in ones
-    builtin = {k: v for k, v in s["items_per_call"].items() if not k.startswith("kind_") and k not in ("hunt", "prove", "hunt_general", "prove_general", "hunt_checklist", "finder_ask")}
+    # Other tests can register finding and architecture steps before the built-in defaults are checked.
+    builtin = {k: v for k, v in s["items_per_call"].items() if not k.startswith(("kind_", "arch_")) and k not in ("hunt", "prove", "hunt_general", "prove_general", "hunt_checklist", "finder_ask")}
     assert s["budget_usd"] == 20.0 and builtin == {"rank": 10, "observed": 20, "scenario": 20, "assemble": 6, "loops": 12, "groups": 8} \
         and s["concurrency"] == 2
     assert budget.agent_settings(None)["budget_usd"] == 50.0 and budget.agent_settings(None)["pr_budget_usd"] == 5.0
@@ -903,3 +903,26 @@ def test_top_up_keeps_nothing_back_for_finished_steps():
     # $0.70 left: the loops' $0.90 middle less $0.10 spent would keep $0.80 back; finished, they keep nothing
     assert budget.top_up(p, run, 0.70, settings={"call_usd_high": 0.15}) == []
     assert len(budget.top_up(p, run, 0.70, settings={"call_usd_high": 0.15}, finished={"loops"})) == 5
+
+
+def test_sqlite_replicas_enter_the_automatic_queue(tmp_path, monkeypatch):
+    import json
+    from codecop import hunt, prover
+    lead = {"id": "H1", "outcome": {"state": "not_judged"}, "vertical": "other", "matters": "worth_doing"}
+    monkeypatch.setattr(hunt, "view", lambda out: {"leads": [lead]})
+    st = hunt.settings_of({})
+    inventory = {"engine_evidence": {"sqlite": {"driver": {"files": 1}, "import": {"files": 1}}},
+                 "summary": {"by_engine": {"sqlite": 4}}}
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(inventory))
+    assert prover.pick(tmp_path, st) == ([lead], {})
+    assert prover.queue_items(tmp_path, st)
+    assert prover.pick(tmp_path, st, only=["H1"])[0] == [lead]
+    for counts in ({"sqlite": 3, "postgres": 1}, {}, {"unknown": 1}):
+        inventory["summary"]["by_engine"] = counts
+        path.write_text(json.dumps(inventory))
+        assert prover.pick(tmp_path, st)[0] == [lead]
+    inventory["summary"]["by_engine"] = {"sqlite": 3}
+    inventory["engine_evidence"]["mongodb"] = {"driver": {"files": 1}}
+    path.write_text(json.dumps(inventory))
+    assert prover.pick(tmp_path, st)[0] == [lead]

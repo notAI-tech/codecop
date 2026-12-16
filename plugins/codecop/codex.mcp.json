@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codecop": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; if command -v codecop >/dev/null; then exec codecop mcp; elif command -v uvx >/dev/null; then exec uvx codecop mcp; elif command -v pipx >/dev/null; then exec pipx run codecop mcp; fi; echo 'Install CodeCop with pipx install codecop or uv tool install codecop, then restart Codex.' >&2; exit 127"
+      ],
+      "startup_timeout_sec": 90
+    }
+  }
+}

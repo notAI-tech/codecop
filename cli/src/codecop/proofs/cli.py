@@ -179,6 +179,9 @@ def show(doc: dict, notes: bool = False, ids: bool = False) -> None:
         console.print(c["line"], markup=False, highlight=False)
     if c.get("other_code"):
         console.print("[dim]--all lists the other changed functions as rows.[/dim]")
+    from . import advice
+    for hint in advice.lines(doc):
+        console.print(hint, markup=False, highlight=False)
     if doc.get("hints"):        # optional checks for the agent, not rows
         console.print("Also worth a look (not rows):\n" + "\n".join(f"  - {h}" for h in doc["hints"]), markup=False, highlight=False)
     if notes:

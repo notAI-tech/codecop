@@ -210,6 +210,8 @@ def server_files(root: Path, inventory: dict) -> dict | None:
         listed = list_files(root)
     except Exception:  # noqa: BLE001
         return None
+    from .file_roles import tests
+    excluded = tests(inventory)
     site_files = {s.get("file") for s in inventory.get("call_sites") or [] if not s.get("is_test")}
     man = probes.manifests(root)
     libs = [p for p in probes.PROBES if not (probes.DEP.get(p["lib"]) and not re.search(probes.DEP[p["lib"]], man))]
@@ -223,7 +225,7 @@ def server_files(root: Path, inventory: dict) -> dict | None:
             continue
         if rel.endswith(".d.ts"):
             continue
-        if is_test_path(rel) or probes.TEST.search(rel):
+        if rel in excluded or is_test_path(rel) or probes.TEST.search(rel):
             counted["tests"] += 1
             continue
         if rel not in site_files:

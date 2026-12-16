@@ -561,14 +561,19 @@ class SqliteWrites:
         m.run("BEGIN", t)
         try:
             before = self._changes(m)
+            prefix = getattr(self, "prefix", "")
+            prep = m.run(prefix, t) if prefix else None
             got = m.run(text, t)
             affected = self._changes(m) - before
             h = self._state(m) if state else None
         finally:
             m.run("ROLLBACK", t)
         page = getattr(self.sb, "page_size", 4096)
-        return {"ok": True, "error": "", "read_rows": got.full_scan_rows, "read_bytes": got.pages * page, "result_rows": got.rows,
-                "duration_ms": round(got.ms, 3), "pages": got.pages, "vm_steps": got.vm_steps,
+        parts = [prep, got] if prep else [got]
+        pages = sum(p.pages for p in parts)
+        return {"ok": True, "error": "", "read_rows": sum(p.full_scan_rows for p in parts), "read_bytes": pages * page,
+                "result_rows": got.rows, "duration_ms": round(sum(p.ms for p in parts), 3), "pages": pages,
+                "vm_steps": sum(p.vm_steps for p in parts),
                 "write": {"kind": self.cand["write"]["kind"], "affected_rows": max(affected, 0)}, "result_hash": h or ""}
 
     def _changes(self, m) -> int:
@@ -601,6 +606,75 @@ class SqliteWrites:
             lib.sqlite3_finalize(stmt)
         return h.hexdigest()[:16]
 
+    def _reference_values(self, wd: dict, values: dict) -> dict:
+        """A fresh unique key can include an existing parent key. Pick the parent tuple together."""
+        from .datagen_sqlite import ident
+        from .relations import DECLARED
+
+        target = W.bare(wd.get("target"))
+        slots = {p: W.bare(s.get("column")) for p, s in (wd.get("slots") or {}).items()
+                 if p in self.types and s.get("role") in ("insert", "set")}
+        unique = {W.bare(c) for key in ("unique", "conflict") for c in wd.get(key) or []}
+        needed = set(slots.values()) & unique
+        bound = dict(getattr(self, "pinned", None) or {})
+        refs = {}
+        for link in getattr(self.sb, "_write_links", {}).get(target, ()):
+            if link.get("source") != DECLARED and not link.get("enforced"):
+                continue
+            pairs = {W.bare(x["column"]): x["parent_column"] for x in [link, *(link.get("same_as_parent") or [])]}
+            if not needed.intersection(pairs):
+                continue
+            if not link.get("enforced") or not set(pairs).issubset(slots.values()):
+                raise QueryError(f"Cannot verify the complete key from {target} to {link['parent']}")
+            fields, where = [], []
+            for col, parent in pairs.items():
+                field = f"p.{ident(parent)}"
+                fields.append(f"{field} AS {ident(col)}")
+                where.append(f"{field} = {sqlite_literal(bound[col])}" if col in bound else f"{field} IS NOT NULL")
+            # SQLite counts matched rows even when an UPDATE writes the
+            # original key back. For moves choose a different parent tuple.
+            if wd.get("kind") == "update":
+                old = {W.bare(s["column"]): values[p] for p, s in wd["slots"].items()
+                       if p in values and s.get("role") == "where" and s.get("op") == "eq"
+                       and W.bare(s.get("table") or "") == target}
+                if set(pairs) <= old.keys():
+                    same = [f"p.{ident(pk)} IS {sqlite_literal(old[col])}" for col, pk in pairs.items()]
+                    where.append("NOT (" + " AND ".join(same) + ")")
+            rows = self.sb.rows(f"SELECT {', '.join(fields)} FROM {self.sb._q(link['parent'])} p "
+                                f"WHERE {' AND '.join(where)} LIMIT 1")
+            if not rows:
+                raise QueryError(f"No matching parent key from {target} to {link['parent']}")
+            bound.update(rows[0])
+            for pname, col in slots.items():
+                if col in pairs:
+                    refs[pname] = (bound[col], f"existing key from {link['parent']}.{pairs[col]}")
+        return refs
+
+    def _retry_delete(self, wd: dict, values: dict) -> tuple[dict, dict] | None:
+        """An empty retention delete may have sampled a group smaller than the synthetic limit."""
+        if wd["kind"] != "delete" or getattr(self, "pinned", None) or self.prefix or self.cand.get("params"):
+            return None
+        slots = wd.get("slots") or {}
+        limits = [p for p, slot in slots.items() if slot["role"] == "limit"]
+        keys = [p for p, slot in slots.items() if slot["role"] == "where" and slot.get("op") == "eq"
+                and W.bare(slot.get("table") or "") == W.bare(wd["target"])]
+        if len(limits) != 1 or len(keys) != 1 or set(values) != set(keys + limits):
+            return None
+        key, limit = keys[0], limits[0]
+        if values[limit] < 1:
+            return None
+        table, col = self.sb._q(wd["target"]), self.sb._q(slots[key]["column"])
+        try:
+            rows = self.sb.rows(f"SELECT {col} AS k, count(*) AS n FROM {table} WHERE {col} IS NOT NULL "
+                                f"GROUP BY {col} HAVING count(*) > {int(values[limit])} ORDER BY count(*) DESC, {col} LIMIT 1")
+        except QueryError:
+            return None
+        if not rows:
+            return None
+        n = int(rows[0]["n"])
+        return ({key: rows[0]["k"], limit: values[limit]},
+                {key: f"largest generated group ({n} rows) after empty probes", limit: "limit"})
+
     def baseline(self, runs: int) -> dict:
         self.types = self._types()
         wd = self.cand["write"]
@@ -609,7 +683,13 @@ class SqliteWrites:
         if wd.get("probe_sql") and has_where:
             other = {p: _default(t, "") for p, t in self.types.items() if (wd.get("slots") or {}).get(p, {}).get("role") != "where"}
             try:
-                probe = self.sb.rows(render(wd["probe_sql"], other, self.types, sqlite_literal) + f" LIMIT {int(self.cfg['probe_rows'])}")
+                sql = wd["probe_sql"]
+                # SELECT * omits SQLite's implicit row identifiers.
+                ids = {s["column"].lower() for s in wd["slots"].values() if s["role"] == "where"
+                       and s.get("column", "").lower() in {"rowid", "oid", "_rowid_"}}
+                if ids and sql.startswith("SELECT * FROM "):
+                    sql = sql.replace("SELECT *", "SELECT " + ", ".join(sorted(ids)) + ", *", 1)
+                probe = self.sb.rows(render(sql, other, self.types, sqlite_literal) + f" LIMIT {int(self.cfg['probe_rows'])}")
             except QueryError:
                 probe = None
         self.stage = "baseline"
@@ -617,10 +697,28 @@ class SqliteWrites:
         for i in range(tries):
             values, how = choose_values(self.cand, self.types, self.rows_of, {p: 0 for p in self.types}, "", self.cfg,
                                          _pinned_rows(probe, getattr(self, "pinned", None)), i, getattr(self, "pinned", None))
+            for pname, (value, source) in self._reference_values(wd, values).items():
+                values[pname], how[pname] = value, source
             text = self.sb.frozen(render(self.sql, values, self.types, sqlite_literal))
+            prefix = wd.get("insert_before_update", "")
+            if prefix:
+                from .library_sql import _prefix
+                # Only the checked INSERT of the same key may run beside the UPDATE.
+                expected = _prefix(re.sub(r"\$\d+", "?", prefix), re.sub(r"\$\d+", "?", self.sql))
+                if expected != prefix:
+                    raise QueryError("Library upsert does not match the measured update key")
+            self.prefix = render(prefix, values, self.types, sqlite_literal)
             got = self.run_once(text, False)
             if got["write"]["affected_rows"] > 0 or not has_where:
                 break
+        else:
+            retry = self._retry_delete(wd, values)
+            if retry:
+                trial = self.sb.frozen(render(self.sql, retry[0], self.types, sqlite_literal))
+                i += 1
+                if self.run_once(trial, False)["write"]["affected_rows"] > 0:
+                    values, how = retry
+                    text = trial
         self.values, self.how, self.text = values, how, text
         timed = [self.run_once(text, False) for _ in range(max(runs, 1))]
         m = timed[-1]
@@ -629,7 +727,7 @@ class SqliteWrites:
         # the final state only when a variant is compared with it (it reads the whole target table)
         m["result_hash"] = self.run_once(text, True)["result_hash"] if self.cand.get("variants") else ""
         m["write"].update(params_used={k: _short(v) for k, v in values.items()}, params_how=how, tried=i + 1, predicate_params=has_where,
-                          state_hash=m["result_hash"], state_compared=f"final rows of {W.bare(wd.get('target') or '')}", sql_run=for_display(text, 4000))
+                          state_hash=m["result_hash"], state_compared=f"final rows of {W.bare(wd.get('target') or '')}", sql_run=for_display(self.prefix + "; " + text if self.prefix else text, 4000))
         return m
 
     def variant(self, v: dict, runs: int) -> tuple[dict, bool | None, str]:

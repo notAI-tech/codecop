@@ -328,6 +328,10 @@
                   "type": "string",
                   "description": "The parent's column that `column` holds a value of."
                 },
+                "absent_value": {
+                  "type": ["string", "null"],
+                  "description": "SQLite only. An explicit non-NULL value meaning no parent, as text. Give the source in basis. Otherwise null."
+                },
                 "same_as_parent": {
                   "type": "array",
                   "description": "Columns of this table that always hold the same value as a column of that parent row.",

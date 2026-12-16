@@ -302,11 +302,31 @@ function window(a, b, cap) {
   return [a, b].map((t) => (start ? '…' : '') + t.slice(start, start + cap) + (t.length > start + cap ? '…' : ''));
 }
 
+// Take real V8 call counts after loading. Precise coverage resets on every
+// read, so activity from one input cannot earn credit for the next.
+async function targetProbe(plan) {
+  const { Session } = await import('node:inspector/promises');
+  const target = pathToFileURL(path.join(HERE, 'repo', plan.target)).href;
+  const session = new Session();
+  session.connect();
+  await session.post('Profiler.enable');
+  await session.post('Profiler.startPreciseCoverage', {callCount: true, detailed: false});
+  return async () => {
+    const { result } = await session.post('Profiler.takePreciseCoverage');
+    return result.some(script => script.url === target && script.functions.some(fn => {
+      const range = fn.ranges[0];
+      return range.count > 0 && (plan.target_marker ? range.endOffset === plan.target_marker
+        : (range.startOffset > 0 || fn.functionName));
+    }));
+  };
+}
+
 async function opDiffPair(plan) {
   const cap = Math.trunc(plan.text_chars || 160);
   const sides = [(await load(OLD))[plan.func], (await load(SNIPPET))[plan.func]];
   if (sides.some((f) => typeof f !== 'function')) throw new InputsNotGeneratable();
   const text = (r) => { if (r[0] !== 'ok') return r[1]; try { return outputText(r[1]); } catch (e) { return `<${typeof r[1]}>`; } };
+  const probe = plan.package ? await targetProbe(plan) : null;
   const call = async (fn, args, i) => {
     seeded(i);
     try { return ['ok', await fn(...args)]; } catch (e) { return ['exc', (e && e.name) || 'Error']; }
@@ -315,7 +335,12 @@ async function opDiffPair(plan) {
   let n = 0, returned = 0;
   for (let i = 0; i < plan.inputs.length; i++) {
     const outs = [];
-    for (const fn of sides) for (let k = 0; k < 2; k++) outs.push(await call(fn, structuredClone(plan.inputs[i].a), i));
+    for (const fn of sides) for (let k = 0; k < 2; k++) {
+      const check = probe && fn === sides[0];
+      if (check) await probe();
+      outs.push(await call(fn, structuredClone(plan.inputs[i].a), i));
+      if (check && !await probe()) return { error: 'target_not_reached' };
+    }
     const recs = outs.map(rec);
     if (recs[0].h !== recs[1].h || recs[2].h !== recs[3].h) throw new NotDeterministic();
     n += 1;
@@ -357,8 +382,73 @@ async function main() {
   for await (const chunk of process.stdin) text += chunk;
   const plan = JSON.parse(text || '{}');
   let answer = {};
+  let loaded = false;
   try {
     try {
+      if (plan.package) {
+        // A common ancestor of the driver and repository lets both ESM and CommonJS
+        // use normal package resolution. Only the symlink lives on writable scratch.
+        if (/^w-[a-f0-9]+$/.test(plan.node_deps)) {
+          fs.symlinkSync('/deps/' + plan.node_deps + '/node_modules', '/work/node_modules', 'dir');
+        }
+        // The installer sees only manifests. Point local workspace imports to
+        // source on scratch, and keep each member's private dependencies available.
+        const repo = '/work/in/repo';
+        if (fs.existsSync(repo + '/codecop-members.json')) {
+          const members = JSON.parse(fs.readFileSync(repo + '/codecop-members.json', 'utf8'));
+          const local = new Set();
+          for (const member of members) {
+            const { name } = JSON.parse(fs.readFileSync(repo + '/' + member + '/package.json', 'utf8'));
+            if (!name || !/^(?:@[a-z0-9_-][a-z0-9_.-]*\/)?[a-z0-9_-][a-z0-9_.-]*$/i.test(name)) continue;
+            const link = repo + '/node_modules/' + name;
+            fs.mkdirSync(path.dirname(link), {recursive:true});
+            fs.symlinkSync(repo + '/' + member, link, 'dir');
+            local.add(name);
+          }
+          if (/^w-[a-f0-9]+$/.test(plan.node_deps)) {
+            for (const member of members) {
+              const deps = '/deps/' + plan.node_deps + '/' + member + '/node_modules';
+              if (!fs.existsSync(deps)) continue;
+              for (const entry of fs.readdirSync(deps)) {
+                if (entry.startsWith('.')) continue;
+                const names = entry.startsWith('@') ? fs.readdirSync(deps + '/' + entry).map(n => entry + '/' + n) : [entry];
+                for (const name of names) {
+                  if (local.has(name)) continue;
+                  const link = repo + '/' + member + '/node_modules/' + name;
+                  fs.mkdirSync(path.dirname(link), {recursive:true});
+                  fs.symlinkSync(deps + '/' + name, link, 'dir');
+                }
+              }
+            }
+          }
+        }
+        const { registerHooks } = await import('node:module');
+        const target = pathToFileURL(path.join(HERE, 'repo', plan.target)).href;
+        const local = pathToFileURL(path.join(HERE, 'repo') + path.sep).href;
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            // NodeNext sources often spell imports with their emitted extension. Keep
+            // real JS first. Only look for a sibling TS source in the staged package.
+            try {
+              return nextResolve(specifier, context);
+            } catch (error) {
+              const parent = context.parentURL || '';
+              if (!['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(error.code)
+                  || !parent.startsWith(local) || !/\.[cm]?ts$/.test(new URL(parent).pathname)
+                  || !/^\.{1,2}\/.*\.[cm]?js$/.test(specifier)) throw error;
+              const source = new URL(specifier.replace(/js$/, 'ts'), parent);
+              if (!source.href.startsWith(local) || source.href.includes('/node_modules/')
+                  || !fs.existsSync(source)) throw error;
+              return nextResolve(specifier.replace(/js$/, 'ts'), context);
+            }
+          },
+          load(url, context, nextLoad) {
+            const result = nextLoad(url, context);
+            if (url === target) loaded = true;
+            return result;
+          },
+        });
+      }
       prepare(plan);
       installCounters();
       seedRandomness();
@@ -370,6 +460,7 @@ async function main() {
       throw Object.assign(new Error('import'), { answer: { error: missing ? 'dependency_missing' : 'import_failed', exc: (e && e.name) || 'Error' } });
     }
     answer = await OPS[plan.op](plan);
+    if (plan.package && !loaded) answer = { error: 'import_failed' };
   } catch (e) {
     if (e instanceof NotDeterministic) answer = { error: 'not_deterministic' };
     else if (e instanceof InputsNotGeneratable) answer = { error: 'inputs_not_generatable' };

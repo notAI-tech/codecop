@@ -52,6 +52,15 @@ def _elements(out_dir: Path) -> dict[str, str]:
     return {e.get("id"): e.get("element") or e.get("id") for e in doc.get("elements") or []}
 
 
+def _origin(f: dict) -> str:
+    outcome = f.get("outcome") or {}
+    if outcome.get("reason") == "ui.shown_on_base":
+        return " (pre-existing)"
+    origin = (outcome.get("evidence") or {}).get("change_origin")
+    return {"pre_existing": " (pre-existing)", "unknown": " (origin unconfirmed)",
+            "new": " (new)", "worse": " (additional failing cases)"}.get(origin, "")
+
+
 def html(out_dir: Path, findings: list[dict], show_all: bool = False) -> str:
     from ...report import e
     shown, predicted = _ordered(findings)
@@ -68,7 +77,7 @@ def html(out_dir: Path, findings: list[dict], show_all: bool = False) -> str:
         if groups:
             parts.append("<details><summary>Elements by state</summary><table><tr><th>state</th><th>why</th><th class=num>elements</th>"
                          "<th>element ids</th></tr>" + "".join(
-                             f"<tr><td>{e(s.replace('_', ' '))}</td><td>{e(states.REASON_WORDS.get(r, r.split('.', 1)[-1].replace('_', ' ')) if r else '')}</td>"
+                             f"<tr><td>{e(s.replace('_', ' '))}{_origin(f)}</td><td>{e(states.REASON_WORDS.get(r, r.split('.', 1)[-1].replace('_', ' ')) if r else '')}</td>"
                              f"<td class=num>{len(ids)}</td><td><details><summary>{len(ids)} ids</summary>"
                              + "<br>".join(f"<code>{e(i)}</code> {e(names.get(i) or '')}" for i in ids) + "</details></td></tr>"
                              for (s, r), ids in sorted(groups.items())) + "</table></details>")
@@ -81,7 +90,7 @@ def html(out_dir: Path, findings: list[dict], show_all: bool = False) -> str:
                           if a.get("kind") == "probe")
         return (f"<tr><td>{(f.get('rank') or {}).get('n', '')}</td><td>{e(f.get('finding'))}</td><td>{e(_element(f))}</td>"
                 f"<td>{'<br>'.join(e(p.get('what')) for p in probs)}<div><b>{e(_worth(f))}</b></div><div class=muted>{e((f.get('rank') or {}).get('why'))}</div></td>"
-                f"<td>{e(_where(f))}</td><td>{e((f.get('outcome') or {}).get('reason', '').split('.', 1)[-1].replace('_', ' '))}</td>"
+                f"<td>{e(_where(f))}</td><td>{e((f.get('outcome') or {}).get('reason', '').split('.', 1)[-1].replace('_', ' '))}{_origin(f)}</td>"
                 f"<td>{imgs}<div>{probes}</div></td></tr>")
     head = "<tr><th>#</th><th>finding</th><th>element</th><th>problem</th><th>where</th><th>state</th><th>evidence</th></tr>"
     if shown:
@@ -122,8 +131,7 @@ def comment_lines(findings: list[dict], cov: dict | None, cell, code) -> list[st
     def line(f: dict) -> str:
         probs = _problems(f, True)
         files = sum(len(p.get("files") or []) for p in probs)
-        base = " (there before this change)" if (f.get("outcome") or {}).get("reason") == "ui.shown_on_base" else ""
-        return (f"| {cell(f.get('finding'))} | {cell(_element(f))} | {cell('; '.join(p.get('what') or '' for p in probs))}{base} | "
+        return (f"| {cell(f.get('finding'))} | {cell(_element(f))} | {cell('; '.join(p.get('what') or '' for p in probs))}{_origin(f)} | "
                 f"{code(_where(f))} | {cell(_worth(f))} | {files} files |")
     head = ["", "| Finding | Element | Shown | Where | Worth | Evidence |", "|---|---|---|---|---|---|"]
     if shown:
@@ -147,7 +155,7 @@ def handoff(f: dict) -> str:
     """The hand-off of one frontend finding: the element, where, what was shown (and its files), or what was predicted."""
     lines = [f"{f.get('finding') or f.get('id')} [ui] {_where(f)} {f.get('element') or ''}".rstrip(),
              f"State: {'shown in the render sandbox' if f.get('shown') else 'predicted, not shown (not proven)'}"
-             + (f"; rank {f['rank']['n']} ({f['rank'].get('why')})" if isinstance(f.get("rank"), dict) and f["rank"].get("n") else "")]
+             + _origin(f) + (f"; rank {f['rank']['n']} ({f['rank'].get('why')})" if isinstance(f.get("rank"), dict) and f["rank"].get("n") else "")]
     for a in f.get("also_at") or []:
         lines.append(f"Also on: {a.get('element')} at {a.get('file')}:{a.get('line')} (same cause)")
     for p in f.get("problems") or []:

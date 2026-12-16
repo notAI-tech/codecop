@@ -498,3 +498,70 @@ def test_untracked_scratch_files_are_not_part_of_the_change(tmp_path, monkeypatc
     from codecop.proofs import DEFAULTS
     got = CH.read(repo, "HEAD", scratch=DEFAULTS["scratch_globs"])
     assert [f["path"] for f in got["files"]] == ["app/new.py"] and len(got["scratch"]) == 3
+
+
+def test_local_pr_details_are_bounded_and_distinguish_claims_from_shown():
+    from codecop.proofs import brief
+    item = {"kind": "screen", "where": "web/Panel.tsx:18", "proof": [
+        {"state": "empty", "status": "claimed", "by": "agent", "evidence": {"file": {"path": "/private/recording"}}},
+        {"state": "works", "status": "shown", "by": "codecop", "result": "private result"},
+        {"state": "error", "status": "blocked", "reason": "private reason"}]}
+    malicious = {"kind": "screen", "where": "/private/source", "proof": [
+        {"state": "x\n</details>@someone", "status": "stale"}]}
+    text = brief.local_details([item, malicious])
+    assert "web/Panel.tsx:18" in text and "Claimed | the agent" in text and "Shown | CodeCop" in text
+    assert "Blocker recorded" in text and "Stale" in text
+    assert "private" not in text and "@someone" not in text and text.count("</details>") == 1
+    assert "10 more states omitted" in brief.local_details([item] * 20)
+    assert not brief.local_details([])
+
+
+def test_local_review_keeps_agent_reports_separate_and_counts_items_once():
+    from codecop.proofs import brief
+    fail = {"by": "codecop", "status": "not_shown", "basis": "sandbox"}
+    items = [
+        {"id": "screen", "proof": [fail, fail], "said": [{"found": "fixed"}]},
+        {"id": "query", "proof": [{"by": "codecop", "status": "shown"}]},
+        {"id": "claim", "proof": [{"by": "agent", "status": "not_shown", "basis": "claimed"}]},
+        {"id": "old", "proof": [{"by": "codecop", "status": "stale"}],
+         "said": [{"found": "fixed", "flag": "unchanged"}]},
+    ]
+    report = brief.local_review(items, [{"item": "x", "found": "fixed"}] * 2 + [{"item": "screen", "found": "fixed"}])
+    solo = brief.local_details([], [{"record": "one", "found": "fixed"}, {"item": "two", "found": "left"}])
+    assert "Agent reports · 1 fixed · 1 open" in solo
+    assert "CodeCop checked 2 items" in report and "1 verified problem open" in report
+    assert "Agent reports · 1 fixed · 1 open" in report
+    assert not brief.local_review([{"proof": [{"by": "agent", "status": "claimed"}]}])
+
+
+@pytest.mark.parametrize("capture", ["valid", "blank", "missing", "corrupt"])
+def test_screen_proof_uses_the_failing_element_capture(tmp_path, monkeypatch, capture):
+    from codecop.proofs import run
+    from codecop.uirender import blank, run as renderer
+
+    monkeypatch.setattr(store, "_ready", lambda root: tmp_path)
+    monkeypatch.setattr(renderer, "render", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(blank, "stats", lambda path: None if path.name == "corrupt.png" else
+                        {"top_share": 1, "colours": 1 if path.name == "blank.png" else 100})
+    folder = tmp_path / "render/ui/render/home"
+    folder.mkdir(parents=True)
+    (folder / "desktop.png").write_bytes(b"desktop")
+    if capture != "missing":
+        (folder / f"{capture}.png").write_bytes(b"phone")
+
+    def shot(name):
+        return {"kind": "screenshot", "path": f"ui/render/home/{name}.png"}
+
+    problem = {"check": "covered", "width": 390, "theme": "dark", "artifacts": [shot(capture)]}
+    doc = {"asked": [{"id": "button", "state": "problem", "key": "save"}],
+           "variants": [{"loaded": True, "width": 1280, "page_shot": shot("desktop")}],
+           "elements": [{"key": "save", "problems": [problem]}]}
+    (folder / "result.json").write_text(json.dumps(doc))
+    got = run._render(tmp_path, {"id": "button", "file": "home.jsx"}, {},
+                      {"targets": [{"component": "home.jsx", "id": "home"}]}, {})
+    if capture == "valid":
+        assert got["outcome"] == "does_not_hold"
+        assert "390 px, dark" in got["result"]
+        assert Path(got["evidence"]["file"]["stored"]).read_bytes() == b"phone"
+    else:
+        assert "cannot" in got and "evidence" not in got

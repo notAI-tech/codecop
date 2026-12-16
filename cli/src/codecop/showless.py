@@ -115,7 +115,7 @@ def flagged_why(i: dict) -> str:
 
 def likely_shown(i: dict) -> bool:
     """A not-measured item shown by default in its own group (likely, not proven): a hunt lead both reviews call real."""
-    return i.get("source") == "hunt" and i.get("reason") == "likely"
+    return i.get("source") == "hunt" and i.get("reason") in ("likely", "worth_a_look")
 
 
 def _table_inferred(data: dict) -> set[str]:
@@ -245,7 +245,9 @@ def likely_lines(items: list[dict], limit: int = 5) -> list[str]:
         return []
     out = [f"{len(items)} {LIKELY_HEAD}:"]
     for i in items[:limit] if limit else items:
-        out.append(f"  {i.get('id', ''):<6} {str(i.get('file') or '').split('/')[-1]}:{i.get('line')}  {str(i.get('title') or '')[:110]}"
+        out.append(f"  {i.get('id', ''):<6} {str(i.get('file') or '').split('/')[-1]}:{i.get('line')}  "
+                   + ("[worth a look: one review calls it not worth doing] " if i.get("reason") == "worth_a_look" else "")
+                   + f"{str(i.get('title') or '')[:110]}"
                    + (f"  next: {str(i.get('next_step'))[:80]}" if i.get("next_step") else ""))
     if limit and len(items) > limit:
         out.append(f"  … {len(items) - limit} more in report.html")

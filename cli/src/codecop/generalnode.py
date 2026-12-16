@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 
-from .exec import NODE_FILES
+from .exec import NODE_FILES, language_of
 
 SENTINEL = "export function scenario(c) { return '__codecop_sentinel__'; }\n"
 SNIPPET_OLD = "codecop_snippet_old.ts"
@@ -22,9 +22,9 @@ MUTATORS = {("Object", "defineProperty"), ("Object", "defineProperties"), ("Obje
 
 
 def lang_of(path: str) -> str:
-    """The language a general lead's function runs in: python, node, go (generalgo.py), or '' (no proof route)."""
+    """The language a general lead's function runs in: including package-only Rust and Java."""
     p = str(path or "").lower()
-    return "python" if p.endswith(".py") else "node" if p.endswith(NODE_FILES) else "go" if p.endswith(".go") else ""
+    return language_of(p) if p.endswith((".py", ".rs", ".java", ".go", *NODE_FILES)) else ""
 
 
 def _tree(code: str):

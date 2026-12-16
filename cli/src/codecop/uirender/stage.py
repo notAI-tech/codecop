@@ -33,11 +33,12 @@ from pathlib import Path
 from .. import exec as X
 from . import npmrc as N
 
-LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
+LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"),
+             ("bun.lock", "bun"), ("bun.lockb", "bun"))
 # never copied: secrets, other checkouts' outputs, the package manager's own config (the install program removes it too)
 SKIP_DIRS = {".git", "node_modules", ".next", ".turbo", ".vercel", ".svelte-kit", ".nuxt", ".output", ".cache", "coverage",
              ".yarn", ".pnpm-store"}
-SKIP_FILES = {".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs"}
+SKIP_FILES = {"bunfig.toml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs"}
 SOURCE_EXT = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".css", ".scss", ".json"}
 CHUNK = 100_000             # one environment variable (Linux caps one at 128 KiB)
 PER_CONTAINER = 6           # chunks per copy container (macOS caps a command line at 1 MiB)
@@ -61,7 +62,9 @@ def lockfile(root: Path, app_dir: str = "") -> tuple[Path, str] | None:
 
 
 def _secret(name: str) -> bool:
-    return name.startswith(".env") or name.endswith((".pem", ".key", ".p12")) or name in ("id_rsa", "id_ed25519")
+    name = name.lower()
+    return (name.startswith(".env") or name.endswith((".env", ".pem", ".key", ".p12")) or
+            name in ("id_rsa", "id_ed25519", "credentials.json", "secrets.json"))
 
 
 def files(base: Path, st: dict) -> tuple[list[Path], int, list[str]]:
@@ -81,10 +84,10 @@ def files(base: Path, st: dict) -> tuple[list[Path], int, list[str]]:
     keep, total, left_out = [], 0, []
     cap, src_cap = int(st["stage_file_max_kb"]) << 10, int(st.get("stage_source_max_kb") or st["stage_file_max_kb"]) << 10
     for rel in sorted(listed):
-        if any(part in SKIP_DIRS for part in rel.parts[:-1]) or rel.name in SKIP_FILES or _secret(rel.name):
+        if any(part in SKIP_DIRS or _secret(part) for part in rel.parts) or rel.name in SKIP_FILES:
             continue
         p = base / rel
-        if p.is_symlink() or not p.is_file():
+        if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(base.resolve()):
             continue
         size = p.stat().st_size
         if size > (src_cap if rel.suffix.lower() in SOURCE_EXT else cap):

@@ -161,3 +161,13 @@ def test_render_profile_keeps_the_review_its_money(tmp_path, run_budget, spent, 
         assert budget.call_floor(run, "ui_review") == 0.5
         run.calls.append({"step": "ui_review", "status": "done", "cost_usd": 0.13})
         assert budget.call_floor(run, "ui_review") == pytest.approx(0.345)
+
+
+def test_terminal_jsx_is_not_a_browser_screen(tmp_path):
+    root = _repo(tmp_path)
+    (root / "src/tui.tsx").write_text(
+        '/** @jsxImportSource @opentui/solid */\nexport const Main = () => <Button onClick={run}>Run</Button>')
+    result = inventory.full(inventory.Source(root))
+    assert result["files_skipped"]["terminal renderer"] == 1
+    files = {e["file"] for e in result["elements"]}
+    assert "src/tui.tsx" not in files and "src/App.tsx" in files

@@ -13,7 +13,6 @@ from pathlib import Path
 
 from .patterns import KIND_LABEL, SET_ASIDE
 from .fixgroups import plural
-from .formerly import code as _code  # next-step codes stored before the rename
 
 CHANGE_TEXT = {
     "batch_into_one_statement": "Write all items in one statement (one INSERT with a row per item, or one DELETE over the items' keys)",
@@ -291,7 +290,7 @@ def batch_lines(p: dict) -> list[str]:
         lines.append(f"  {m.get('file')}:{m.get('line')} {m.get('symbol') or ''}".rstrip()
                      + (f" · item: {m['key']} ({m.get('key_basis')})" if m.get("key") else ""))
         if m.get("reason") and m.get("state") != "fixed":
-            lines.append(f"    {WORDS.get(m['reason'], m['reason'])}. Next step: {str(_code(m.get('next_step')) or NEXT_STEP.get(m['reason'], '')).replace('_', ' ')}.")
+            lines.append(f"    {WORDS.get(m['reason'], m['reason'])}. Next step: {str(m.get('next_step') or NEXT_STEP.get(m['reason'], '')).replace('_', ' ')}.")
         t, h = m.get("typical") or {}, m.get("heavy") or {}
         if t:
             lines.append(f"    statements  {t.get('statements_before')} → {t.get('statements_after')} (typical run, {t.get('items')} items: "

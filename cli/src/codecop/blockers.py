@@ -519,17 +519,22 @@ def _candidate_outcome(engine: str, cand: dict, record: dict | None, variants: l
     # read no row: nothing was measured. An aggregate over nothing still returns its one row (`count(*)` = 0) and on
     # PostgreSQL an index probe that finds nothing still touches a page or two, so neither the bytes nor the rows
     # returned say otherwise: a count whose values matched no generated row was "already cheap" before
-    # SQLite counts no rows read, only pages (they decide there): a statement that read pages read something
+    # SQLite counts page accesses even for unsuccessful index lookups. An intentional miss
+    # alongside a populated control (nomatch.py) is still useful evidence.
     # A run made to match nothing (nomatch.py) that walked an index end to end fetched no row and paid in pages: it read
     read_nothing = measured["read_rows"] == 0 and not measured.get("keys_examined") and not (engine == "sqlite" and int(base.get("pages") or 0) > 0) \
         and not (record.get("no_match_run") and measured["read_bytes"] > 0)
+    if engine == "sqlite" and (base.get("result_rows") == 0 or base.get("matched_inputs") == 0) and not record.get("no_match_run") and not fid:
+        read_nothing = True
     matched = record.get("matched_run") or {}
     if read_nothing and int(matched.get("result_rows") or 0) > 0 and matched.get("read_rows") is not None:
         # the drawn values met on no row, values from one row the statement returns did (matchrow): judged on that run
         measured = {**measured, "read_rows": int(matched["read_rows"]), "read_bytes": int(matched.get("read_bytes") or 0),
                     "result_rows": int(matched["result_rows"]), "measured_on": "matched_run"}
         base = {**base, **{k: measured[k] for k in ("read_rows", "read_bytes", "result_rows")}}
-        read_nothing = measured["read_rows"] == 0
+        if engine == "sqlite":
+            base["pages"] = int(matched.get("pages") or 0)
+        read_nothing = measured["read_rows"] == 0 and not (engine == "sqlite" and base["pages"] > 0)
     if read_nothing and not [t for t in cand.get("tables") or [] if t]:
         # reads no table of the application (pg_advisory_lock(...), system.tables): it ran, and there is no data to read
         return outcome("nothing_to_gain", "already_cheap_measured", "sandbox", {**measured, "reads_no_table": True})

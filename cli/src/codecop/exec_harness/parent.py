@@ -28,7 +28,7 @@ EXC_ALLOW = {"ValueError", "TypeError", "KeyError", "IndexError", "AttributeErro
              "FileNotFoundError", "ConnectionError", "TimeoutError", "RuntimeError", "AssertionError", "NotImplementedError",
              "ImportError", "ModuleNotFoundError", "MemoryError", "SystemExit", "KeyboardInterrupt", "OverflowError",
              "LookupError", "StopIteration", "UndefinedError", "TemplateSyntaxError", "SchemaError", "PicklingError"}
-CODES = {"not_deterministic", "inputs_not_generatable", "dependency_missing", "import_failed", "timeout", "out_of_memory",
+CODES = {"not_deterministic", "inputs_not_generatable", "target_not_reached", "dependency_missing", "import_failed", "timeout", "out_of_memory",
          "needs_network", "other", "no_answer"}
 
 
@@ -203,7 +203,7 @@ def main():
     began = time.monotonic()
     eq = {"rtol": float(plan.get("rtol") or 0.0), "atol": float(plan.get("atol") or 0.0), "exact_only": bool(plan.get("exact_only"))}
     ans = run_child(plan, float(plan.get("timeout_s") or 300), int(plan.get("max_answer_bytes") or 64 << 20))
-    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "diff_pair", "probe") else "other",
+    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "diff_pair", "probe", "sqlite_test") else "other",
               "ok": False, "code": "", "exc": "", "audit": audit_of(ans), "seconds": round(time.monotonic() - began, 3)}
     if ans.get("error"):
         code = ans["error"] if ans["error"] in CODES else "other"
@@ -216,6 +216,31 @@ def main():
             data, checks = (summarise_loop if plan["op"] == "loop_helper" else summarise_setup)(ans, eq)
             result.update(ok=True, data=data, same=merge(checks))
         except Exception:       # noqa: BLE001 -- an answer of the wrong shape
+            result.update(code="other")
+    elif plan.get("op") == "sqlite_test":
+        # Keep paths, test output and bound values off the wire. Only return positions
+        # in the requested inventory and parameterized statement templates.
+        try:
+            sites = plan["sites"]
+            def positions(frames):
+                lines = {(f["file"], f["line"]) for f in frames}
+                return [i for i, s in enumerate(sites) if (s["file"], s["line"]) in lines or
+                        (s.get("formatted_at") and (s["file"], s["formatted_at"]) in lines)]
+
+            if ans.get("ok") is True:
+                rows = []
+                for row in ans["statements"][:128]:
+                    frames = row["frames"]
+                    direct = positions(frames)
+                    if direct:
+                        kinds = ["null", "int", "float", "str", "bytes"]
+                        rows.append({"sql": row["sql"], "direct": direct,
+                                     "types": [kinds.index(k) for k in row["types"][:128]]})
+                result.update(ok=True, data={"rows": rows, "reached": positions(ans["reached"]),
+                                            "schema": [{"sql": s} for s in ans["schema"][:64]]})
+            else:
+                result.update(code="other")
+        except (KeyError, TypeError, ValueError):
             result.update(code="other")
     elif plan.get("op") == "diff_pair":
         try:

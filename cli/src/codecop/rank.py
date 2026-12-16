@@ -21,7 +21,6 @@ from pathlib import Path
 
 from . import __version__, engines
 from .agent import AgentError, AgentRunner, billing
-from .discover.schema import _split_top
 
 FLAG_WEIGHT = {"in_loop": 3.0, "no_filter": 3.0, "final": 2.0, "select_star": 2.0, "offset_paging": 2.0, "leading_wildcard_like": 2.0}
 LARGE_TABLE_HINT = re.compile(r"(log|event|request|call|history|audit|activity|metric|trace|message|finding)s?(_|$|\b)", re.I)
@@ -659,8 +658,9 @@ def canonical_table(name: str, engine: str = "clickhouse") -> str:
     return engines.get(engine).canonical_table(name)
 
 
+DDL_NAME = r'(?:\[[^\]\r\n]+\]|"[^"\r\n]+"|`[^`\r\n]+`|\w+)'
 CREATE_COLUMNS = re.compile(r"CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP|TEMPORARY)\s+|UNLOGGED\s+|OR\s+REPLACE\s+)?TABLE\s+"
-                            r"(?:IF\s+NOT\s+EXISTS\s+)?([`\"\w.]+)\s*(?:ON\s+CLUSTER\s+\S+\s*)?\(", re.I)
+                            rf"(?:IF\s+NOT\s+EXISTS\s+)?((?:{DDL_NAME}\.)*{DDL_NAME})\s*(?:ON\s+CLUSTER\s+\S+\s*)?\(", re.I)
 NOT_A_COLUMN = re.compile(r"^(INDEX|PROJECTION|CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|EXCLUDE|LIKE)\b", re.I)
 
 
@@ -670,33 +670,39 @@ def _columns(create_sql: str, name: str = "") -> tuple[int, dict[str, str]] | No
     two-column `customers` was read as `customers`, and the merge dropped its columns)."""
     found = list(CREATE_COLUMNS.finditer(create_sql))
     if name:
-        want = name.replace('"', "").replace("`", "").split(".")[-1].lower()
-        found = [m for m in found if m.group(1).replace('"', "").replace("`", "").split(".")[-1].lower() == want] or found[:1]
-    m = found[0] if found else None
-    if not m:
+        want = name.split(".")[-1].strip('`"[]').lower()
+        found = [m for m in found if m.group(1).split(".")[-1].strip('`"[]').lower() == want] or found[:1]
+    if not found:
         return None
-    depth, quote, end = 1, "", -1
-    for i in range(m.end(), len(create_sql)):
+    # Split at top-level commas while looking for the closing parenthesis. SQLite and SQL Server
+    # bracket-quoted identifiers may themselves contain commas, spaces or parentheses.
+    start = found[0].end()
+    columns = {}
+    depth, quote = 1, ""
+    for i in range(start, len(create_sql)):
         c = create_sql[i]
         if quote:
-            quote = "" if c == quote else quote
-        elif c == "'":
-            quote = c
+            if c == quote:
+                quote = ""
+            continue
+        if c in "'\"`[":
+            quote = "]" if c == "[" else c
         elif c == "(":
             depth += 1
         elif c == ")":
             depth -= 1
+        if depth == 0 or (depth == 1 and c == ","):
+            text = " ".join(create_sql[start:i].split())
+            if text and not NOT_A_COLUMN.match(text):
+                ident = re.match(DDL_NAME, text) if text[0] in '[`"' else None
+                if text.startswith("'"):  # SQLite also accepts single-quoted column names in DDL
+                    ident = re.match(r"'(?:[^']|'')+'", text)
+                key = ident.group()[1:-1] if ident else text.split(" ", 1)[0]
+                columns[key] = text
             if depth == 0:
-                end = i
-                break
-    if end < 0:
-        return None
-    columns = {}
-    for part in _split_top(create_sql[m.end():end]):
-        text = " ".join(part.split())
-        if text and not NOT_A_COLUMN.match(text):
-            columns[text.split(" ", 1)[0].strip("`\"")] = text
-    return end, columns
+                return i, columns
+            start = i + 1
+    return None
 
 
 def merge_definitions(definitions: list[dict], engine: str = "clickhouse") -> list[dict]:
@@ -1451,25 +1457,48 @@ def classify_areas(inventory: dict, root: Path, runner: AgentRunner | None, *, m
                    max_budget_usd: float | None = None, limit: int = 80, out_dir: Path | None = None, fresh: bool = False) -> dict:
     """One agent call that corrects the path-based role of each code area, then applies it to the call sites.
 
-    A role that came from a traced entry point is kept: the agent's verdict replaces path guesses only. With `out_dir`
+    Area guesses never override a trace. A separate per-file decision can promote traced CLI commands. With `out_dir`
     the verdicts are stored per area (agent_areas.json) and only areas not answered before are asked about; when every
     area was answered before no agent is started (`runner` may then be None) and the cost is 0."""
     areas = group_areas(inventory)[:limit]
     stored = {} if fresh or not out_dir else {k: v for k, v in (_read_json(out_dir / AREAS_FILE, {}) or {}).get("areas", {}).items()
                                               if isinstance(v, dict)}
+    from . import access_review, db_topology, file_roles
+    review = access_review.pending(inventory, fresh)
+    files = file_roles.pending(inventory, fresh)
+    connections = db_topology.pending(inventory, fresh)
     todo = [a for a in areas if a["path"] not in stored]
     cost = duration = 0.0
     model_used = ""
     verdicts = {p: v for p, v in stored.items()}
-    if todo:
+    if todo or files or connections or review:
         if runner is None:
             raise AgentError("no agent to classify the code areas")
         listing = "\n".join(
             f"- {a['path']}  (path guess: {a['role'] or 'unknown'}; {a['sites']} call sites; e.g. {', '.join(a.get('sample_files', [])[:3])})"
             for a in todo)
+        if files:
+            listing += "\n\n## Individual files (one answer per exact file path in the same areas array)\n"
+            for p, v in files.items():
+                if v.get("commands"):
+                    listing += f"- {p} (traced command entry points: {', '.join(v['commands'])})\n"
+                else:
+                    listing += f"- {p} (test importers: {', '.join(v['test_imports']) or 'none seen'}; test syntax: {v['marker']})\n"
+        listing += access_review.prompt(inventory, out_dir) if review else "\nReturn [] for database_calls."
+        listing += db_topology.prompt(inventory, connections)
+
         result = runner.run(_fill(load_prompt("areas"), {"areas": listing}), load_schema("areas_output"), root,
                             model=model, max_budget_usd=max_budget_usd)
-        got = {a["path"]: a for a in result.output.get("areas", [])}
+        answers = {a["path"]: a for a in result.output.get("areas", [])}
+        if files:
+            file_roles.save(root, files, answers)
+        if review and "database_calls" in result.output:
+            access_review.apply(root, inventory, result.output["database_calls"])
+            from . import library_sql
+            library_sql.attach(root, inventory)
+        if connections:
+            db_topology.save(root, connections, result.output.get("connections") or [])
+        got = {a["path"]: answers[a["path"]] for a in todo if a["path"] in answers}
         verdicts.update(got)
         cost, duration, model_used = float(result.cost_usd or 0), float(result.duration_s or 0), result.model
         if out_dir:
@@ -1491,8 +1520,8 @@ def classify_areas(inventory: dict, root: Path, runner: AgentRunner | None, *, m
         if c.get("role_basis") == "entry_point" and c.get("role") not in (None, "", "unknown"):
             continue
         area = next((a for a in by_len if a["path"] == "." or c["file"] == a["path"] or c["file"].startswith(a["path"].rstrip("/") + "/")), None)
-        if area is None:
-            continue
+        if area is None or (area["role"] == "test" and not c.get("is_test")):
+            continue  # a directory verdict alone must never hide an application query
         # tests inside an app directory stay tests: the agent classifies the area, not each file
         role = "test" if c.get("is_test") and area["role"] != "test" else area["role"]
         if role != "test" and RUNS_ONCE_PATH.search(c["file"]):
@@ -1505,5 +1534,6 @@ def classify_areas(inventory: dict, root: Path, runner: AgentRunner | None, *, m
             changed += 1
         c["role"], c["role_basis"] = role, "agent"
         c["is_test"] = role == "test"
+    changed += file_roles.apply(inventory)
     return {"areas": areas, "changed_sites": changed, "cost_usd": cost, "duration_s": duration, "model": model_used,
-            "asked": len(todo), "answered_before": len(areas) - len(todo)}
+            "asked": len(todo) + len(files) + len(connections) + int(review), "answered_before": len(areas) - len(todo)}

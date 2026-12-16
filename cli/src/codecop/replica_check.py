@@ -74,11 +74,11 @@ def written(program: str, js: bool) -> dict[str, dict]:
             op = "delete" if "elete" in m.group(3) else "insert" if m.group(3).startswith("insert") else "update"
             add((m.group(1) or m.group(2)).lower(), op, {"*"})
         return out
-    for m in re.finditer(r"\b(insert\s+into|update(?:\s+only)?|delete\s+from|merge\s+into)\s+([\w.\"]+)(.*?)(?=;|\\g|$)", text, re.I | re.S):
+    for m in re.finditer(r"\b((?:insert|replace)(?:\s+or\s+\w+)?\s+into|update(?:\s+or\s+\w+|\s+only)?|delete\s+from|merge\s+into)\s+([\w.\"]+)(.*?)(?=;|\\g|$)", text, re.I | re.S):
         kw, t, rest = m.group(1).lower(), _bare(m.group(2)), m.group(3)
         if t == "set":
             continue
-        if kw.startswith(("insert", "merge")):
+        if kw.startswith(("insert", "replace", "merge")):
             add(t, "insert", {"*"})
             if re.search(r"\bdo\s+update\b", rest, re.I):
                 add(t, "update", {"*"})

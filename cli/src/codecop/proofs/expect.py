@@ -86,6 +86,17 @@ def _words(text: str) -> set:
             if w not in STOP and len(w) > 1}
 
 
+def table_expectation(entry: dict) -> dict | None:
+    """Use confirmed table sizes from setup in change proofs as well as scan profiles."""
+    rows = (entry.get("value") or {}).get("rows")
+    table = next((s[6:] for s in entry.get("about", []) if s.startswith("table:")), "")
+    if not table or not isinstance(rows, int) or rows <= 0 or entry.get("basis") != "user":
+        return None
+    line = rules.expected_line(f"rows: {rows} rows", source="user", by=entry.get("by") or "user",
+                               at=str(entry.get("updated") or "")[:10])
+    return {"expected": {"item": table, "kind": "table", "where": "", "lines": [line]}}
+
+
 def entries_of(root: Path | None, out: Path | None = None) -> list[dict]:
     """The active expect notes holding expected lines: the repository's store as CodeCop reads it (its state dir when no
     out dir is given)."""
@@ -95,7 +106,14 @@ def entries_of(root: Path | None, out: Path | None = None) -> list[dict]:
         from .. import learnings as L, statedir
         st = L.Store(root, out if out is not None else statedir.out_dir(Path(root), migrate=False))
         st.load()
-        return [e for e in st.entries() if e.get("status") == "active" and e.get("kind") == "expect" and rules.clean_expected(e.get("value"))]
+        entries = []
+        for e in st.entries():
+            if e.get("status") == "active" and e.get("kind") == "expect":
+                if rules.clean_expected(e.get("value")):
+                    entries.append(e)
+                elif value := table_expectation(e):
+                    entries.append({**e, "value": value})
+        return entries
     except Exception:       # noqa: BLE001 -- no store: nothing recorded
         return []
 
@@ -589,9 +607,9 @@ def _limw(seconds) -> str:
 
 
 def with_runs(sec: dict, rows: list[dict], entries: list[dict], most: int = rules.EXPECTED_MISSING_MAX) -> dict:
-    """The Expected part with a Long run's two asks first (they belong to a question on the list): at most `most` missing
-    lines in all; the plain job ask for the same unit is left out."""
-    runs = run_missing(rows, entries)
+    """The Expected part with a Long run's two asks and a State kept question's ask first (they belong to a question on
+    the list): at most `most` missing lines in all; the plain job ask for the same unit is left out."""
+    runs = run_missing(rows, entries) + kept_missing(rows, entries)
     if not runs:
         return sec
     names = {r["name"].lower() for r in runs}
@@ -610,4 +628,103 @@ def cached_runs(root: Path, ch: dict) -> list[dict]:
         got = RF.cands_cached(root, RF.change_key(root, ch)) or {}
     except Exception:       # noqa: BLE001
         return []
-    return [{"check": "long_run", "detail": {"run": c["run"]}} for c in got.get("candidates") or [] if c.get("check") == "long_run" and c.get("run")]
+    return [{"check": "long_run", "detail": {"run": c["run"]}} for c in got.get("candidates") or [] if c.get("check") == "long_run" and c.get("run")] + \
+        [{"check": "retention", "detail": {"retain": c["retain"]}} for c in got.get("candidates") or []
+         if c.get("check") == "retention" and c.get("retain") and not c.get("pick_only")][:1]
+
+
+# ---- a State kept question's numbers: how many are added per second, how long each is kept --------------------------------
+
+_RATE_WORDS = re.compile(r"(?i)\bper\s+(second|sec|minute|min|hour|day)\b|\ba\s+(second|minute|hour|day)\b|/\s*(s|sec|min|h|hour|day)\b|\b(rps|qps)\b")
+_PER = {"second": 1, "sec": 1, "s": 1, "rps": 1, "qps": 1, "minute": 60, "min": 60, "hour": 3600, "h": 3600, "day": 86400}
+_KEPT_WORDS = re.compile(r"(?i)\bkept|\bkeep|\bttl\b|lifetime|retention|retained|\blives?\b|\bheld\b|\bstays?\b|expir")
+_MOST_WORDS = re.compile(r"(?i)at most|distinct|bounded|\bkeys\b|\bentries\b|\bat once\b|\bopen\b|\bmost\b")
+
+
+def _kept_notes(entries: list[dict], k: dict) -> list[dict]:
+    """The expected notes about a State kept collection: on its file, naming the collection (`_channels`,
+    `self._channels`) or its class, or naming nothing in particular."""
+    name, coll, cls = str(k.get("name") or "").lower(), str(k.get("coll") or "").lower(), str(k.get("cls") or "").lower()
+    out = []
+    for e in entries:
+        ex = (e.get("value") or {}).get("expected") or {}
+        if not covers(e, str(k.get("file") or "")):
+            continue
+        item = str(ex.get("item") or "").lower().strip("`")
+        sym = str(ex.get("where") or "").split("#", 1)[1].split(":")[0].lower() if "#" in str(ex.get("where") or "") else ""
+        if item in (name, coll, name.lstrip("_")) or sym in (name, cls, coll) or (not sym and item in ("", cls)):
+            out.append(e)
+    return out
+
+
+def kept_load(entries: list[dict], k: dict) -> dict:
+    """{rate_s, kept_s, most, guess} recorded for a State kept collection (only what is recorded)."""
+    load: dict = {}
+    for e in _kept_notes(entries, k):
+        for ln in ((e.get("value") or {}).get("expected") or {}).get("lines") or []:
+            words = f"{ln.get('what') or ''} {ln.get('unit') or ''}"
+            m = _RATE_WORDS.search(words)
+            if ln.get("kind") in ("count", "rate") and m and "rate_s" not in load:
+                per = next((g for g in m.groups() if g), "second").lower()
+                load["rate_s"] = float(ln["n"]) / _PER.get(per, 1)
+            elif ln.get("kind") == "time" and _KEPT_WORDS.search(words) and "kept_s" not in load:
+                load["kept_s"] = float(ln["n"]) / 1000.0
+            elif ln.get("kind") == "count" and not m and _MOST_WORDS.search(words) and "most" not in load:
+                load["most"] = float(ln["n"])
+            else:
+                continue
+            load["guess"] = load.get("guess", False) or rules.is_guess(ln, e.get("basis") or "")
+    return load
+
+
+def close_kept(rows: list[dict], entries: list[dict], timer=None) -> None:
+    """A State kept row with its numbers recorded gets `detail.load` and `detail.closed` (rules.kept_closed): how many it
+    holds, and, when a request path goes through all of it, one pass over a dict of that size timed on CodeCop's own data
+    (`timer(n) -> ms`, retention.time_pass). The lifetime read from the code stands when none is recorded."""
+    for it in rows:
+        k = (it.get("detail") or {}).get("retain")
+        if it.get("check") != "retention" or not isinstance(k, dict):
+            continue
+        load = kept_load(entries, k)
+        kept_s, kept_from = load.get("kept_s"), ""
+        if not kept_s and k.get("kept_s"):
+            kept_s, kept_from = float(k["kept_s"]), f"read from the code at {k.get('kept_at')}"
+        never = k.get("removed") == "never"
+        size = (load.get("rate_s") or 0) * (kept_s or 0)
+        pass_ms = None
+        if k.get("pass_at") and size and not never and not load.get("most"):
+            if timer is None:
+                from . import retention
+                timer = retention.time_pass
+            pass_ms = timer(size)
+        got = rules.kept_closed(load.get("rate_s"), kept_s, never, load.get("most"),
+                                f"`{k.get('pass_fn')}` going through all of it ({k.get('pass_at')})" if k.get("pass_at") else "", pass_ms, kept_from,
+                                load.get("rate_s") if k.get("pass_each") and pass_ms is not None else None)
+        if got:
+            it["detail"]["load"] = got["result"]
+            it["detail"]["closed"] = {"status": got["status"], "result": got["result"]}
+
+
+def kept_missing(rows: list[dict], entries: list[dict]) -> list[dict]:
+    """The one ask a State kept row needs while its numbers are not recorded (the same shape as missing())."""
+    out = []
+    for it in rows:
+        k = (it.get("detail") or {}).get("retain") if isinstance(it.get("detail"), dict) else it.get("retain")
+        if it.get("check") != "retention" or not isinstance(k, dict):
+            continue
+        have = kept_load(entries, k)
+        if have.get("most") or (have.get("rate_s") and (k.get("removed") == "never" or have.get("kept_s") or k.get("kept_s"))):
+            continue
+        item = str(k.get("name") or "")
+        where = f"{k.get('file')}#{k.get('cls') or k.get('add_fn')}"
+        if k.get("removed") == "never":
+            q = f"how many entries are added to `{k.get('coll')}` per second at the busiest? Nothing removes them."
+            rec = "`added per second: <number>` (or `distinct keys at most: <number>` when the keys are a fixed set)"
+        else:
+            q = f"how many entries are added to `{k.get('coll')}` per second at the busiest, and how long is each kept?"
+            rec = "`added per second: <number>`, `kept for: <number with unit>`"
+        read = [f"kept {rules.ms_words(float(k['kept_s']) * 1000)} ({k.get('kept_at')})"] if k.get("kept_s") else []
+        line = (f"No expected value: `{k.get('coll')}` ({k.get('file')}:{k.get('line')}) gets an entry per call of `{k.get('add_fn')}`. "
+                f"Ask your user: {q} Record it on item `{item}`, path `{where}`, as {rec}." + (f" Read from the code: {'; '.join(read)}." if read else ""))
+        out.append({"kind": "cache", "name": item, "file": str(k.get("file") or ""), "where": where, "ask": q, "read": read, "line": line})
+    return out

@@ -566,7 +566,7 @@ def test_connected_to_a_console_with_no_scan_the_proof_tools_stay_on_this_checko
 
         def tools(self):
             props = {"agent_name": {}, "pr_number": {}, "project": {}, "org": {}}
-            return [{"name": n, "inputSchema": {"properties": props}} for n in mcptools.NAMES]
+            return [{"name": n, "inputSchema": {"properties": props}} for n in mcptools.TOOLS]
 
         def call(self, name, args, agent):
             sent.append((name, dict(args)))

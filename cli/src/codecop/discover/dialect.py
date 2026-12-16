@@ -46,8 +46,8 @@ DRIVERS = {
         r"clickhouse-jdbc|com\.clickhouse|ru\.yandex\.clickhouse|\bclickhouse\s*=\s*[\"{]|\bclickhouse-rs\b|\bklickhouse\b|"
         r"\"@clickhouse/client(?:-web)?\"\s*:|\{:(?:ch|ecto_ch)\b", re.I),
     "sqlite": re.compile(
-        r"github\.com/mattn/go-sqlite3|modernc\.org/sqlite|gorm\.io/driver/sqlite|\baiosqlite\b|\brusqlite\b|sqlite-jdbc|"
-        r"\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bsqlite|\"(?:better-sqlite3|sqlite3|@libsql/client)\"\s*:|\blibsql[-_](?:client|experimental)\b|"
+        r"github\.com/mattn/go-sqlite3|modernc\.org/sqlite|gorm\.io/driver/sqlite|\b(?:aiosqlite|sqlite[-_]utils)\b|\brusqlite\b|sqlite-jdbc|"
+        r"\b(?:sqlx|diesel|sea-orm)\b[^\n]*\bsqlite|\"(?:(?:@[^/\s\"]+/)?(?:better-sqlite3|sqlite3)|@libsql/client)\"\s*:|\blibsql[-_](?:client|experimental)\b|"
         r"^\s*libsql\s*=|\{:(?:ecto_sqlite3|exqlite)\b", re.I | re.M),
     "mssql": re.compile(r"go-mssqldb|mssql-jdbc|\bpymssql\b|\bpyodbc\b|com\.microsoft\.sqlserver|\btiberius\b|\"(?:mssql|tedious)\"\s*:|\{:tds\b", re.I),
     "oracle": re.compile(r"\bojdbc\d*\b|\bcx_Oracle\b|\boracledb\b|github\.com/godror/godror|com\.oracle\.database", re.I),
@@ -62,7 +62,7 @@ IMPORTS = {
         ("postgres", re.compile(r"^\s*(?:import|from)\s+(?:psycopg2?|psycopg_pool|asyncpg|pg8000)\b", re.M)),
         ("mysql", re.compile(r"^\s*(?:import|from)\s+(?:pymysql|MySQLdb|aiomysql|mysql\.connector)\b", re.M)),
         ("clickhouse", re.compile(r"^\s*(?:import|from)\s+(?:clickhouse_connect|clickhouse_driver|chdb)\b", re.M)),
-        ("sqlite", re.compile(r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite|libsql_client|libsql_experimental|libsql)\b", re.M)),
+        ("sqlite", re.compile(r"^\s*(?:import|from)\s+(?:sqlite3|sqlite_utils|aiosqlite|libsql_client|libsql_experimental|libsql)\b", re.M)),
         ("mssql", re.compile(r"^\s*(?:import|from)\s+(?:pymssql|pyodbc)\b", re.M)),
         ("oracle", re.compile(r"^\s*(?:import|from)\s+(?:cx_Oracle|oracledb)\b", re.M)),
         ("mongodb", re.compile(r"^\s*(?:import|from)\s+(?:pymongo|motor|beanie|mongoengine|odmantic)\b", re.M)),
@@ -307,6 +307,13 @@ def _infer(evidence: Evidence, migrations: dict[str, int] | None = None, usage: 
     (`migrations`: engine -> DDL and .sql statements whose syntax names it). Never with ClickHouse among
     the drivers: such a project has two stores, and ClickHouse DDL is the only kind that always shows."""
     drivers = stores(evidence, usage)
+    # A bundled driver can be the actual application store even in a package shipping
+    # a server driver. Require independent import and statement evidence, with no
+    # competing usage, runtime configuration, fallback or schema.
+    if (len(drivers) > 1 and drivers <= {"sqlite", "mysql", "postgres"} and set(usage or {}) == {"sqlite"}
+            and evidence.engines("import") == {"sqlite"} and not evidence.fallbacks
+            and not (evidence.engines("orm", "config") - {"sqlite"}) and not (set(migrations or {}) - {"sqlite"})):
+        return "sqlite", "only SQLite is imported by application code and used by statements with direct engine evidence"
     if len(drivers) > 1 and "clickhouse" not in drivers and migrations:
         total = sum(migrations.values())
         engine, n = max(migrations.items(), key=lambda kv: kv[1])

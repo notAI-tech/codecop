@@ -39,12 +39,12 @@ def test_result_line_is_data_checked_against_the_schema(name, logs, ok):
 
 
 @pytest.mark.parametrize("env,repo_level,user_level,want", [
-    ({}, None, None, "snippets"),                                                   # the default
-    ({}, "functions", None, "snippets"),                                            # threat 10: a checkout cannot raise it
+    ({}, None, None, "functions"),                                                   # the default
+    ({}, "functions", "snippets", "snippets"),                                            # threat 10: a checkout cannot raise it
     ({}, "replay", None, "replay"),                                                 # ... it can lower it
     ({"CODECOP_EXEC_LEVEL": "functions"}, "snippets", None, "snippets"),
     ({"CODECOP_EXEC_LEVEL": "functions"}, None, None, "functions"),
-    ({}, None, "functions", "functions"),                                           # the user's own config raises it
+    ({}, None, "snippets", "snippets"),                                             # explicit preference
     ({"CODECOP_EXEC_LEVEL": "functions", "CODECOP_EXEC_FORK": "1"}, None, None, "replay"),   # threat 11: a fork
     ({"CODECOP_EXEC_LEVEL": "snippets", "CODECOP_EXEC_PROVE": "1"}, None, None, "replay"),
 ])
@@ -171,3 +171,36 @@ def test_render_stage_copies_no_secret_and_renders_isolated(tmp_path):
     assert sorted(map(str, keep)) == ["package.json", "pnpm-lock.yaml", "src/App.tsx"]
     args = " ".join(container_args("docker", settings(), "v"))
     assert all(a in args for a in ("--network none", "--read-only", "--cap-drop ALL", "--user 1000:1000", "no-new-privileges"))
+
+
+def test_observation_preserves_unicode_in_bounded_printable_text():
+    value = ["a\u00a0b", "👨\u200d👦", "\u009b31m", "\u2028", r"\u009b"]
+    data = {"old": {"text": json.dumps(value, ensure_ascii=False)}}
+    doc = X.read_result(_line({**GOOD, "data": data}), NONCE, 64 << 10)
+    text = doc["data"]["old"]["text"]
+    assert text.isprintable() and json.loads(text) == value
+    data["old"]["text"] = "\u009b" * (X.MAX_TEXT // 6 + 1)
+    assert X.read_result(_line({**GOOD, "data": data}), NONCE, 64 << 10) is None
+
+
+@pytest.mark.sandbox
+@pytest.mark.parametrize("port", [0, 10001])
+def test_offline_ipv6_capability_probe(tmp_path, port):
+    if not X.runtime():
+        pytest.skip("no container runtime")
+    snippet = f"""
+import socket
+with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+    try:
+        sock.bind(('::1', {port}))
+    except OSError:
+        pass
+    else:
+        raise AssertionError('unexpected loopback bind')
+"""
+    result = X.Exec(tmp_path, tmp_path / "out").run(
+        op="probe", plan={}, snippet=snippet, imports=[], purpose="exec")
+    if port:
+        assert result["code"] == "audit"
+    else:
+        assert result["ok"] and not result["ran"]["audit"]["network_calls"]

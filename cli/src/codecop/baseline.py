@@ -33,7 +33,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from . import optionals
+from . import baseline_lists, optionals
 
 FILE = "baseline.json"
 SCHEMA_VERSION = 1
@@ -58,7 +58,7 @@ DEFAULTS = {
     "time_low": "2000-01-01 00:00:00",     # a lower time bound: every generated row is after it
     "time_high": "2099-01-01 00:00:00",    # an upper time bound: every generated row is before it
     "usage_definitions": True,             # a table the repository never defines, assembled from the statements that use it
-    "usage_engines": "clickhouse,postgres",   # ... for these engines (comma-separated): usageschema.py
+    "usage_engines": "clickhouse,postgres,sqlite",   # ... for these engines (comma-separated): usageschema.py
     "plan_repair_rounds": 24,  # repairs of the assembled schema or a stand-in per statement that does not plan (planrepair.py; 0 = off)
 }
 # The reasons a statement of the engine is not measured by the pass, in the report's wording (the shared list in
@@ -203,14 +203,17 @@ def fragment_ctes(inventory: dict) -> dict[str, set[str]]:
             for k in {str(d), str(d.parent)}:
                 out.setdefault(k, set()).update(cte_names(s.get("sql") or ""))
     return out
-SYSTEM_READ = re.compile(r"\b(?:system\.\w+|information_schema\.\w+|pg_catalog\.\w+|pg_\w+|sqlite_master|sqlite_schema)\b", re.I)
+SYSTEM_READ = re.compile(r"\b(?:system\.\w+|information_schema\.\w+|pg_catalog\.\w+|pg_\w+|sqlite_(?:temp_)?(?:master|schema))\b", re.I)
 
 
 def system_table(name: str, engine: str) -> bool:
     """A table of the server's own catalog: it exists in every sandbox, no definition is built for it."""
     n = re.sub(r"[`\"\[\]]", "", name or "").lower()
+    if engine == "sqlite":
+        from .definitions import sqlite_catalog
+        return sqlite_catalog(n)
     return n.startswith(("system.", "information_schema.", "pg_catalog.")) or n.split(".")[-1].startswith("pg_") \
-        or n in ("sqlite_master", "sqlite_schema") or (engine == "clickhouse" and n in ("numbers", "one", "zeros"))
+        or (engine == "clickhouse" and n in ("numbers", "one", "zeros"))
 
 
 def _rank_site(s: dict) -> tuple:
@@ -226,6 +229,41 @@ NUM_TYPE = re.compile(r"^(?:u?int\d*|integer|bigint|smallint|serial\w*|numeric|d
                       re.I)
 
 
+def _numeric_operands(sql: str) -> str:
+    """Bind plain ORM values in numeric SQL expression positions, never identifiers or opaque predicates.
+
+    SQLite coerces arithmetic to numbers but compares a range over an expression with no column affinity.
+    Supply numeric parameters on both sides. Keep the original SQL spelling (including date format strings).
+    """
+    import sqlglot
+    from sqlglot import exp
+
+    if "cc_numeric_" in sql:
+        return sql
+    marks = list(re.finditer(r"«(-?)([A-Za-z_]\w*)»", sql))
+    if not marks:
+        return sql
+    masked = sql
+    for m in reversed(marks):
+        masked = masked[:m.start()] + f":cc_numeric_{m.start()}" + masked[m.end():]
+    try:
+        tree = sqlglot.parse_one(masked, read="sqlite")
+    except (sqlglot.errors.SqlglotError, IndexError, TypeError, RecursionError, ValueError):
+        return sql
+    arithmetic = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
+    numeric = set()
+    for arg in tree.find_all(exp.Placeholder):
+        parent = arg.parent
+        if isinstance(parent, arithmetic) or (isinstance(parent, exp.Between) and arg.arg_key in ("low", "high")
+                                              and isinstance(parent.this.unnest(), arithmetic)):
+            numeric.add(arg.name)
+    for m in reversed(marks):
+        name = f"cc_numeric_{m.start()}"
+        if name in numeric:
+            sql = sql[:m.start()] + m[1] + "{" + name + ":integer}" + sql[m.end():]
+    return sql
+
+
 def text_of(site: dict, engine: str, cfg: dict) -> tuple[str | None, list[str], str]:
     """The statement as the sandbox runs it, with placeholders as the code writes them (`$n`, `?`, `{name:Type}`):
     (sql, notes, why_not). A statement read from a SQL file is fixed text like a literal."""
@@ -234,6 +272,11 @@ def text_of(site: dict, engine: str, cfg: dict) -> tuple[str | None, list[str], 
     if s.get("resolution") in ("file", "unresolved", None, "") and (s.get("sql") or "").strip():
         s["resolution"] = "literal"
     sql, notes, why = member_text(s, engine, int(cfg["limit_value"]), lists=True)
+    if sql is None and engine == "sqlite" and s.get("resolution") == "orm" and "«" in (s.get("sql") or ""):
+        numeric = _numeric_operands(s["sql"])
+        if numeric != s["sql"]:
+            sql, notes, why = member_text({**s, "sql": numeric}, engine, int(cfg["limit_value"]), lists=True)
+            notes.append("integer stand-ins for arithmetic operands in the ORM expression")
     if sql is None:
         return None, notes, why
     if re.search(r"\{\{|\{%|\$\{", sql):
@@ -354,10 +397,9 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
     with it (`stand_in_type` when not) and tries other types. `known(table, column)`: the values the repository names for
     a text column (knownvalues.for_parameter): an equality or IN list on it takes those, never a made-up `column_1`."""
     from . import typedparams as TP
-    if engine == "sqlite":
-        return _typed_sql_sqlite(sql, tables, types_by_table, cfg)
     cols = {t: dict(types_by_table.get(t) or {}) for t in tables}
     b = TP.bind(sql, engine, cols)
+    positions = baseline_lists.bind_positions(b, PARAM_TOKEN)
     params: dict[str, dict] = {}
     final_type: dict[str, str] = {}
     for name, raw in b.params.items():
@@ -367,7 +409,7 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
         through = b.through.get(name, "")
         listed = typ.startswith("Array(") or typ.endswith("[]")
         scalar_t = _scalar(typ)
-        if engine == "postgres":
+        if engine in ("postgres", "sqlite"):
             ptype = _pg_param_type(scalar_t) + ("[]" if listed else "")
         else:
             ptype = typ if b.basis.get(name) == "declared" else _ch_param_type(typ)
@@ -401,12 +443,13 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
             col_t = (types_by_table.get(table) or {}).get(column) or ""
             if re.search(r"\buuid\b", col_t, re.I) and not re.search(r"\buuid\b", scalar_t, re.I):
                 scalar_t = "UUID"           # toString(uuid_col) = ?: text that is one of the column's values
+            position = positions.get(name, 1) if op == "in" else 1
             value = _value(engine, scalar_t, column or name,
-                           op if op not in ("in", "not in", "set", "value") else ("!=" if op == "not in" else "="), cfg, 1)
+                           op if op not in ("in", "not in", "set", "value") else ("!=" if op == "not in" else "="), cfg, position)
             named = known(table, column) if known and column and op in ("=", "==", "in") and isinstance(value, str) \
-                and value == f"{column}_1" else []
+                and value == f"{column}_{position}" else []
             if named:
-                value = named[0]
+                value = named[(position - 1) % len(named)]
         else:
             value = raw             # typedparams' neutral value of the type
             if isinstance(value, bool):
@@ -438,6 +481,8 @@ def typed_sql(sql: str, tables: list[str], types_by_table: dict[str, dict[str, s
         params[name] = {"type": ptype, "column": column, "table": table, "op": op, "value": value,
                         **({"values": values} if listed else {})}
     text = PARAM_TOKEN.sub(lambda m: "{" + f"{m.group(1)}:{final_type[m.group(1)]}" + "}" if m.group(1) in final_type else m.group(0), b.sql)
+    if engine == "sqlite":
+        return _typed_sql_sqlite(text, params, cfg)
     if engine == "postgres":
         # `INTERVAL $1`: a parameter is no interval literal (`INTERVAL CAST(...)` is a syntax error); written as a cast
         def interval(m: re.Match) -> str:
@@ -456,17 +501,20 @@ UNIT_LEFT = re.compile(r"(?:\btoInterval\s*\(\s*[^,()]+,|\bINTERVAL\s+[^\s,()]+|
                        r"date_?sub|dateSub|timestamp_?add|timestamp_?sub|age)\s*\()\s*$", re.I)
 
 
-def _typed_sql_sqlite(sql: str, tables: list[str], types_by_table: dict[str, dict[str, str]], cfg: dict) -> tuple[str | None, dict, str]:
-    """SQLite: the same typing; every parameter is TEXT or INTEGER."""
-    text, params, why = typed_sql(sql, tables, types_by_table, "postgres", cfg)
-    if text is None:
-        return text, params, why
+def _typed_sql_sqlite(text: str, params: dict, cfg: dict) -> tuple[str, dict, str]:
+    """Keep SQLite scalar binds intact, including IN (:name), which PostgreSQL rewrites to ANY."""
+    if params and "json_" in text.lower():
+        from .sqlite_json import iterator_parameters
+        for name in iterator_parameters(PARAM_TOKEN.sub(r":\1", text)):
+            if name in params and params[name]["op"] == "stand_in":
+                size = max(1, int(cfg["in_list_size"]))
+                params[name].update(type="TEXT", value=json.dumps(list(range(1, size + 1))))
     for v in params.values():
         v["type"] = "INTEGER" if NUM_TYPE.match(_scalar(v["type"])) else "TEXT"
         if isinstance(v["value"], str) and v["value"] == "true":
             v["value"] = 1
     return PARAM_TOKEN.sub(lambda m: "{" + f"{m.group(1)}:{params[m.group(1)]['type']}" + "}" if m.group(1) in params else m.group(0),
-                           text), params, why
+                           text), params, ""
 
 
 # ---------------------------------------------------------------------------- ORM expressions left in a translation
@@ -593,6 +641,28 @@ PG_RESERVED = {"user", "order", "group", "end", "table", "column", "check", "def
                "references", "primary", "foreign", "unique", "constraint", "current_user", "session_user", "user_role"}
 
 
+def _quote_orm_fields(sql: str, tables: list[str], columns: dict) -> str:
+    """ORMs quote conflicting identifiers. Quote only known qualified fields in the translated SQL."""
+    import sqlglot
+    from sqlglot.tokens import TokenType
+
+    keywords = PG_RESERVED | {"index", "values", "join", "transaction", "set", "add", "delete", "update", "insert",
+                              "on", "as", "distinct", "in", "between", "not", "or", "and", "null", "cast", "is", "into",
+                              "returning", "having", "union", "create", "drop", "alter", "exists", "then", "else"}
+    wanted = {t: keywords.intersection(columns.get(t, {})) for t in tables}
+    if not any(wanted.values()):
+        return sql
+    try:
+        tokens = sqlglot.tokenize(sql, read="sqlite")
+    except sqlglot.errors.TokenError:
+        return sql
+    for owner, dot, field in reversed(list(zip(tokens, tokens[1:], tokens[2:]))):
+        if (dot.token_type == TokenType.DOT and field.text.lower() in wanted.get(owner.text.lower(), ())
+                and sql[field.start:field.end + 1] == field.text):
+            sql = sql[:field.start] + '"' + field.text + '"' + sql[field.end + 1:]
+    return sql
+
+
 def quote_reserved(sql: str, tables: list[str]) -> str:
     """PostgreSQL: a table whose name is a reserved word (`user`, `order`, `group`) written bare, as an ORM translation
     leaves it (`FROM user WHERE user.id = $1`), quoted the way the ORM sends it (`FROM "user" WHERE "user".id = $1`)."""
@@ -704,7 +774,9 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         for t in g["site"].get("tables") or []:
             readers.setdefault(_bare(t), []).append(g["site"].get("file") or "")
     table_names = {_bare(str(t.get("name") or "")) for t in inventory.get("tables") or []}
-    views = {_bare(v["name"]) for v in inventory.get("views") or []} - table_names
+    from .sqlite_views import ViewGraph
+    view_graph = ViewGraph(inventory.get("views") or [], loaded, table_names) if engine == "sqlite" else None
+    views = set(view_graph.views) if view_graph else {_bare(v["name"]) for v in inventory.get("views") or []} - table_names
     added: dict[str, dict] = {}
     types_cache: dict[str, dict[str, str]] = {}
     out: list[dict] = []
@@ -743,16 +815,25 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         if not tables and SYSTEM_READ.search(site.get("sql") or ""):
             tables = []         # reads only the server's own catalog: runs in the sandbox as it is
         elif not tables:
-            entry.update(state="not_measured", reason="no_table_definition", detail="the statement names no table")
+            dynamic = "«" in (site.get("sql") or "")
+            entry.update(state="not_measured", reason="run_time_parts_in_text" if dynamic else "no_table_definition",
+                         detail="the statement has unresolved run-time parts" if dynamic else "no base table identified")
             doc["statements"].append(entry)
             continue
         on_view = [t for t in tables if t in views]
+        view_order = []
         if on_view:
-            # a view the repository defines: a definition, not a table to find; the sandbox builds tables only
-            entry.update(state="not_measured", reason="reads_a_view", tables=on_view,
-                         detail=f"reads the view {', '.join(on_view[:4])} the repository defines")
-            doc["statements"].append(entry)
-            continue
+            resolved = view_graph.resolve(on_view) if view_graph else None
+            if not resolved:
+                entry.update(state="not_measured", reason="reads_a_view", tables=on_view,
+                             detail=f"cannot resolve current view definitions for {', '.join(on_view[:4])}")
+                doc["statements"].append(entry)
+                continue
+            physical, view_order = resolved
+            raw_tables = [t for t in raw_tables if _bare(t) not in views] + physical
+            tables = list(dict.fromkeys(_bare(t) for t in raw_tables))
+            entry["views"] = view_order
+            inferred_notes.append("SQLite views: " + ", ".join(f"{n} ({view_graph.views[n]['at']})" for n in view_order))
         defs: dict[str, dict] = {}
         lacking = []
         for raw in raw_tables:
@@ -779,8 +860,11 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             if t not in types_cache:
                 types_cache[t] = column_types(d, engine, facts)
         site, all_notes = optionals.all_value_form(site, inventory)
-        sql, notes, why = text_of(orm_parts(site, tables, types_cache), engine, cfg)
-        notes = list(notes) + all_notes
+        runnable, list_notes = baseline_lists.joined_values(site, tables, types_cache)
+        sql, notes, why = text_of(orm_parts(runnable, tables, types_cache), engine, cfg)
+        notes = list(notes) + all_notes + list_notes
+        if sql is not None and engine == "sqlite" and site.get("resolution") == "orm":
+            sql = _quote_orm_fields(sql, tables, types_cache)
         if sql is not None and engine == "postgres":
             sql = quote_reserved(sql, tables)
         if sql is None:
@@ -799,6 +883,8 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         if listed:
             notes.append(f"list parameter{'s' if len(listed) > 1 else ''} {', '.join(listed)} run with "
                          f"{max(len(params[k]['values']) for k in listed)} values each (setting [baseline] in_list_size)")
+        if view_order:
+            view_graph.attach(view_order, defs)
         f = label(h)
         prior = gate.get(f)
         if prior and prior.get("fingerprint") == _fingerprint(sql_t, defs) and not prior.get("ok"):
@@ -831,7 +917,8 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
         doc["skipped"][sid] = why
     doc["by_reason"] = dict(Counter(e.get("reason") or e.get("state") for e in doc["statements"]
                                     if e.get("state") not in ("candidate",)) + Counter(skipped.values()))
-    if not out:
+    reconstructed = [c for c in rank.get("candidates") or [] if c.get("reconstruction")] if engine == "sqlite" else []
+    if not out and not reconstructed:
         return rank, profile, doc
     # definitions, then the data: the catalog's description for pulled tables (catalog_profile), the columns alone otherwise
     rank["table_definitions"] = list(rank.get("table_definitions") or []) + [added[t] for t in sorted(added)]
@@ -864,8 +951,39 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             if prof_t.get("columns"):
                 profile.setdefault("tables", []).append(prof_t)
                 by_table[t] = prof_t
+    if engine == "sqlite":
+        from .sqlite_fixtures import fit_windows
+        for n, definition in loaded.items():
+            if n not in types_cache and by_table.get(n, {}).get("basis") == "schema only, no agent":
+                types_cache[n] = column_types(definition, engine, facts)
+        doc["fixture_windows"] = fit_windows(by_table, rank.get("candidates") or [], types_cache)
+    if reconstructed:
+        # These statements may have had no SQL at discovery time, or arrived after a table was profiled.
+        # Give them matching rows even in the schema-only path, without changing their actual bind values.
+        from . import profile as profile_mod, sqlite_json
+        profile_mod.rule_fixtures(profile, {**rank, "candidates": reconstructed})
+        # A parameterized read can still have literal filters and compound joins. Use the
+        # same pairing as direct SQL, with a small sample to avoid a large synthetic fanout.
+        for c in reconstructed:
+            names = [_bare(x) for x in c.get("tables") or []]
+            if not names or not all(by_table.get(n, {}).get("basis") == "schema only, no agent" for n in names):
+                continue
+            _fixtures({**c, "_column_types": types_cache}, {n: by_table[n] for n in names},
+                      {**lcfg, "fixture_share": 0, "fixture_min_rows": 4})
+        queries = {"call_sites": [{"engine": "sqlite", "sql": PARAM_TOKEN.sub(r":\1", c["baseline_sql"]),
+                                   "tables": c["tables"]} for c in reconstructed]}
+        for name, table in by_table.items():
+            if table.get("basis") != "schema only, no agent":
+                continue
+            docs = sqlite_json.columns(queries, name)
+            for col in table.get("columns", []):
+                field = col["name"].lower()
+                if field in docs and col.get("kind") == "text":
+                    col.pop("avg_len", None)
+                    col.update(kind="categorical", values=sqlite_json.samples([], docs[field]),
+                               source="schema only: JSON function in reconstructed SQL")
     for cand in out:
-        _fixtures(cand, by_table, lcfg)
+        _fixtures(cand, by_table, lcfg, sqlite=engine == "sqlite")
         cand.pop("baseline_params", None)
         cand.pop("_column_types", None)
     rank["candidates"] = list(rank.get("candidates") or []) + out
@@ -895,7 +1013,7 @@ def literal_in_extras(sql: str, by_table: dict, tables: list[str]) -> list[tuple
     aliases = TP.tables_of(sql)
     out = []
     for m in LITERAL_IN_LIST.finditer(sql):
-        if m.group("col").split(".")[-1].strip('`" ').lower() in _NOT_COL:
+        if m.group("col").split(".")[-1].strip().lower() in _NOT_COL:
             continue
         own = _owner(m.group("col"), aliases, by_table, tables)
         if not own:
@@ -957,7 +1075,7 @@ def null_columns(sql: str, by_table: dict, tables: list[str]) -> list[tuple[str,
     for m in IS_NULL.finditer(sql):
         parts = [p.strip('`" ') for p in m.group("col").split(".")]
         col = parts[-1]
-        if col.lower() in _NOT_COL:
+        if m.group("col").split(".")[-1].strip().lower() in _NOT_COL:
             continue
         want = [aliases.get(parts[0].lower(), parts[0].lower())] if len(parts) > 1 else tables
         owners = [_bare(t) for t in want if any((c.get("name") or "").lower() == col.lower()
@@ -978,7 +1096,7 @@ def literal_equalities(sql: str, by_table: dict, tables: list[str]) -> list[tupl
         for m in rx.finditer(sql):
             parts = [p.strip('`" ') for p in m.group("col").split(".")]
             col = parts[-1]
-            if col.lower() in _NOT_COL:
+            if m.group("col").split(".")[-1].strip().lower() in _NOT_COL:
                 continue
             want = [aliases.get(parts[0].lower(), parts[0].lower())] if len(parts) > 1 else tables
             owners = []
@@ -1017,9 +1135,16 @@ def fits(value, col_type: str) -> bool:
     return True
 
 
-def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
+def _fixtures(cand: dict, by_table: dict, lcfg: dict, *, sqlite: bool = False) -> None:
     """The equality values of the statement on a few rows of the table each filters, so it selects rows."""
     per: dict[str, list[dict]] = {}
+    reused = set()
+    if cand.get("reconstruction"):
+        for t, table in by_table.items():
+            existing = next((f for f in table.get("fixtures") or [] if f.get("id") == cand["finding"]), None)
+            if existing:
+                per[t] = existing["values"]
+                reused.add(t)
     for name, p in (cand.get("baseline_params") or {}).items():
         if p.get("op") not in ("=", "==", "in") or not p.get("column") or not p.get("table"):
             continue
@@ -1048,12 +1173,21 @@ def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
         if not fits(value, ((cand.get("_column_types") or {}).get(t) or {}).get(col.lower(), "")):
             continue
         per.setdefault(t, []).append({"column": col, "value": value})
+    if sqlite or cand.get("reconstruction"):
+        from .sqlite_fixtures import search_terms
+        relevant = {_bare(t): by_table[_bare(t)] for t in cand["tables"] if _bare(t) in by_table}
+        for t, col, term in search_terms(cand["baseline_sql"], cand.get("params") or {}, relevant):
+            if not any(v["column"] == col for v in per.get(t, [])) and fits(term, cand["_column_types"].get(t, {}).get(col.lower(), "")):
+                per.setdefault(t, []).append({"column": col, "value": term})
     # `JOIN b ON b.a_id = a.id`: the fixture rows of the two tables hold one key value, or the join pairs none of them
     for (t1, c1), (t2, c2) in join_pairs(cand.get("baseline_sql") or "", by_table, [_bare(x) for x in cand.get("tables") or []]):
         types1 = ((cand.get("_column_types") or {}).get(t1) or {}).get(c1.lower(), "")
         have = next((v["value"] for v in per.get(t1, []) if v["column"].lower() == c1.lower()), None)
         have = have if have is not None else next((v["value"] for v in per.get(t2, []) if v["column"].lower() == c2.lower()), None)
         value = have if have is not None else _join_value(types1 or ((cand.get("_column_types") or {}).get(t2) or {}).get(c2.lower(), ""))
+        if cand.get("reconstruction") and have is None and value == "codecop-join-1":
+            # A different text key per scenario prevents unrelated joins and collisions on compound keys.
+            value = "codecop-join-" + cand["finding"]
         for t, c in ((t1, c1), (t2, c2)):
             spec = next((x for x in by_table[t].get("columns") or [] if (x.get("name") or "").lower() == c.lower()), None)
             if (spec or {}).get("kind") == "unique":
@@ -1075,6 +1209,8 @@ def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
         if spec is not None and SOFT_DELETE.search(col):
             spec["null_fraction"] = max(float(spec.get("null_fraction") or 0), 0.9)
     for t, values in per.items():
+        if t in reused:
+            continue
         by_table[t].setdefault("fixtures", []).append({"id": cand["finding"], "values": values, "share": float(lcfg["fixture_share"]),
                                                        "min_rows": int(lcfg["fixture_min_rows"]),
                                                        "basis": "baseline pass: the statement's parameter values on a few rows"})
@@ -1082,23 +1218,28 @@ def _fixtures(cand: dict, by_table: dict, lcfg: dict) -> None:
     # statement's other values, so the list selects more than one value's rows; a list parameter's other values likewise
     extras = [(t, col, more[:IN_EXTRA_VALUES]) for t, col, more in
               literal_in_extras(cand.get("baseline_sql") or "", by_table, [_bare(x) for x in cand.get("tables") or []])]
-    for p in (cand.get("baseline_params") or {}).values():
-        t = _bare(p.get("table") or "")
-        if p.get("op") == "in" and len(p.get("values") or []) > 1 and t in by_table:
-            # a unique column too: the generator's numbering need not hold these values (measured: a uuid key held only
-            # the first); the load keeps one row per value (ON CONFLICT DO NOTHING)
-            spec = next((c for c in by_table[t].get("columns") or [] if c.get("name", "").lower() == p["column"].lower()), None)
-            extras.append((t, (spec or {}).get("name") or p["column"], p["values"][1:]))
+    for param, more in baseline_lists.extra_values(cand, PARAM_TOKEN):
+        t = _bare(param["table"])
+        if t not in by_table:
+            continue
+        # A bind's column is normalized, but fixture names must match the actual DDL.
+        col = next((c["name"] for c in by_table[t].get("columns") or [] if c["name"].lower() == param["column"].lower()), None)
+        if col:
+            extras.append((t, col, more))
     i = 1
     for t, col, more in extras:
         base_values = per.get(t) or []
+        # Keep the combined size of the additional fixtures bounded by the request,
+        # with at least one matching row per key. Large lists must not crowd out other queries.
+        share = float(lcfg["fixture_share"]) / max(1, len(more))
+        rows = max(1, int(lcfg["fixture_min_rows"]) // max(1, len(more)))
         for v in more:
             i += 1
             if not fits(v, ((cand.get("_column_types") or {}).get(t) or {}).get(col.lower(), "")):
                 continue
             vals = [x for x in base_values if x["column"].lower() != col.lower()] + [{"column": col, "value": v}]
             by_table[t].setdefault("fixtures", []).append({"id": f"{cand['finding']}#{i}", "values": vals,
-                                                           "share": float(lcfg["fixture_share"]), "min_rows": int(lcfg["fixture_min_rows"]),
+                                                           "share": share, "min_rows": rows,
                                                            "basis": "baseline pass: another value of the statement's IN list"})
 
 
@@ -1170,7 +1311,7 @@ def plan_marks(doc: dict | None) -> dict[str, dict]:
 NEXT_STEP = {"table_not_pulled": "pull_its_database", "table_in_other_database": "pull_its_database",
              "column": "update_definition", "piece": "attach_piece_to_statement", "template_text": "none_codecop_side",
              "stand_in_type": "typed_parameters", "parameter_not_typed": "typed_parameters", "run_time_parts_in_text": "statement_families",
-             "no_statement_text": "statement_families", "does_not_parse": "none_codecop_side", "no_table_definition": "pull_its_database",
+             "no_statement_text": "statement_families", "does_not_parse": "none_codecop_side", "no_table_definition": "check_statement_context",
              "other": "none_codecop_side"}
 
 
@@ -1183,7 +1324,7 @@ def unjudged(doc: dict | None) -> list[dict]:
             continue            # a family's variant: the family's roll-up says what happened to its site
         reason = "does_not_plan" if e["state"] == "does_not_plan" and e.get("reason") != "table_not_pulled" else (e.get("reason") or "does_not_plan")
         # the shared vocabulary's codes (coverage_reasons.py)
-        reason = {"run_time_parts_in_text": "run_time_parts", "no_table_definition": "table_not_pulled"}.get(reason, reason)
+        reason = {"run_time_parts_in_text": "run_time_parts", "no_table_definition": "no_base_table"}.get(reason, reason)
         cls = e.get("error_class") or e.get("reason") or "other"
         for sid in e.get("site_ids") or []:
             out.append({"id": sid, "state": "not_judged", "reason": reason, "from": "sandbox" if e["state"] == "does_not_plan" else "run",

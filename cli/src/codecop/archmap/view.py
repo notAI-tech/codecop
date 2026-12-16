@@ -742,12 +742,13 @@ def write(m: Map, out: Path, chunk_bytes: int = CHUNK_BYTES, built_at: str = "",
     differs_at = {t.get("at") for t in values if (recs[t["id"]].get("summary") or {}).get("differs")}
     said_at = {t.get("at"): vid[t["id"]] for t in values if (recs[t["id"]].get("summary") or {}).get("says")}
     reasons: dict[str, int] = defaultdict(int)
-    pages_out, nblocks, ncalc, lined = [], 0, 0, 0
+    pages_out, nblocks, ncalc, lined, drafts = [], 0, 0, 0, 0
     for pg in comp.get("pages") or []:
         rows_ = []
         for bl in pg["blocks"]:
             sm = bl.get("summary") or {}
             calc = bool(bl.get("calc"))         # calculated: shown with its line; plain (rows as stored): counted and folded
+            draft = bool(sm.get("says") and (sm.get("unchecked") or "own code" not in (sm.get("check") or [])))
             code = "" if sm.get("says") else str(bl.get("why") or "")
             said = code[6:] if code.startswith("says: ") else str(bl.get("refuted") or "") if code == "refuted" else ""
             why = NOT_TRACED.get(code, code) if code in NOT_TRACED else "records do not say how it is calculated" if said else code
@@ -761,7 +762,7 @@ def write(m: Map, out: Path, chunk_bytes: int = CHUNK_BYTES, built_at: str = "",
             rows_.append({"n": bl["name"], "k": bl["kind"], "at": bl.get("at") or "", "says": sm.get("says") or "", "cites": cites, "why": why,
                           "r": [eid[x] for x in (bl.get("routes") or [])[:6] if x in eid], **({"v": lead} if lead is not None else {}),
                           **({"dif": 1} if any(c in differs_at for c in cites) else {}), **({"h": 1} if bl.get("handed") else {}),
-                          **({"u": str(sm["unchecked"])} if sm.get("unchecked") else {}),
+                          **({"u": str(sm.get("unchecked") or "No source check recorded")} if draft else {}),
                           **({"ca": [[str(x.get("expr") or "")[:160], str(x.get("at") or "")] for x in bl["client"][:4]]} if calc and bl.get("client") else {}),
                           **({"fa": [f"{k} {v}" for k, v in list((bl.get("field_at") or {}).items())[:6]]} if calc and bl.get("field_at") else {}), **({"ra": str(bl["refuted_at"])} if bl.get("refuted_at") and not sm.get("says") else {}),
                           **({"said": said} if said else {}), **({"c": 1} if calc else {}), **({"sh": sm["short"]} if sm.get("short") else {}),
@@ -769,15 +770,17 @@ def write(m: Map, out: Path, chunk_bytes: int = CHUNK_BYTES, built_at: str = "",
                           **({"f": fields} if fields else {})})
             nblocks += 1
             ncalc += calc
-            lined += calc and bool(sm.get("says"))
+            lined += calc and bool(sm.get("says")) and not draft
+            drafts += calc and draft
         pe = things.get(pg["page"]) or {}
         nc = sum(1 for r in rows_ if r.get("c"))
         pages_out.append({"id": eid.get(pg["page"]), "n": pg["name"], "from": pg["name_from"],
                           "route": str((pe.get("trigger") or {}).get("route") or ""), "blocks": rows_, "nc": nc, "np": len(rows_) - nc,
+                          "drafts": sum(1 for r in rows_ if r.get("c") and r.get("u")),
                           "nt": sum(1 for r in rows_ if r.get("c") and not r["says"]), **({"dif": 1} if any(r.get("dif") for r in rows_) else {})})
     logic["pages"] = pages_out
     logic["pcov"] = {"pages": (comp.get("stats") or {}).get("pages", 0), "read": (comp.get("stats") or {}).get("pages_read", 0),
-                     "blocks": nblocks, "calc": ncalc, "lined": lined, "plain": nblocks - ncalc,
+                     "blocks": nblocks, "calc": ncalc, "lined": lined, "drafts": drafts, "plain": nblocks - ncalc,
                      "not": dict(sorted(reasons.items(), key=lambda kv: -kv[1]))}
 
     areas_out = _areas(m, eid, rix)

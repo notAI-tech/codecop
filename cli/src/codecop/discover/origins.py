@@ -678,7 +678,7 @@ class Python(Lang):
         self.imported_files: set[str] = set()
         self._mod_cache: dict[tuple[str, str, int], str | None] = {}
         self.prefixes: dict[tuple[str, str], str] = {}             # (file, router variable) -> path prefix
-        self.mounts: list[tuple[str, str, str, str]] = []           # (file, parent variable, child reference, prefix)
+        self.mounts: list[tuple[str, str, str, str, bool]] = []           # (file, parent variable, child reference, prefix)
         self.routed: list[tuple[Entry, str, str]] = []              # decorator routes: (entry, file, router variable)
         self.instances: dict[str, dict[str, str]] = defaultdict(dict)          # file -> module variable -> class or "call:f"
         self.attrs: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)  # (file, class) -> self attribute -> same
@@ -699,7 +699,7 @@ class Python(Lang):
     SUPER_KW_RE = re.compile(rb"super\(\)\.__init__\(((?:[^()]|\([^()]*\))*)\)")
     PREFIX_RE = re.compile(rb"(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(?:\w+\.)?(?:APIRouter|Blueprint|Router|RouteTableDef)\(([^)]*)\)")
     # FastAPI `api.include_router(users.router, prefix="/users")`, Flask `app.register_blueprint(bp, url_prefix="/x")`
-    MOUNT_RE = re.compile(rb"(?m)^[ \t]*(\w+)\.(?:include_router|register_blueprint)\([ \t]*([\w.]+)([^)]*)\)")
+    MOUNT_RE = re.compile(rb"(?m)^[ \t]*(\w+)\.(?:include_router|register_blueprint)\(\s*([\w.]+)([^)]*)\)")
 
     def _settings_entries(self, rel: str, src: bytes, mod: Fn) -> None:
         """`"context_processors": ["app.module.fn", ...]` in a settings file: the framework calls each function it names
@@ -746,8 +746,10 @@ class Python(Lang):
                 self.prefixes[(rel, m.group(1).decode())] = _unquote(pm.group(1).decode())
         if not is_test_file:
             for m in self.MOUNT_RE.finditer(src):
-                pm = re.search(rb"(?:url_)?prefix\s*=\s*([\"'][^\"']*[\"'])", m.group(3))
-                self.mounts.append((rel, m.group(1).decode(), m.group(2).decode(), _unquote(pm.group(1).decode()) if pm else ""))
+                pm = re.search(rb"(?:url_)?prefix\s*=\s*([^,]+)", m.group(3))
+                self.mounts.append((rel, m.group(1).decode(), m.group(2).decode(),
+                                    pm.group(1).decode("utf-8", "replace").strip() if pm else "",
+                                    bool(pm and pm.group().startswith(b"url_prefix"))))
         if self.settings_lists and not is_test_file:
             self._settings_entries(rel, src, mod)
         class_rules: dict[int, tuple[dict, str]] = {}
@@ -1755,7 +1757,20 @@ class Python(Lang):
         """A router mounted into another (`include_router`, `register_blueprint`): its routes get the parent's prefixes.
         A router mounted twice keeps its own name."""
         parents: dict[tuple[str, str], list] = defaultdict(list)
-        for rel, parent, ref, prefix in self.mounts:
+        for rel, parent, ref, expression, override in self.mounts:
+            prefix = ""
+            if expression:
+                # Only use an unambiguous literal or constant from the imported settings module.
+                scope, _, field = expression.rpartition(".")
+                source = rel
+                if scope:
+                    imp = self.imports.get(rel, {}).get(scope)
+                    source = self.module_file(rel, imp[0], imp[2]) if imp else None
+                literal = expression.startswith(('"', "'"))
+                if literal or (source and (self.ix.consts.lookup("python", source, field) or (None,))[0] == source):
+                    value, known = self.ix.consts.eval("python", source or rel, expression)
+                    if known:
+                        prefix = value
             head, _, var = ref.rpartition(".")
             imports = self.imports.get(rel, {})
             if not head and ref not in imports:
@@ -1770,7 +1785,12 @@ class Python(Lang):
                 else:
                     child = (self.module_file(rel, module, level), attr or "")
             if child[0] and child[1]:
-                parents[child].append(((rel, parent), prefix))
+                parents[child].append(((rel, parent), prefix, override))
+
+        def declared(key):
+            # Flask registration may override the blueprint's declared prefix.
+            mounts = parents.get(key, ())
+            return "" if len(mounts) == 1 and mounts[0][2] else self.prefixes.get(key, "")
 
         def mount(key: tuple, depth: int = 0) -> str | None:
             ps = parents.get(key)
@@ -1779,12 +1799,18 @@ class Python(Lang):
             if len(ps) > 1 or depth > 6:
                 return None
             up = mount(ps[0][0], depth + 1)
-            return None if up is None else _join_path(_join_path(up, self.prefixes.get(ps[0][0], "")), ps[0][1])
+            return None if up is None else _join_path(_join_path(up, declared(ps[0][0])), ps[0][1])
 
         for e, rel, var in self.routed:
-            pre = mount((rel, var))
-            if pre:
-                e.name = _http_name(e.method, _join_path(pre, _join_path(self.prefixes.get((rel, var), ""), e.path)))
+            key = (rel, var)
+            # A blueprint is often defined in a package and imported into its route modules.
+            imp = self.imports.get(rel, {}).get(var)
+            if imp and imp[1]:
+                key = (self.module_file(rel, imp[0], imp[2]), imp[1])
+            pre = mount(key)
+            local = declared(key)
+            if pre is not None and (pre or local):
+                e.name = _http_name(e.method, _join_path(pre, _join_path(local, e.path)))
 
     def finish(self):
         self._mount_prefixes()
@@ -4765,7 +4791,9 @@ def annotate(root: Path, by_lang: dict[str, list[str]], sites: list[dict], progr
         used = {}
     if any(e.kind == "http" and str(e.name).startswith("MCP ") for e in entries):
         roles.mcp_tools()
-    _assign_roles(sites + extra, roles)
+    from .commands import published
+    starts = {f for s in sites + extra for f in s["_starts"]}
+    _assign_roles(sites + extra, roles, published(root, starts))
     for s in sites + extra:
         s.pop("_kinds", None)
         s.pop("_starts", None)
@@ -5019,8 +5047,11 @@ def _build_graph(ix: Index, langs: dict[str, Lang], entries: list[Entry]) -> dic
 
 from ..runsonce import RUNS_ONCE_PATH  # noqa: E402
 
+# These programs exercise library code whose real callers live outside the repo.
+_EXERCISE_PATH = re.compile(r"(?:^|/)(?:bench(?:es|marks?)?|loadtests?|load_tests|examples?|samples?|demos?)/", re.I)
 
-def _assign_roles(sites: list[dict], roles: PathRoles) -> None:
+
+def _assign_roles(sites: list[dict], roles: PathRoles, commands: set[str]) -> None:
     undecided = []
     for s in sites:
         kinds = s["_kinds"]
@@ -5040,8 +5071,15 @@ def _assign_roles(sites: list[dict], roles: PathRoles) -> None:
             s["role"], s["role_basis"] = "app", "entry_point"
         elif kinds & JOB_KINDS:
             s["role"], s["role_basis"] = "job", "entry_point"
+        elif s["_starts"] & commands:
+            s["role"], s["role_basis"] = "app", "entry_point"
+            s["published_commands"] = sorted(s["_starts"] & commands)
         elif by_path:
             s["role"] = by_path
+        elif s["_starts"] and all(_EXERCISE_PATH.search(f) for f in s["_starts"]):
+            # Keep the observed call paths, but don't infer the library's role
+            # from an example or benchmark, or propagate it to adjacent files.
+            undecided.append(s)
         elif kinds:
             # reached only from programs: a service's `main` makes it app code, unless every
             # program that reaches it lives in a scripts or tools directory

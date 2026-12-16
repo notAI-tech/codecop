@@ -22,6 +22,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import pywalk
+
 DEFAULTS = {"body_bytes": 1_000_000, "text_chars": 100_000, "file_bytes": 5_000_000, "items": 1_000, "rows": 100_000,
             "concurrency": 20, "workers": 4, "image_pixels": 12_000_000}
 QUESTIONS_FILE = "questions.json"
@@ -101,13 +103,20 @@ def module_constants(tree) -> dict[str, tuple[int, int]]:
 
 def file_limits(rel: str, tree, consts: dict) -> list[dict]:
     """Limits named as such and used in this file: [{key, value, ref}] (a module constant defined here or a class field)."""
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    candidates = {k for k, (v, _) in consts.items() if LIMIT_NAME.match(k) and v > 0}
+    used = set()
+    if candidates:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name):
+                used.add(n.id)
+            elif isinstance(n, ast.Attribute):
+                used.add(n.attr)
     out = []
     for name, (v, line) in consts.items():
-        if LIMIT_NAME.match(name) and name in used and v > 0:
+        if name in candidates and name in used:
             out.append({"key": key_of_limit(name), "value": v * unit_of(name), "ref": f"{rel}:{line}", "name": name})
     # a settings class field with a default: MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024
-    for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+    for cls in (n for n in pywalk.statements(tree) if isinstance(n, ast.ClassDef)):
         for st in cls.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None and LIMIT_NAME.match(st.target.id):
                 v = evaluate(st.value)

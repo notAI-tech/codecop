@@ -258,9 +258,13 @@ def _kind_regex(sql: str) -> str:
         return "update"
     if first == "DELETE":
         return "delete"
-    if first == "ALTER" and re.search(r"\b(UPDATE|DELETE)\b", sql, re.I):
-        return "update" if re.search(r"\bUPDATE\b", sql, re.I) else "delete"
-    if first in ("CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME") or (first, second) == ("OPTIMIZE", "TABLE"):
+    if first == "ALTER":
+        # ClickHouse mutations put the verb directly after the target.
+        # A later ON DELETE / ON UPDATE clause belongs to a foreign key.
+        mutation = re.match(rf"ALTER\s+TABLE\s+{_NAME}\s+(?:ON\s+CLUSTER\s+\S+\s+)?(UPDATE|DELETE)\b",
+                            sql[m.start(1):], re.I)
+        return mutation[2].lower() if mutation else "ddl"
+    if first in ("CREATE", "DROP", "TRUNCATE", "RENAME") or (first, second) == ("OPTIMIZE", "TABLE"):
         return "ddl"
     return "other"
 

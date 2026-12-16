@@ -31,8 +31,8 @@ constant), rank (the first rows), minmax, count (`.filter(..).length`, a `.lengt
 of rows by a field; only in the block's own component). Text-level: comments, the insides of strings and markup
 text are blanked and brackets matched; what it cannot follow is not recorded.
 Not followed: a value the parent component worked out and handed down as a prop, class components, Angular
-templates, the loop of a Vue or Svelte template, a helper reached through an object (`fmt.money(x)`), a callback
-handed by name (`rows.map(toRow)`), state kept with `useState`, helpers deeper than `depth`.
+templates, the loop of a Vue or Svelte template, a helper reached through an object (`fmt.money(x)`), a method
+handed as a callback (`rows.map(obj.toRow)`), state kept with `useState`, helpers deeper than `depth`.
 
 Stored on the block: `client` = [{"expr", "at", "kind", "reads"}], the most telling first, at most `most` (the number
 found is `client_found`); `via` names the helper or component an expression was found in when it is not the
@@ -75,6 +75,7 @@ _BY = re.compile(r"(?<![\w$])(?:_\.|d3\.|R\.)?(sumBy|meanBy|maxBy|minBy|sortBy|o
 # a cell or a formatter of a table or a chart is handed the data: `cell: ({ row }) =>`, `tickFormatter={(v) => v / 1000}`
 _CELL = re.compile(r"\b(?:\w*[Ff]ormat\w*|render\w*|[Cc]ell|accessor\w*|valueGetter|getValue|selector)\s*[:=]\s*\{?\s*(?:async\s*)?(?:(\()|([A-Za-z_$][\w$]*)\s*=>)")
 _CALL = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:<[^<>(){}]*>)?\(")
+_MAP_CALLBACK = re.compile(r"\.(?:map|flatMap)\(\s*([A-Za-z_$][\w$]*)\s*\)")
 _TAG = re.compile(r"(?<![\w$)\]])<([A-Z][\w$]*)\b")
 _ATTR = re.compile(r"\b([A-Za-z_$][\w$]*)=\{")
 _HOOK = re.compile(r"\s*(?:await\s+)?(?:\(\s*)?(?:[\w$]+\??\.)*(use[A-Z]\w*|defineProps|\$props)\s*(?:<[^()]*>)?\(")
@@ -627,7 +628,7 @@ class _Reader:
 
     def taint(self, f: _File, s: int, e: int, seeds: frozenset) -> tuple[set, dict]:
         """(names that hold data anywhere in characters s..e, name -> the spans where it does: a loop's item, a callback's argument)."""
-        key = ("taint", f.rel, s, e, seeds)
+        key = ("taint", f, s, e, seeds)  # distinct files can share a path across repositories
         if key in self.scans:
             return self.scans[key]
         c, names, spans = f.code, set(seeds), defaultdict(set)
@@ -758,6 +759,10 @@ class _Reader:
                     "layout": bool(words) and (bool(ROOT_LAYOUT.match(words[0])) or any(ANY_LAYOUT.match(w) for w in words)),
                     "texty": bool(words) and bool(TEXTY.search(words[-1]))}
 
+        def both_dates(left: str, right: str) -> bool:
+            # Two event timestamps give an interval. A timestamp against the current time is usually display formatting.
+            return all(x.startswith("Date.parse(") and x.endswith(")") for x in (left, right))
+
         def joined(p: int, a: int, b: int) -> bool:
             """A `+` of a chain that joins strings: one of the chain's operands is a string."""
             for _ in range(6):
@@ -789,7 +794,11 @@ class _Reader:
                 if ls >= p or re_ <= p + 1 or not c[ls:p].strip() or not c[p + 1:re_].strip():
                     continue
                 lo, ro = operand(ls, p), operand(p + 1, re_)
-                if lo["text"] in KEYWORD or lo["string"] or ro["string"] or lo["layout"] or ro["layout"] or (op != "+" and (lo["time"] or ro["time"])):
+                if lo["text"] in KEYWORD or lo["string"] or ro["string"] or lo["layout"] or ro["layout"]:
+                    continue
+                if op != "+" and (lo["time"] or ro["time"]) and not (
+                    op == "-" and both_dates(lo["text"], ro["text"])
+                ):
                     continue
                 both = lo["data"] and ro["data"]
                 fixed = lambda x: x["num"] or (x["const"] and not x["data"])       # noqa: E731
@@ -907,6 +916,10 @@ class _Reader:
         used = read.union(*[_names(c, a, b) for a, b in regions])
         inner = {fn.name for fn in f.fns if s < fn.start and fn.end <= e}
         for a, b in regions:
+            for mm in _MAP_CALLBACK.finditer(c, a, b):
+                n = mm.group(1)
+                if n not in inner and (n in f.top or n in f.imports) and has(f.left(mm.start()), mm.start()):
+                    calls.append((n, "call", (0,), None, far(mm.start())))
             for mm in _CALL.finditer(c, a, b):
                 n = mm.group(1)
                 if n in NOT_CALLED or n in inner or (n not in f.top and n not in f.imports) or re.search(r"\bfunction\s*\*?\s*$", c[max(0, mm.start() - 12):mm.start()]):
@@ -1028,14 +1041,16 @@ class _Reader:
             out += self.reach(repo, gf, more, depth - 1, avoid, seen | {(gf.rel, fn.start)}, far or away)
         return out
 
-    def block(self, repo: str, rel: str, first: int, last: int, heads: frozenset, avoid: dict) -> list | None:
+    def block(self, repo: str, rel: str, first: int, last: int, heads: frozenset, avoid: dict, value_span: list[int] | None = None) -> list | None:
         """The expressions of one block, the most telling first; None when its file is not one this reader reads."""
         f = self.file(repo, rel)
         if f is None:
             return None
         a, b = f.pos(first), f.pos(last + 1) if last < len(f.starts) else len(f.code)
+        if value_span and a <= value_span[0] < value_span[1] <= b:
+            a, b = value_span
         others = {rel: [x for x in avoid.get(rel, ()) if x != (first, last)], **{k: v for k, v in avoid.items() if k != rel}}
-        key = (repo, rel, first, last, heads, tuple(sorted((k, tuple(v)) for k, v in others.items())))
+        key = (repo, rel, a, b, heads, tuple(sorted((k, tuple(v)) for k, v in others.items())))
         if key in self.blocks:
             return self.blocks[key]
         scopes = [fn for fn in f.fns if fn.top and fn.start < b and fn.end > a]
@@ -1060,10 +1075,11 @@ class _Reader:
         return self.blocks[key]
 
 
-def apply(m, roots: dict[str, Path], depth: int = 2, most: int = 6, only: str = "") -> dict:
+def apply(m, roots: dict[str, Path], depth: int = 2, most: int = 6, only: str = "", *, tiles_only: bool = False) -> dict:
     """`client` on every block of product.components that has a file and lines: the arithmetic its own front-end code
     does on data. `depth`: hops into the functions and components the block calls; `most`: expressions kept per block
-    (the count found stays in `client_found`); `only`: a pattern on the page's id."""
+    (the count found stays in `client_found`); `only`: a pattern on the page's id.
+    `tiles_only` limits tracing to isolated value expressions, excluding surrounding display logic."""
     multi = len(m.product.get("repos") or []) > 1
     rd = _Reader(roots, depth)
     stats = {"blocks": 0, "with_arithmetic": 0, "expressions": 0, "kept": 0, "not_read": 0, "by_kind": {}}
@@ -1080,8 +1096,10 @@ def apply(m, roots: dict[str, Path], depth: int = 2, most: int = 6, only: str = 
                 continue
             b.pop("client", None)
             b.pop("client_found", None)
+            if tiles_only and not b.get("value_span"):
+                continue
             heads = frozenset(re.split(r"[.?\[]", x)[0] for x in b.get("fields") or [])
-            got = rd.block(repo, b["file"], b["lines"][0], b["lines"][1], heads, avoid)
+            got = rd.block(repo, b["file"], b["lines"][0], b["lines"][1], heads, avoid, b.get("value_span"))
             if got is None:
                 stats["not_read"] += 1
                 continue

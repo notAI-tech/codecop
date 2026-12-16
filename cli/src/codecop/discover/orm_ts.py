@@ -476,7 +476,7 @@ class Scan:
         self.wanted: dict[str, set[str]] = {}
         self.libs = []
         self.errors = 0
-        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex", "supabase", "mongoose"):
+        for name in ("prisma", "kysely", "drizzle", "typeorm", "sequelize", "knex", "supabase", "mongoose", "redbean"):
             try:
                 mod = importlib.import_module(f"{__package__}.orm_ts_{name}")
                 lib = mod.Library(ctx, root, files, self.stats)

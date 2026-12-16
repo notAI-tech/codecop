@@ -149,6 +149,12 @@ def mark(findings: list[dict], settings: dict | None, inventory: dict | None = N
         v = variant_of(f)
         before, after, rows = _time_of(v or {})
         ev = o.get("evidence") or {}
+        # Scale rows can be the largest table in the whole sandbox. Prefer
+        # the measured statement's own size when it describes this same run.
+        measured = ev.get("worth") or {}
+        if (measured.get("at_rows") and measured.get("before_ms") == round(before, 3)
+                and measured.get("after_ms") == round(after, 3)):
+            rows = int(measured["at_rows"])
         if before > 0 and after > before * kept:
             f["outcome"] = {**o, "state": "nothing_to_gain", "reason": worth.NEGLIGIBLE,
                             "evidence": {**ev, "why": "time_not_saved", "verified": True,

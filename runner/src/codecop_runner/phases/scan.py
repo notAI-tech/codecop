@@ -117,7 +117,7 @@ def exec_env(ctx) -> dict[str, str]:
     the document says; the install step's network and the cache volume are the job's own."""
     ex = ctx.job.get("exec") if isinstance(ctx.job.get("exec"), dict) else {}
     fork = bool(ex.get("fork")) or bool((ctx.job.get("pr") or {}).get("fork"))
-    level = str(ex.get("level") or "snippets")
+    level = str(ex.get("level", "functions"))
     out = {"CODECOP_EXEC_LEVEL": "replay" if fork or level not in ("replay", "snippets", "functions") else level,
            "CODECOP_EXEC_LEVEL_BY": "the console", "CODECOP_EXEC_VOLUME": f"qj-{ctx.job['id']}-pip"}
     if fork:
@@ -210,6 +210,10 @@ def pr_steps(ctx, dirs: list[str]) -> list[tuple[str, list[str], bool]]:
         # functions that give a different result than before: asked on the pull request, never a failure of the job
         steps.append(("questions", ["codecop", "ci", "questions", src, "--out", "/out", "--changed-since", f"origin/{base}"], False))
     proof = pr.get("proof") if isinstance(pr.get("proof"), dict) else {}
+    if ctx.cli_has("ci logic") and proof.get("mode", "report") != "off":
+        # the change's logic per entry point, before and after (logic.json): before the proof list, which carries it. It
+        # follows the proof setting (off: not computed) and never fails the job (report only, also when proof is required)
+        steps.append(("logic", ["codecop", "ci", "logic", src, "--out", "/out", "--base", f"origin/{base}"], False))
     if ctx.cli_has("ci proofs") and proof.get("mode", "report") != "off":
         # the change's proof list before the comparison, which words it and applies the setting proof.pull_requests
         # (report: shown in the comment, never fails; required: the check fails for required rows with no proof)
@@ -420,6 +424,38 @@ def proofs_env(ctx, env: dict) -> dict:
     return env
 
 
+LOGIC_USD = 0.50            # what the logic change of one pull request may spend (job.pr.logic_usd overrides)
+LOGIC_SEED = "mkdir -p /out/logic && cat > /out/logic/pr.json"
+
+
+def logic_env(ctx, env: dict) -> dict:
+    """The logic step's environment from the scan's: with a model set up for the job (agent mode), the agent's settings
+    stay and the spend is capped (CODECOP_LOGIC_USD); without one they are removed and the step reads no model."""
+    pr = ctx.job.get("pr") if isinstance(ctx.job.get("pr"), dict) else {}
+    cap = pr.get("logic_usd")
+    cap = float(cap) if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap >= 0 else LOGIC_USD
+    if ctx.agent_mode == "agent" and cap > 0:
+        return {**env, "CODECOP_LOGIC_USD": f"{cap:g}"}
+    if ctx.agent_mode == "agent":
+        for k in agentenv.env(ctx.job, ctx.secrets.get("agent")):
+            env.pop(k, None)
+    return {**env, "CODECOP_LOGIC": "off"}
+
+
+def seed_logic(ctx, mounts) -> None:
+    """The pull request's title and description (job.pr.title, job.pr.body) into /out/logic/pr.json, where `codecop ci
+    logic` compares them with the change it computes. Text someone wrote: data for the comparison, nothing more."""
+    pr = ctx.job.get("pr") if isinstance(ctx.job.get("pr"), dict) else None
+    if ctx.job.get("kind") != "pr_scan" or pr is None:
+        return
+    doc = {"title": str(pr.get("title") or "")[:500], "body": str(pr.get("body") or "")[:20000]}
+    out = [m for m in mounts if m[1] == "/out"]
+    code = ctx.run_container("logic-seed", ["sh", "-c", LOGIC_SEED], mounts=out, networks=[], user=ctx.SCAN_UID,
+                             stdin=json.dumps(doc) + "\n")
+    if code != 0:
+        ctx.sink.event("scan", "logic.seed_failed", status="progress", message=f"the pull request's description was not written (exit {code})")
+
+
 def seed_proofs(ctx, mounts) -> None:
     """The proof records that came with this change (job.proofs: {records: [record], own: [record]}, the lines of
     schemas/proof.schema.json the server holds for it) where `codecop ci proofs` takes them: `records` (what an agent or
@@ -489,6 +525,7 @@ class ScanPhase(Phase):
             seed_file_cache(ctx, mounts)
             seed_ui_profiles(ctx, mounts)
             seed_proofs(ctx, mounts)
+            seed_logic(ctx, mounts)
             steps = [("scan", scan_command(ctx), True)]
             i = 0
             while i < len(steps):
@@ -505,6 +542,8 @@ class ScanPhase(Phase):
                         # the proof step asks a model for one thing only, the pick of the questions, and only when the
                         # job has a model set up; otherwise it runs without the agent's settings and cannot spend
                         env = proofs_env(ctx, env)
+                    elif step == "logic":
+                        env = logic_env(ctx, env)
                     td = getattr(ctx, "testdata", None) if step == "scan" else None
                     if td is not None:
                         # saved test data: a copy of the repository's saved databases for this job (testdata.py); the

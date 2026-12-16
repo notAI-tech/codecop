@@ -240,6 +240,7 @@ class Library:
         pass
 
     def sites(self, f) -> list:
+        from .typescript import param_index
         out = []
         done: list[tuple[int, int]] = []
         tops: list[tuple[Node, Node, bool]] = []
@@ -253,6 +254,11 @@ class Library:
                 if len(args) != 1 or not (_str(args[0]) is not None or unwrap(args[0]).type in ("identifier", "member_expression", "template_string")):
                     continue
                 if fn.type == "member_expression" and txt(fn.child_by_field_name("property")) in STARTS | SCHEMA:
+                    continue
+                # The imported Knex factory constructs a client. A local handle (often
+                # also called knex) can still receive a dynamic table name.
+                if fn.type == "identifier" and f.imports.get(txt(fn), ("",))[0] == "knex" and _str(args[0]) is None \
+                        and climb(call) == call and not any(param_index(scope, txt(fn)) is not None for scope in f._scopes(call)):
                     continue
                 tops.append((call, climb(call), False))
             elif fn.type == "member_expression":

@@ -8,6 +8,8 @@ table below and nothing else:
 
   likely        both reviews say real and worth doing: shown in the tier, with both reasons and a "prove it" action
   rejected      either review says not real
+  worth_a_look  both say real, the confirming review and the hunt say worth doing, the sceptic says not worth doing (two
+                of the three readers): shown as "worth a look" with both reasons, never a finding, never fails a check
   negligible    both say real, either says not worth doing, or the hunt itself rated the lead negligible; a review that
                 calls it negligible only because the docs list it as not done yet (`documented: not_yet_done`) does not
                 count: with the other review's worth yes it is likely, tagged "known limitation"
@@ -58,7 +60,8 @@ REAL = ("yes", "no", "unknown")
 WORTH = ("yes", "negligible", "unknown")
 LIKELIHOOD = ("common", "occasional", "rare", "unknown")
 DOCUMENTED = ("no", "not_yet_done", "deliberate", "unknown")
-VERDICTS = ("likely", "rejected", "negligible", "not_reviewed")
+VERDICTS = ("likely", "worth_a_look", "rejected", "negligible", "not_reviewed")
+LOOK_LABEL = "Worth a look: the reviews disagree on worth"
 LABEL = "Likely issue: reviewed, not run"
 # a proof verdict that measured the lead (or put it to the owner): its own path, never the tier
 TWIN_WORDS = 0.35     # a lead at a measured lead's own lines is its twin from this share of the shorter one's words
@@ -163,14 +166,20 @@ def checked(root: Path | None, raw: dict | None) -> dict | None:
             "reason": _cut(raw.get("reason"), 240), "evidence": line}
 
 
-def verdict(confirm: dict | None, adversarial: dict | None) -> str:
-    """likely, rejected, negligible or not_reviewed from the two reviews (already `checked`)."""
+def verdict(confirm: dict | None, adversarial: dict | None, hunt_rating: str = "") -> str:
+    """likely, worth_a_look, rejected, negligible or not_reviewed from the two reviews (already `checked`) and the hunt's
+    own rating of the lead (`matters`)."""
     both = [r for r in (confirm, adversarial) if isinstance(r, dict)]
     if any(r.get("real") == "no" for r in both):
         return "rejected"
     if len(both) < 2 or any(r.get("real") != "yes" for r in both):
         return "not_reviewed"
     if any(r.get("worth") == "negligible" and not known_limitation(r) for r in both):
+        # the sceptic alone calls it not worth doing while the hunt and the confirming review call it worth doing: two of
+        # three readers. It reaches the reader as worth a look, with both reasons (a lead dropped this way was the one
+        # serious problem of a pull request: "deliberate, older code does the same", while the change added call paths)
+        if hunt_rating == "worth_doing" and confirm.get("worth") == "yes" and adversarial.get("worth") == "negligible":
+            return "worth_a_look"
         return "negligible"
     if any(known_limitation(r) for r in both) and any(r.get("worth") == "yes" for r in both):
         return "likely"     # listed as not done yet: a known limitation, kept with its tag
@@ -321,7 +330,7 @@ def pick(out_dir: Path, st: dict, findings: list[dict] | None = None) -> tuple[l
     from .sizeplan import keep_leads
     out, left = keep_leads(out_dir, out, left)      # a step of the size plan reviews its own area's leads (and keeps money for them)
     for ld in out[int(st["max_items"]):]:
-        left[ld["id"]] = "past [likely] max_items"
+        left[ld["id"]] = "past [likely] max_items"     # never reviewed: listed as not reviewed (apply)
     return out[:int(st["max_items"])], left
 
 
@@ -452,23 +461,30 @@ def _ref(x: dict) -> str:
 
 # --------------------------------------------------------------------------- the stage
 
-def ask(role: str, items: list[dict], root: Path, runner, store, st: dict, concurrency: int = 1, log=None,
-        later: list[dict] | None = None) -> dict:
-    """One call per batch of `per_call` items; each answer stored as it arrives. A failed call leaves its items unasked.
-    `later`: asked after `items`, a batch only while the budget without the bump covers it (prowner.money_left)."""
+def _ask_roles(groups, root: Path, runner, store, st: dict, concurrency: int, log) -> dict:
+    """Schedule independent reviewers in one bounded pool, change-owned leads first.
+
+    Keep the same model, prompt, budget gate and cache key per role. Only retries need
+    to wait for both reviewers' answers.
+    """
     from .prowner import money_left
     stats = {"asked": 0, "calls": 0, "failed": 0, "cost_usd": 0.0, "stopped": "", "skipped": 0}
     lock = threading.Lock()
     n = max(int(st["per_call"]), 1)
-    first = [items[i:i + n] for i in range(0, len(items), n)]
-    rest = later or []
-    parts = first + [rest[i:i + n] for i in range(0, len(rest), n)]
-    model = st["adversarial_model"] if role == "adversarial" else st["model"]
 
-    def one(part: list[dict]) -> None:
+    def batches(later):
+        queues = [(role, rest if later else first) for role, first, rest in groups]
+        for i in range(0, max((len(items) for _, items in queues), default=0), n):
+            for role, items in queues:
+                if i < len(items):
+                    yield role, items[i:i + n], later
+
+    def one(job) -> None:
+        role, part, later = job
+        model = st["adversarial_model"] if role == "adversarial" else st["model"]
         if stats["stopped"]:
             return
-        if not any(part is p for p in first) and not money_left(runner, STEP, len(part)):
+        if later and not money_left(runner, STEP, len(part)):
             with lock:
                 stats["skipped"] += len(part)
             return
@@ -498,7 +514,8 @@ def ask(role: str, items: list[dict], root: Path, runner, store, st: dict, concu
                 stats["asked"] += 1
 
     with ThreadPoolExecutor(max_workers=max(int(concurrency or 1), 1)) as pool:
-        list(pool.map(one, parts))
+        for later in (False, True):
+            list(pool.map(one, batches(later)))
     stats["cost_usd"] = round(stats["cost_usd"], 4)
     return stats
 
@@ -562,6 +579,7 @@ def apply(data: dict, root: Path, out_dir: Path, config: dict | None = None, run
     mine = lambda x: prowner.why(x, sc, by_id) if x.get("_finding") else prowner.lead_why(x, sc)     # noqa: E731
     if runner is not None:
         from . import scanparts     # `--parts`: only the asked parts' items are asked; a kept part's stored answers stay
+        groups = []
         for role, items in (("confirm", leads), ("adversarial", leads + bugs)):
             todo = [x for x in items if store.get(key_of(root, role, x)) is None and scanparts.asks(x)]
             if not todo:
@@ -570,9 +588,10 @@ def apply(data: dict, root: Path, out_dir: Path, config: dict | None = None, run
             if log:
                 log(f"likely: {role} review of {len(todo)} item(s) no sandbox measured"
                     + (f" ({len(rest)} not this change's: with the money left)" if rest and sc else ""))
-            got = ask(role, first, root, runner, store, st, concurrency, log, later=rest)
-            for k in stats:
-                stats[k] += got[k]
+            groups.append((role, first, rest))
+        got = _ask_roles(groups, root, runner, store, st, concurrency, log)
+        for k in stats:
+            stats[k] += got[k]
         # a review that answered unknown with no line (it did not open the file it needed: a page of the frontend, a second
         # file) reads the lead once more with every cited file named, while the budget without the bump covers it; only
         # then is the lead "not reviewed"
@@ -588,21 +607,29 @@ def apply(data: dict, root: Path, out_dir: Path, config: dict | None = None, run
         for role, todo in again.items():
             if log:
                 log(f"likely: {role} review again of {len(todo)} lead(s) it answered unknown, with the files named")
-            got = ask(role, [], root, runner, store, st, concurrency, log, later=todo)
+        if again:
+            got = _ask_roles([(role, [], todo) for role, todo in again.items()], root, runner, store, st, concurrency, log)
             for k in stats:
                 stats[k] += got[k]
-    items, held = [], []
+    items, held, look = [], [], []
     counts = {v: 0 for v in VERDICTS}
     for ld in leads:
         conf, adv = (_settled(store, root, role, ld) for role in ROLES)
         # the two reviews decide, not the hunt's first rating: they read the lead with the code and answered worth on their
         # own (a hunt-negligible lead both call worth doing is listed, after the hunt's worth-doing ones)
-        v = verdict(conf, adv)
+        v = verdict(conf, adv, str(ld.get("matters") or ""))
         counts[v] += 1
         it = item_of(ld, conf, adv)
         if v == "not_reviewed":
             it["why"] = _why_not(store, root, ld, conf, adv)
-        (items if v == "likely" else held).append({**it, "verdict": v})
+        (items if v == "likely" else look if v == "worth_a_look" else held).append({**it, "verdict": v})
+    from . import hunt as _hunt     # leads past max_items were never read by a review: said as not reviewed, never as nothing
+    by = {str(ld.get("id")): ld for ld in ((_hunt.view(out_dir) or {}).get("leads") or [])}
+    for lid, why in left.items():
+        if why == "past [likely] max_items" and lid in by:
+            counts["not_reviewed"] += 1
+            held.append({**item_of(by[lid], None, None), "verdict": "not_reviewed", "why": "not asked: more leads than [likely] max_items"})
+    look = merge_looks(look)
     items.sort(key=lambda i: (i["rare"], 0 if i["hunt_rating"] == "worth_doing" else 1, str(i["lead"])))
     rare_bugs, rare_worth = [], []
     by_id = {id(f): f for f in data.get("findings") or []}
@@ -619,14 +646,38 @@ def apply(data: dict, root: Path, out_dir: Path, config: dict | None = None, run
     if rare_bugs:
         _recount(data)
     doc = {"schema_version": 1, "label": LABEL, "counts": {"total": len(items), "rare": sum(1 for i in items if i["rare"]), **counts,
-                                                           "rare_bugs": len(rare_bugs)},
-           "items": items, "rare_bugs": rare_bugs, "rare_worth": rare_worth, "asked": stats["asked"], "calls": stats["calls"], "failed_calls": stats["failed"],
+                                                           "look": len(look), "rare_bugs": len(rare_bugs)},
+           "items": items, "look": look,
+           "unreviewed": [{k: h.get(k) for k in ("lead", "title", "file", "line", "cited", "why")} for h in held if h["verdict"] == "not_reviewed"], "rare_bugs": rare_bugs, "rare_worth": rare_worth, "asked": stats["asked"], "calls": stats["calls"], "failed_calls": stats["failed"],
            **({"not_this_change_unasked": stats["skipped"]} if stats["skipped"] else {}),
            "cost_usd": round(stats["cost_usd"], 4), "seconds": round(time.monotonic() - began, 1), "model": st["model"],
            "adversarial_model": st["adversarial_model"]}
     (Path(out_dir) / FILE).write_text(json.dumps({**doc, "held": held, "left": left}, indent=1, ensure_ascii=False))
     data["likely"] = doc
     return doc
+
+
+def merge_looks(items: list[dict]) -> list[dict]:
+    """One worth-a-look item per bug: a lead that cites a line another one cites, with shared words (as _twin), is that
+    item, named in its `also` (the hunt passes raise one problem several times in other words)."""
+    from .generalhunt import SAME_WORDS, _overlap
+    out: list[dict] = []
+    for it in items:
+        mine = set(it.get("cited") or [])
+        same = next((o for o in out if mine & set(o.get("cited") or []) and _overlap(it, o) >= min(SAME_WORDS, TWIN_WORDS)), None)
+        if same is None:
+            out.append({**it, "also": []})
+        else:
+            same["also"].append(it.get("lead"))
+    return out
+
+
+def look_reasons(it: dict) -> str:
+    """Both reviews' reasons in plain words, one line."""
+    by = {r.get("role"): r for r in it.get("reviews") or []}
+    c, a = by.get("confirm") or {}, by.get("adversarial") or {}
+    return (f"real and worth doing: {_cut(c.get('reason'), 200)} / not worth doing"
+            + (" (deliberate)" if a.get("documented") == "deliberate" else "") + f": {_cut(a.get('reason'), 200)}")
 
 
 def _recount(data: dict) -> None:
@@ -650,7 +701,7 @@ def by_lead(out_dir: Path) -> dict[str, dict]:
     """lead id -> {verdict, rare, reviews} for every lead the tier read (hunt.view, the bundle)."""
     doc = load(out_dir) or {}
     out = {}
-    for it in (doc.get("items") or []) + (doc.get("held") or []):
+    for it in (doc.get("items") or []) + (doc.get("look") or []) + (doc.get("held") or []):
         out[str(it.get("lead"))] = {"verdict": it.get("verdict") or "likely", "rare": bool(it.get("rare")), "likelihood": it.get("likelihood"),
                                     "reviews": [{k: r.get(k) for k in ("role", "real", "worth", "likelihood", "reason", "evidence")}
                                                 for r in it.get("reviews") or []], "prove": it.get("prove")}
@@ -678,7 +729,8 @@ def line(doc: dict | None) -> str:
         return ""
     paid = f" ({doc['asked']} answer(s) in {doc['calls']} call(s), est. ${doc['cost_usd']:.2f})" if doc.get("calls") else ""
     return (f"likely: {read} lead(s) no sandbox measured, read by two reviews: {c.get('likely', 0)} likely issue(s)"
-            + (f" ({c['rare']} rare)" if c.get("rare") else "") + f", {c.get('rejected', 0)} not real, {c.get('negligible', 0)} not worth doing, "
+            + (f" ({c['rare']} rare)" if c.get("rare") else "")
+            + (f", {c['worth_a_look']} worth a look (the reviews disagree on worth)" if c.get("worth_a_look") else "") + f", {c.get('rejected', 0)} not real, {c.get('negligible', 0)} not worth doing, "
             f"{c.get('not_reviewed', 0)} not reviewed" + (f"; {c['rare_bugs']} shown correctness bug(s) labelled rare" if c.get("rare_bugs") else "") + paid)
 
 
@@ -694,6 +746,16 @@ def lines(doc: dict | None) -> list[str]:
             out.append(f"       {r['role']}: {r.get('reason')} ({r.get('evidence')})")
         p = it.get("prove") or {}
         out.append(f"       prove it: {p.get('command') or p.get('why') or 'no route yet'}")
+    look = doc.get("look") or []
+    if look:
+        out.append(f"{LOOK_LABEL} ({len(look)}): not findings; the hunt and one review call each real and worth doing, the "
+                   "sceptical review real but not worth doing.")
+        for it in look:
+            out.append(f"  {it['lead']:<4} {it['what']}: {it['title']}" + (f" (also {', '.join(it['also'])})" if it.get("also") else ""))
+            out.append(f"       {it['file']}:{it['line']}  {look_reasons(it)}")
+    unrev = doc.get("unreviewed") or []
+    if unrev:
+        out.append(f"Not reviewed ({len(unrev)}): " + "; ".join(f"{h['lead']} {h.get('why') or ''}".strip() for h in unrev[:10]))
     for b in doc.get("rare_bugs") or []:
         out.append(f"  {b}: a shown correctness bug the review calls rare and of little harm")
     for b in doc.get("rare_worth") or []:
@@ -736,6 +798,19 @@ def html(data: dict) -> str:
     worth = "".join(f" {tag(str(b), 'not_judged')}" for b in doc.get("rare_worth") or [])
     rare_note += (f"<p class=muted>Shown correctness bugs the review calls rare and still worth fixing (labelled rare):{worth}</p>"
                   if worth else "")
+    look = doc.get("look") or []
+    if look:
+        rare_note += (f"<h2>{e(LOOK_LABEL)} · {len(look)}</h2><p class=muted>The hunt and one review call each lead real and worth "
+                      f"doing; the sceptical review agrees it is real and calls it not worth doing. Not a finding, never fails a "
+                      f"check: read both reasons and decide.</p><div class=wrap><table><tr><th>Lead</th><th>Issue</th><th>Reviews</th></tr>"
+                      + "".join(f"<tr id=look-{e(i['lead'])}><td><b>{e(i['lead'])}</b>{(' (also ' + e(', '.join(i['also'])) + ')') if i.get('also') else ''}</td>"
+                                f"<td>{e(i['title'][:160])}<div class=muted><code>{e(str(i['file']).split('/')[-1])}:{i['line']}</code></div></td><td class=muted>"
+                                + "".join(f"<div><b>{e(r['role'])}</b> ({e(r.get('worth'))}): {e(_cut(r.get('reason'), 240))} <code>{e(r.get('evidence'))}</code></div>"
+                                          for r in i.get("reviews") or []) + "</td></tr>" for i in look) + "</table></div>")
+    unrev = doc.get("unreviewed") or []
+    if unrev:
+        rare_note += (f"<p class=muted>{len(unrev)} lead(s) not reviewed (budget or the reviews unsure): "
+                      + "; ".join(f"<b>{e(h['lead'])}</b> {e(_cut(h.get('title'), 100))} ({e(h.get('why') or '')})" for h in unrev[:20]) + "</p>")
     if not items:
         return rare_note
     rows = "".join(

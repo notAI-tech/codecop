@@ -400,7 +400,7 @@ class JobContext:
         self.networks["egr"] = f"qj-{jid}-egr"
         self.docker.network_create(self.networks["egr"], labels, internal=False)
         ex = self.job.get("exec") if isinstance(self.job.get("exec"), dict) else {}
-        if self.job.get("kind") in ("scan", "pr_scan") and ex.get("level") in ("snippets", "functions") and ex.get("install", True) \
+        if self.job.get("kind") in ("scan", "pr_scan") and ex.get("level", "functions") in ("snippets", "functions") and ex.get("install", True) \
                 and not ex.get("fork") and not (self.job.get("pr") or {}).get("fork"):
             # the exec container's install step (pip, wheels only, a command the Docker filter checks): the only container
             # of the job with a way out besides the gateway; the run container itself has no network

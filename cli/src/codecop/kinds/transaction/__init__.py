@@ -211,6 +211,12 @@ class Transaction(Kind):
 
     def report_html(self, ctx, found):
         from ...report import e
+        from ... import reproduction
+        checks = [f for f in found if f.get("scenario") == "general"]
+        code = reproduction.html(checks) if checks else ""
+        found = [f for f in found if f.get("scenario") != "general"]
+        if code and not found:
+            return code
         rows = []
         for f in found:
             o = f.get("outcome") or {}
@@ -219,13 +225,21 @@ class Transaction(Kind):
             rows.append(f"<tr><td>{e(f.get('finding'))}</td><td>{e(f.get('scenario'))}</td><td>{e((f.get('site') or {}).get('file'))}:"
                         f"{e((f.get('site') or {}).get('line'))}</td><td>{e(f.get('title'))}</td><td>{e(o.get('state'))} ({e(o.get('reason'))})</td>"
                         f"<td>{e(f.get('harm'))}</td><td>{e(first.get('name', ''))} {e(first.get('before', ''))} → {e(first.get('after', ''))}</td></tr>")
-        return ("<h2>Transactions</h2><p class=muted>Concurrency schedules replayed by CodeCop's own sessions in the sandbox; counts and "
+        return code + ("<h2>Transactions</h2><p class=muted>Concurrency schedules replayed by CodeCop's own sessions in the sandbox; counts and "
                 "throughput ratios decide, tail latencies never.</p><table><tr><th>finding</th><th>scenario</th><th>where</th><th>what</th>"
                 f"<th>state</th><th>harm</th><th>verdict measure</th></tr>{''.join(rows)}</table>")
 
     def handoff(self, f):
-        text = handoff_text(f)
+        from ... import reproduction
+        status = reproduction.result(f)
+        text = handoff_text({**f, "fix": None} if status and not status["repair_verified"] else f)
         extra = []
+        if status:
+            extra.append(reproduction.label(status) + " · " + reproduction.method(f))
+            sample = reproduction.failed_case(f) or ((f.get("outcome") or {}).get("evidence") or {}).get("before")
+            if sample:
+                extra.append(sample)
+            extra.extend(a["path"] for a in reproduction.artifacts(f))
         if f.get("scenario"):
             extra.append(f"Scenario: {f['scenario'].replace('_', ' ')}" + (f" ({f.get('engine')})" if f.get("engine") else ""))
         if f.get("invariant"):

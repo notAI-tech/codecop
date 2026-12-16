@@ -158,7 +158,7 @@ def _mentions(text: str, names) -> bool:
     return any(re.search(rf"(?<![a-z0-9_]){re.escape(n.lower())}(?![a-z0-9_])", low) for n in names if n)
 
 
-def slice_of(root: Path, inventory: dict, tables) -> tuple[list[str], list[dict]]:
+def slice_of(root: Path, inventory: dict, tables, *, allow=None) -> tuple[list[str], list[dict]]:
     """(the schema files a replica of these tables depends on, the inventory's entries for them). A schema file counts
     when the inventory says it defines, indexes or migrates one of the tables, when it names one of them other than as a
     foreign key's target, or when the inventory read no table from it and it names one of them or no known table (an
@@ -171,6 +171,8 @@ def slice_of(root: Path, inventory: dict, tables) -> tuple[list[str], list[dict]
     owners = attributed(inventory)
     files = []
     for f in _beside(root, schema_files(inventory)):
+        if allow is not None and not allow(f):
+            continue
         if not want:
             files.append(f)
             continue
@@ -185,7 +187,7 @@ def slice_of(root: Path, inventory: dict, tables) -> tuple[list[str], list[dict]
             files.append(f)
     for t in entries:
         files += [str(a).rpartition(":")[0] for a in t.get("defined_at") or [] if ":" in str(a)]
-    return sorted(set(files) - {""}), sorted(entries, key=lambda t: str(t.get("name")))
+    return sorted(f for f in set(files) if f and (allow is None or allow(f))), sorted(entries, key=lambda t: str(t.get("name")))
 
 
 def replica_tables(answer: dict, ld: dict) -> list[str]:

@@ -171,3 +171,110 @@ func (q *Queries) GetAuthor(ctx context.Context, id int64) (Author, error) {
     assert s["tables"] == ["authors"] and s["sql"].startswith("-- name: GetAuthor :one")
 
 
+
+
+def test_field_driver_variants_beat_callers_single_driver_import(tmp_path):
+    inv = run(tmp_path, {
+        "store/query.go": go('''
+type statements struct{ byID, shared, single string }
+func (s *Store) Load(ctx context.Context, q statements) {
+    s.pool.Query(ctx, q.byID, 1)
+    s.pool.Query(ctx, q.shared)
+    s.pool.Query(ctx, q.single)
+}
+'''),
+        "store/query_postgres.go": '''package store
+const postgresRead = "SELECT title FROM items WHERE id = $1"
+const postgresAll = "SELECT title FROM items"
+var a = statements{byID: postgresRead, shared: postgresAll}
+''',
+        "store/query_sqlite.go": '''package store
+const sqliteRead = "SELECT title FROM items WHERE id = ?"
+const sqliteAll = "SELECT title FROM items"
+var b = statements{byID: sqliteRead, shared: sqliteAll, single: sqliteAll}
+''',
+    })
+    assert {(s["sql"], s["engine"]) for s in sites(inv, expr="q.byID")} == {
+        ("SELECT title FROM items WHERE id = $1", "postgres"),
+        ("SELECT title FROM items WHERE id = ?", "sqlite"),
+    }
+    assert len(sites(inv, expr="q.shared")) == 1
+    assert sites(inv, expr="q.single")[0]["engine"] == "postgres"
+
+
+def test_join_follows_return_slot_and_keeps_callers_appends(tmp_path):
+    inv = run(tmp_path, {"store/store.go": go('''
+func filters(name string) ([]any, []string) {
+    parts := []string{"active = true"}
+    if name != "" { parts = append(parts, "name = $1") }
+    return []any{name}, parts
+}
+func ambiguous(x bool) []string {
+    if x { return []string{"type = 'a'"} }
+    return []string{"type = 'b'"}
+}
+func (s *Store) List(ctx context.Context, name string, flag bool) {
+    args, parts := filters(name)
+    parts = append(parts, "archived = false")
+    s.pool.Query(ctx, "SELECT id FROM things WHERE " + strings.Join(parts, " AND "), args...)
+    s.pool.Query(ctx, "SELECT id FROM other WHERE " + strings.Join(ambiguous(flag), " AND "))
+}
+''')})
+    ok, unknown = sites(inv, kind="call")
+    assert ok["sql"] == "SELECT id FROM things WHERE active = true AND name = $1 AND archived = false"
+    assert ok["resolution"] == "template"
+    assert "«strings.Join(" in unknown["sql"]
+
+
+def test_generated_placeholder_lists_keep_the_arity_and_parentheses(tmp_path):
+    inv = run(tmp_path, {"store/store.go": go('''
+func bind(i int) string { return "$" + strconv.Itoa(i) }
+func binds(n int) string {
+    ps := []string{}
+    for i := range n {
+        ps = append(ps, bind(i + 1))
+    }
+    return strings.Join(ps, ", ")
+}
+func in(start int, ids []int) string {
+    ps := []string{}
+    for i := range ids { ps = append(ps, bind(start+i)) }
+    return "(" + strings.Join(ps, ", ") + ")"
+}
+func (s *Store) Save(ctx context.Context, name string, ids []int, n int) {
+    args := []any{name, 2}
+    s.pool.Exec(ctx, "INSERT INTO t (name, id) VALUES (" + binds(len(args)) + ")", args...)
+    s.pool.Exec(ctx, "INSERT INTO t (a, b, c) VALUES (" + binds(3) + ")", 1, 2, 3)
+    s.pool.Exec(ctx, "DELETE FROM t WHERE id IN " + in(1, ids), ids...)
+    s.pool.Exec(ctx, "INSERT INTO t VALUES (" + binds(n) + ")")
+}
+''')})
+    first, second, third, unknown = sites(inv, kind="call")
+    assert first["sql"] == "INSERT INTO t (name, id) VALUES ($1, $2)"
+    assert second["sql"] == "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)"
+    assert third["sql"] == "DELETE FROM t WHERE id IN («bind(start+i)»)"
+    assert all(s["resolution"] == "template" for s in [first, second, third])
+    assert "«binds(n)»" in unknown["sql"]
+
+
+def test_only_proven_bind_shapes_are_expanded(tmp_path):
+    inv = run(tmp_path, {"store/store.go": go('''
+func bind(i int) string { return "$" + fmt.Sprint(i) }
+func wrong(n int) string {
+    ps := []string{}
+    for i := range n { ps = append(ps, bind(i+2)) }
+    return strings.Join(ps, ", ")
+}
+func marks(ids []int) string {
+    ps := []string{}
+    for range ids { ps = append(ps, "?") }
+    return "(" + strings.Join(ps, ",") + ")"
+}
+func remove(ids []int) {
+    db.Exec("DELETE FROM t WHERE id IN " + marks(ids), ids...)
+    db.Exec("INSERT INTO t VALUES (" + wrong(2) + ")")
+}
+''', '"database/sql"\n "strings"\n "fmt"')})
+    delete, insert = sites(inv, kind="call")
+    assert delete["sql"] == "DELETE FROM t WHERE id IN (?)" and delete["resolution"] == "template"
+    assert insert["sql"] == "INSERT INTO t VALUES («wrong(2)»)"

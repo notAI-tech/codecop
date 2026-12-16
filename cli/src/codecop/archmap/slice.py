@@ -23,7 +23,6 @@ from tree_sitter import Language, Parser
 
 LANG_OF = {".py": "python", ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".js": "tsx", ".jsx": "tsx", ".mjs": "tsx",
            ".java": "java", ".go": "go", ".rs": "rust"}
-_PARSERS: dict[str, Parser] = {}
 
 
 def family(lang: str) -> str:
@@ -31,24 +30,28 @@ def family(lang: str) -> str:
     return "ts" if lang in ("ts", "tsx") else lang
 
 
+@functools.lru_cache(maxsize=8)
+def _language(lang: str) -> Language:
+    if lang == "python":
+        import tree_sitter_python as tsp
+        return Language(tsp.language())
+    if lang == "java":
+        import tree_sitter_java as tsj
+        return Language(tsj.language())
+    if lang == "go":
+        import tree_sitter_go as tsg
+        return Language(tsg.language())
+    if lang == "rust":
+        import tree_sitter_rust as tsr
+        return Language(tsr.language())
+    import tree_sitter_typescript as tst
+    return Language(tst.language_typescript() if lang == "ts" else tst.language_tsx())
+
+
 def parser(lang: str) -> Parser:
-    if lang not in _PARSERS:
-        if lang == "python":
-            import tree_sitter_python as tsp
-            _PARSERS[lang] = Parser(Language(tsp.language()))
-        elif lang == "java":
-            import tree_sitter_java as tsj
-            _PARSERS[lang] = Parser(Language(tsj.language()))
-        elif lang == "go":
-            import tree_sitter_go as tsg
-            _PARSERS[lang] = Parser(Language(tsg.language()))
-        elif lang == "rust":
-            import tree_sitter_rust as tsr
-            _PARSERS[lang] = Parser(Language(tsr.language()))
-        else:
-            import tree_sitter_typescript as tst
-            _PARSERS[lang] = Parser(Language(tst.language_typescript() if lang == "ts" else tst.language_tsx()))
-    return _PARSERS[lang]
+    # Grammar tables are immutable. Parser instances hold mutable parse state
+    # and cannot be used concurrently by package verification workers.
+    return Parser(_language(lang))
 
 
 @functools.lru_cache(maxsize=1)

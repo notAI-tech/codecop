@@ -128,7 +128,7 @@ def verify_all(kind, ctx, cands: list[dict]) -> list[dict]:
                             ctx.say(f"transaction: the PostgreSQL sandbox {'was not run' if not_run else 'did not start'} ({str(e)[:160]})")
                             sandbox = False
                             sandbox_why = {"sandbox": "not run" if not_run else "did not start", "why": str(e)[:200],
-                                           **({"next_step": "pip install 'codecop[postgres]'"} if not_run else {})}
+                                           **({"next_step": "pip install 'pg8000>=1.30'"} if not_run else {})}
                             out.append(_origin_and(_plain(kind, c, "not_judged", "sandbox_could_not_run", source="claimed",
                                                           evidence=dict(sandbox_why)), c, queries, production))
                             continue

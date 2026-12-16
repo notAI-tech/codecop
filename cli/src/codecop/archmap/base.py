@@ -395,8 +395,13 @@ def origin_entry(m: Map, src: Source | None, inv: dict, o: dict) -> str:
 
 
 def add_links(m: Map, inv: dict, src: Source | None = None) -> None:
+    from . import sqlmodel
     rel = relations(src) if src else {}
-    for s in app_sites(inv):
+    sites = app_sites(inv)
+    if src:
+        mapped = {(s['file'], s['line']) for s in sites if s.get('writes')}
+        sites.extend(s for s in sqlmodel.writes(inv, src) if (s['file'], s['line']) not in mapped)
+    for s in sites:
         extra = [t for t in nested_writes(s, rel) if t not in (s.get("tables") or [])] if rel and s.get("writes") else []
         if extra:
             s = {**s, "tables": list(s["tables"]) + extra, "writes": list(s["writes"]) + extra}
@@ -480,7 +485,13 @@ def add_outbound(m: Map, inv: dict) -> None:
 
 def build(root: Path, inv: dict, *, repo: str, commit: str = "") -> tuple[Map, Source]:
     m = Map(repo=repo, commit=commit or (inv.get("repo") or {}).get("commit") or "")
+    from ..file_roles import tests
     src = Source(root)
+    excluded = tests(inv)
+    if excluded:
+        src.files = [f for f in src.files if f not in excluded]
+        inv = {**inv, **{key: [s for s in inv.get(key) or [] if s.get("file") not in excluded]
+                         for key in ("entry_points", "outbound_calls", "call_sites")}}
     add_entries(m, inv, src)
     add_tables(m, inv)
     add_links(m, inv, src)

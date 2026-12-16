@@ -46,13 +46,17 @@ from .rules import CHECK_WORDS, CHECKS, FORMS, SOURCE_AGENT, SOURCE_RULE, STATE,
 COST = {"event_loop": "about 3 minutes: one timing on a large input", "pattern": "about 3 minutes: two inputs, one timing at two lengths",
         "timeout": "about 2 minutes: read where the client is set up", "per_item": "about 2 minutes: count the items, read the call",
         "filter": "about 3 minutes: follow the value to where rows are compared, try one value",
-        "long_run": "about 3 minutes: count the items, time one, read what is kept at the limit"}
+        "long_run": "about 3 minutes: count the items, time one, read what is kept at the limit",
+        "retention": "about 2 minutes: ask how many are added per second and how long each is kept",
+        "key_life": "about 3 minutes: read where each key's lifetime is set and renewed"}
 WHY = {"event_loop": "Work that takes 20 ms on the event loop delays every other request on it by 20 ms; a test with small data never shows it.",
        "pattern": "A pattern that matches a little too much passes its tests; one that rescans on a near match is slow only on long input.",
        "timeout": "A call with no limit holds a worker for as long as the other side stays silent; a limit per attempt is not a limit for the whole operation.",
        "per_item": "A query or request per item is fine at 10 items and slow at 10,000.",
        "filter": "A filter that is sent but never compared with the rows returns everything, and a test with three rows does not show it.",
-       "long_run": "Work that grows with its input passes under the limit in tests; when real input makes it run past the limit, the whole run is lost and every retry starts again from the first item."}
+       "long_run": "Work that grows with its input passes under the limit in tests; when real input makes it run past the limit, the whole run is lost and every retry starts again from the first item.",
+       "retention": "State kept per request is small in tests; at real traffic it holds rate times lifetime entries, and what never leaves grows until the process restarts.",
+       "key_life": "Keys that belong together but are renewed apart expire apart: a busy item loses half of itself, and a lease nobody renews runs out while its holder still works."}
 
 # what a sharpened ask must still be about, per kind: the picker may make the question pointed, never change its kind or
 # its answer form (refine.validate keeps the rule's words when the sharpened text is about something else)
@@ -63,7 +67,9 @@ ABOUT = {"event_loop": re.compile(r"event.loop|\bloop\b|block|await|thread|async
          "filter": re.compile(r"filter|narrow|\bsort|\border|\bpag|search|scope|\blimit|offset|\brows?\b|\bcount|\bkey\b|param|compar|"
                               r"\bwhere\b|predicate|\blist|\bquery|\bmatch|select|return", re.I),
          "case": re.compile(r"\?"),
-         "long_run": re.compile(r"\blimit|timeout|deadline|time.?out|\blost|\bsave|resum|checkpoint|\bkeep|\bstop|retr|redeliver", re.I)}
+         "long_run": re.compile(r"\blimit|timeout|deadline|time.?out|\blost|\bsave|resum|checkpoint|\bkeep|\bstop|retr|redeliver", re.I),
+         "retention": re.compile(r"\bkept|\bkeep|remov|grow|per second|a second|\brate\b|evict|expir|\bage\b|bound|\bhold|memory|entries", re.I),
+         "key_life": re.compile(r"expir|\bttl\b|renew|refresh|lifetime|\blease|\blive|outliv|\bkey", re.I)}
 # a pattern answer's two texts are run only when they read as test strings: one line, short, no prose markers
 PROSE = re.compile(r"\be\.g\.|\bi\.e\.|\bfor example\b|\bsuch as\b|\bsomething like\b|\bfollowed by\b|\brepeated\b|\b\d[\d,]*\s*(?:x|times|chars?|characters)\b|"
                    r"\*\s*\d{2,}|\.\.\.|…", re.I)
@@ -626,6 +632,181 @@ def _event_loop_reverse(rd: Reader, R: Raised) -> None:
                         todo.append((a0, d + 1, [s.name] if f is s else via))
 
 
+# ---- through an unchanged call: a whole collection walked on the loop -----------------------------------------------------
+
+# a collection the object (or the module) keeps: `self.x`, `this.x`, a module-level name
+_HELD = r"(?:self|this|cls)\.(\w+)(?=\s*[)\]:,]|\s*$|\s+if\b|\.(?:items|values|keys|copy|iter|iter_mut|entries|forEach|filter|map|reduce|some|every|sort|retain|drain)\()"
+# a pass over all of it: a loop header, a comprehension or a library call that reads every entry
+WHOLE = {
+    "python": re.compile(r"^\s*(?:async\s+)?for\s+[\w(),\s*]+\s+in\s+(?:(?:list|tuple|sorted|reversed|enumerate)\(\s*)*" + _HELD + r"\b|"
+                         r"\bfor\s+[\w(),\s*]+\s+in\s+(?:(?:list|tuple|sorted|reversed|enumerate)\(\s*)*" + _HELD + r"\b[^\n]*[\])]|"
+                         r"\b(?:sorted|max|min|sum|any|all|heapq\.\w+)\(\s*" + _HELD + r"\b"),
+    "typescript": re.compile(r"\bfor\s*\(\s*(?:const|let|var)\s+[^)]*?\bof\s+(?:Array\.from\(\s*)?" + _HELD + r"\b|"
+                             r"(?:^|[^\w.])" + _HELD + r"(?:\.(?:values|keys|entries)\(\))?\.(?:forEach|filter|map|reduce|some|every|sort)\(|"
+                             r"Array\.from\(\s*" + _HELD + r"\b"),
+    "rust": re.compile(r"\bfor\s+[\w(),\s&]+\s+in\s+&?(?:mut\s+)?" + _HELD + r"\b|" + _HELD + r"\.(?:retain|iter|iter_mut|values|keys|drain)\("),
+}
+# where entries are added (per call): the collection grows while the program runs
+GROWS = {
+    "python": r"(?:self|cls)\.{name}(?:\[[^\]]+\]\s*=(?!=)|\.(?:add|append|appendleft|setdefault|update|insert)\()",
+    "typescript": r"this\.{name}(?:\[[^\]]+\]\s*=(?!=)|\.(?:set|push|add|unshift)\()",
+    "rust": r"self\.{name}\.(?:insert|push|push_back|entry)\(",
+}
+# a lock held: by the caller around the call, or by the callee around its pass
+LOCKED = re.compile(r"\b(?:async\s+)?with\s+[^\n:]*(?:lock|mutex|semaphore)\w*\b|\.(?:lock|write|read)\(\)\s*\.await|"
+                    r"runExclusive\(|\.acquire\(\)", re.I)
+# collections that hold a fixed set (configuration, handlers): a pass over them does not grow
+FIXED_NAMES = re.compile(r"(?i)^_*(?:handlers?|routes?|plugins?|tools?|config\w*|settings|options|middlewares?|schemas?|providers?|"
+                         r"factories|registry|commands|fields|columns|headers|rules|patterns|templates|loaders?|backends|types|kinds|"
+                         r"defaults|env|params|args|kwargs)$")
+
+
+# functions that run once (start, stop), not per request: a pass there costs nothing that grows with use
+ONCE_NAMES = re.compile(r"(?i)lifespan|shutdown|startup|^_*(?:start|stop|close|aclose|init|setup|teardown|cleanup|main|run_forever)$|^__")
+
+
+# an object that lives as long as the program: one made at module level (`store = EventStore()`), or a class named for
+# what is kept across requests that no factory makes per call (`for_tenant`) and whose constructor takes no request
+LONG_LIVED = re.compile(r"(?:Store|Registry|Cluster|Broker|Hub|Pool|Cache|Limiter|Tracker|Bus|Dispatcher|Supervisor|Broadcaster)s?$")
+PER_CALL_INIT = re.compile(r"\b(?:user|user_id|request|req|tenant_id|app_id|run_id|workflow_\w+|graph|flow|job_id|session_id)\s*[:,=)]")
+
+
+def long_lived(rd: Reader, path: str, cls: str) -> bool:
+    """Whether instances of class `cls` (of file `path`) live as long as the program. A module's own collection (cls "")
+    always does."""
+    if not cls:
+        return True
+    key = ("long-lived", cls)
+    if key not in rd.memo:
+        rx = re.compile(r"(?m)^[A-Za-z_]\w*\s*(?::[^=\n]+)?=\s*(?:[\w.]+\.)?%s\(" % re.escape(cls))
+        if any(rx.search("\n".join(rd.lines(f))) for f in list(dict.fromkeys([path] + rd.files))[:400]):
+            rd.memo[key] = True
+        elif not LONG_LIVED.search(cls):
+            rd.memo[key] = False
+        else:
+            text = "\n".join(rd.lines(path))
+            m = re.search(r"(?ms)^class\s+%s\b.*?(?=^class\s|\Z)" % re.escape(cls), text)
+            body = m.group(0) if m else ""
+            init = re.search(r"def __init__\(([^)]*)\)", body)
+            rd.memo[key] = not (re.search(r"def\s+(?:for|from)_\w+\(\s*cls\b", body) or (init and PER_CALL_INIT.search(init.group(1) + ")")))
+    return rd.memo[key]
+
+
+def _whole_pass(rd: Reader, t) -> tuple | None:
+    """(line, collection, lock) of a pass over a whole collection the object keeps, in function `t`'s own body, when the
+    collection is added to somewhere in its file (it grows) and the pass does not await. None when there is none."""
+    rx = WHOLE.get(t.lang)
+    if rx is None:
+        return None
+    ls = rd.lines(t.file)
+    body_from = t.start + len(rd.header(t))
+    text = "\n".join(ls)
+    for n in range(body_from, min(t.end, t.start + MAX_SPAN) + 1):
+        s = ls[n - 1] if 0 < n <= len(ls) else ""
+        if not s.strip() or COMMENT.match(s):
+            continue
+        m = rx.search(s)
+        if not m:
+            continue
+        name = next((g for g in m.groups() if g), "")
+        if not name or FIXED_NAMES.match(name) or name.isupper():
+            continue
+        if not re.search(GROWS[t.lang].format(name=re.escape(name)), text):
+            continue        # nothing adds to it: a fixed set
+        if not long_lived(rd, t.file, str(getattr(t, "container", "") or "").split(".")[-1]):
+            continue        # an object made per call (a graph, a request): its collections are as large as one call makes them
+        # the pass itself awaits (an async loop that yields per entry): not a stall
+        ind = len(s) - len(s.lstrip())
+        span = [s]
+        for k in range(n, min(t.end, n + 60)):
+            u = ls[k] if k < len(ls) else ""
+            if u.strip() and len(u) - len(u.lstrip()) <= ind and t.lang == "python":
+                break
+            span.append(u)
+        if re.search(r"\bawait\b|\.await\b", "\n".join(span)):
+            continue
+        lock = bool(LOCKED.search("\n".join(ls[body_from - 1:n])))
+        return n, name, lock
+    return None
+
+
+def _caller_lock(rd: Reader, fn, n: int) -> bool:
+    """Whether the call on line n of `fn` sits inside a block that holds a lock (`async with self._lock:` above it, at a
+    lower indentation)."""
+    ls = rd.lines(fn.file)
+    t = ls[n - 1] if 0 < n <= len(ls) else ""
+    ind = len(t) - len(t.lstrip())
+    for k in range(n - 2, max(fn.start - 2, -1), -1):
+        u = ls[k]
+        if not u.strip():
+            continue
+        ui = len(u) - len(u.lstrip())
+        if ui < ind:
+            if LOCKED.search(u):
+                return True
+            ind = ui
+    return False
+
+
+def _event_loop_through(rd: Reader, R: Raised) -> None:
+    """A changed async function that calls, on a line the change did not touch, a function of the repository (one or two
+    calls down, changed or not) that goes through a whole collection the object keeps and that grows, without yielding.
+    Raised for the question pick only (`pick_only`): CodeCop's own order never asks it (rules alone were mostly noise
+    for this shape)."""
+    done: set = set()       # one question per pass (the callee and its collection), at its first caller
+    for p in rd.src:
+        for fn0 in rd.fns(p):
+            fn = rd.top(fn0)
+            if fn is None or fn.lang not in WHOLE or not rd.is_async(fn) or not (fn0 is fn or fn0.inline):
+                continue
+            if not rd.changed(fn.file, fn.start, fn.end) or ONCE_NAMES.search(fn.name or ""):
+                continue
+            for call in fn0.calls:
+                kind, name, n = call[0], call[1], call[3]
+                if kind != "c" or not name or name in SMALL_NAMES or rd.changed(p, n) or ("event_loop", p, n) in R.at:
+                    continue
+                t = rd.text(p, n)
+                if COMMENT.match(t) or _awaited(rd, fn, n, name) or OFFLOOP.search(" ".join(rd.lines(p)[max(0, n - 4):n])):
+                    continue
+                got = None
+                for t1 in rd.resolve(fn0, call):
+                    if rd.is_async(t1) or t1.lang != fn.lang:
+                        continue
+                    w = _whole_pass(rd, t1)
+                    if w:
+                        got = (t1, t1, w)
+                        break
+                    for c2 in t1.calls:
+                        if c2[0] != "c" or c2[1] in SMALL_NAMES:
+                            continue
+                        for t2 in rd.resolve(t1, c2):
+                            if rd.is_async(t2) or t2.id == fn.id:
+                                continue
+                            w = _whole_pass(rd, t2)
+                            if w:
+                                got = (t1, t2, w)
+                                break
+                        if got:
+                            break
+                    if got:
+                        break
+                if not got:
+                    continue
+                t1, t2, (ln, coll, lock_in) = got
+                if (t2.id, coll) in done:
+                    continue
+                done.add((t2.id, coll))
+                lock = lock_in or _caller_lock(rd, fn, n)
+                me = "self" if fn.lang != "typescript" else "this"
+                via = f"`{t1.name}` ({t1.file}:{t1.start})" + (f", then `{t2.name}` ({t2.file}:{t2.start})" if t2 is not t1 else "")
+                R.add("event_loop", p, n, fn, score=7 if lock else 6, tier=2, about=f"through:{t2.name}:{coll}",
+                      ask=(f"`{fn.name}` is async and calls {via} at {p}:{n}, a line this change did not touch; it goes through every entry "
+                           f"of `{me}.{coll}` ({t2.file}:{ln}) without yielding" + (", while a lock is held" if lock else "")
+                           + ", on the event loop, on every call. How many entries can it hold at the busiest, how long does one pass take at "
+                           "that size, and does it need to run on every call?"),
+                      evidence=rd.text(t2.file, ln).strip()[:200], pick_only=True, through=True)
+
+
 def _per_item(rd: Reader, R: Raised, calls_sites: list[dict], query_at: dict, loop_rows: dict) -> None:
     """A call in a loop that reaches a query (discover's call sites) or an outbound request (the calls kind; a client call)
     within two calls down. A loop the list already holds as a loop row is not asked again."""
@@ -793,6 +974,20 @@ def _long_runs(rd: Reader, R: Raised, st: dict) -> None:
     lostrun.raise_(rd, R, held=bool(st.get("long_run_held", True)))
 
 
+def _retention(rd: Reader, R: Raised, st: dict) -> None:
+    """State kept (retention.py): a collection a changed path adds to per request, removed only by age or never."""
+    from . import retention
+    if retention.enabled(st):
+        retention.raise_(rd, R)
+
+
+def _key_life(rd: Reader, R: Raised, st: dict) -> None:
+    """Key lifetimes (keylife.py): cache keys the change writes, where each one's expiry is set and renewed."""
+    from . import keylife
+    if st.get("key_life", False):
+        keylife.raise_(rd, R)
+
+
 def _added_call(rd: Reader, path: str, line: int) -> bool:
     """Whether the call on a changed line is one the change adds (its call appears more often in the file than in the base),
     not an edit of a call that was there (an argument changed)."""
@@ -948,9 +1143,12 @@ def candidates(root: Path, ch: dict, found: dict, st: dict, tracked: list[str] |
         if it.get("kind") == "loop":
             loop_rows.setdefault(it["file"], set()).add(int(it.get("line") or 0))
     for step, fn in (("event_loop_python", lambda: _event_loop_python(rd, R, calls_sites)), ("event_loop", lambda: _event_loop_graph(rd, R)),
-                     ("event_loop_lines", lambda: _event_loop_lines(rd, R)), ("event_loop_reverse", lambda: _event_loop_reverse(rd, R)), ("per_item", lambda: _per_item(rd, R, calls_sites, query_at, loop_rows)),
+                     ("event_loop_lines", lambda: _event_loop_lines(rd, R)), ("event_loop_reverse", lambda: _event_loop_reverse(rd, R)),
+                     ("event_loop_through", lambda: _event_loop_through(rd, R) if st.get("event_loop_through", False) else None),
+                     ("per_item", lambda: _per_item(rd, R, calls_sites, query_at, loop_rows)),
                      ("timeout", lambda: _timeouts(rd, R, calls_sites)), ("pattern", lambda: _patterns(rd, R)),
-                     ("long_run", lambda: _long_runs(rd, R, st))):
+                     ("long_run", lambda: _long_runs(rd, R, st)), ("retention", lambda: _retention(rd, R, st)),
+                     ("key_life", lambda: _key_life(rd, R, st))):
         try:
             fn()
         except Exception as e:      # noqa: BLE001 -- one rule's trouble is a note, never the list's
@@ -965,8 +1163,9 @@ def candidates(root: Path, ch: dict, found: dict, st: dict, tracked: list[str] |
 
 
 def pick_mechanical(cands: list[dict], most: int, min_score: int = 5) -> list[dict]:
-    """The fallback picker: by score, at most two of a kind first, then by score to `most`; nothing under `min_score`."""
-    ok = [c for c in cands if c["score"] >= min_score]
+    """The fallback picker: by score, at most two of a kind first, then by score to `most`; nothing under `min_score`, and
+    nothing raised for the question pick only (`pick_only`: a reader whose candidates alone were mostly noise)."""
+    ok = [c for c in cands if c["score"] >= min_score and not c.get("pick_only")]
     picked: list[dict] = []
     per: dict[str, int] = {}
     for c in ok:

@@ -505,6 +505,60 @@ class Walker:
             v.root["handed"] = v
 
     # calls
+    def _filter_helper(self, call: ast.Call) -> Query | None:
+        """Follow a local filter builder to the caller's terminal operation, never execute it."""
+        if not call.args or not isinstance(call.args[0], ast.Name):
+            return None
+        query = self.env.get(call.args[0].id)
+        if not isinstance(query, Query) or query.kind != "select":
+            return None
+        fn = call.func
+        if isinstance(fn, ast.Name) and fn.id not in self.env:
+            helper = self.mod.funcs.get(fn.id)
+            index = 0
+        elif isinstance(fn, ast.Attribute) and dotted(fn.value) == "self" and self.cls:
+            helper = self.cls.methods.get(fn.attr)
+            index = 1
+        else:
+            return None
+        if not isinstance(helper, ast.FunctionDef) or helper.decorator_list:
+            return None
+        params = helper.args.posonlyargs + helper.args.args
+        if len(params) <= index:
+            return None
+        name = params[index].arg
+        last = helper.body[-1]
+        if not isinstance(last, ast.Return) or not isinstance(last.value, ast.Name) or last.value.id != name:
+            return None
+
+        # Only replay direct rebindings of the same query. A helper can also normalize its
+        # scalar inputs. Ignore those statements but reject any other use of the builder.
+        steps = []
+        for stmt in helper.body[:-1]:
+            if any(isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) for n in ast.walk(stmt)):
+                return None
+            conditional = isinstance(stmt, ast.If)
+            if conditional and (stmt.orelse or any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(stmt.test))):
+                return None
+            for st in stmt.body if conditional else [stmt]:
+                refs = [n for n in ast.walk(st) if isinstance(n, ast.Name) and n.id == name]
+                if not refs:
+                    continue
+                match st:
+                    case ast.Assign(targets=[ast.Name(id=target)], value=ast.Call(func=ast.Attribute(
+                            value=ast.Name(id=receiver), attr="where" | "filter")) as step
+                    ) if len(refs) == 2 and target == receiver == name:
+                        steps.append((step, conditional))
+                    case _:
+                        return None
+        if not steps:
+            return None
+        child = Walker(self.pw, self.mod, self.cls, helper.name)
+        for step, optional in steps:
+            updated = child.query_call(step, query, step.func.attr)
+            query = child._optional(query, updated, step) if optional else updated
+        return query
+
     def ev_call(self, call: ast.Call):
         fn = call.func
         if isinstance(fn, ast.Name) and fn.id in CONSUMERS and call.args:
@@ -535,6 +589,10 @@ class Walker:
                 return None
         else:
             self.ev(fn)
+        filtered = self._filter_helper(call)
+        if filtered is not None:
+            self.args(call)
+            return filtered
         self.args(call, hand=True)
         return None
 
@@ -802,6 +860,10 @@ class Walker:
             self.emit_query(call, n, "get" if method in ("get", "get_or_none") else method)
             return None
         if method == "count":
+            clear = call.args[0] if call.args else kwarg(call, "clear_limit")
+            if isinstance(clear, ast.Constant) and clear.value is True:
+                qq = qq.copy()
+                qq.limit = qq.offset = None
             self.emit_query(call, qq, "count")
             return None
         if method == "exists":
@@ -1084,6 +1146,8 @@ class Walker:
         where = (" WHERE " + " AND ".join(qq.where)) if qq.where else ""
         if qq.kind == "select":
             cols = qq.cols if qq.cols else [f"{t}.{q(c)}" for c in m.columns()]
+            if op == "count" and not (qq.distinct or qq.group or qq.having):
+                cols = ["1"]
             base = (f"SELECT {'DISTINCT ' if qq.distinct else ''}{', '.join(cols)} FROM {t}"
                     + ("".join(" " + j for j in qq.joins)) + where
                     + (" GROUP BY " + ", ".join(qq.group) if qq.group else "")

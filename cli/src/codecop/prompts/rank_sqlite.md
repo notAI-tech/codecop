@@ -65,6 +65,9 @@ The sandbox builds its tables from what you return in `table_definitions`, so re
 - `basis`: where each part came from (file and line), and which parts are guesses. Name the files the indexes came from.
 The static scan found the definitions listed under "Table definitions found by the static scan" and the index statements under "Index statements found by text search". Start from those, but verify them against the code: some are test scaffolding that differs from the real table, and a later migration may have changed them. When a table is not listed, find it in the code. Do not return a candidate whose tables you can neither find nor assemble.
 
+## Views
+Trace missing relations through startup code and view builders. Check for later DROP VIEW statements. Never substitute a table for a view or revive a dropped definition. Keep the original SELECT. List the underlying physical tables in the candidate's `tables`. Append the current CREATE VIEW statements, dependencies first, to the first underlying table's `create_sql`. Include every join, field mapping, filter and ordering. Cite the builder in `basis` and set `inferred` to true for generated views. If you cannot reconstruct a view from source, reject the query with `unresolved_sql`.
+
 ## No prose
 Every text field you return is rendered as a short label in a diagram. Keep to the length limits; do not write sentences or explanations anywhere.
 

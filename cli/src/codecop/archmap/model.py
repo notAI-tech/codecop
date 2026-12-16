@@ -27,8 +27,7 @@ DEFAULTS = {
     "page_check": True,        # each line of a block checked against the block's own code and the lines it cites (paid, one call a page)
     "page_trace": False,       # ask the model which call feeds a calculated block the reader could not trace (paid; off until it earns its cost)
     "flow_depth": 4,           # components a data call's result is followed into as a prop, from the file that makes the call
-    "page_client_calc": False,    # read the arithmetic a block's own front-end code does on its data (clientcalc.py), show it to the line
-                               # step as citable lines and count such a block as calculated (off until asked and scored with it)
+    "page_client_calc": "tiles",  # exact tile value expressions by default, true for all blocks, false to disable
     "page_field_values": False,   # show the line step the values behind the response fields a block reads, and hold its line to them
                                # (off until the lines are asked again with it: it changes what the step is shown)
     "page_values": 18,         # values of a route the page step is shown (those named like what the page's blocks show first)

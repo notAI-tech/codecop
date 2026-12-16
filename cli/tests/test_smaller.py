@@ -175,3 +175,73 @@ def test_the_pull_request_gets_one_line_only_when_a_hint_remains():
     assert lines[-1] == "This change could be about 31 lines smaller · [view](codecop:change)"
     g = ci.gate({**s, "smaller": {"lines": 31, "hints": [{"name": "x"}]}}, True)
     assert {k: v for k, v in g.items() if k != "smaller"} == ci.gate(s, True)
+
+
+def test_split_hint_only_for_substantial_growth_and_no_claim_of_lines_saved(tmp_path, monkeypatch):
+    from codecop.kinds.smaller import change, unneeded
+    from codecop.proofs import change as CH
+
+    monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
+    root = git_repo(tmp_path / "repo", {"app/rates.py": body("compute", 72)})
+    rates = root / "app/rates.py"
+    rates.write_text(body("compute", 92))
+    ch = CH.read(root, "HEAD")
+    sec = change.hints(root, ch)
+    assert [h["kind"] for h in sec["hints"]] == ["long_function"], sec
+    one = sec["hints"][0]
+    assert one["size"] == 95 and one["lines"] == sec["lines"] == 0
+    assert "compute" in change.line(one) and "0 lines" not in change.line(one)
+    assert "splitting" in change.pr_line(sec) and "0 lines" not in change.pr_line(sec)
+    unneeded.finish(root, ch["base"], sec, [])
+    rates.write_text(body("compute", 78) + "# a note\n" * 80)
+    quiet = change.hints(root, CH.read(root, "HEAD"))
+    assert quiet["hints"] == []
+    taken = unneeded.finish(root, ch["base"], quiet, [])
+    assert taken["count"]["taken"] == 1 and "lines removed" not in taken["count_line"]
+
+
+def test_long_file_but_no_noisy_splits_for_tiny_edits_tests_or_mirrors(tmp_path):
+    from codecop.kinds.smaller import change
+    from codecop.proofs import change as CH
+
+    def parts(n):
+        return "".join(body(f"compute{i}", n, salt=f"s{i}") for i in range(10))
+
+    files = ("app/rates.py", "app/tiny.py", "app/mirror.py", "tests/test_rates.py", "generated/rates.py")
+    root = git_repo(tmp_path / "repo", {rel: parts(38) for rel in files})
+    for rel in files:
+        (root / rel).write_text(parts(43))
+    (root / "app/tiny.py").write_text(parts(38).replace("total = 0", "total = 1", 1))
+    (root / "app/mirror.py").write_text("# kept in sync with app/rates.py\n" + parts(43))
+    sec = change.hints(root, CH.read(root, "HEAD"))
+    assert [(h["kind"], h["file"], h["size"]) for h in sec["hints"]] == [("long_file", "app/rates.py", 460)], sec
+
+
+def test_changed_block_reuses_existing_code_even_when_neither_function_is_new(tmp_path):
+    from codecop.kinds.smaller import change
+    from codecop.proofs import change as CH
+
+    block = "".join(f"    total += apply_{i}(rate, data)\n" for i in range(12))
+    first = body("quote", 20).replace("    return total", block + "    return total")
+    second = body("checkout", 20, salt="second")
+    root = git_repo(tmp_path / "repo", {"app/billing.py": first + second})
+    billing = root / "app/billing.py"
+    billing.write_text(first + second.replace("    return total", block + "    return total"))
+    sec = change.hints(root, CH.read(root, "HEAD"))
+    assert [h["kind"] for h in sec["hints"]] == ["repeated_block"], sec
+    one = sec["hints"][0]
+    assert one["other"]["name"] == "quote" and "checkout" in one["what"]
+    assert one["line"] > one["other"]["line"]
+    billing.write_text(first + second.replace("    return total", block.replace("rate,", "price,") + "    return total"))
+    assert change.hints(root, CH.read(root, "HEAD"))["hints"] == []
+
+
+def test_distinct_test_cases_are_not_reusable_helpers(tmp_path, monkeypatch):
+    from codecop.kinds.smaller import change
+    from codecop.proofs import change as CH
+
+    monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
+    root = git_repo(tmp_path / "repo", {"tests/test_orders.py": body("test_regular") + body("make_sample", salt="sale")})
+    (root / "tests/test_refunds.py").write_text(body("test_refund").replace("'k0'", "'refund'") + body("make_refund", salt="sale"))
+    sec = change.hints(root, CH.read(root, "HEAD"))
+    assert [(h["name"], h["other"]["name"]) for h in sec["hints"]] == [("make_refund", "make_sample")], sec

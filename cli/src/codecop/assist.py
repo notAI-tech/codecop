@@ -101,8 +101,7 @@ def config_of(root: Path | None) -> dict:
     """codecop.toml of the repository with the file CODECOP_CONFIG names laid over it (as cli.load_config does)."""
     out: dict = {}
     if root is not None:
-        from . import formerly
-        path = formerly.repo_config(Path(root))
+        path = Path(root) / "codecop.toml"
         if path.exists():
             try:
                 out = tomllib.loads(path.read_text())

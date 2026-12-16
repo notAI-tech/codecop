@@ -1,14 +1,14 @@
 """The lead prover: for a hunt lead no verifier measured, one read-only agent call writes a replica of the suspect code path
-(schema slice, one request's program, the program with a fix, an end-state check; SQL for psql or mongosh JS, every
+(schema slice, one request's program, the program with a fix, an end-state check; SQLite SQL, SQL for psql or mongosh JS, every
 statement cited to the code), the sandbox measures it (kinds/transaction/replica.py: the transaction kind's PostgreSQL
-sandbox or the MongoDB engine sandbox as a one-node replica set, never the host, never repository code), automatic gates
+sandbox, isolated SQLite container or the MongoDB engine sandbox as a one-node replica set, never the host, never repository code), automatic gates
 compare it with the scan's inventory and the repository (replica_check.py), and a second, separate read-only agent
 reviews whether the replica is faithful to the code (it never sees the measurement).
 
 A lead is Proven (fixed, a Correctness bug; "Fails at scale" in size mode) only with all three: the measurement shows the
 bug before the fix, gone after it, the end state equal to a serial run; the gates pass; the reviewer says FAITHFUL. A
-measurement without the review is "Measured, not reviewed yet"; an UNFAITHFUL or UNSURE review, a failed gate or a
-replica that never ran leaves the lead "proposed, not measured". Tenancy, performance and time-limit leads are never
+measurement without the review is "Measured, not reviewed yet". A faithful reproduction can survive a rejected
+repair. An uncertain reference result leaves a question for the owner. A failed gate or unfaithful original stays proposed. Tenancy, performance and time-limit leads are never
 proved here (they stay proposed, not measured). No new label or state.
 
 Settings: `[hunt]` prove, prove_matters (the hunt's ratings proved; others on demand), prove_tier, review_tier,
@@ -32,8 +32,8 @@ from pathlib import Path
 from . import budget
 
 FILE = "prove.json"
-PROMPT_VERSION = "prove-2"
-REVIEW_VERSION = "replica-review-2"
+PROMPT_VERSION = "prove-3"
+REVIEW_VERSION = "replica-review-4"
 KEY_VERSION = "prove-1"     # a lead's place in prove.json: a new prompt proves it again (extra_of) but keeps its place
 MEASURE_VERSION = "oracle-on-seed"     # how the harness measures: a stored replica measured another way is measured again (free)
 # leads a replica cannot settle: who may call is the owner's question (tenancy), performance is the bench's, and a time
@@ -44,14 +44,14 @@ ORDER = {"check_then_insert": 0, "read_modify_write": 0, "next_number": 0, "act_
 VERDICTS = ("proven", "not_reproduced", "could_not_build", "set_aside", "not_reviewed", "fix_not_proven", "owner_question")
 VERDICT_WORDS = {"proven": "proven", "not_reproduced": "not reproduced", "could_not_build": "could not build",
                  "set_aside": "set aside (gate or review)", "not_reviewed": "measured, not reviewed yet",
-                 "fix_not_proven": "bug shown, the fix did not hold",
-                 "owner_question": "nothing in the code states the intended result: a question for the owner"}
+                 "fix_not_proven": "failure reproduced, repair not verified",
+                 "owner_question": "expected behavior needs confirmation"}
 INTENT = re.compile(r"(?:--|//)\s*intent:\s*(\S+)")
 FILE_CAP = 12000
 
 _F = {"type": "string"}
 SCHEMA = {"type": "object", "properties": {
-    "engine": {"type": "string", "enum": ["postgres", "mongodb"]}, "mode": {"type": "string", "enum": ["concurrent", "single", "size"]},
+    "engine": {"type": "string", "enum": ["postgres", "mongodb", "sqlite"]}, "mode": {"type": "string", "enum": ["concurrent", "single", "size"]},
     "sessions": {"type": "integer"}, "gap_ms": {"type": "number"}, "isolation": {"type": "string"},
     "retry_states": {"type": "array", "items": {"type": "string"}}, "max_attempts": {"type": "integer"},
     "sizes": {"type": "array", "items": {"type": "integer"}}, "assumptions": {"type": "array", "items": {"type": "string"}},
@@ -59,12 +59,14 @@ SCHEMA = {"type": "object", "properties": {
     "notes": {"type": "string"}, "fix": {"type": "string"}, "opinion": {"type": "string"}, "cannot_build": {"type": "string"},
     "likelihood": {"type": "string"}},
     "required": ["engine", "mode", "files", "notes"]}
+REVIEW_PARTS = ("before_fidelity", "oracle_fidelity", "after_fidelity")
+FIDELITY = ("FAITHFUL", "UNFAITHFUL", "UNSURE")
 REVIEW_SCHEMA = {"type": "object", "properties": {
-    "verdict": {"type": "string", "enum": ["FAITHFUL", "UNFAITHFUL", "UNSURE"]},
+    **{key: {"type": "string", "enum": list(FIDELITY)} for key in ("verdict", *REVIEW_PARTS)},
     "differences": {"type": "array", "items": {"type": "object", "properties": {
         "what": {"type": "string"}, "at": {"type": "string", "description": "repository path:line that shows it"},
         "effect": {"type": "string", "enum": ["create", "hide", "none"]}}, "required": ["what", "effect"]}},
-    "caveats": {"type": "array", "items": {"type": "string"}}}, "required": ["verdict"]}
+    "caveats": {"type": "array", "items": {"type": "string"}}}, "required": ["verdict", *REVIEW_PARTS]}
 
 budget.register_queue_kind("prove", step="prove", label="replica of a lead, measured and reviewed", next_step="ask_agent_to_prove",
                            items_per_call=1, cost=(0.6, 1.2))
@@ -118,6 +120,10 @@ def stored(doc: dict, ld: dict, commit: str, root: Path | None, inventory: dict,
     from . import proofdeps
     rec = doc["leads"].get(key_of(ld, ""))
     if rec is not None:
+        # A previous engine refusal must not hide a lead from the new proof queue.
+        versions = (rec.get("deps") or {}).get("extra") or [doc.get("prompt_version")]
+        if rec.get("verdict") == "could_not_build" and versions[0] != PROMPT_VERSION:
+            return None
         if rec.get("answer") and rec.get("deps"):
             return rec if root is not None and proofdeps.unchanged(root, inventory, rec["deps"], extra) else None
         return rec if (rec.get("commit") or "") == commit else None
@@ -373,13 +379,13 @@ def review_of(output: dict | None, root: Path) -> dict:
     """The reviewer's answer, checked: a verdict of the three; each difference's location kept only when it exists."""
     from .heat import cited
     o = output if isinstance(output, dict) else {}
-    verdict = o.get("verdict") if o.get("verdict") in ("FAITHFUL", "UNFAITHFUL", "UNSURE") else "UNSURE"
+    parts = {k: o[k] if o.get(k) in FIDELITY else "UNSURE" for k in ("verdict", *REVIEW_PARTS)}
     diffs = []
     for d in (o.get("differences") or [])[:12]:
         if isinstance(d, dict) and d.get("what"):
             diffs.append({"what": str(d["what"])[:400], "at": cited(root, d.get("at")) or "",
                           "effect": d.get("effect") if d.get("effect") in ("create", "hide", "none") else "none"})
-    return {"verdict": verdict, "differences": diffs, "caveats": [str(c)[:300] for c in (o.get("caveats") or [])[:4]]}
+    return {**parts, "differences": diffs, "caveats": [str(c)[:300] for c in (o.get("caveats") or [])[:4]]}
 
 
 # --- one lead ------------------------------------------------------------------------------------------------------------
@@ -387,7 +393,8 @@ def review_of(output: dict | None, root: Path) -> dict:
 class Sandboxes:
     """The sandboxes the replicas run in, started on first use and stopped at the end; one replica measures at a time."""
 
-    def __init__(self, kind_settings: dict, settings: dict, log):
+    def __init__(self, kind_settings: dict, settings: dict, log, root: Path | None = None):
+        self.root = root
         self.kind, self.settings, self.log = kind_settings or {}, settings, log
         self.pg = self.mongo = None
         self.lock = threading.Lock()
@@ -417,7 +424,7 @@ class Sandboxes:
             else:
                 self.pg = None
             raise replica.ReplicaError(self.why[name]) from e
-        return replica.engine_for(spec, self.pg, self.mongo)
+        return replica.engine_for(spec, self.pg, self.mongo, root=self.root)
 
     def stop(self) -> None:
         for sb in (self.pg, self.mongo):
@@ -501,7 +508,8 @@ def prove_one(ld: dict, root: Path, inventory: dict, runner, purse: Purse, boxes
                 eng = boxes.engine(spec)
                 rec["measured"] = {**replica.measure(eng, spec, files_of(answer), time.monotonic() + deadline_s if deadline_s else None,
                                                      max_orders=int(settings.get("prove_serial_orders") or 24)), "harness": MEASURE_VERSION}
-                rec["version"] = str(getattr(boxes.mongo if spec["engine"] == "mongodb" else boxes.pg, "version", "") or "")
+                sb = eng if spec["engine"] == "sqlite" else boxes.mongo if spec["engine"] == "mongodb" else boxes.pg
+                rec["version"] = str(getattr(sb, "version", "") or "")
         except replica.ReplicaError as e:
             rec.update(verdict="could_not_build", why=str(e)[:300])
             return rec
@@ -525,21 +533,65 @@ def prove_one(ld: dict, root: Path, inventory: dict, runner, purse: Purse, boxes
             except AgentError as e:
                 say(f"prove {ld['id']}: the review was not asked ({str(e)[:120]})")
     rv = rec.get("review") or {}
-    if not rv:
-        rec.update(verdict="not_reviewed", why="measured; the replica review did not run (budget, or [hunt] review off)")
-    elif rv["verdict"] != "FAITHFUL":
-        first = next((d for d in rv["differences"] if d["effect"] != "none"), (rv["differences"] or [{}])[0])
-        rec.update(verdict="set_aside", why=f"the review said {rv['verdict']}" + (f": {first.get('what', '')[:240]}" if first else ""))
-    elif spec.get("mode") != "concurrent" and not intent_of(root, files_of(answer)):
-        # the intended result is the prover's own unless the repository states it: a question for the owner, never a bug
-        rec.update(verdict="owner_question", why="measured and reviewed, but the oracle cites no line of the repository that states the "
-                                                 "intended result (code, test, docstring or schema constraint): intended or a bug?")
-    elif m.get("proven"):
-        rec.update(verdict="proven", why="bug shown, fixed, same end state as one at a time; gates passed; the review said FAITHFUL")
-    else:
-        rec.update(verdict="fix_not_proven", why="bug shown; the fix " + ("did not remove it" if not m.get("fixed") else
-                                                                          "changed the result of a run one at a time"))
+    intent = spec.get("mode") == "concurrent" or bool(intent_of(root, files_of(answer)))
+    verdict, why = reviewed_result(rv, m, intent)
+    rec.update(verdict=verdict, why=why)
+    rec.update(_proof_flags(rec))
     return rec
+
+
+def reviewed_result(review: dict, measurement: dict, intent: bool) -> tuple[str, str]:
+    """Only called after the gates passed and the measurement showed a mismatch.
+    Legacy whole-program reviews remain valid. A partial new review cannot approve a repair.
+    """
+    if not review:
+        return "not_reviewed", "measured, but the replica review did not run"
+    overall = review.get("verdict")
+    split = any(k in review for k in REVIEW_PARTS)
+    before, oracle, after = (review.get(k) if split else overall for k in REVIEW_PARTS)
+    if before != "FAITHFUL" or (overall != "FAITHFUL" and oracle == after == "FAITHFUL"):
+        diffs = review.get("differences") or []
+        first = next((d for d in diffs if d.get("effect") != "none"), (diffs or [{}])[0])
+        return "set_aside", f"the review said {overall}" + (f": {first.get('what', '')[:240]}" if first else "")
+    if oracle != "FAITHFUL" or not intent:
+        return "owner_question", "Observed the original behavior. The expected result needs confirmation."
+    if after != "FAITHFUL":
+        return "fix_not_proven", "Failure reproduced. The independent review could not confirm the proposed repair."
+    if measurement.get("proven"):
+        return "proven", "Failure reproduced and repair verified against the reference result."
+    return "fix_not_proven", "Failure reproduced. The proposed repair " + (
+        "did not remove it." if not measurement.get("fixed") else "changed a control result.")
+
+
+def _proof_flags(rec: dict) -> dict:
+    review = rec.get("review") or {}
+    accepted = (rec.get("verdict") in ("proven", "fix_not_proven", "owner_question")
+                and review.get("before_fidelity", review.get("verdict")) == "FAITHFUL")
+    return {"before_observed": accepted and bool((rec.get("measured") or {}).get("runs")),
+            "reproduced": rec.get("verdict") in ("proven", "fix_not_proven"),
+            "repair_verified": rec.get("verdict") == "proven"}
+
+
+def _untrusted_repair(rec: dict) -> bool:
+    return rec.get("verdict") == "fix_not_proven" and (rec.get("review") or {}).get("after_fidelity") in ("UNFAITHFUL", "UNSURE")
+
+
+def _numbers(rec: dict) -> tuple[str, str]:
+    """Never present a disputed expectation as the intended output, or a rejected repair as a gain."""
+    from .kinds.transaction import replica
+    measured = rec.get("measured") or {}
+    if not measured.get("runs"):
+        return "", ""
+    before, after = replica.numbers(measured)
+    if _untrusted_repair(rec):
+        return before, "repair not verified"
+    if rec.get("verdict") == "owner_question" and not rec.get("client_change"):
+        rows = measured["runs"].get("sizes") or []
+        if rows:
+            row = next((r for r in rows if not r["before_ok"]), rows[0])
+            before = row["before"]["state"]
+        return before, "expected result needs confirmation"
+    return before, after
 
 
 # --- the finding ----------------------------------------------------------------------------------------------------------
@@ -552,7 +604,6 @@ def finding_of(ld: dict, rec: dict, sandbox_version: str = "") -> dict:
       not_reproduced    nothing_to_gain / transaction.not_reproduced (the schedule and assumptions are stated)
       set_aside, could_not_build   not_judged / transaction.claimed: proposed, not measured, with the reason."""
     from .kinds import finding, measure, outcome, proof, sameness
-    from .kinds.transaction import replica
     spec = rec.get("spec") or {}
     meas = rec.get("measured") or {}
     mv = meas.get("verdict") or {}
@@ -563,20 +614,24 @@ def finding_of(ld: dict, rec: dict, sandbox_version: str = "") -> dict:
                      "owner_question": ("not_judged", "transaction.intent_not_stated"),
                      "fix_not_proven": ("blocked", "fix_results_differ" if mv.get("fixed") else "no_gain_measured")}.get(
         verdict, ("not_judged", "transaction.claimed"))
-    before, after = replica.numbers(meas) if meas.get("runs") else ("", "")
-    ev = {"prover": VERDICT_WORDS.get(verdict, verdict), "why": str(rec.get("why") or "")[:400]}
+    rejected = _untrusted_repair(rec)
+    uncertain = verdict == "owner_question" and not rec.get("client_change")
+    if rejected:
+        reason = "review_fix_not_proven"
+    before, after = _numbers(rec)
+    ev = {**_proof_flags(rec), "prover": VERDICT_WORDS.get(verdict, verdict), "why": str(rec.get("why") or "")[:400]}
     if verdict == "owner_question" and rec.get("client_change"):
         ev["check"] = (f"The fix needs the callers to send {rec['client_change']}, which no file of the repository sends: an API change, "
                        f"not a fix of this code. The sandbox gave {before[:120] or 'a result'}. Should the clients change?")
         ev["fix"] = str((rec.get("answer") or {}).get("fix") or "")[:300]
     elif verdict == "owner_question":
-        ev["check"] = (f"Nothing in the repository states the intended result of: {str(ld.get('title') or '')[:140]}. The sandbox gave "
-                       f"{before[:120] or 'a result'}. Is the current behaviour intended?")
-        ev["fix"] = str((rec.get("answer") or {}).get("fix") or "")[:300]
+        ev["check"] = (f"Observed {before[:120] or 'a result'} for {str(ld.get('title') or '')[:140]}. "
+                       "What result should the application produce?")
     if before:
         ev["before"], ev["after"] = before[:200], after[:200]
     if rec.get("review"):
         ev["review"] = rec["review"]["verdict"]
+        ev.update({k: rec["review"][k] for k in REVIEW_PARTS if k in rec["review"]})
     if rec.get("reused"):
         r = rec["reused"]
         ev["reused"] = f"proved in run {r.get('run') or r.get('at')} at commit {str(r.get('commit') or '')[:12]}; nothing it depends on changed"
@@ -608,9 +663,17 @@ def finding_of(ld: dict, rec: dict, sandbox_version: str = "") -> dict:
                     "shown_at": ", ".join(str(s) for s in mv.get("shown_at") or [] if s is not None)}
         same = sameness("same_final_state", bool(mv.get("fixed")) and bool(mv.get("same_serial")), compared=len(rows),
                         differed=sum(not r["after_ok"] for r in rows), basis="the end state equals the intended result (oracle)")
-    runtime = {"engine": "mongodb" if spec.get("engine") == "mongodb" else "postgresql", "version": sandbox_version,
-               "settings": {} if spec.get("engine") == "mongodb" else {"fsync": "off", "synchronous_commit": "off"}}
-    p = proof(source="sandbox" if measures else "claimed", measures=measures, same=same, runtime=runtime if measures else None,
+    if rejected:
+        measures = [{**m, "after": None, "ratio": None} for m in measures]
+        same = None
+    if uncertain:
+        measures, same = [], None
+    engine = spec.get("engine") or "postgres"
+    runtime = {"engine": "postgresql" if engine == "postgres" else engine, "version": sandbox_version,
+               "settings": {"postgres": {"fsync": "off", "synchronous_commit": "off"},
+                            "sqlite": {"foreign_keys": "on", "journal_mode": "delete"}}.get(engine, {})}
+    measured = bool(measures) or ev["before_observed"]
+    p = proof(source="sandbox" if measured else "claimed", measures=measures, same=same, runtime=runtime if measured else None,
               schedule=schedule or None, inputs={"family": "a replica of the code path, written by an agent, every statement cited",
                                                  "typical": "seeded rows", "observed": "not measured in production"})
     at = ld.get("read_at") or ld.get("write_at") or ld.get("act_at") or ld.get("entry_point") or ":0"
@@ -623,17 +686,17 @@ def finding_of(ld: dict, rec: dict, sandbox_version: str = "") -> dict:
         assumptions.insert(0, likely.strip()[:300])
     assumptions += [c for c in (rec.get("review") or {}).get("caveats") or []][:4]
     ans = rec.get("answer") or {}
-    replica_doc = {"lead": ld["id"], "verdict": verdict, "mode": spec.get("mode"), "engine": spec.get("engine"),
+    replica_doc = {**_proof_flags(rec), "lead": ld["id"], "verdict": verdict, "mode": spec.get("mode"), "engine": spec.get("engine"),
                    "files": {k: v[:FILE_CAP] for k, v in files_of(ans).items() if v}, "notes": str(ans.get("notes") or "")[:3000],
                    "gates": {k: (rec.get("gates") or {}).get(k) for k in ("passed", "problems", "counts", "unique_added", "not_in_inventory")},
-                   "review": {k: v for k, v in (rec.get("review") or {}).items() if k in ("verdict", "differences", "caveats", "model")},
+                   "review": {k: v for k, v in (rec.get("review") or {}).items() if k in ("verdict", "differences", "caveats", "model", *REVIEW_PARTS)},
                    "cost_usd": rec.get("cost_usd"), "model": rec.get("model")}
     fid = f"replica-{key_of(ld, '')[:10]}"
-    o = outcome("transaction", state, reason, source="sandbox" if measures else "claimed", evidence=ev)
+    o = outcome("transaction", state, reason, source="sandbox" if measured else "claimed", evidence=ev)
     return finding("transaction", id=fid, title=str(ld.get("title") or "")[:200], site={"file": file, "line": int(line or 0) if line.isdigit() else 0},
                    outcome=o, proof=p, harm="correctness", severity="high" if state == "fixed" else "medium" if state == "blocked" else "low",
                    confidence="medium", summary=str(ld.get("why") or "")[:300],
-                   fix={"change": "replica_fix", "after": str(ans.get("fix") or "")[:400]} if ans.get("fix") else None,
+                   fix={"change": "replica_fix", "after": str(ans.get("fix") or "")[:400]} if ans.get("fix") and not (uncertain or rejected) else None,
                    extra={"scenario": "replica_size" if size else "replica", "engine": spec.get("engine") or "", "statements": "replica",
                           "source": "hunt", "hunt": ld["id"], "tables": [str(t) for t in ld.get("tables") or []][:6],
                           "assumptions": [str(a)[:200] for a in assumptions][:10], "replica": replica_doc})
@@ -658,7 +721,7 @@ def run(root: Path, out_dir: Path, runner, settings: dict, *, kind_settings: dic
     doc = load(out_dir)
     doc.update(schema_version=1, prompt_version=PROMPT_VERSION, review_version=REVIEW_VERSION, commit=commit)
     purse = Purse(float(settings["prove_budget_usd"]), float(settings["prove_call_usd"]))
-    boxes = Sandboxes(kind_settings or {}, settings, say)
+    boxes = Sandboxes(kind_settings or {}, settings, say, root)
     lock = threading.Lock()
     extra = extra_of(settings, kind_settings)
     run_id = proofdeps.run_id_of(runner)
@@ -686,6 +749,7 @@ def run(root: Path, out_dir: Path, runner, settings: dict, *, kind_settings: dic
         else:
             rec.pop("reused", None)
             rec.update(seconds=round(time.monotonic() - t0, 1), at=now(), run=run_id, commit=commit)
+        rec.update(_proof_flags(rec))
         if rec.get("answer"):
             rec["deps"] = proofdeps.proof(root, inventory, ld, rec, extra)
         with lock:
@@ -757,13 +821,14 @@ def attach(out_dir: Path, doc: dict | None = None) -> int:
                 ld.pop("taken", None)       # its proof no longer holds for this code
                 ld.pop("proof", None)
             continue
-        f = finding_of(ld, client_change(rec, root), str(rec.get("version") or ""))
+        rec = client_change(rec, root)
+        f = finding_of(ld, rec, str(rec.get("version") or ""))
         found.append(f)
         n += 1
         ld["taken"] = {"kind": "transaction", "candidate": f["id"], "scenario": f["scenario"], "from": "prover"}
         ld.pop("not_taken", None)
         ev = f["outcome"].get("evidence") or {}
-        ld["proof"] = {"verdict": rec["verdict"], "words": VERDICT_WORDS.get(rec["verdict"], rec["verdict"]), "why": str(rec.get("why") or "")[:300],
+        ld["proof"] = {**_proof_flags(rec), "verdict": rec["verdict"], "words": VERDICT_WORDS.get(rec["verdict"], rec["verdict"]), "why": str(rec.get("why") or "")[:300],
                        "mode": (rec.get("spec") or {}).get("mode"), "engine": (rec.get("spec") or {}).get("engine"),
                        "review": (rec.get("review") or {}).get("verdict"), "before": ev.get("before", ""), "after": ev.get("after", ""),
                        "assumptions": f.get("assumptions") or [], "cost_usd": rec.get("cost_usd"), "finding": f["id"],
@@ -808,11 +873,13 @@ def lines(out_dir: Path) -> list[str]:
             continue
         rec = stored(doc, ld, commit, root, inv)
         if rec:
-            from .kinds.transaction import replica
-            b, a = replica.numbers(rec.get("measured") or {}) if (rec.get("measured") or {}).get("runs") else ("", "")
+            b, a = _numbers(rec)
             out.append(f"  {ld['id']:<4} {VERDICT_WORDS.get(rec.get('verdict'), rec.get('verdict'))}: {ld.get('title')}")
             if b:
-                out.append(f"       before {b}  ->  after {a}")
+                if rec.get("verdict") == "owner_question" or _untrusted_repair(rec):
+                    out.append(f"       observed {b}")
+                else:
+                    out.append(f"       before {b}  ->  after {a}")
             r = rec.get("reused") or {}
             out.append(f"       {str(rec.get('why') or '')[:220]}  (review: {(rec.get('review') or {}).get('verdict') or 'none'}, "
                        f"est. ${float(rec.get('cost_usd') or 0):.2f}" + (f" when proved; reused from run {r.get('run') or r.get('at')} at commit "

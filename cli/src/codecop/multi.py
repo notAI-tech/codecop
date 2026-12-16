@@ -448,6 +448,8 @@ def scan_engines(run_one, run_discover, *, path: Path, out: Path | None, out_dir
         # no engine has SELECT sites (a repository of writes only, or of the other kinds of finding): one scan of the
         # repository's own engine, as a named engine runs it, so its other stages still run
         choice = (((inventory.get("summary") or {}).get("engine_default") or {}).get("choice") or {}).get("engine") or ""
+        if not choice and inventory.get("access_review"):
+            choice = (inventory["summary"].get("engine_default") or {}).get("engine")
         names = [choice if choice in engines.supported() and (engines.get(choice).auto or engines.get(choice).in_process) else "clickhouse"]
     if offline or not names:
         return

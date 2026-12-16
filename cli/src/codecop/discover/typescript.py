@@ -17,9 +17,7 @@ Finds where SQL reaches a driver and resolves the text statically:
 Functions that pass one of their own parameters (or a property of an options parameter) to a sink are found
 automatically and treated as sinks: ``queryClickhouse({ query, params })``.
 
-ORM query APIs are counted per library in ``summary.orm_calls``. Prisma, Kysely, Drizzle and TypeORM calls are also
-turned into SQL sites by ``orm_ts`` (resolution "orm", coverage in ``summary.orm``); Sequelize and the Knex builder
-are counted only.
+ORM calls and query builders are translated by ``orm_ts`` (resolution "orm", coverage in ``summary.orm``).
 """
 
 from __future__ import annotations
@@ -129,7 +127,7 @@ ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "`":
 
 TS_TEST_PATH = re.compile(
     r"\.(?:test|spec|e2e-spec|e2e|integration-test|int-spec|stories|story|cy|bench|test-d)\.[cm]?[jt]sx?$|"
-    r"(?:^|/)(?:e2e|__mocks__|__fixtures__|cypress|playwright|test-utils|testing|mocks|__snapshots__|test-helpers)(?:/|$)")
+    r"(?:^|/)(?:e2e|spec|__mocks__|__fixtures__|cypress|playwright|test-utils|testing|mocks|__snapshots__|test-helpers)(?:/|$)")
 # Build output, bundles and generated code: skipped by path. `list_files` already drops node_modules, .next and build output folders.
 SKIP_PATH = re.compile(
     r"\.d\.[cm]?ts$|\.min\.[cm]?js$|[.-]bundle\.[cm]?js$|\.generated\.[cm]?[jt]sx?$|\.gen\.[cm]?[jt]sx?$|_pb\.[jt]s$|"
@@ -398,10 +396,18 @@ def sinkish_sql(text: str, db: bool) -> bool:
 
 
 class Wrapper:
-    __slots__ = ("name", "index", "key", "engine", "db")
+    __slots__ = ("name", "index", "key", "engine", "db", "list_marker")
 
     def __init__(self, name: str, index: int, key: str, engine: str, db: bool):
         self.name, self.index, self.key, self.engine, self.db = name, index, key, engine, db
+        self.list_marker = ""
+
+    def expand_list(self, res: Res) -> Res:
+        """One IN-list bind for baseline's configured list size. The source expression stays intact."""
+        if self.list_marker and res.text.count(self.list_marker) == 1 \
+                and re.search(r"\bIN\s*\(\s*" + re.escape(self.list_marker) + r"\s*\)", res.text, re.I):
+            return Res(res.text.replace(self.list_marker, "?"), dynamic=True, via_name=True)
+        return res
 
 
 class Ctx:
@@ -428,6 +434,7 @@ class Ctx:
         self.prisma_engine: dict[str, str] = {}       # directory of a schema.prisma -> engine
         self.prisma_models: set[str] = set()
         self._pkg_engine: dict[tuple[str, bool], str] = {}
+        self.used_drivers: dict[str, set[str]] = defaultdict(set)
         self._find_prisma()
 
     # ---- files ------------------------------------------------------------------
@@ -448,6 +455,10 @@ class Ctx:
     def import_engine(self, spec: str) -> str | None:
         """Engine of an imported module ("" for a database API that names none), or None when it is not one."""
         imports = self.rules.imports
+        # A scoped driver fork (or an explicit Knex dialect) names its underlying engine.
+        m = re.fullmatch(r"(?:@[^/]+/|knex/lib/dialects/)(sqlite3|better-sqlite3|mysql2|postgres)(?:/.*)?", spec)
+        if m:
+            return imports.get(m[1])
         while spec:
             if spec in imports:
                 return imports[spec]
@@ -511,13 +522,15 @@ class Ctx:
             for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
                 deps = pkg.get(key)
                 for dep in (deps if isinstance(deps, dict) else {}):
-                    e = self.rules.imports.get(dep)
+                    e = self.import_engine(dep)
                     if e == "prisma":
                         e = self.prisma_provider(os.path.join(d, "x"))
                     if e:
                         engines.add(e)
             if relational:
                 engines.discard("clickhouse")
+            if len(engines) > 1 and len(self.used_drivers[d]) == 1 and self.used_drivers[d] <= engines:
+                engines = self.used_drivers[d]
             got = next(iter(engines)) if len(engines) == 1 else ""
             self._pkg_engine[(d, relational)] = got
         return got
@@ -1314,19 +1327,94 @@ class TsFile:
                     continue
                 if not (named and (db or sure)) and not (engine and db and sure):
                     continue
-                out.append(Wrapper(fname, index, key, engine or self.file_engine(), db))
+                wrapper = Wrapper(fname, index, key, engine or self.file_engine(), db)
+                if not key and b".replace" in self.src:
+                    wrapper.list_marker = self._list_marker(arg, call)
+                out.append(wrapper)
         return out
+
+    def const_value(self, node: Node, at: Node) -> Node | None:
+        """Unwrap one const alias. Mutable or multiply assigned names are not fixed SQL fragments."""
+        node = _unwrap(node)
+        if node is None or node.type != "identifier":
+            return node
+        decl = self._decl(_txt(node), at)
+        if not decl or decl[1] or decl[2] or _txt(decl[0].parent.child_by_field_name("kind")) != "const":
+            return None
+        return _unwrap(self._value(decl[0]))
+
+    def _list_marker(self, arg: Node, call: Node) -> str:
+        """Recognise a wrapper replacing a custom list marker with comma-joined bind placeholders.
+        Require the replacement itself to reach the sink. A join of actual values is not a bind."""
+        rewrite = self.const_value(arg, call)
+        if rewrite is None or rewrite.type != "call_expression":
+            return ""
+        name, recv, _ = callee(rewrite.child_by_field_name("function"))
+        args = call_args(rewrite)
+        if name != "replace" or recv is None or recv.type != "identifier" or len(args) != 2:
+            return ""
+        token = _txt(args[0])
+        if re.fullmatch(r"/(?:\\\?){2,8}/g?", token):
+            marker = "?" * token.count("?")
+        elif args[0].type == "string" and re.fullmatch(r"\?{2,8}", decode_string(args[0])):
+            marker = decode_string(args[0])
+        else:
+            return ""
+        replacement = self.const_value(args[1], rewrite)
+        if replacement is None or replacement.end_byte - replacement.start_byte > 300:
+            return ""
+        pattern = (r"""\w+\.map\(\s*\(\s*\)\s*=>\s*(?:['"]\?['"]|`:\w+\$\{\w+\+\+\}`)"""
+                   r"""\s*\)\.join\(\s*['"], *['"]\s*\)""")
+        return marker if re.fullmatch(pattern, _txt(replacement)) else ""
+
+    def _table_choices(self, expr: Node) -> list[str]:
+        """A single table slot selected by a conditional or a local zero-argument selector.
+        Keep both real arms. Never multiply independent holes or interpolate a tagged bind."""
+        if expr.type != "template_string" or expr.parent is None or expr.parent.type != "arguments" or MAX_ALTERNATIVES < 2:
+            return []
+        holes = [c for c in expr.named_children if c.type == "template_substitution"]
+        if len(holes) != 1 or not holes[0].named_children:
+            return []
+        hole = holes[0]
+        before = expr.text[1:hole.start_byte - expr.start_byte].decode("utf-8", "replace")
+        after = expr.text[hole.end_byte - expr.start_byte:-1].decode("utf-8", "replace")
+        if "\\" in before + after or not re.search(r"\b(?:FROM|JOIN|UPDATE|INTO)\s+$", before, re.I) \
+                or not re.match(r"(?:$|[\s,();])", after):
+            return []
+        choice = self.const_value(hole.named_children[0], expr)
+        if choice is not None and choice.type == "call_expression":
+            fn = choice.child_by_field_name("function")
+            if fn is None or fn.type != "identifier" or call_args(choice) or self._decl(_txt(fn), choice) \
+                    or any(param_index(scope, _txt(fn)) is not None for scope in self._scopes(choice)):
+                return []
+            self._index_funcs()
+            func = self.funcs.get(_txt(fn))
+            if func is None or func.type != "function_declaration" or params_of(func) \
+                    or func.parent.type not in ("program", "export_statement") or any(c.type == "async" for c in func.children):
+                return []
+            body = func.child_by_field_name("body")
+            statements = [s for s in body.named_children if s.type != "comment"] if body else []
+            if len(statements) != 1 or statements[0].type != "return_statement" or not statements[0].named_children:
+                return []
+            choice = _unwrap(statements[0].named_children[0])
+        if choice is None or choice.type != "ternary_expression":
+            return []
+        arms = [_unwrap(choice.child_by_field_name(key)) for key in ("consequence", "alternative")]
+        if not all(a is not None and a.type == "string" and re.fullmatch(r"[A-Za-z_]\w*", decode_string(a)) for a in arms):
+            return [before + _ph(hole.named_children[0]).text + after]
+        return list(dict.fromkeys(before + decode_string(arm) + after for arm in arms))
 
     def _emit(self, out: list[RawSite], node: Node, sink_text: str, engine: str, res: Res | None, resolution: str,
               expr: Node, known: bool = True, kind: str = "call") -> None:
-        out.append(RawSite(
+        choices = self._table_choices(expr) if res is not None and res.dynamic else []
+        out.extend(RawSite(
             file=self.rel, line=node.start_point[0] + 1, end_line=node.end_point[0] + 1, language=LANGUAGE,
             kind=kind, sink=trim(re.sub(r"\s+", "", sink_text), 80), symbol=self.symbol(node),
-            sql=res.text if res is not None else None, resolution=resolution,
+            sql=sql, resolution=resolution,
             expr=trim(_txt(expr)), in_loop=self.in_loop(node),
             engine_hint=(self.ctx.prisma_provider(self.rel) if engine == "prisma" else engine) or self.file_engine(),
             is_test=self.test, known_sink=known,
-        ))
+        ) for sql in choices or [res.text if res is not None else None])
 
     def sites(self) -> list[RawSite]:
         out: list[RawSite] = []
@@ -1363,11 +1451,15 @@ class TsFile:
                 res = self.resolve(arg, call, 0)
                 root = self._param_root(arg, call)
                 if res is not None and sinkish_sql(res.text, db or wrapper_db):
-                    self._emit(out, call, dotted, engine, res, res.resolution, arg)
                     seen_text = {res.text}
+                    if isinstance(via, Wrapper):
+                        res = via.expand_list(res)
+                    self._emit(out, call, dotted, engine, res, res.resolution, arg)
                     for alt in self._alternatives(arg, call)[:MAX_ALTERNATIVES]:      # the other branches
                         if alt.text not in seen_text and sinkish_sql(alt.text, db or wrapper_db):
                             seen_text.add(alt.text)
+                            if isinstance(via, Wrapper):
+                                alt = via.expand_list(alt)
                             self._emit(out, call, dotted, engine, alt, "template", arg)
                     self._consume(arg)
                     holder = arg
@@ -1607,6 +1699,9 @@ def _deps(ctx: Ctx, rel: str, cache: dict[str, frozenset[str]]) -> frozenset[str
     return got
 
 
+DRIVER_IMPORT = re.compile(rb"""(?m)^[ \t]*(?:import\s+(?:[^;'"]{0,200}?\s+from\s+)?|(?:const|let|var)[^;\n]{1,120}?=\s*require\(\s*)["']([^"']{1,160})["']""")
+
+
 def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
     """Index the files that can hold SQL, find wrapper functions, then find call sites and loose SQL strings."""
     ctx = Ctx(root, files, rules)
@@ -1614,6 +1709,7 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
     orm: Counter[str] = Counter()
     orm_tests: Counter[str] = Counter()
     deps_cache: dict[str, frozenset[str]] = {}
+    driver_imports = set()
     from . import orm_ts             # ORM and builder calls as SQL sites (orm_ts_*.py)
     orm_scan = orm_ts.Scan(ctx, root, files)
     prisma_re = None
@@ -1639,6 +1735,16 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
         if GENERATED_HEAD.search(src[:600]):
             skipped["generated_header"] += 1
             continue
+        # When several drivers are installed, prefer a single driver imported by application
+        # code in this same package. Collect before asking any file for its fallback engine.
+        if not is_ts_test(rel):
+            for match in DRIVER_IMPORT.finditer(src):
+                e = ctx.import_engine(match[1].decode(errors="replace"))
+                if e and e != "prisma":
+                    package = ctx.resolver.nearest_package(rel)
+                    if package:
+                        ctx.used_drivers[package[0]].add(e)
+                        driver_imports.add((e, rel))
         # ORM and query-builder calls: counted only
         deps = _deps(ctx, rel, deps_cache)
         bucket = orm_tests if is_ts_test(rel) else orm
@@ -1685,9 +1791,12 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
                 continue
             for w in guarded(lambda: f.wrappers(names), []):
                 known = ctx.wrappers[w.name]
-                if not any(k.index == w.index and k.key == w.key for k in known):
+                prior = next((k for k in known if k.index == w.index and k.key == w.key), None)
+                if prior is None:
                     known.append(w)
                     fresh.add(w.name)
+                elif prior.list_marker != w.list_marker:
+                    prior.list_marker = ""   # same name, different wrappers: no evidence which rewrites this bind
         if not fresh:
             break
         names = fresh
@@ -1716,6 +1825,7 @@ def extract(root: Path, files: list[str], rules: LangRules) -> list[RawSite]:
     LAST_SUMMARY.clear()
     LAST_SUMMARY.update(orm_scan.summary())
     LAST_SUMMARY.update({
+        "_driver_imports": sorted(driver_imports),
         "orm_calls": dict(orm.most_common()),
         "orm_calls_in_tests": dict(orm_tests.most_common()),
         "typescript": {

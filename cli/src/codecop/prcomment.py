@@ -3,6 +3,8 @@
 - only items on lines or functions the change touches; "already in the code this change touches" means a problem inside
   a function the change edits, never a finding elsewhere in a file or repository the change did not touch;
 - likely-tier issues (likely.json, reviewed twice, not run) on changed code reach the comment, labelled as such;
+- leads the reviews disagree on (worth a look) and leads never reviewed (budget) on changed code are counted in the heading
+  and in one line, never as findings and never in the gate; "No new findings" is never said over them;
 - one row per statement or place: a flag whose finding is also a new finding is not listed twice;
 - low-impact items stay in the report: a new finding of low severity that nothing proved, a flag on such a finding, a loop
   flag whose run count is not known. The comment counts what it left out and why;
@@ -97,6 +99,63 @@ def likely_lines(rows: list[dict], cell, code) -> list[str]:
         where = f"{x['file']}:{x['line']}"
         out.append(f"| {cell(x['lead'])} | {code(where)} | {cell(x['title'][:400])} |")
     return out
+
+
+def _hits(it: dict, lines: dict, on_lines) -> bool:
+    cited = [str(c) for c in it.get("cited") or []] or [f"{it.get('file')}:{it.get('line')}"]
+    for c in cited:
+        file, _, n = c.rpartition(":")
+        if n.isdigit() and on_lines(file, int(n), int(n), lines):
+            return True
+    return False
+
+
+def _tier_rows(scan_dir: Path, lines: dict | None, on_lines, key: str, keep) -> list[dict]:
+    if lines is None:
+        return []
+    out, seen = [], set()
+    for d in _engine_dirs(scan_dir):
+        try:
+            doc = json.loads((d / "likely.json").read_text())
+        except (OSError, ValueError):
+            continue
+        for it in doc.get(key) or []:
+            if keep(it) and it.get("lead") not in seen and _hits(it, lines, on_lines):
+                seen.add(it.get("lead"))
+                out.append({"lead": it.get("lead"), "file": it.get("file") or "", "line": it.get("line") or 0,
+                            "title": it.get("title") or "", "also": it.get("also") or [], "why": it.get("why") or "",
+                            "reviews": [{k: r.get(k) for k in ("role", "real", "worth", "documented", "reason", "evidence")}
+                                        for r in it.get("reviews") or []]})
+    return out
+
+
+def look_rows(scan_dir: Path, lines: dict | None, on_lines) -> list[dict]:
+    """Worth a look on changed code: leads the hunt and the confirming review call worth doing and the sceptic does not."""
+    return _tier_rows(scan_dir, lines, on_lines, "look", lambda it: it.get("verdict") == "worth_a_look")
+
+
+def unreviewed_rows(scan_dir: Path, lines: dict | None, on_lines) -> list[dict]:
+    """Leads on changed code that no review settled (no money left, or not asked)."""
+    return _tier_rows(scan_dir, lines, on_lines, "held", lambda it: it.get("verdict") == "not_reviewed")
+
+
+def head_with(head: str, look: list[dict], unreviewed: int) -> str:
+    """The heading with the worth-a-look and not-reviewed counts: never "No new findings" over either."""
+    bits = ([f"{len(look)} worth a look"] if look else []) + ([f"{unreviewed} not reviewed"] if unreviewed else [])
+    if not bits:
+        return head
+    word = " · ".join(bits)
+    return head.replace("No new findings", word) if head.endswith("No new findings") else f"{head} · {word}"
+
+
+def look_line(look: list[dict], unreviewed: list[dict]) -> str:
+    """One short line; the reasons are on the console and in the report."""
+    bits = []
+    if look:
+        bits.append(f"{len(look)} worth a look (two reviews disagree on worth: " + ", ".join(str(x["lead"]) for x in look[:5]) + ")")
+    if unreviewed:
+        bits.append(f"{len(unreviewed)} lead{'s' if len(unreviewed) != 1 else ''} not reviewed: budget")
+    return ("Leads, not findings: " + " · ".join(bits) + " · [view](codecop:change#leads)") if bits else ""
 
 
 def coverage(scan_dir: Path, lines: dict | None, scope: dict | None) -> dict | None:

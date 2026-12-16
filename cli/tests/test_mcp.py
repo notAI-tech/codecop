@@ -133,6 +133,7 @@ def _spawn(out: Path, *more: str) -> subprocess.Popen:
 
 
 TEN = ["what_to_prove", "prove", "check_query", "request_review", "context", "inbox", "answer", "note", "report", "scan"]
+LOCAL_NAMES = TEN + ["create_pr", "update_pr"]
 # one call of each of the ten against a saved out dir, and what its answer must hold
 CALLS = [
     ("what_to_prove", {}, None), ("prove", {"item": "S1"}, None),
@@ -163,7 +164,7 @@ def test_a_real_stdio_round_trip(tmp_path):
     assert p.returncode == 0, stderr
     assert [r["id"] for r in replies] == list(range(1, 3 + len(CALLS))), "one reply per request, none for the notification, nothing else on stdout"
     assert replies[0]["result"]["serverInfo"]["name"] == "codecop" and replies[0]["result"]["protocolVersion"] == "2025-11-25"
-    assert [t["name"] for t in replies[1]["result"]["tools"]] == TEN, "the ten tools, the same names as the server's"
+    assert [t["name"] for t in replies[1]["result"]["tools"]] == LOCAL_NAMES
     for (name, args, want), reply in zip(CALLS, replies[2:]):
         text = reply["result"]["content"][0]["text"]
         assert want is None or want in text, (name, args, text)
@@ -173,13 +174,13 @@ def test_a_real_stdio_round_trip(tmp_path):
     assert not any(v["isError"] for v in said.values()), said
 
 
-def test_only_the_ten_are_listed(tmp_path):
+def test_only_current_tools_are_listed(tmp_path):
     out = stage_dir(tmp_path / "out")
     (tmp_path / "repo").mkdir()
     p = _spawn(out, str(tmp_path / "repo"))
     stdout, stderr = p.communicate(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n", timeout=60)
     names = [t["name"] for t in json.loads(stdout.splitlines()[0])["result"]["tools"]]
-    assert names == TEN
+    assert names == LOCAL_NAMES
 
 
 class _Remote:
@@ -227,7 +228,7 @@ def test_where_each_tool_runs_when_signed_in(tmp_path):
         assert last.startswith("Inbox: ") and (want != "both" or "server inbox" in res["content"][0]["text"]), (name, res)
     listed = {t["name"]: t["inputSchema"]["properties"] for t in mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / "l")), _Remote()).handle(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
-    assert list(listed) == TEN and "where" in listed["scan"] and "confirm" in listed["scan"] and "where" not in listed["report"]
+    assert list(listed) == LOCAL_NAMES and "where" in listed["scan"] and "confirm" in listed["scan"] and "where" not in listed["report"]
     assert "where" in listed["prove"] and "item" in listed["prove"], "the proof tools also take the server's arguments: a pushed change is the server's"
 
 
@@ -284,3 +285,61 @@ def test_the_official_sdk_client_talks_to_it(tmp_path):
                 return names, res.content[0].text
     names, text = anyio.run(run)
     assert "context" in names and "62.0% of all bytes read" in text
+
+
+def test_no_scan_local_tools_offer_the_local_next_step(tmp_path, monkeypatch):
+    from codecop import mcpserver
+    monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
+    server = mcpserver.Server(None, root=tmp_path)
+    for tool, args in [("context", {"where": "local"}), ("inbox", {"where": "local"}),
+                       ("scan", {}), ("check_query", {"sql": "SELECT 1"}), ("answer", {"id": "R-1"})]:
+        res = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": tool, "arguments": args}})["result"]
+        assert res["isError"] == (tool not in ("context", "inbox"))
+        text = res["content"][0]["text"]
+        assert "codecop login" not in text and "no-remote" not in text
+        assert "codecop scan" in text or "what_to_prove" in text
+
+
+def test_connected_capabilities_are_merged_once():
+    from codecop import mcpschema, mcpserver
+
+    class Remote(_Remote):
+        def tools(self):
+            self.calls.append("tools")
+            return [
+                {"name": "scan", "annotations": {"readOnlyHint": False, "destructiveHint": True}},
+                {"name": "context", "annotations": {"readOnlyHint": True}},
+                {"name": "note", "annotations": {"readOnlyHint": True}},
+            ]
+
+    def hints(remote):
+        return {t["name"]: t["annotations"] for t in mcpschema.listing(mcpserver.Server(None, remote))}
+
+    local = hints(None)
+    assert local["scan"]["readOnlyHint"] and local["scan"]["idempotentHint"]
+    remote = Remote()
+    connected = hints(remote)
+    assert remote.calls == ["tools"]
+    assert not connected["scan"]["readOnlyHint"] and not connected["scan"]["idempotentHint"]
+    assert connected["scan"]["destructiveHint"] and connected["context"]["readOnlyHint"]
+    assert not connected["note"]["readOnlyHint"]
+
+
+@pytest.mark.parametrize("client", ["codex_cli_rs", "codex-mcp-client"])
+def test_codex_client_default_is_local_to_one_request(monkeypatch, client):
+    from codecop import agent, mcptools, mcpserver
+
+    for key in ("CODECOP_AGENT", "CODECOP_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(agent, "CONFIG", {"provider": "", "model": ""})
+    monkeypatch.setattr(mcptools, "call", lambda *_: {"chosen": agent.agent_name()})
+    server = mcpserver.Server(None)
+    server.handle(dict(jsonrpc="2.0", id=1, method="initialize", params={"clientInfo": {"name": client}}))
+    call = dict(jsonrpc="2.0", id=2, method="tools/call", params={"name": "what_to_prove"})
+    assert server.handle(call)["result"]["chosen"] == "codex"
+    assert agent.agent_name() == "claude"
+    agent.CONFIG["provider"] = "bedrock"
+    assert server.handle(call)["result"]["chosen"] == "bedrock"
+    monkeypatch.setenv("CODECOP_AGENT", "claude")
+    assert server.handle(call)["result"]["chosen"] == "claude"

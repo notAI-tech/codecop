@@ -855,3 +855,82 @@ def test_django_choice_field_queryset_is_the_validation_statement(tmp_path: Path
     sqls = sorted(s["sql"] for s in _sites(inv, "django"))
     assert any(q.endswith("WHERE shop_site.id = «value submitted to the field» LIMIT 21") for q in sqls)
     assert any(q.endswith("WHERE shop_site.slug IN («values submitted to the field»)") for q in sqls)
+
+
+def test_write_only_collection_select_keeps_owner_and_filters(tmp_path):
+    inv = run(tmp_path, {"models.py": '''
+import sqlalchemy as sa
+from sqlalchemy.orm import DeclarativeBase, Mapped, WriteOnlyMapped, mapped_column, relationship, Session
+class Base(DeclarativeBase):
+    pass
+class Account(Base):
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column("account_key", primary_key=True)
+    items: WriteOnlyMapped["Item"] = relationship()
+    custom: WriteOnlyMapped["Item"] = relationship(primaryjoin="Account.id == Item.account_id")
+    def active(self, session: Session):
+        query = self.items.select().where(Item.active == True)
+        return session.scalars(query)
+    def unsupported(self, session: Session):
+        return session.scalars(self.custom.select())
+class Item(Base):
+    __tablename__ = "items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(sa.ForeignKey(Account.id))
+    active: Mapped[bool] = mapped_column()
+'''})
+    sql, = [s["sql"] for s in inv["call_sites"] if s.get("sql")]
+    assert "WHERE items.account_id = " in sql and " AND items.active = TRUE" in sql
+
+
+def test_peewee_filter_helpers_keep_terminal_operation(tmp_path):
+    (tmp_path / "events.py").write_text(PEEWEE_MODELS + """
+def positive(query):
+    query = query.where(Event.score > 0)
+    return query
+
+class Store:
+    def filter_events(self, query, label):
+        if label:
+            query = query.where(Event.label == label)
+        return query
+
+    def count_events(self, label):
+        items = Event.select().where(Event.score < 10)
+        items = self.filter_events(items, label)
+        return items.count()
+
+    def has_events(self):
+        items = Event.select()
+        return positive(items).exists()
+
+    def distinct_labels(self):
+        return Event.select(Event.label).distinct().limit(1).count(clear_limit=True)
+
+    def first_page(self, label):
+        items = Event.select().order_by(Event.score.desc()).limit(5)
+        items = self.filter_events(items, label)
+        return items.execute()
+""")
+    sites = _sites(discover(tmp_path), "peewee")
+    assert len(sites) == 4
+    by_method = {s["symbol"].split(".")[-1]: s["sql"] for s in sites}
+    assert by_method["count_events"].startswith("SELECT COUNT(1) FROM (SELECT 1 FROM events ")
+    assert by_method["distinct_labels"] == "SELECT COUNT(1) FROM (SELECT DISTINCT events.label FROM events) AS _wrapped"
+    assert "WHERE events.score < 10 AND «optional: events.label = label»" in by_method["count_events"]
+    assert by_method["has_events"] == "SELECT 1 FROM events WHERE events.score > 0 LIMIT 1"
+    assert by_method["first_page"].endswith("ORDER BY events.score DESC LIMIT 5")
+
+
+def test_peewee_helper_materializing_results_is_not_a_count_query(tmp_path):
+    (tmp_path / "events.py").write_text(PEEWEE_MODELS + """
+def materialize(query):
+    query = list(query)
+    return query
+
+def occurrences(target):
+    items = Event.select()
+    return materialize(items).count(target)
+""")
+    sites = _sites(discover(tmp_path), "peewee")
+    assert len(sites) == 1 and "COUNT(" not in sites[0]["sql"]

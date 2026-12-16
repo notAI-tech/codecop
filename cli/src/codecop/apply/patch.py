@@ -17,11 +17,10 @@ import os
 import re
 from pathlib import Path
 
-from .. import formerly
 
 PARAM = re.compile(r"\{(\w+):[^{}]+\}")
 POSITIONAL = ("?", "%s")
-SKIP_DIRS = {".git", "node_modules", "target", "vendor", "build", "dist", ".venv", "venv", "__pycache__", ".codecop", formerly.OLD_OUT_DIR, ".idea", ".gradle", ".codecop-learnings"}
+SKIP_DIRS = {".git", "node_modules", "target", "vendor", "build", "dist", ".venv", "venv", "__pycache__", ".codecop", ".qopt", ".idea", ".gradle", ".codecop-learnings"}
 MAX_FILE_BYTES = 2_000_000
 MAX_FILES = 8000
 

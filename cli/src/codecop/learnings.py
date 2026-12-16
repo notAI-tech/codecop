@@ -1,7 +1,7 @@
 """The learnings store: short, dated notes about one repository (docs/learnings.md).
 
-One markdown file per entry in `<repo>/.codecop-learnings/` (the `dir` setting), committed by the team: where the data
-is, what goes wrong, what was chosen, what to expect. Every entry keeps its basis (`production`, `sandbox`, `user`,
+Local notes live in CodeCop's SQLite database, scoped to the resolved checkout. Hosted jobs and explicit stores
+use Markdown. Entries describe where the data is, what goes wrong, what was chosen, what to expect. Every entry keeps its basis (`production`, `sandbox`, `user`,
 `claimed`) and its source, and a short history of revisions.
 
 Written by the capture rules at the end of a scan (fixed templates filled with checked names and numbers: nothing is
@@ -61,7 +61,7 @@ DEFAULTS: dict[str, Any] = {
     "agent_upkeep_max_usd": 0.25,
 }
 
-KINDS = ("where", "caveat", "decision", "expect", "gap", "ruled_out")
+KINDS = ("where", "caveat", "decision", "expect", "gap", "ruled_out", "exception")
 SCOPES = ("data", "code")
 BASES = ("production", "sandbox", "user", "claimed", "code")     # code: read from a line by a rule, not measured
 STATUSES = ("active", "stale", "retired")
@@ -127,9 +127,7 @@ def outside(root: Path | None, out_dir: Path | None) -> bool:
 
 
 def asked(st: "Store") -> "Store":
-    """A store for a person's or a calling agent's own notes (`codecop learn`, MCP `learn`) with the default out dir: they
-    asked for the note, so it goes where the team keeps them (the repository's `dir`); the notes scans captured in the out
-    dir (outside the repository) are read too. A scan's own capture and upkeep never write into the repository."""
+    """A custom Markdown directory takes precedence for personal notes. Default notes stay in SQLite."""
     if st.also is not None:
         st.dir, st.also = st.also, st.dir
     return st
@@ -505,6 +503,12 @@ def clean_value(value: Any) -> dict | None:
     if "expected" in value:     # an expected-values record (proofs/rules.py: item, where, lines "<what>: <number with unit>")
         from .proofs import rules as proof_rules
         return proof_rules.clean_expected(value)
+    if "scope" in value:        # a scope fact: the column that limits a table's rows to one tenant (proofs/scope.py)
+        from .proofs import rules as proof_rules
+        return proof_rules.clean_scope(value)
+    if "guard" in value:        # an ownership check learned from the request handlers (proofs/tenant.py)
+        from .proofs import rules as proof_rules
+        return proof_rules.clean_guard(value)
     if "model" in value:
         m = value.get("model")
         ok = isinstance(m, str) and MODEL_ID.match(m) and not refuse_reason(m) and set(value) == {"model"}
@@ -565,6 +569,9 @@ def value_of(kind: str, value: Any) -> dict | None:
     if kind == "caveat" and isinstance(value, dict) and "history" in value:
         from . import history
         return history.clean_value(value)
+    if kind == "exception":         # a security exception (exceptions.py): what, where, why, until, topic, who accepted it
+        from .proofs import rules
+        return rules.clean_exception(value)
     return clean_value(value) if kind == "expect" else (clean_rule(value) or clean_definition(value)) if kind == "decision" else None
 
 
@@ -584,6 +591,8 @@ def expect_title(value: dict, about: list[str]) -> str:
     """A code-scope expect entry's title, from a template and the about's name: never repository text."""
     if isinstance(value, dict) and isinstance(value.get("expected"), dict):
         return f"Expected: {value['expected'].get('item') or 'item'}"[:80]
+    if isinstance(value, dict) and isinstance(value.get("scope"), dict):
+        return f"Who owns the rows of {value['scope'].get('table') or 'a table'}"[:80]
     k = value_key(value)
     target = (about or ["the repository"])[0].split(":", 1)[-1]
     return f"Expected {VALUE_WORDS.get(k, k)} of {target}"[:80]
@@ -653,13 +662,16 @@ def file_name(e: dict) -> str:
 # ---- the store ----------------------------------------------------------------------------------------------------------
 
 class Store:
-    """The entries of one repository: files in `dir`, the confirmation state in `<out>/learnings_state.json`."""
+    """Repository knowledge. Scan confirmation counters stay with the scan in `<out>/learnings_state.json`."""
 
     def __init__(self, root: Path | None, out_dir: Path | None, settings: dict | None = None, directory: Path | None = None):
         self.root = Path(root) if root else None
         self.out = Path(out_dir) if out_dir else None
         self.settings = settings or config_settings(self.root)
         self.also: Path | None = None       # read before `dir`, never written (the repository's notes, out dir elsewhere)
+        from . import statedir
+        from .localnotes import LocalNotes
+        self.local: LocalNotes | None = None
         env = os.environ.get(ENV_DIR, "").strip()
         if directory is not None:
             self.dir = Path(directory)
@@ -667,6 +679,10 @@ class Store:
             self.dir = Path(env)
         elif os.environ.get("CODECOP_HOSTED") and out_dir is not None:
             self.dir = Path(out_dir) / "learnings"      # a hosted scan never reads the checkout's notes
+        elif (self.root is not None and self.settings["dir"] == DEFAULTS["dir"] and not os.environ.get("CODECOP_HOSTED")
+              and (self.out is None or self.out.resolve() == statedir.out_dir(self.root, migrate=False).resolve())):
+            self.local = LocalNotes(self.root)
+            self.dir = statedir.out_dir(self.root, migrate=False) / "learnings"
         elif outside(self.root, self.out):
             # an out dir outside the repository: nothing is written into the repository; its committed notes are read
             self.dir = Path(out_dir) / "learnings"
@@ -681,6 +697,10 @@ class Store:
     # -- reading
     def load(self) -> list[dict]:
         self._entries, self._files, self.unreadable = {}, {}, []
+        if self.local:
+            self._entries = self.local.load()
+            self._files = dict.fromkeys(self._entries, self.local.path)
+            return list(self._entries.values())
         if self.dir.is_dir():
             self._import_seed()
         for p in [*(sorted(self.also.glob("*.md")) if self.also is not None and self.also.is_dir() else []),
@@ -736,6 +756,13 @@ class Store:
 
     # -- writing
     def _write(self, e: dict) -> None:
+        if self.local:
+            e["history"] = e["history"][-int(self.settings["history_lines"]):]
+            if not self.local.save(e):
+                raise Refused(f"{e['id']} changed while editing. Reload the note before trying again.")
+            self._entries[e["id"]] = e
+            self._files[e["id"]] = self.local.path
+            return
         self.dir.mkdir(parents=True, exist_ok=True)
         path = self._files.get(e["id"]) or self.dir / file_name(e)     # a file keeps its name: an edit changes the front matter
         fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".md", dir=str(self.dir))
@@ -775,6 +802,8 @@ class Store:
                               + " (0 or more), and optionally max (the largest, at least that number); or model, a short model id")
         else:
             value = value_of(kind, value)
+            if kind == "exception" and value is None:
+                raise Refused("not saved: an exception needs what, path, line and why (exceptions.py)")
         text, notes = (clean_text(text, int(self.settings["max_text_chars"])) if checked else checked_text(text, self.settings))
         scope = scope_of(about, scope)
         title = clean_title(title, self.settings)
@@ -785,6 +814,10 @@ class Store:
         eid = eid or self._new_id()
         if self.get(eid) is not None:
             raise Refused(f"not saved: {eid} exists")
+        if self.local and by.startswith(("user:", "agent:")) and not (source or {}).get("commit"):
+            rc, head = _git(self.root, "rev-parse", "HEAD")
+            if rc == 0:
+                source = {**(source or {}), "commit": head.strip()[:40]}
         d, at = today(), stamp()
         e = {"id": eid, "kind": kind, "scope": scope, "title": title, "about": about, "text": text, "value": value, "basis": basis, "status": "active",
              "stale_why": "", "superseded_by": "", "by": by, "source": {k: v for k, v in (source or {}).items() if v},
@@ -858,6 +891,10 @@ class Store:
         e = self.must(eid)
         if e["basis"] == "user":
             raise Refused(f"{eid} is a person's entry already")
+        if e["kind"] == "exception" and e.get("value"):     # a security exception: the person who accepts it is its "accepted by"
+            from .proofs import rules
+            return self.revise(eid, by=by, why=why or f"was {e['basis']}", action="accepted", basis="user",
+                               value=rules.confirm_exception(e["value"], by.split(":", 1)[-1], today()))
         return self.revise(eid, by=by, why=why or f"was {e['basis']}", action="accepted", basis="user")
 
     def supersede(self, old_id: str, *, by: str, why: str = "", **new) -> tuple[dict, list[str]]:
@@ -1216,6 +1253,8 @@ def reader(root: Path | None, out_dir: Path | None) -> Store | None:
             if scope_of(Path(out_dir)) is not None:
                 return None
         st = Store(root, out_dir, settings)
+        if st.local:
+            return st if st.entries() else None
         return st if st.dir.is_dir() or (st.also is not None and st.also.is_dir()) else None
     except Exception:       # noqa: BLE001 -- notes are never worth a failed prompt
         return None
@@ -1406,7 +1445,7 @@ def capture(out_dir: Path, inventory: dict | None, settings: dict, root: Path | 
 
 
 # a kind's sandbox that did not run, in fixed words (never the server's or the runtime's message)
-NOT_RUN_WORDS = {"driver_missing": "the PostgreSQL driver pg8000 was not installed (pip install 'codecop[postgres]')",
+NOT_RUN_WORDS = {"driver_missing": "the PostgreSQL driver pg8000 was not installed (pip install 'pg8000>=1.30')",
                  "no_runtime": "no container runtime was running (Docker or Podman)",
                  "off": "its sandbox is turned off in codecop.toml",
                  "did_not_start": "its PostgreSQL container did not become reachable"}
@@ -1763,8 +1802,8 @@ def upkeep(store: Store, *, inventory: dict | None = None, facts=None, engine: s
                 st["unconfirmed"] = int(st.get("unconfirmed") or 0) + 1
             if e["status"] == "stale" and e["id"] not in just:
                 st["stale_scans"] = int(st.get("stale_scans") or 0) + 1
-            if e["basis"] == "user":
-                continue
+            if e["basis"] == "user" or e["kind"] == "exception":
+                continue        # a security exception goes stale only when its cited line changes, and is never retired by a rule
             if e["status"] == "active" and int(st.get("unconfirmed") or 0) >= int(s["stale_after_scans"]) and _person(e):
                 act("stale", e["id"], f"not confirmed in {int(st.get('unconfirmed') or 0)} scans", code="not_confirmed")
                 st["stale_scans"] = 0
@@ -1800,7 +1839,7 @@ def _cap_scope(rest: list[dict], max_n: int, max_c: int, entries_state: dict, ac
         st = entries_state.get(e["id"]) or {}
         return (CAP_ORDER.index(e["basis"]), 0 if e["status"] == "stale" else 1, str(st.get("last_seen") or e["updated"]),
                 int(st.get("seen") or 0))
-    for e in sorted([e for e in rest if e["basis"] != "user"], key=rank_out):
+    for e in sorted([e for e in rest if e["basis"] != "user" and e["kind"] != "exception"], key=rank_out):     # an exception: never by a rule
         if over_n <= 0 and over_c <= 0:
             break
         act("retired", e["id"], f"over the {scope} cap ({max_n} entries, {max_c:,} characters)")
@@ -1841,6 +1880,14 @@ def _code_rules(store: Store, entries: list[dict], act, dry_run: bool) -> None:
             continue
         st.pop("check", None)
         st.pop("changed", None)
+        if e["kind"] == "exception":
+            # a security exception cites one line: stale when that line is nowhere in its file any more (a moved line still
+            # stands), never by the file changing around it
+            from . import exceptions
+            why = exceptions.line_changed(root, e)
+            if why and e["status"] == "active":
+                act("stale", e["id"], why, code="line_changed")
+            continue
         hashes = st.setdefault("file_hash", {})
         for p in paths:
             if (root / p).is_file() and p not in hashes and not dry_run:
@@ -1949,6 +1996,10 @@ def bundle_section(root: Path | None, out_dir: Path) -> dict | None:
             return None
         st = Store(root, out_dir, settings_of(config))
         if not st.settings["enabled"]:
+            return None
+        if st.local:
+            # Only the revision protocol checks destination, consent for personal notes and conflicts.
+            # A scan bundle can target a different organisation and must not bypass those checks.
             return None
         entries = [to_doc(e, UPLOAD_HISTORY_LINES) for e in st.entries() if e["status"] != "retired"]
         retired = [to_doc(e, UPLOAD_HISTORY_LINES) for e in st.entries() if e["status"] == "retired" and e["updated"] >= _recent()]

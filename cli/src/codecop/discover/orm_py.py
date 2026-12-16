@@ -164,7 +164,8 @@ class Mod:
 
     def __init__(self, rel: str, tree: ast.Module, text: str):
         self.rel, self.tree, self.text = rel, tree, text
-        p = rel[:-3].split("/")
+        # Extensionless commands may import models, but are not importable themselves.
+        p = (rel[:-3] if rel.endswith(".py") else rel + "<command>").split("/")
         self.is_pkg = p[-1] == "__init__"
         if self.is_pkg:
             p = p[:-1]
@@ -316,7 +317,11 @@ class Project:
             else:
                 sub = self.module(target + (attr,), mod) if target else None
                 m = self.module(target, mod) if target else None
-                if m is not None and (attr in m.classes or attr in m.funcs or attr in m.imports or attr in m.assigns):
+                if m is mod and mod.is_pkg and attr == head and sub is not None:
+                    # In a package initializer, `from . import models` binds the child
+                    # module. Following the import back to this initializer recurses.
+                    got = ("module", sub)
+                elif m is not None and (attr in m.classes or attr in m.funcs or attr in m.imports or attr in m.assigns):
                     got = self.resolve(m, attr, depth + 1)
                 elif sub is not None:
                     got = ("module", sub)
@@ -520,7 +525,7 @@ def extract(root: Path, sources: dict[str, bytes], settings: dict | None = None,
     tests_skipped = 0
     for rel in list(sources):
         data = sources.pop(rel) if consume else sources[rel]
-        if not rel.endswith(".py"):
+        if not rel.endswith(".py") and Path(rel).suffix:
             continue
         if not SETTINGS["orm_tests"] and is_test_path(rel):
             tests_skipped += 1

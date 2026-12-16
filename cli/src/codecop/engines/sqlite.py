@@ -86,7 +86,7 @@ def _uniform(n, seed) -> float:
 def _skewed(n, seed, distinct) -> int:
     import math
     d = max(int(distinct), 1)
-    return min(int(math.floor(math.exp(_uniform(n, seed) * math.log(d)))) - 1, d - 1)
+    return min(int(math.floor(math.exp(_uniform(n, seed) * math.log1p(d)))) - 1, d - 1)
 
 
 _ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -255,12 +255,28 @@ def render_params(sql: str, params: dict | None) -> str:
     return PARAM.sub(one, sql)
 
 
+_SQLITE_OBJECT = re.compile(
+    r"^(CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?(?:TABLE|(?:UNIQUE\s+)?INDEX)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?)'([A-Za-z_]\w*)'(?=\s|\()", re.I)
+_SQLITE_INDEX_TABLE = re.compile(
+    r"""^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"\w+"|\w+)\s+ON\s+)'([A-Za-z_]\w*)'(?=\s|\()""", re.I)
+
+
+def sqlite_object_names(script: str) -> str:
+    """SQLite accepts single quotes in identifier positions. Keep defaults and literal values intact."""
+    if "'" not in script or not re.search(r"\bCREATE\s+", script, re.I):
+        return script
+    statements = split_statements(script)
+    normalized = [_SQLITE_INDEX_TABLE.sub(r'\1"\2"', _SQLITE_OBJECT.sub(r'\1"\2"', s)) for s in statements]
+    return ";\n".join(normalized) if normalized != statements else script
+
+
 def normalize_ddl(stmt: str) -> str:
     """`name` and [name] quoting as "name", outside strings: the DDL reader speaks double quotes only."""
     def change(text: str) -> str:
         return re.sub(r"\[([^\]\n]+)\]", lambda m: '"' + m.group(1) + '"', text)
     stmt = re.sub(r"`([^`\n]+)`", lambda m: '"' + m.group(1) + '"', stmt)
-    return outside_quotes(stmt, change)
+    return sqlite_object_names(outside_quotes(stmt, change))
 
 
 CLOCK_WORDS = re.compile(r"\bCURRENT_TIMESTAMP\b|\bCURRENT_DATE\b|\bCURRENT_TIME\b", re.I)
@@ -343,6 +359,8 @@ class SqliteSandbox:
         self._meta: dict[str, dict[str, dict]] = {}
         self._load_notes: dict[str, list[str]] = {}
         self._real: dict[str, str] = {}
+        self.max_relation_parents = 500_000
+        self._maps: list[str] = []
         self._before: set[tuple[str, str]] | None = None
         self.clock: str | None = None
         self.started_epoch = int(time.time())
@@ -512,6 +530,17 @@ class SqliteSandbox:
                 if error:
                     self._note(name, f"could not run `{head}`: {error[:160]}")
                 created = created or not error
+            elif created and low.startswith("INSERT") and re.fullmatch(
+                rf"INSERT\s+INTO\s+{re.escape(name)}\s*\(\s*{re.escape(name)}\s*,\s*rank\s*\)\s*"
+                r"VALUES\s*\(\s*'rank'\s*,\s*'bm25\([0-9., +\-]+\)'\s*\)", stmt.strip(), re.I
+            ):
+                # The FTS5 command changes the meaning of rank, not the document contents.
+                # Only the current virtual table's numeric bm25 weights may pass.
+                from ..definitions import fts5_columns
+                if fts5_columns(definition):
+                    self._run(stmt)
+                else:
+                    self._note(name, f"left out `{head}` (not an FTS5 table)")
             elif re.match(r"CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?VIEW\b", low):
                 later.append(stmt)
             elif re.match(r"CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b", low):
@@ -543,29 +572,52 @@ class SqliteSandbox:
         pks = [c for c in cols if c[5]]
         without_rowid = bool(self._run(f"SELECT 1 FROM sqlite_master WHERE name = '{name}' AND sql LIKE '%WITHOUT%ROWID%'", fetch=True))
         uniques = set()
+        compound = []
         for ix in self._run(f"PRAGMA index_list({self._q(name)})", fetch=True) or []:
             # (seq, name, unique, origin, partial)
             if ix[2] and not ix[4]:
-                info = self._run(f"PRAGMA index_info(\"{ix[1]}\")", fetch=True) or []
+                index = ix[1].replace('"', '""')
+                info = self._run(f'PRAGMA index_info("{index}")', fetch=True) or []
                 if len(info) == 1 and info[0][2]:
                     uniques.add(info[0][2])
+                elif len(info) > 1 and all(row[2] for row in info):
+                    compound.append(tuple(row[2] for row in info))
         meta = {}
         for cid, col, typ, notnull, default, pk, hidden in cols:
             meta[col] = {"name": col, "type": typ or "", "notnull": bool(notnull) or (bool(pk) and without_rowid),
                          "has_default": default is not None, "default": default or "",
                          "rowid": bool(pk) and len(pks) == 1 and (typ or "").upper() == "INTEGER" and not without_rowid,
                          "generated": hidden in (2, 3), "unique_alone": col in uniques or (bool(pk) and len(pks) == 1)}
+        for key in compound:
+            meta[key[0]].setdefault("compound_keys", []).append(key)
         self._meta[name] = meta
         return {c[1]: c[2] or "" for c in cols if c[6] in (0, 2, 3)}
+
+    def relation_maps(self, name: str, relations: list[dict]) -> list[dict]:
+        from ..sqlite_state import prepare
+        self.drop_relation_maps()
+        return prepare(self, self._meta[self._name(name)], relations)
+
+    def drop_relation_maps(self) -> None:
+        for table in self._maps:
+            self._try(f"DROP TABLE IF EXISTS temp.{table}")
+        self._maps.clear()
+
+    def relation_check(self, name: str, prepared: list[dict]) -> list[dict]:
+        from ..sqlite_state import check
+        return [check(self, name, p) for p in prepared]
 
     def insert_statements(self, name: str, rows: int, columns: list[dict], types: dict[str, str], *,
                           fixtures: list[dict] | None = None, placed: dict | None = None, relations: list[dict] | None = None) -> list[str]:
         from ..datagen import REALISM
-        from ..datagen_sqlite import insert_statements
+        from ..datagen_sqlite import insert_statements, series_columns
         name = self._name(name)
         notes: list[str] = []
+        if any(c.get("kind") == "expr" for c in columns):
+            tables = {obj for kind, obj in self._objects() if kind in ("table", "view")}
+            columns = series_columns(columns, rows, tables, notes)
         out = insert_statements(name, rows, columns, types, clock=self.started_epoch, fixtures=fixtures, placed=placed,
-                                meta=self._meta.get(name), realism=tuple(getattr(self, "realism", REALISM)), notes=notes)
+                                meta=self._meta.get(name), relations=relations, realism=tuple(getattr(self, "realism", REALISM)), notes=notes)
         self._load_notes[name] = notes
         return out
 

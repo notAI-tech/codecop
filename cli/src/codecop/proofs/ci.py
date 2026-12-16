@@ -378,10 +378,27 @@ def run(root: Path, out: Path, base: str | None = None, head: str | None = None,
         if doc.get("said"):
             summary["said"] = doc["said"]
         summary.update(limits_of(items, doc.get("expected")))
+        if (doc.get("exceptions") or {}).get("added"):      # security exceptions the change adds: one line while unconfirmed
+            summary["exceptions"] = doc["exceptions"]
+        from . import advice
+        if doc.get("review_suggestions"):
+            doc["hints"] = advice.shared_hints(doc)
+            messages = advice.lines(doc, "customer_message")
+            if messages:
+                summary["customer_messages"] = len(messages)
         sm = doc.get("smaller") or {}
         if sm.get("hints") or sm.get("count"):     # the "Could be smaller" hints: one line on the pull request, never a row, never failing it
             summary["smaller"] = {"lines": int(sm.get("lines") or 0), "hints": (sm.get("hints") or [])[:5],
                                   **({"count": sm["count"]} if sm.get("count") else {})}
+        from . import tenant as TN
+        tline = TN.pr_line(items)
+        if tline:       # rows of one tenant only: one line, only while a Problem found remains
+            summary["tenant"] = {"line": tline}
+        lg = logic_of(out, doc["change"].get("commit") or "")
+        if lg is not None:      # the change's logic (`codecop ci logic`): a part of the list, one line in the comment
+            doc["logic"] = lg
+            from ..archmap import change as logic_change
+            summary["logic"] = logic_change.summary(lg)
         result = {"schema_version": SCHEMA_VERSION, "head": doc["change"]["commit"], "list": doc,
                   "records": [_public(r) for r in records if r["item"] in ids or r["id"] in came_ids or r["id"] in own_ids],
                   "came": sorted(came_ids), "ran": ran, "summary": summary}
@@ -393,6 +410,17 @@ def run(root: Path, out: Path, base: str | None = None, head: str | None = None,
         return result
     finally:
         store.use(None)
+
+
+def logic_of(out: Path, head: str) -> dict | None:
+    """<out>/logic.json when it is of this head (or names none: a change that was not read)."""
+    try:
+        doc = json.loads((Path(out) / "logic.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or (doc.get("head") and head and doc["head"] != head):
+        return None
+    return doc
 
 
 def _scan_engines(out: Path) -> list[str]:
@@ -468,8 +496,19 @@ def smaller_line(s: dict | None, cell=str) -> list[str]:
     return [cell(text) + f" · [view]({brief.CHANGE})"] if text else []
 
 
+def tenant_line(s: dict | None, cell=str) -> list[str]:
+    """"1 query can return another tenant's rows · [view]", only while one does (tenant.pr_line)."""
+    from . import brief
+    text = ((s or {}).get("tenant") or {}).get("line") or ""
+    return [cell(text) + f" · [view]({brief.CHANGE})"] if text else []
+
+
 def section(s: dict | None, cell=str, code=lambda t: f"`{t}`", max_rows: int = 5) -> list[str]:
     """The pull-request comment's proof part, short (brief.py): the strip as its heading, at most `max_rows` lines that
     need a person, one count line per kind (screens, queries, expected values, could be smaller) linking to the console."""
     from . import brief
-    return brief.section(s, cell, code, most=max_rows) + smaller_line(s, cell)
+    lines = brief.section(s, cell, code, most=max_rows) + tenant_line(s, cell) + smaller_line(s, cell)
+    count = (s or {}).get("customer_messages")
+    if type(count) is int and count > 0:
+        lines.append(f"Review {count} customer-facing message{'s' if count != 1 else ''} · [view]({brief.CHANGE})")
+    return lines

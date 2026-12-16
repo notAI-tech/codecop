@@ -9,12 +9,13 @@ are not loaded, so scanning a repo cannot run that repo's hooks.
 
 Three providers: `claude` (Anthropic: ANTHROPIC_API_KEY or the logged-in plan), `bedrock` (Claude Code in its Amazon
 Bedrock mode, the AWS credentials of the environment) and `codex` (OpenAI: the Codex CLI, agent_codex.py). Which one a
-step runs: `--agent`, else CODECOP_AGENT, else `[agent] provider` of codecop.toml, else claude. Which model:
+step runs: `--agent`, else CODECOP_AGENT, else `[agent] provider` of codecop.toml, else Codex for an unconfigured Codex MCP client, otherwise Claude. Which model:
 `--model`, else CODECOP_MODEL, else `[agent] model`, else the provider's best tier (agentmodels.py).
 """
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -283,6 +284,8 @@ RUNNERS: dict[str, type[AgentRunner]] = {"claude": ClaudeRunner, "bedrock": Bedr
 # One value, so no step can default to a name the others do not know; agent_name says what runs then.
 DEFAULT_AGENT = ""
 FALLBACK_AGENT = "claude"
+# Local MCP calls can default to the invoking agent without changing other sessions.
+mcp_client = ContextVar("codecop_mcp_client", default="")
 # Provider names, and names an earlier option default or a user's habit used, for one of RUNNERS.
 ALIASES = {"claude-code": "claude", "claude_code": "claude", "anthropic": "claude", "openai": "codex", "auto": ""}
 # `[agent] provider` and `[agent] model` of the repository's codecop.toml (configure), under the environment's.
@@ -297,12 +300,14 @@ def configure(cfg: dict | None) -> None:
 
 
 def agent_name(name: str | None = None) -> str:
-    """The runner a `--agent` value selects, an alias resolved. Not given: CODECOP_AGENT, then codecop.toml, then claude."""
+    """The runner a `--agent` value selects, an alias resolved. Not given: CODECOP_AGENT, then codecop.toml, then the MCP client or Claude."""
     for n in (name, os.environ.get("CODECOP_AGENT"), CONFIG["provider"]):
         n = (n or "").strip()
         n = ALIASES.get(n.lower(), n)
         if n:
             return n
+    if mcp_client.get().lower() in {"codex", "codex-cli", "codex-mcp-client", "codex_cli_rs", "codex-tui", "codex_vscode"} and not chosen_model():
+        return "codex"
     return FALLBACK_AGENT
 
 

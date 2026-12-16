@@ -40,6 +40,7 @@ The page's own name is its nav label (a link or menu item to its route), else it
 Stored at `product.components`: {"pages": [{"page", "name", "name_from", "blocks": [BLOCK]}], "stats": {...}}
 BLOCK = {"file", "line", "name", "name_from", "kind", "labels": [[text, line]], "routes": [entry id], "calls":
 [[op, at]], "outside": n, "handed": bool}
+Object tiles also record `value_span`, the half-open character offsets of the value within the file.
 """
 
 from __future__ import annotations
@@ -91,6 +92,7 @@ COMP = re.compile(r"<([A-Z]\w*)[\s/>]")
 ARIA = re.compile(r"""<([A-Za-z][\w.]*)\b[^<>]*?\baria-label=(?:"([^"{}]{2,70})"|'([^'{}]{2,70})')""")
 NOT_STAT = re.compile(r"Stat(?:us|e|ic|ion)")         # `<StatusBadge>`, `<EmptyState>`: not a stat
 ROW_NAME = re.compile(r"(?<![\w$.])(?:row|item|entry|record)\b")        # a name that says one row of a list
+ROW_CALLBACK = re.compile(r"\.(?:reduce(?:Right)?|filter|map|flatMap)\(\s*(?:\(([\w$,\s]+)\)|([\w$]+))\s*=>")
 CARD_OF = re.compile(r"\b(?:title|headline|heading)=\{\s*([A-Za-z_$][\w$]*)\??\.")       # a card titled by a record's own name
 # a stat tile: a component given a label and a value and nothing a person types into
 TILE_LABEL = re.compile(r"""\b(?:label|title|name|heading)=(?:"([^"{}]{2,60})"|'([^'{}]{2,60})'|\{\s*["'`]([^"'`{}$]{2,60})["'`]\s*\})""")
@@ -116,6 +118,21 @@ SHELL_SHARE = 0.3       # a file reached from more than this share of the pages 
 MAX_LABELS = 14
 TITLE_NEAR = 600        # characters from the start of a card or section to its title: further in, the title is not that container's own
 MAX_SOURCES = 3         # data calls one block may read; a span that reads more is several things, and gets none
+
+
+def _outside_callbacks(text: str) -> str:
+    """A tile can sum every row. Only a free row name makes it a cell of an enclosing list."""
+    if not ROW_NAME.search(text):
+        return text
+    for match in reversed(list(ROW_CALLBACK.finditer(text))):
+        bound = {name.strip() for name in (match[1] or match[2]).split(",")}
+        start = text.index("(", match.start()) + 1
+        end = _close(text, start - 1) - 1
+        # The initial accumulator is outside the callback's scope.
+        first = (_split(text[start:end]) or [""])[0]
+        end = text.index(first, start) + len(first)
+        text = text[:start] + ROW_NAME.sub(lambda m: " " * len(m[0]) if m[0] in bound else m[0], text[start:end]) + text[end:]
+    return text
 
 
 def _tag_end(t: str, i: int, most: int = 1500) -> int:
@@ -374,7 +391,9 @@ class _Repo:
         parts: set[int] = set()         # a titled component handed one row's data
         rows = [x for x in self.loops(rel) if not x[2] and not x[3]]
         # a cell of a row, not a block: it reads the item of the loop over data it sits in, or a name that says one row
-        cell = lambda pos, said: bool(ROW_NAME.search(said)) or any(x[0] <= pos < x[1] and x[4] & set(re.findall(r"[A-Za-z_$][\w$]*", said)) for x in rows)     # noqa: E731
+        def cell(pos: int, value: str) -> bool:
+            free = _outside_callbacks(value)
+            return bool(ROW_NAME.search(free)) or any(x[0] <= pos < x[1] and x[4] & set(re.findall(r"[A-Za-z_$][\w$]*", free)) for x in rows)
         for mm in T_TEXT.finditer(t):
             if re.search(r"[A-Za-z]", mm.group(2)):
                 titles.append((mm.start(), mm.group(2).strip(), "title"))
@@ -456,6 +475,7 @@ class _Repo:
                         "uses": list(dict.fromkeys(uses + held)), "span": [a, b], **({"frame": True} if frame else {}), **({"holds": held} if held else {}),
                         **({"wraps": True} if how == "file" and self.kind_of(rel, a, b, 0) in ("", "list") else {})})
         tiles: list[tuple[int, str, int]] = []
+        values: dict[int, list[int]] = {}
         cards: list[tuple[int, int, set]] = []         # a card titled by a record's own name: what it is handed describes that record
         drawn: dict[int, str] = {}
         for mm in re.finditer(r"<([A-Z][\w.]*)\b", t):
@@ -477,10 +497,19 @@ class _Repo:
             if text:
                 tiles.append((mm.start(), text.strip(), end))
         if rel.endswith(VISUAL):
+            from .clientcalc import _strip
             for mm in TILE_OBJ.finditer(t):
-                said = (_split(t[mm.end() - 1:_close(t, mm.start()) - 1]) or [""])[0]          # the value's own expression
-                if not cell(mm.start(), said) and not any(x[0] < mm.start() < x[1] and x[2] & set(re.findall(r"[A-Za-z_$][\w$]*", said)) for x in cards):
-                    tiles.append((mm.start(), mm.group(1).strip(), mm.end() + 120))
+                # Stop at the end of the value. A fixed window can pick up a sibling's data or cut off a formula.
+                start = mm.end() - 1
+                tail = _strip(t[start:_close(t, mm.start()) - 1])
+                value = (_split(tail) or [""])[0]
+                if not value or cell(mm.start(), value):
+                    continue
+                if any(a < mm.start() < b and names & set(re.findall(r"[A-Za-z_$][\w$]*", value)) for a, b, names in cards):
+                    continue
+                start += tail.index(value)
+                values[mm.start()] = [start, start + len(value)]
+                tiles.append((mm.start(), mm.group(1).strip(), start + len(value)))
             for mm in MAP_TILE.finditer(t):        # one tile per entry of the list the tiles are made from, named by its label
                 end = _close(t, t.index("(", mm.start()))
                 item = re.escape(mm.group(2))
@@ -495,10 +524,12 @@ class _Repo:
                         break
         have = {x["name"] for x in out}
         for pos, text, end in sorted(set(tiles))[:12]:
-            if text not in have and re.search(r"[A-Za-z]", text) and not NOT_A_TITLE.search(text):
+            # Standalone status labels can name counts. Continue to exclude error messages like "Failed to load".
+            status = pos in values and text.isalpha()  # object tiles require a data source below
+            if text not in have and re.search(r"[A-Za-z]", text) and (status or not NOT_A_TITLE.search(text)):
                 have.add(text)
                 out.append({"file": rel, "line": t.count("\n", 0, pos) + 1, "name": text, "name_from": "label", "kind": drawn.get(pos, "tile"), "labels": [], "uses": [],
-                            "span": [pos, min(end, len(t))]})
+                            "span": [pos, min(end, len(t))], **({"value_span": values[pos]} if pos in values else {})})
         named = [x for x in out if x["name_from"] == "title"]
         # a file with titles: its titled blocks; else the one block named after it; its label tiles either way
         self._blocks[rel] = (named or [x for x in out if x["name_from"] == "file"][:1]) + [x for x in out if x["name_from"] == "label"]
@@ -528,7 +559,9 @@ def apply(m: Map, roots: dict[str, Path], depth: int = 8, only: str = "", flow_d
         repo = p["id"].split(":", 1)[1].split("/", 1)[0]
         if repo not in roots:
             continue
-        rp = repos.setdefault(repo, _Repo(Path(roots[repo])))
+        if repo not in repos:
+            repos[repo] = _Repo(Path(roots[repo]))
+        rp = repos[repo]
         start = split(p.get("at") or "", repo)
         if start not in rp._deps and not (rp.root / start).is_file():
             continue
@@ -604,7 +637,7 @@ def apply(m: Map, roots: dict[str, Path], depth: int = 8, only: str = "", flow_d
                 uses = b.pop("uses", [])
                 got: list[str] = []
                 fields: list[str] = []
-                for g, x, y in [(f, a_, b_)] + [(g, 0, len(rp.text(g))) for g in uses]:
+                for g, x, y in [(f, *b.get("value_span", (a_, b_)))] + [(g, 0, len(rp.text(g))) for g in uses]:
                     c, fd = fl.of_span(rp.facts, g, x, y)
                     got += c
                     fields += fd

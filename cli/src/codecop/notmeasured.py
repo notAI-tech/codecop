@@ -85,11 +85,11 @@ def of_finding(f: dict, scores: dict) -> dict | None:
 
 def of_likely(doc: dict | None) -> list[dict]:
     out = []
-    for it in (doc or {}).get("items", []) + (doc or {}).get("held", []):
-        if not isinstance(it, dict) or (it.get("verdict") or "likely") not in ("likely", "not_reviewed"):
+    for it in (doc or {}).get("items", []) + (doc or {}).get("look", []) + (doc or {}).get("held", []):
+        if not isinstance(it, dict) or (it.get("verdict") or "likely") not in ("likely", "worth_a_look", "not_reviewed"):
             continue
         p = it.get("prove") if isinstance(it.get("prove"), dict) else {}
-        b = "not_reviewed" if it.get("verdict") == "not_reviewed" else "not_run_yet" if p.get("command") else "no_proof"
+        b = ("budget" if str(it.get("why") or "").startswith("not asked") else "not_reviewed") if it.get("verdict") == "not_reviewed" else "not_run_yet" if p.get("command") else "no_proof"
         out.append(_item("hunt", it.get("lead"), it.get("what") or "lead", it.get("title"), it.get("file"), it.get("line"),
                          it.get("verdict") or "likely", b, p.get("command") or p.get("why") or "", 2.0 if b == "not_run_yet" else 1.5))
     return out

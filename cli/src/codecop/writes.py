@@ -231,11 +231,16 @@ def write_text(site: dict, engine: str, cfg: dict | None = None) -> tuple[str | 
     # driver placeholders, outside quotes, numbered in order of appearance (a repeated name keeps its number)
     has_dollar = bool(re.search(r"\$\d+", sql))
     out, names, n = [], {}, 0
+    # Match the read planner for ORM translations. Preserve literal SQL and quoted spans.
+    reserved = site.get("tables") if engine == "postgres" and site.get("resolution") == "orm" else None
     for a, b, quoted in _quoted_spans(sql):
         part = sql[a:b]
         if quoted:
             out.append(part)
             continue
+        if reserved:
+            from .baseline import quote_reserved
+            part = quote_reserved(part, reserved)
         pos = 0
         for m in DRIVER.finditer(part):
             if m.group(3) is not None:
@@ -543,7 +548,7 @@ def _conjuncts(node) -> list:
 
 def _compare(node) -> tuple:
     """(column, other side, op) of a comparison of one column, else (None, None, None). op: eq | in | range | like."""
-    if isinstance(node, exp.EQ):
+    if isinstance(node, (exp.EQ, exp.NullSafeEQ)):
         op = "eq"
     elif isinstance(node, (exp.GT, exp.GTE, exp.LT, exp.LTE)):
         op = "range"
@@ -748,13 +753,19 @@ def candidate(site: dict, sql: str, info: dict, finding: str, engine: str, defin
     variants = []
     from .rank import site_role
     one_off = (site.get("role") or "") in ONE_OFF_ROLES or site_role(site) in ONE_OFF_ROLES
-    if cfg["index_rule"] and not one_off:
+    title = _title(info)
+    if site.get("library_trace"):
+        title = "Representative " + (_title({**info, "kind": "upsert"}) if site.get("insert_before_update") else title)
+        notes = notes + ["Representative library call using a synthetic row. Optional fields and batch sizes can vary."]
+        if site.get("insert_before_update"):
+            notes.append("An INSERT OR IGNORE and UPDATE run together against an existing key.")
+    if cfg["index_rule"] and not one_off and not site.get("insert_before_update"):
         v = index_variant(info, target_def, engine, sql)
         if v:
             variants.append(v)
     tables = [definitions[bare(t)]["name"] for t in info["tables"] if bare(t) in definitions]
     return {
-        "finding": finding, "id": site.get("id"), "title": _title(info), "severity": "medium", "confidence": "high",
+        "finding": finding, "id": site.get("id"), "title": title, "severity": "medium", "confidence": "high",
         "baseline_sql": sql, "params": {}, "tables": tables, "variants": variants, "causes": [],
         "assumptions": ["the code's own write, made runnable by rule: run inside a transaction that is rolled back (on ClickHouse, on an "
                         "empty or copied table), values taken from the sandbox's rows"] + notes,
@@ -763,7 +774,9 @@ def candidate(site: dict, sql: str, info: dict, finding: str, engine: str, defin
                  "same_sql_sites": 1, "score": 0.0, "role": site.get("role") or "unknown", "origins": site.get("origins") or [],
                  "origin_count": site.get("origin_count", 0)},
         "original_sql": site.get("sql") or sql, "sql_from": "code", "located": "site", "built_for": "write",
-        "write": {"kind": info["kind"], "statement": site.get("statement"), "target": target_def["name"] if target_def else info["target"],
+        **({"library_trace": site["library_trace"]} if site.get("library_trace") else {}),
+        "write": {**({"insert_before_update": site["insert_before_update"]} if site.get("insert_before_update") else {}),
+                  "kind": info["kind"], "statement": site.get("statement"), "target": target_def["name"] if target_def else info["target"],
                   "slots": info["slots"], "returning": info["returning"], "conflict": info.get("conflict") or [],
                   "conflict_action": info.get("conflict_action"), "key": info["key"], "set_columns": info.get("set_columns") or [],
                   "where": info.get("where") or "", "in_loop": bool(site.get("in_loop")), "role": site.get("role") or "",
@@ -977,7 +990,8 @@ def _outcome(engine: str, cand: dict, record: dict | None, variants: list[dict],
 # ---------------------------------------------------------------------------- the rank and profile with the writes
 
 def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str, facts=None, settings: dict | None = None,
-           schema_settings: dict | None = None, previous: dict | None = None) -> tuple[dict, dict | None, dict]:
+           schema_settings: dict | None = None, previous: dict | None = None,
+           baseline_settings: dict | None = None) -> tuple[dict, dict | None, dict]:
     """rank and profile with the write candidates: each write table's definition (the run's own; else the pulled
     catalog's; else the repository's schema, `schema only`) and a profile for every table the profile does not describe.
     Copies; the files on disk are not changed. Returns (rank, profile, writes doc)."""
@@ -1017,7 +1031,11 @@ def extend(rank: dict | None, profile: dict | None, inventory: dict, engine: str
             except Exception:       # noqa: BLE001 - a catalog that cannot give it is the same as no catalog entry
                 d = None
         if d is None:
-            d = loopschema.definition(inventory, re.sub(r'[`"]', "", t), engine)
+            if engine == "sqlite":
+                from . import baseline
+                d = baseline.definition_of(t, engine, inventory, None, loaded, [], baseline_settings or {})
+            else:
+                d = loopschema.definition(inventory, re.sub(r'[`"]', "", t), engine)
             if d is not None:
                 d = keyed(d)
         if d is not None:
@@ -1203,7 +1221,8 @@ def with_outcomes(doc: dict, findings: list[dict]) -> dict:
 
 def name_key(cand: dict) -> str:
     """What a write finding stands for across passes: its call site and its statement's text."""
-    return f"{cand.get('id')}|{text_hash(cand.get('baseline_sql') or '')}"
+    prefix = (cand.get("write") or {}).get("insert_before_update") or ""
+    return f"{cand.get('id')}|{text_hash(prefix + (cand.get('baseline_sql') or ''))}"
 
 
 def keep_names(cands: list[dict], doc: dict, previous: dict | None) -> None:

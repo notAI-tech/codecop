@@ -19,3 +19,9 @@ def test_runtime_parts_and_shared_ctes():
     assert not has_runtime_part("SELECT jsonb_set(x, '{instructions}', y)") and not has_runtime_part("SELECT {a:String}")
     got = cte_bodies([{"sql": "ev AS (SELECT a FROM (SELECT 1) x)"}])
     assert got["ev"]["text"] == "ev AS (SELECT a FROM (SELECT 1) x)"
+
+
+def test_sqlite_is_uses_matching_column_for_nullable_equality():
+    b = bind("SELECT * FROM users u WHERE (:all_profiles OR u.email IS :email) AND n IS NOT :n", "sqlite", PG)
+    assert b.columns == {"email": ("users", "email")}
+    assert b.ops["email"] == "=" and "u.email IS " in b.sql

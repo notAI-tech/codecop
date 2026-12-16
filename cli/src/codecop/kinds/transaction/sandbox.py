@@ -17,7 +17,7 @@ IMAGE = "docker.io/library/postgres"
 DEFAULTS = {"pg_version": "17", "memory": "512m", "shared_buffers": "64MB", "max_connections": 80, "deadlock_timeout": "100ms"}
 
 
-DRIVER_MISSING = ("not run: the PostgreSQL driver pg8000 is not installed (pip install 'codecop[postgres]'); "
+DRIVER_MISSING = ("not run: the PostgreSQL driver pg8000 is not installed (pip install 'pg8000>=1.30'); "
                   "the transaction and connection sandboxes need it")
 
 

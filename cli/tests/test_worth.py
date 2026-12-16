@@ -342,3 +342,43 @@ def test_a_loop_problem_the_code_bounds_small_is_low_value_and_a_capped_page_in_
     # an outer loop nothing bounds (a paging loop) repeats it: never small
     inv["call_sites"][0]["loop_context"].append({"file": "job.py", "line": 1, "over": "pages", "path": []})
     assert loopcount.set_aside(e, p, tmp_path, None, inv) is False and e["outcome"]["state"] == "blocked"
+
+
+def test_size_prompt_uses_only_supported_catalog_queries():
+    from codecop import statedsizes
+    cov = {"findings_assumed": 3, "assumed": ["orders", "items"]}
+    for engine in ("sqlite", "mysql", ""):
+        line = statedsizes.ask_line(cov, engine, 3)
+        assert "--query" not in line and "learn sizes table_sizes.json" in line
+    assert "--query clickhouse" in statedsizes.ask_line(cov, "clickhouse", 3)
+
+
+def test_index_size_uses_statement_rows_for_matching_timing():
+    from codecop import indexadd
+    scale = {"rows": 800000, "baseline": {"ok": True, "duration_ms": 17.1},
+             "variant": {"ok": True, "duration_ms": 5.2}}
+    for duration, expected in [(17.1, 200000), (13, 800000)]:
+        evidence = {"worth": {"at_rows": 200000, "before_ms": duration, "after_ms": 5.2}}
+        finding = {"status": "verified", "outcome": {"state": "fixed", "evidence": evidence},
+                   "variants": [{"kind": "index", "verdict": "win", "scales": [scale]}]}
+        indexadd.mark([finding], {})
+        assert evidence["index_suggestion"]["at_rows"] == expected
+
+
+def test_sqlite_unchanged_scan_steps_do_not_disprove_inner_page_savings():
+    for cols, ratio, suppress in [(["stamp"], 0.05, False), (["owner"], 0.9, True), (["owner", "stamp"], 0.05, True)]:
+        f = _finding("Q-1", "events", ["owner", "stamp"], [(10000, 50, 1, 500, 500)], indexes=[("idx", cols)])
+        f["outcome"]["evidence"]["bytes_ratio"] = ratio
+        worth.apply([f], table_rows=[{"events": 10000}], plausible={}, settings=settings_of(None), engine="sqlite")
+        assert (f["outcome"]["reason"] == "already_indexed") == suppress
+
+
+def test_interactive_cli_only_exempts_repeatable_application_paths():
+    from codecop import rarepath
+    def rare(name, loop=True, role="app"):
+        return rarepath.of({"origin": {"role": role, "frequency": {"in_loop": loop},
+                                       "entry_points": [{"kind": "cli", "name": name}]}})
+    assert not rare("search --interactive")
+    assert rare("search --interactive", loop=False)
+    assert rare("search --interactive", role="script")
+    assert rare("cleanup --interactive") and rare("export")

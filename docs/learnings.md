@@ -10,11 +10,35 @@ profile step uses when no pull gives the real count (the real catalog wins); a s
 (the proof says "sized by your answer"); a rate heat reads (`calls_per_day`). A note changes the size a proof is measured at,
 never the verdict's rule. One `decision` value is acted on too: the owner's tenancy rule (the answer to a `scope` check,
 `{"tenancy": {"column", "must", "tables", "optional", "aside"}}`), which decides which statements the `tenancy` rule of
-statement shapes measures; edit its `tables` or `aside` (functions as `file#name`) in the file to change the rule.
+statement shapes measures.
 
-## Files
+## Local storage
 
-One markdown file per note in `.codecop-learnings/` at the repository root, meant to be committed. A note with a title is
+The default CLI, scan and MCP server share notes in `codecop.db` in the CodeCop state directory
+(`$CODECOP_STATE_DIR`, `$XDG_STATE_HOME/codecop` or `~/.local/state/codecop`). Each checkout has its own notes,
+keyed by its resolved path. Ask the coding agent about them or run `codecop learn` and `codecop learn show ID`.
+Human and agent notes include the current Git commit when available. An agent's entry remains a claim until a
+person accepts it. The database stays on this machine. Connected users share notes through the console.
+
+## Team sync
+
+A recognised GitHub checkout has its own copy of knowledge for the selected server, organisation and project.
+When you connect it, `codecop init` asks before copying existing local notes into that team. New notes in the
+connected checkout are shared automatically. Local checkout paths provided as schema sources stay on the machine.
+SQLite notes stay out of scan bundles so an upload cannot bypass these choices.
+Use `codecop init --local` for personal work. Setting `[push] learnings = false` disables automatic note uploads.
+
+The local MCP server retries pending changes when you ask for context or record a note. Use `codecop learn sync`
+to retry from the terminal. Every note has a stable ID, and a retry after a lost response checks the console's
+current revision first. The console stamps the authenticated author. A confirmed answer takes priority over a guess.
+If two confirmed revisions disagree, use `codecop learn sync --resolve` to compare them. Declining the team's
+revision keeps the conflict pending. Your cached copy remains available offline.
+
+## Markdown stores
+
+Hosted jobs, explicitly configured learning directories and non-default scan output paths use Markdown.
+To access existing Markdown files, set `CODECOP_LEARNINGS_DIR` to their directory.
+A note with a title is
 named `<date>-<title slug>-<short id>.md` and never renamed (a title edit changes the header only); a scan's note
 `<kind>-<about>-<short id>.md`. `ls` is an index:
 
@@ -51,7 +75,7 @@ so a scan does not change your working tree unless something changed.
 | field | values |
 |---|---|
 | `scope` | `data` or `code` (from `about` when not given: a file, directory, symbol or area is code) |
-| `kind` | `where` (where the data is), `caveat` (what goes wrong, a watch-out), `decision` (what was chosen), `expect` (rows, calls a day), `gap` (a known gap or limitation), `ruled_out` (tried and dropped, with why) |
+| `kind` | `where` (where the data is), `caveat` (what goes wrong, a watch-out), `decision` (what was chosen), `expect` (rows, calls a day), `gap` (a known gap or limitation), `ruled_out` (tried and dropped, with why), `exception` (something left insecure on purpose: below) |
 | `title` | one line, at most 80 characters; required for code notes, shown in lists and indexes |
 | `about` | up to 3 of `table:<name>`, `file:<path>`, `dir:<path>`, `symbol:<file>#<name>`, `area:<tag>` (a lowercase slug), `statement:<sql hash>`, `finding:<id>`, `entry:<route or job>`, `engine:<name>`; none = the repository |
 | `basis` | `production` / `sandbox`: measured by the scan that wrote it; `code`: read from a line of the code by a rule (`source.line`), not measured; `user`: said by a person; `claimed`: said by a coding agent, not checked. Trust: claimed < code < sandbox < production < user |
@@ -108,7 +132,7 @@ with a value, a cloud or API key, a PEM header, or three or more quoted values i
   person's and accepted notes first, newest first. A table's or a statement's answer ends with up to `attach_lines` matching notes;
   `check_query` lists them among its caveats.
 - CodeCop's rank agent also gets accepted code notes about the files of its batch, after the data notes, in the same block.
-- People: `codecop learn`, the files, `git log .codecop-learnings/`.
+- People can use `codecop learn` and `codecop learn show ID` to read notes and revisions.
 
 ## From the fix history
 
@@ -123,6 +147,10 @@ codecop history                 # the list: title, fixes, last seen, where, the 
 codecop history --build         # read the new commits now and build when due (a full `codecop scan` does the same)
 codecop history --build --again # build now even when no refresh is due
 ```
+
+During `codecop init`, CodeCop samples up to 600 recent commits and 80 candidate fixes, aiming for about
+12 seconds. If enough evidence exists, setup offers a read-only model pass. `--yes` keeps this step local
+and skips the model. A partial sample leaves the full scan cursor untouched.
 
 1. **Reading the history** costs nothing and asks no model. A fix is a commit whose message has a fix word (fix, bug,
    regression, revert, crash, broken; not "fix lint", "fix tests" and the like) and that changes code files. It is paired
@@ -142,7 +170,8 @@ codecop history --build --again # build now even when no refresh is due
    changed lines): your own coding agent on your machine, as for the questions of a change (reads only inside the
    repository, nothing edited or run), the organisation's model on CodeCop's runner. It is capped at $2 and its cost is
    said in one line. No coding agent and no model key: nothing is built, and that is said. It runs when there are at
-   least 5 fixes with a known cause, and again when 50 new ones have arrived (counted since the last build, also on
+   least 3 fixes with a known cause. It refreshes when that count doubles or 50 new fixes arrive, whichever comes
+   first (counted since the last build, also on
    CodeCop's runner: a scan with no new fixes asks no model). A failed pass is tried again only after 10 more.
 3. **Nothing the model returns is taken on trust.** Every fix it cites must be a card it was shown, or the learning is
    dropped. A learning needs two independent fixes (two commits of one pull request are one), or one fix and a rule
@@ -166,7 +195,13 @@ Who reads them:
 - A scan: the `listed` kind (docs/kinds.md) reports each A a rule finds missing as a finding marked "Similar to a past
   fix: <title> (<fixes>)"; a scan of a change reports only the entries of the files the change touches.
 
-They never raise a question in `what_to_prove`, and are never among the notes in CodeCop's own prompts. On CodeCop's
+The general agent review also looks for product-specific failures outside the existing checks. It compares
+a concrete counterexample to normal behavior, even with no fix history. Up to three active lessons supply
+regression scenarios. Merge request reviews and `what_to_prove` restrict those suggestions to relevant files.
+The agent gets short descriptions and fix references. Raw commit messages stay out of the review prompt.
+These suggestions are advisory. Only the usual proof process can mark a lead proven.
+
+On CodeCop's
 runner the job also carries the titles and descriptions of the repository's recently merged pull requests, where the
 code host gives them, and the build reads them beside the commits; on your machine it reads git only. Switch it all
 off with `[learnings] history = false`.
@@ -201,6 +236,21 @@ An `expect` note may also hold expected values for one item a change adds (a tab
 item, item_kind, path, expected: [...], source}` and shown on the Knowledge page under "Expected and limits" with the
 query limits measured against them, who confirmed each line and the pull request it was recorded for. A line from an agent is a guess until a
 person confirms it (Confirm, or Edit: the lines become the person's own). See docs/mcp.md, "Expected values".
+
+### Who owns each table's rows (scope facts)
+
+An `expect` note may hold a scope fact instead: `value: {"scope": {table, column | via | shared, source, basis,
+confirmed_by}}`, the column that limits the table's rows to one tenant (`tenant_id`), a way through a parent
+(`"project_id -> projects.tenant_id"`) or `shared: true` (every tenant reads them). Mined from the schema and the
+queries discover reads (a scope-named column that most of the table's queries compare with a bound value; a
+`<parent>_id` that leads to a table with one; a table with neither and no other key is shared), on a full scan and when
+a change's list reads a table nobody placed; source `code`, a guess until a person confirms it. Written by `note {kind:
+"expect", item: "<table>", item_kind: "table", scope, source}`; a person's fact (source user, or confirmed) is never
+replaced by a guess. Shown on the Knowledge page as "Who owns each table's rows" (Confirm, Change, Not scoped). The
+owner's tenancy rule (a `decision`, above) counts as a confirmed fact for its tables. Read by "Rows of one tenant only"
+(docs/mcp.md). An `expect` note may also hold a learned ownership check, `value: {"guard": {name, area, basis, source,
+confirmed_by}}`: a call (or decorator) at least 60% of a folder's request handlers (3 or more) make, named like a check
+or reading the tenant or the session; listed in the same group (Confirm, Not a check: retired and never learned again).
 
 ### Real table sizes
 
@@ -241,6 +291,39 @@ saving "grow" past it. A stated size larger than the one measured changes nothin
 is not carried up. Without a size the worth words say the measured size was assumed, the report counts "worth judged from
 stated sizes for N of M tables", and when at least `[report] ask_sizes_min_findings` (3) measured fixes assumed a size it
 asks for them in one line.
+
+## Security exceptions
+
+Something left insecure on purpose, or found so, written down with where, why, until when and who accepted it, so
+reviewers and the next agent see it instead of it living silently in the code. Not a security scanner.
+
+An ordinary note of kind `exception` (about `file:<path>`, a title "Security exception: <what>"), written by MCP
+`note {kind: "exception", what, path, line, why, until, topic}` (docs/mcp.md), stored and synced like every other note.
+Its value:
+
+```
+{"exception": {"what": "POST /internal/reindex has no sign-in check", "path": "app/internal.py", "line": 12,
+               "why": "reachable only inside the VPN", "until": "2027-03-31", "topic": "auth",
+               "accepted_by": "", "confirmed_at": "2026-12-14", "line_sha": "<hash of the cited line>"}}
+```
+
+`topic` is one of `auth`, `verification`, `secret`, `origin`, `tenant`, `other`. `accepted_by` is empty while an agent's
+note waits ("recorded by the agent, not yet confirmed"); a person's Confirm on the Knowledge page (or `codecop learn
+accept`) sets it and `confirmed_at`; Dismiss retires the note and keeps who and when. The secret's value is never
+stored: words that look like a credential's value are refused with the reason, on the CLI and the server alike.
+
+- **Stale** when the line it cites changes: the line is found by its hash anywhere in its file (a moved line still
+  stands). The CLI says so live; a scan's upkeep marks the note `stale` ("the line it cites ... changed"), which the
+  console shows. **Past its date** when `until` is a date that has passed. Neither deletes anything, and no rule (old,
+  over the cap) retires an exception.
+- Read by: `context` ("Known here: ...", at most 3 for the folders being edited, confirmed first); the Security
+  exception question of `what_to_prove`, which a note covering its line closes; the pull request's comment (one line
+  while the change adds one nobody confirmed); the Knowledge page's "Security exceptions" group (`?view=exceptions`).
+- For programs: `codecop.exceptions.exceptions_for(root, paths=None, topic=None)` returns the active exceptions whose
+  cited line is in those files or folders, each `{id, what, path, line, cited_line, why, until, topic, accepted_by,
+  confirmed: bool, state, stale, stale_why, past_date, by, created, from}`, confirmed first; `covering(excs, path, line)`
+  finds the one that covers a line (within 3 lines). It reads the repository's store as CodeCop does (on a hosted job,
+  the store seeded from the console), and the console's copies while `codecop mcp` is connected to one.
 
 ## Checks
 
@@ -313,7 +396,7 @@ What the last pass did: `.codecop/learnings_upkeep.json`.
 |---|---|---|
 | `enabled` | true | |
 | `history` | true | learnings from the fix history (above); false: nothing is read or built |
-| `dir` | `.codecop-learnings` | relative to the repository root |
+| `dir` | `.codecop-learnings` | Markdown folder for explicit output paths. A custom name selects Markdown storage relative to the repository root. |
 | `capture` · `upkeep` | true · `"scan"` | the scan's rules; `upkeep = "off"` |
 | `max_entries_data` · `max_entries_code` | 60 · 100 | each scope its own cap |
 | `max_text_chars` · `title_chars` | 600 · 80 | one text, one title |
@@ -324,7 +407,7 @@ What the last pass did: `.codecop/learnings_upkeep.json`.
 | `capture_max_per_scan` · `capture_min_scans` | 10 · 2 | |
 | `stale_after_scans` · `stale_retire_scans` | 10 · 5 | |
 | `duplicate_similarity` · `expect_tolerance` | 0.8 · 3.0 | |
-| `history_lines` | 20 | history lines kept in a file |
+| `history_lines` | 20 | revisions kept per entry |
 | `agent_upkeep` · `agent_upkeep_min_flags` · `agent_upkeep_max_usd` | `"when_flagged"` · 3 · 0.25 | the optional paid balance pass |
 
 ## Projects with several repositories (`[project]` in codecop.toml)

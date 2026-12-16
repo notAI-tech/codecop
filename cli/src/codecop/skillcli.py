@@ -66,3 +66,57 @@ def show(agents_md: bool = typer.Option(False, "--agents-md", help="The AGENTS.m
     """Print the skill (or its AGENTS.md section) to stdout."""
     text = skill_text()
     print(agents_section(text) if agents_md else text, end="")
+
+
+@skill_app.command("hooks")
+def hooks(client: str = typer.Argument(..., help="codex or claude"),
+          remove: bool = typer.Option(False, "--remove", help="Remove CodeCop activity hooks.")):
+    """For manual installations only. Register user-level work activity events, keeping existing hooks."""
+    import json
+    import os
+    import tempfile
+
+    from .workactivity import CLAUDE_MODEL_EVENTS, EVENTS
+    if client == "codex":
+        path = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+    elif client == "claude":
+        path = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+    else:
+        raise typer.BadParameter("Expected codex or claude.")
+    if path.is_symlink():
+        raise typer.BadParameter(f"Cannot replace a linked settings file at {path}.")
+    try:
+        original = path.read_text("utf-8") if path.exists() else "{}"
+        doc = json.loads(original)
+        groups = doc.setdefault("hooks", {})
+        command = "codecop-activity >/dev/null 2>&1 || true"
+        entry = {"hooks": [{"type": "command", "command": command, "timeout": 3}]}
+        changed = False
+        for kind in EVENTS + (CLAUDE_MODEL_EVENTS if client == "claude" else ()):
+            entries = groups.get(kind, [])
+            if not isinstance(entries, list):
+                raise ValueError
+            if remove and entry in entries:
+                entries.remove(entry)
+                if not entries:
+                    del groups[kind]
+                changed = True
+            elif not remove and entry not in entries:
+                groups[kind] = entries + [entry]
+                changed = True
+    except (ValueError, AttributeError, OSError):
+        raise typer.BadParameter(f"Cannot safely merge {path}. Keep your current file and use the plugin instead.") from None
+    if not changed:
+        print(f"Unchanged · {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            json.dump(doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    print(f"Updated · {path}. Restart {client} and review your hooks.")

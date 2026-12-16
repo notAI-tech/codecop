@@ -116,6 +116,11 @@ lines above it do).
   same function, they are treated as the same query, changed: compared, not announced as new.
 - With no completed run of the base branch on the console, the comment says so and nothing is called new. The
   first scheduled scan creates the base.
+- **Worth a look** and **not reviewed**: a lead on the changed lines that the scan's read and one review call real and
+  worth doing, while the sceptical review calls it real but not worth doing, is counted as "worth a look". A lead or a
+  measured finding that no review read (the budget ran out) is counted as "not reviewed". Both are counted in the
+  heading and in one line ("Leads, not findings: …"), so the comment never says "No new findings" over them. Neither
+  is a finding or fails the job; both reviews' reasons are in the report and on the console.
 
 These are sandbox measurements on generated data. They compare one run with another; they are not production numbers.
 
@@ -174,3 +179,32 @@ codecop ci proofs . --out "$OUT" --base origin/main                  # optional:
 codecop ci compare . --out "$OUT" --base-branch main --fail-on high --markdown "$OUT/comment.md" --json "$OUT/compare.json"   # --require-proof: fail while a row has none
 GITHUB_TOKEN=… codecop ci comment --file "$OUT/comment.md" --repo owner/name --pr 123
 ```
+
+## Local pull request evidence
+
+When a coding agent opens or updates a GitHub pull request using the CodeCop skill, it includes the checkout's
+local review results and recordings in the CodeCop comment. The normal `codecop ci comment --file` path includes
+them automatically when it can read the local proof records. A fresh CI checkout cannot see files on a laptop.
+A manual Git push alone does not run CodeCop.
+
+Record a screenshot or clip with `prove` against the relevant state. Use test data and remove sensitive content
+before attaching it. On a connected project, the console stores the proof and the PR links there instead.
+
+The comment distinguishes CodeCop checks from agent-reported problems and fixes. Expand the state table for
+locations, results and who checked each item. The logic section includes generated changes with checked
+source citations for the same merge base and head. Without a matching analysis, CodeCop traces touched entry
+points without starting a model. It respects `[logic] enabled = false`. GIF, PNG, JPEG and WebP images display inline. MP4, MOV and
+WebM recordings have links. An agent's recording remains a claim. Logs stay local unless explicitly included with
+`--include-logs` after review. Eligible logs are attached UTF-8 text, log, JSON or XML files. HTML is excluded.
+Limits are 20 attachments, 25 MB per file and 50 MB in total.
+
+CodeCop checks the clean checkout against the open GitHub.com pull request's origin, head and merge base.
+Forks are unsupported. It uses `GITHUB_TOKEN` or the local GitHub CLI login. Grant pull request write access,
+plus contents write for attachments. No CodeCop token is needed. To refresh the evidence without a scan file,
+the agent runs `codecop ci comment --evidence --pr 123 --base origin/main` with the PR number and base.
+
+GitHub stores attachments on `codecop-evidence/pr-123` for PR 123. The branch starts with its own history,
+leaving the source and target branches unchanged. The comment links to an immutable commit. Anyone who can
+read the repository can access these files, including the public for public repositories. Replacing a comment
+does not erase previous files from Git history. Repository workflows that watch branch creation or pushes
+may run on this branch.

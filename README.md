@@ -1,25 +1,24 @@
 # CodeCop
 
-The verifier for coding agents. Your agent ships features. CodeCop finds optimizations.
+CodeCop gives coding agents project memory, verification and accountability.
+It maps related repositories, remembers past fixes and helps agents decide what to test.
+Review the evidence locally or include it in a merge request.
 
-CodeCop reads a repository, finds the code that talks to a database or does other costly work, and asks one question
-of each place: is there a cheaper way that gives the same result? It does not take a guess for an answer:
-
-- it finds every database call (and regular expressions, transactions, outbound calls) in the source;
-- it ranks them by how much they cost, from the code or from a read-only pull of production's own statistics;
-- it lets an agent propose a change, then builds a sandbox database (PostgreSQL, ClickHouse or SQLite) and measures
-  the change against the original on the same data;
-- it reports a change as a fix only when the sandbox shows the same rows and less work, and says why when it cannot.
-
-## Install
+## Get started locally
 
 ```sh
 pipx install codecop
-codecop scan .
+codecop init
+codecop view
 ```
 
-Sandboxes need Docker or Podman. `pip install 'codecop[postgres]'` adds the driver for reading statistics from a real
-PostgreSQL. The report is `report.html` in the out dir (`.codecop/` by default).
+Run these commands in your repository. For a static map without a model call, use
+`codecop init --local --yes`. The [agent plugins](#with-a-coding-agent) can also offer setup.
+A console account is optional.
+
+Run `codecop scan .` for a full scan. Database sandboxes use generated data to compare results and
+measure the work a query does before and after a change. Containerized checks need Docker or Podman.
+The PostgreSQL driver is included.
 
 ## What it looks for
 
@@ -34,6 +33,17 @@ PostgreSQL. The report is `report.html` in the out dir (`.codecop/` by default).
 Each finding ends in one of four states: Fixed, Problem found, no fix yet, Couldn't test, Nothing to fix.
 
 ## With a coding agent
+
+Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
+
+```sh
+codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
+```
+
+Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
+The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
+`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
 In Claude Code, while the agent builds:
 
@@ -72,7 +82,6 @@ from) is a hosted service and is not in this repository. The CLI works without i
 ## Links
 
 - Home: https://codecop.dev
-- Showcase, scans of public repositories: https://app.codecop.dev/showcase
 
 ## Licence
 

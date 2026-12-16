@@ -53,6 +53,7 @@ def container_args(rt: str, st: dict, vol: str) -> list[str]:
             "--tmpfs", f"/tmp:rw,nosuid,nodev,size={st['tmp_size']},mode=1777",
             "-e", "HOME=/tmp", "-e", "XDG_CONFIG_HOME=/tmp/.config", "-e", "XDG_CACHE_HOME=/tmp/.cache",
             "-e", "NEXT_TELEMETRY_DISABLED=1",
+            *(["--runtime", st["runtime"]] if st.get("runtime") else []),
             "-v", stage._vol_arg(rt, vol), *stage._labels("ui-render")]
 
 
@@ -202,6 +203,7 @@ def render(root: Path, out_dir: Path, profile: dict, *, targets: list[str] | Non
     wants a state for (the inventory); probes: [{id, target, code, width?, theme?}] the agent's scripts.
     Returns {ok, reason, detail, targets: [result per target], setup: {...}, seconds}."""
     st = settings_of(settings)
+    st["runtime"] = X.policy(Path(root))["settings"]["runtime"]
     out_dir = Path(out_dir)
     widths = [int(w) for w in (widths or st["widths"])]
     themes = [t for t in (themes or st["themes"]) if t in ("light", "dark")] or ["light"]

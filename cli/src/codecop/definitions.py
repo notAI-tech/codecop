@@ -73,6 +73,10 @@ def split(definitions: list[dict], engine: str) -> tuple[list[dict], list[str]]:
     notes: list[str] = []
     for d in definitions:
         sql = d.get("create_sql") or ""
+        if engine == "sqlite" and "'" in sql:
+            from .engines.sqlite import sqlite_object_names
+            sql = sqlite_object_names(sql)
+            d = {**d, "create_sql": sql}
         if len(CREATE_TABLE.findall(sql)) < 2:
             out.append(d)
             continue
@@ -120,6 +124,13 @@ def _parse(sql: str, engine: str):
 CATALOG_PREFIXES = ("system", "information_schema", "pg_catalog")
 
 
+def sqlite_catalog(name: str) -> bool:
+    """Built-in schema tables on an in-memory connection, without attached databases."""
+    parts = name.lower().split(".")
+    return (len(parts) == 1 or (len(parts) == 2 and parts[0] in ("main", "temp"))) and parts[-1] in {
+        "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"}
+
+
 def tables_without_definition(sql: str, engine: str, defined: set[str]) -> list[str]:
     """The tables a statement reads that no definition in `defined` (bare names) builds: not its own CTEs, not the
     server's catalog (system.*, information_schema.*, pg_*), not a table function. [] when the statement does not parse."""
@@ -133,6 +144,8 @@ def tables_without_definition(sql: str, engine: str, defined: set[str]) -> list[
         if not name or not isinstance(t.this, exp.Identifier):
             continue                    # a table function (numbers(10), generate_series(...)), a subquery
         db = (t.db or "").lower()
+        if engine == "sqlite" and sqlite_catalog(f"{db}.{name}" if db else name):
+            continue
         if name.lower() in ctes or db in CATALOG_PREFIXES or name.lower().startswith("pg_") or name.lower() in ("one", "numbers", "dual"):
             continue
         if _bare(name) not in defined and name not in out:
@@ -176,7 +189,12 @@ def columns_read(sql: str, engine: str) -> tuple[dict[str, set[str]], dict[froze
             aliases = {p.alias_or_name.lower() for p in scope.expression.expressions if isinstance(p, exp.Alias)}
         for col in scope.columns:
             name = col.name
-            if not name or name.lower() in PSEUDO or isinstance(col.this, exp.Star) or _in_settings(col):
+            if not name or isinstance(col.this, exp.Star) or _in_settings(col):
+                continue
+            if engine == "sqlite" and not col.table and name.startswith("$") and not col.this.args.get("quoted"):
+                # SQLGlot models SQLite positional and named binds ($1, $tenant) as bare identifiers.
+                continue
+            if name.lower() in PSEUDO and not (engine == "sqlite" and name.lower() == "oid"):
                 continue
             qual = col.table
             if qual:
@@ -213,6 +231,34 @@ def _find_source(scope, alias: str):
 
 
 # ---- definitions completed from the repository's schema ------------------------------------------------------------
+
+def fts5_columns(d: dict) -> dict[str, bool]:
+    """Writable columns of an ordinary FTS5 table and whether each is indexed.
+
+    Options and hidden columns must never receive generated values. External-content and
+    contentless indexes need a separate document source, so leave those unsupported.
+    """
+    from .engines.pg_ddl import _paren_list
+    from .rank import DDL_NAME
+    sql = d.get("create_sql") or ""
+    if "fts5" not in sql.lower():
+        return {}
+    head = re.match(rf"\s*CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:main\.)?({DDL_NAME})\s+USING\s+fts5\s*\(",
+                    sql, re.I)
+    if not head or head[1].strip('`"[]').lower() != _bare(d["name"]):
+        return {}
+    columns = {}
+    for arg in _paren_list(sql[head.end() - 1:]):
+        if re.match(r"content\s*=", arg, re.I):
+            return {}
+        if re.match(r"\w+\s*=", arg):
+            continue
+        col = re.fullmatch(rf"({DDL_NAME}|'[^']+')(\s+UNINDEXED)?", arg, re.I)
+        if not col:
+            return {}
+        columns[col[1].strip('`"[]' + "'")] = not col[2]
+    return columns
+
 
 def _def_columns(d: dict, engine: str) -> tuple[int, dict[str, str]] | None:
     from .rank import _columns
@@ -309,6 +355,59 @@ def _index_statements(d: dict, schema: dict, cfg: dict) -> tuple[list[str], list
     return out, notes
 
 
+def _sqlite_index_drift(d: dict, table: dict, inventory: dict) -> str:
+    """Don't let an agent add a model-only secondary index to a migration baseline."""
+    from . import loopschema as ls
+    from .engines.pg_ddl import split_statements
+    if d.get("source") or d.get("migration_schema") or not _in_default_schema(d["name"]):
+        return ""
+    declared = {_bare(ix.get("name")) for ix in table.get("indexes") or [] if not ix.get("unique")}
+    if not declared or not re.search(r"CREATE\s+INDEX", d.get("create_sql") or "", re.I):
+        return ""
+    name = _bare(d["name"])
+    parts = split_statements(d["create_sql"])
+    suspect = {stmt: _bare(m[1]) for stmt in parts if (m := ls.CREATE_INDEX.match(stmt))
+               and _bare(m[2]) == name and _bare(m[1]) in declared and re.match(r"CREATE\s+INDEX", stmt, re.I)}
+    if not suspect:
+        return ""
+    # Multiple stores, incomplete schemas and indexes installed outside
+    # migrations make the deployed shape ambiguous. Keep the original then.
+    creates = 0
+    for site in inventory.get("call_sites") or []:
+        if site.get("statement") not in ("ddl", "other", "unknown") or site.get("is_test"):
+            continue
+        for stmt in split_statements(site.get("sql") or ""):
+            if (m := ls.CREATE_TABLE.match(stmt)) and _bare(m[1]) == name:
+                creates += 1
+            if (m := ls.CREATE_INDEX.match(stmt)) and _bare(m[2]) == name:
+                suspect = {s: ix for s, ix in suspect.items() if ix != _bare(m[1])}
+            if not suspect or creates > 1:
+                return ""
+    if creates != 1:
+        return ""
+    replay = ls.sqlite_definition(inventory, name)
+    if not replay or not replay.get("migration_schema"):
+        return ""
+    cols = _def_columns(d, "sqlite")
+    current = _def_columns(replay, "sqlite")
+    if not cols or not current or set(map(str.lower, cols[1])) != set(map(str.lower, current[1])):
+        return ""
+    # A deployed index can have a different name from its ORM equivalent.
+    # Keep the actual replayed indexes, including their predicates and ordering.
+    kept = [stmt for stmt in parts if stmt not in suspect]
+    present = {_bare(m[1]) for stmt in kept if (m := ls.CREATE_INDEX.match(stmt))}
+    for stmt in split_statements(replay["create_sql"])[1:]:
+        match = ls.CREATE_INDEX.match(stmt)
+        if not match or _bare(match[2]) != name:
+            return ""
+        if _bare(match[1]) not in present:
+            kept.append(stmt)
+    d["create_sql"] = ";\n".join(kept)
+    note = f"{d['name']}: omitted model indexes absent from SQLite migrations ({', '.join(sorted(suspect.values()))}). Verify deployed indexes."
+    d["basis"] = ((d.get("basis") or "") + " " + note).strip()
+    return note
+
+
 def complete(rank: dict, inventory: dict | None, settings: dict | None = None) -> tuple[dict, dict]:
     """(rank with complete definitions, report). The report: {split, columns_added: [{table, column, type, from}],
     indexes_added: [{table, index, from}], held_back: [{finding, reason, detail}], notes}. Candidates are not changed
@@ -331,17 +430,34 @@ def complete(rank: dict, inventory: dict | None, settings: dict | None = None) -
     defs = list(seen.values())
     by_name = {_bare(d["name"]): d for d in defs}
     schema = _schema_tables(inventory)
+    if engine == "sqlite" and inventory:
+        for key, d in by_name.items():
+            if note := _sqlite_index_drift(d, schema.get(key, {}), inventory):
+                report["notes"].append(note)
     added_to: dict[str, list[str]] = {}
 
+    declared: dict[str, set[str]] = {}
+
     def have(table: str) -> set[str]:
-        d = by_name.get(table)
-        got = _def_columns(d, engine) if d else None
-        return {c.lower() for c in (got[1] if got else {})} | {a.split(" ", 1)[0].lower().strip('"`') for a in added_to.get(table, [])}
+        if table not in declared:
+            d = by_name.get(table)
+            got = _def_columns(d, engine) if d else None
+            cols = {c.lower() for c in (got[1] if got else {})}
+            if engine == "sqlite" and got:
+                tail = d["create_sql"][got[0] + 1:].partition(";")[0]
+                if not re.search(r"\bWITHOUT\s+ROWID\b", tail, re.I):
+                    cols.update(("rowid", "_rowid_", "oid"))
+            elif engine == "sqlite" and d and (fts := fts5_columns(d)):
+                cols.update(c.lower() for c in fts)
+                cols.update(("rowid", "_rowid_", "oid", "rank", table))
+            declared[table] = cols
+        return declared[table] | {a.split(" ", 1)[0].lower().strip('"`') for a in added_to.get(table, [])}
 
     def recover(table: str, column: str) -> bool:
         t = schema.get(table)
         col = next((c for c in (t or {}).get("columns") or [] if c.get("name", "").lower() == column.lower()), None)
-        if col is None or table not in by_name or by_name[table].get("source") == "real catalog":
+        if col is None or table not in by_name or by_name[table].get("source") == "real catalog" \
+                or by_name[table].get("migration_schema") or (engine == "sqlite" and fts5_columns(by_name[table])):
             return False            # the real catalog's definition is exact: a column it lacks is not added
         typ = _pg_type(col.get("type") or "") if engine == "postgres" else (col.get("type") or "String")
         added_to.setdefault(table, []).append(f"{_quote(col['name'], engine)} {typ}")
@@ -389,12 +505,16 @@ def complete(rank: dict, inventory: dict | None, settings: dict | None = None) -
         return (f"{what} reads {', '.join(missing)}, which neither the agent's definition nor the repository's schema has "
                 f"({'the schema defines ' + ', '.join(known) + ' without it' if known else 'the repository defines no such table'})")
 
+    built_views = set()
+    if engine == "sqlite":
+        from .sqlite_views import scripted
+        built_views = set(scripted(defs))
     for c in out.get("candidates") or []:
         # recomputed every time: a candidate kept from an earlier rank must not keep a hold its definitions no longer give
         c.pop("held_back", None)
         for v in c.get("variants") or []:
             v.pop("held_back", None)
-        absent = tables_without_definition(c.get("baseline_sql") or "", engine, set(by_name))
+        absent = tables_without_definition(c.get("baseline_sql") or "", engine, set(by_name) | built_views)
         if absent and inventory:
             # a table no pull has and no agent defined, that the repository defines (migrations, DDL files, models):
             # built from the repository's definition (schema only), instead of holding the candidate back
@@ -405,7 +525,7 @@ def complete(rank: dict, inventory: dict | None, settings: dict | None = None) -
                     defs.append(d)
                     by_name[_bare(d["name"])] = d
                     report.setdefault("tables_from_repository", []).append({"table": d["name"], "basis": d.get("basis", "")})
-            absent = tables_without_definition(c.get("baseline_sql") or "", engine, set(by_name))
+            absent = tables_without_definition(c.get("baseline_sql") or "", engine, set(by_name) | built_views)
         if absent:
             # a table the statement reads that no definition builds: the baseline would fail with "relation does not
             # exist" on the server; said here, before anything is built

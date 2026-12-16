@@ -1,15 +1,30 @@
-# CodeCop plugin for Claude Code
+# CodeCop plugin for Codex and Claude Code
 
-One install gives Claude Code two things:
+Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
 
-- CodeCop's local MCP server: `codecop mcp`, started in the repository your session works in. Ten tools on your working
+```sh
+codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
+```
+
+Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
+The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
+`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
+
+The plugin provides the following in Claude Code and Codex.
+
+- CodeCop's local MCP server: `codecop mcp`, started in the repository your session works in. Tools on your working
   tree: `what_to_prove`, `prove`, `check_query`, `request_review`, `context`, `inbox`, `answer`, `note`, `report`,
-  `scan`. No console needed. Signed in (`codecop login`, or `CODECOP_TOKEN`), the same server also reaches your CodeCop
+  `scan`, `create_pr` and `update_pr`. PR publication uses GitHub credentials. Signed in (`codecop login`, or `CODECOP_TOKEN`), the same server also reaches your CodeCop
   console: it uploads your proof, reads the expected values recorded there, and measures on CodeCop's runner;
 - the `codecop` skill: read `context` before editing; after a change that touches a screen, a query, a loop or a model
   call, ask `what_to_prove` and `prove` each row or record a blocker (no rows: nothing to prove); optionally
   `request_review` on a draft pull request; answer what waits in the `inbox`; only Fixed and Shown are proof, Claimed is
   not, a trade-off never is a win; never spend without a budget from the user.
+
+- an optional [managed PR hook](../../docs/mcp.md#managed-github-pull-requests). Use `codecop pr preference on` in a
+  checkout to route agent-created GitHub PRs through CodeCop. In Codex, review and trust the plugin hook under
+  `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
 
 First steps:
 
@@ -24,7 +39,7 @@ pipx install codecop                       # 1. the CLI (the plugin runs it)
 
 3. Build as usual. 4. Optionally `codecop login`, for the console.
 
-Without the plugin, `claude mcp add codecop -- codecop mcp` and `codecop skill install` do the same. Use one or the
+Without the plugin, `claude mcp add codecop -- codecop mcp` and `codecop skill install` provide the server and skill without the shell hook. Use one or the
 other. A server added with exactly that line is the same command, so Claude Code starts it once; one added another way
 (`codecop mcp --print-config`, other arguments) is a second server with the same tools: remove it
 (`claude mcp remove codecop`).
@@ -34,3 +49,27 @@ neither, `/mcp` shows the server failed with "The command line tool is not insta
 uv), then restart Claude Code." The sandbox needs Docker or Podman. See `docs/mcp.md`.
 
 Privacy: https://app.codecop.dev/privacy
+
+### Work activity
+
+The plugin registers prompt submission and stop hooks for work reports. Review and enable the hooks in your
+agent. They need the installed `codecop-activity` command (included with CodeCop) or an offline uvx cache.
+Manual CLI installations without the plugin can run `codecop skill hooks codex` or `codecop skill hooks claude`.
+Use `--remove` to unregister those manual hooks.
+
+Activity means time between submission and response, clipped to the work session. It includes waiting for tools
+and approvals. A pause runs from a response to the next submission in the same session while no other turn
+is active. Gaps of 30 minutes or longer count separately as interruptions. Pause totals, averages and longest
+pauses exclude those interruptions. Neither contributes to active time. Gaps across sessions and time after
+the final response are excluded. These timings cannot establish what the developer was doing between turns.
+Ambiguous conversations or incomplete timing can leave a metric unknown. Only Codex supplies a turn count here. [Claude Code may submit automatic prompts](https://code.claude.com/docs/en/hooks#userpromptsubmit).
+[Codex hook reference](https://developers.openai.com/codex/hooks/).
+
+Codex can provide the active model on prompt and stop events. Claude Code registers additional session start
+and model switch hooks. The work report uses the last known model ID for a matching conversation or the
+agent's reported model if available. Missing IDs stay unknown.
+
+Inside Git checkouts the hook keeps timestamps, event types, provider names, model IDs and hashed identifiers locally.
+The next event removes records older than seven days. No prompts, tool input, replies or transcripts are saved.
+Only the model ID, aggregate counts and seconds from hooks can accompany a shared work report. Set `CODECOP_ACTIVITY=off` for the
+agent and MCP server to disable hook collection and use.

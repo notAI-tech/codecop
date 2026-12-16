@@ -207,6 +207,8 @@ def test_mcp_repo_names_the_console_repository_for_the_upload_and_the_project(tm
     seen = {}
     monkeypatch.setattr(mcpserver, "serve", lambda stage, remote=None, root=None, settings=None: seen.update(remote=remote, settings=settings))
     assert CliRunner().invoke(C.app, ["mcp", str(repo)]).exit_code == 0
+    assert seen["remote"] is None, "an unrecognised checkout stays local without explicit connection"
+    assert CliRunner().invoke(C.app, ["mcp", str(repo), "--remote"]).exit_code == 0
     assert seen["remote"].repo_name == "acme/shop" and S.repo_of(seen["settings"], repo) == "acme/shop", "no scan: origin's name"
     (repo / "codecop.toml").write_text('[mcp]\nrepo = "acme/shop-api"\n')
     assert CliRunner().invoke(C.app, ["mcp", str(repo)]).exit_code == 0

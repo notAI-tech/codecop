@@ -272,7 +272,7 @@ def test_describe_upload_says_learnings_are_sent():
     from codecop import client
     lines = client.describe_upload({"inventory": {"call_sites": [], "tables": []}, "repo": {"name": "shop-api"},
                                     "learnings": {"schema_version": 1, "entries": [{"id": "L-00000001"}]}})
-    assert any("1 learning of .codecop-learnings/" in x and "[push] learnings = false" in x for x in lines)
+    assert any("1 learning from local knowledge" in x and "[push] learnings = false" in x for x in lines)
 
 
 def _git_repo(root: Path) -> None:

@@ -6,12 +6,14 @@
     Screens: 6 states recorded (2 by CodeCop, 4 by the agent) · [view](codecop:change)
     Queries: 2 limits recorded, 1 not measured · [view](codecop:change)
     Expected values: 3 recorded, 1 missing · [view](codecop:expected)
+    Logic: 3 entry points changed · 1 change the description doesn't mention · [view](codecop:change#logic)
+    1 security exception added, not confirmed · [view](codecop:exceptions)
 
 At most MAX_LINES lines need a person: problems left, then open rows that fail the check (not measured, skipped on a
 Required answer, no proof), then problems fixed, then rows approved without proof. An agent's words are cut to SAY_MAX
 characters; the whole text is on the change page. Links are placeholders (`codecop:change`, `codecop:expected`): the
 console's publisher makes them links to the change page and the Knowledge page's list; where no console publishes the
-comment they are taken out (`unlink`).
+comment they are taken out (`unlink`). `codecop:exceptions` is the Knowledge page's list of security exceptions.
 """
 
 from __future__ import annotations
@@ -22,14 +24,15 @@ MAX_LINES = 5
 SAY_MAX = 120
 CHANGE = "codecop:change"
 EXPECTED = "codecop:expected"
+EXCEPTIONS = "codecop:exceptions"
 WHO = {"codecop": "CodeCop", "agent": "the agent", "person": "a person"}
-_LINK = re.compile(r"\[([^\]\n]+)\]\(codecop:(change|expected)(#[\w-]*)?\)")
+_LINK = re.compile(r"\[([^\]\n]+)\]\(codecop:(change|expected|exceptions)(#[\w-]*)?\)")
 
 
-def unlink(body: str, change_url: str = "", expected_url: str = "") -> str:
+def unlink(body: str, change_url: str = "", expected_url: str = "", exceptions_url: str = "") -> str:
     """The comment with its console placeholders made links (`change_url`, `expected_url`), or taken out where there is
     no URL: " · [view](…)" goes, "[text](…)" keeps its text."""
-    urls = {"change": change_url, "expected": expected_url}
+    urls = {"change": change_url, "expected": expected_url, "exceptions": exceptions_url}
 
     def one(m: re.Match) -> str:
         url = urls.get(m.group(2)) or ""
@@ -158,7 +161,25 @@ def count_lines(s: dict, cell=str) -> list[str]:
     if ex.get("recorded") or ex.get("missing"):
         bits = ([f"{len(ex['recorded']):,} recorded"] if ex.get("recorded") else []) + ([f"{len(ex['missing']):,} missing"] if ex.get("missing") else [])
         out.append("Expected values: " + ", ".join(bits) + f" · [view]({EXPECTED})")
-    return out
+    return out + logic_line(s, cell) + exception_line(s, cell)
+
+
+def exception_line(s: dict, cell=str) -> list[str]:
+    """One line only when the change adds a security exception no person has confirmed (exceptions.change_part)."""
+    n = int((s.get("exceptions") or {}).get("unconfirmed") or 0)
+    if not n:
+        return []
+    return [cell(f"{n:,} security exception{'s' if n != 1 else ''} added, not confirmed") + f" · [view]({EXCEPTIONS})"]
+
+
+def logic_line(s: dict, cell=str) -> list[str]:
+    """The change's logic (archmap/change.py) in one line, only when it is a logic change."""
+    lg = s.get("logic") if isinstance(s.get("logic"), dict) else None
+    if not lg or not lg.get("shown"):
+        return []
+    from ..archmap.change import comment_line
+    line = comment_line(None, "", lg)
+    return [cell(line) + f" · [view]({CHANGE}#logic)"] if line else []
 
 
 def section(s: dict | None, cell=str, code=lambda t: f"`{t}`", coverage: bool = False, most: int = MAX_LINES) -> list[str]:
@@ -169,10 +190,89 @@ def section(s: dict | None, cell=str, code=lambda t: f"`{t}`", coverage: bool = 
     if s.get("error"):
         return ["", "#### Proof · not listed", f"The list of what this change must prove could not be built: {cell(_cut(s['error'], 200))}."]
     if not s.get("items"):
-        return ["", "#### Proof · nothing to prove", cell(_cut(s.get("said") or s.get("coverage") or "No changed screen, query, loop, model call or other code in the files read.", 200))]
+        return ["", "#### Proof · nothing to prove", cell(_cut(s.get("said") or s.get("coverage") or "No changed screen, query, loop, model call or other code in the files read.", 200))] \
+            + logic_line(s, cell) + exception_line(s, cell)
     out = ["", f"#### Proof · {headline(s)}"]
     out += person_lines(s, cell, code, most)
     out += count_lines(s, cell)
     if coverage and s.get("coverage"):
         out.append(cell(_cut(s["coverage"], 160)))
     return out
+
+
+def local_review(items: list[dict], own: list[dict] | None = None) -> str:
+    """Count findings once per item. A current failing check outranks a reported fix."""
+    from . import rules
+    checked_ids = set()
+    outcomes = {}
+    for index, item in enumerate(items):
+        proof = item.get("proof") or []
+        checked = [p for p in proof if p.get("by") == "codecop"
+                   and p.get("basis") != "claimed" and p.get("status") in ("shown", "not_shown", "trade_off")]
+        key = item.get("id") or index
+        if checked:
+            checked_ids.add(key)
+        if outcomes.get(key) == "verified":
+            continue
+        if any(p["status"] == "not_shown" for p in checked):
+            outcomes[key] = "verified"
+        elif any(p.get("status") == "not_shown" for p in proof):
+            outcomes[key] = "left"
+        elif problem := rules.problem_of(item):
+            outcomes[key] = problem
+    for report in own or []:
+        key = report.get("item") or report.get("record")
+        if not key or report.get("flag") or outcomes.get(key) == "verified":
+            continue
+        if report.get("found") == "fixed":
+            outcomes[key] = "fixed"
+        elif report.get("found") == "left":
+            outcomes.setdefault(key, "left")
+    reviewed = len(checked_ids)
+    verified = sum(value == "verified" for value in outcomes.values())
+    fixed = sum(value == "fixed" for value in outcomes.values())
+    left = sum(value == "left" for value in outcomes.values())
+    if not outcomes and not reviewed:
+        return ""
+    summary = [f"**CodeCop checked {_n(reviewed, 'item')}** · {_n(verified, 'verified problem')} open"]
+    if fixed or left:
+        summary.append(f"Agent reports · {fixed} fixed · {left} open")
+    return "  \n".join(summary)
+
+
+def local_verdict(proof: dict) -> str:
+    """One public status without free-text reasons."""
+    from . import rules
+    status = proof.get("status", "missing")
+    if proof.get("words") in (rules.SKIPPED, rules.CONFIRMED):
+        return proof["words"]
+    return {"trade_off": "Shown with trade-off", "not_checked": "Not checked",
+            "not_needed": "Not needed"}.get(status, rules.WORDS.get(status, rules.NO_PROOF))
+
+
+def local_details(items: list[dict], own: list[dict] | None = None) -> str:
+    """A bounded replacement for the console drill-down. Never include proof payloads or free-form explanations."""
+    def label(value, fallback):
+        text = str(value or "")
+        return text if re.fullmatch(r"[\w .:/()-]{1,96}", text) and not text.startswith("/") else fallback
+
+    rows = []
+    for item in items:
+        location = label(item.get("where"), "")
+        if ".." in location.split("/") or re.match(r"^[A-Za-z]:", location):
+            location = ""
+        for proof in item.get("proof") or []:
+            result = local_verdict(proof)
+            actor = WHO.get(proof.get("by"), "—")
+            check = label(item.get("kind"), "check")
+            state = label(proof.get("state"), "—")
+            rows.append(f"| {check} | `{location or '—'}` | `{state}` | {result} | {actor} |")
+    review = local_review(items, own)
+    if not rows:
+        return review
+    lines = [f"<details><summary>Proof by state ({len(rows)})</summary>", "",
+             "| Check | Location | State | Result | By |", "|---|---|---|---|---|", *rows[:50], ""]
+    if len(rows) > 50:
+        lines.append(f"{len(rows) - 50} more states omitted.\n")
+    lines.append("</details>")
+    return (review + "\n\n" if review else "") + "\n".join(lines)

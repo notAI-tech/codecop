@@ -44,6 +44,10 @@ WRITE_OK = ("/work/", "/dev/null", "/tmp/")
 
 
 def _hook(event, args):
+    # HTTP clients probe IPv6 at import time. Refuse the ephemeral loopback
+    # bind before it runs, allowing callers to handle offline operation.
+    if event == "socket.bind" and len(args) == 2 and args[1] == ("::1", 0):
+        raise PermissionError("IPv6 loopback unavailable in offline execution")
     try:
         if event in NET_EVENTS:
             AUDIT["network_calls"] += 1
@@ -451,6 +455,33 @@ def _window(a, b, cap):
     return tuple(("…" if start else "") + t[start:start + cap] + ("…" if len(t) > start + cap else "") for t in (a, b))
 
 
+class TargetNotReached(Exception):
+    pass
+
+
+def _target_call(fn, pos, kw, target, marker):
+    """Trace only the scenario invocation. Loading the module earns no coverage."""
+    reached = False
+
+    def observe(frame, event, arg):
+        nonlocal reached
+        if event == "call" and frame.f_code.co_filename == target:
+            code = frame.f_code
+            if code.co_name != "<module>" and (not marker or code.co_firstlineno == marker):
+                reached = True
+                sys.setprofile(None)
+
+    sys.setprofile(observe)
+    try:
+        return fn(*pos, **kw)
+    finally:
+        sys.setprofile(None)
+        if not reached and not isinstance(sys.exc_info()[1], ImportError):
+            if not any(getattr(m, "__file__", None) == target for m in list(sys.modules.values())):
+                raise ImportError("target not loaded")
+            raise TargetNotReached()
+
+
 def op_diff_pair(plan):
     import copy
     name, params, cap = plan["func"], plan["params"], int(plan.get("text_chars") or 160)
@@ -466,8 +497,10 @@ def op_diff_pair(plan):
                 pos.append(v)
         seeded(i)
         try:
+            if plan.get("package") and fn is sides[0]:
+                return ("ok", _target_call(fn, pos, kw, "/work/in/repo/" + plan["target"], plan.get("target_marker")))
             return ("ok", fn(*pos, **kw))
-        except ImportError:         # an import inside the function that the snippet cannot satisfy: not the function's output
+        except (ImportError, TargetNotReached):
             raise
         except (Exception, SystemExit) as e:      # noqa: BLE001 -- the exception's type is the output
             return ("exc", type(e).__name__)
@@ -508,8 +541,26 @@ def main():
             import warnings
             warnings.simplefilter("ignore")
             freeze_clock()
+        if plan.get("package"):
+            root = "/work/in/repo"
+            members = []
+            if os.path.isfile(root + "/codecop-members.json"):
+                with open(root + "/codecop-members.json") as f:
+                    members = [root + "/" + rel for rel in json.load(f)]
+                target = root + "/" + plan["target"]
+                members.sort(key=lambda path: -len(path) if target.startswith(path + "/") else 0)
+            sys.path[:0] = [p for folder in [*members, root] for p in (folder + "/src", folder)]
         _snippet()          # the snippet's own module-level code runs here, after the hook
-        answer = OPS[plan["op"]](plan)
+        if plan["op"] == "sqlite_test":
+            answer = _snippet().capture(root, plan["selectors"], plan["runner"], plan["sites"])
+        else:
+            answer = OPS[plan["op"]](plan)
+        if plan.get("package") and plan["op"] != "sqlite_test":
+            target = "/work/in/repo/" + plan["target"]
+            if not any(getattr(m, "__file__", None) == target for m in list(sys.modules.values())):
+                raise ImportError("target not loaded")
+    except TargetNotReached:
+        answer = {"error": "target_not_reached"}
     except NotDeterministic:
         answer = {"error": "not_deterministic"}
     except InputsNotGeneratable:

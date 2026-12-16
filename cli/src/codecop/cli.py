@@ -22,7 +22,7 @@ from . import __version__, crashlog, live, livescan
 from . import stages as stages_mod
 from .agent import DEFAULT_AGENT
 
-app = typer.Typer(add_completion=False, no_args_is_help=True, help="Find, rank and test database query optimizations.")
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="Give coding agents project memory, verify changes and share evidence in merge requests.")
 
 
 class _Console(Console):
@@ -50,8 +50,7 @@ def load_config(root: Path) -> dict:
     """codecop.toml of the repository, with the tables of the file CODECOP_CONFIG names (if set) laid over it, key by key:
     settings for one run without touching the repository."""
     import os
-    from . import formerly
-    path = formerly.repo_config(root)
+    path = Path(root) / "codecop.toml"
     out = tomllib.loads(path.read_text()) if path.exists() else {}
     extra = os.environ.get("CODECOP_CONFIG", "").strip()
     if extra and Path(extra).exists():
@@ -338,7 +337,11 @@ def discover(
     if not root.is_dir():
         err.print(f"[red]Not a directory:[/red] {root}")
         raise typer.Exit(2)
-    cfg = load_config(root).get("discover", {})
+    config = load_config(root)
+    cfg = config.get("discover", {})
+    if "in_list_size" in config.get("baseline", {}):
+        from .baseline import settings_of
+        cfg = {**cfg, "in_list_size": settings_of(config["baseline"])["in_list_size"]}
     progress = (lambda msg: err.print(f"[dim]  {msg}[/dim]")) if fmt == "table" else None
     from . import kinds as kinds_mod
     kind_names = [n for n in kinds_mod.parse_list(kinds) if n != kinds_mod.QUERY] if isinstance(kinds, str) else None
@@ -347,9 +350,9 @@ def discover(
                   wrappers=cfg.get("wrappers"), progress=progress,
                   on_event=lambda name, label, counts: _event("discover", "progress", name, label, counts),
                   max_file_bytes=max_file_bytes or cfg.get("max_file_bytes"),
-                  default_engine=default_engine or cfg.get("default_engine") or load_config(root).get("scan", {}).get("default_engine"),
+                  default_engine=default_engine or cfg.get("default_engine") or config.get("scan", {}).get("default_engine"),
                   settings=cfg,
-                  kinds=kind_names, kind_settings=load_config(root).get("kinds"))
+                  kinds=kind_names, kind_settings=config.get("kinds"))
     except ValueError as exc:
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(2)
@@ -401,6 +404,9 @@ def _print_summary(inv: dict, engine: str | None, limit: int) -> None:
                 console.print(f"  [bold]Engines found:[/bold] {found}. {choice['sites']:,} statements with no dialect of their own "
                               f"({choice.get('orm_sites', 0):,} from ORMs and builders) are read as [bold]{choice['engine']}[/bold] "
                               f"({choice['basis']}: {_esc(choice['reason'])}). To choose another, {_esc(choice['how_to_choose'])}.")
+    corrected = (s.get("by_engine_basis") or {}).get("agent")
+    if corrected:
+        console.print(f"  Source-checked connection evidence corrected the initial engine for {corrected:,} sites.")
     for title, key in (("Engine", "by_engine"), ("Statement", "by_statement"), ("How the SQL was resolved", "by_resolution"),
                        ("Heuristic flags", "flags")):
         console.print(f"  [bold]{title}:[/bold] " + ", ".join(f"{k} {v}" for k, v in s[key].items()))
@@ -1519,7 +1525,7 @@ def _with_writes(root: Path, out_dir: Path, rank_data: dict | None, prof: dict |
             s["agent_write_sql"] = agent_sql[str(s["id"])]      # the paid step's per-item write: run when rules have no text
     previous_doc = writes_mod.load(out_dir)
     rank2, prof2, doc = writes_mod.extend(rank_data, prof, inv_w, engine, _facts(out_dir, engine),
-                                          cfg.get("writes"), cfg.get("loopschema"),
+                                          cfg.get("writes"), cfg.get("loopschema"), baseline_settings=cfg.get("baseline"),
                                           previous=previous_doc if (previous_doc or {}).get("engine") == engine else None)
     s = doc.get("summary") or {}
     if s.get("write_sites"):
@@ -2156,10 +2162,11 @@ def mcp(
     repo_name: Optional[str] = typer.Option(None, "--repo", help="The console repository this checkout is (owner/name), when its name there differs from origin's. Default: [mcp] repo, else origin's owner/name."),
     http: bool = typer.Option(False, "--http", help="With --print-config: the config that reaches the server directly over HTTP."),
 ) -> None:
-    """A local MCP server (stdio) for coding agents. Ten tools: what_to_prove, prove, check_query, request_review,
-    context, inbox, answer, note, report, scan. They read the stage files of one out dir and the repository; check_query
-    measures on a warm sandbox of generated data on this laptop; note writes one note to .codecop-learnings/ (basis
-    claimed). When you are signed in (`codecop login` or CODECOP_TOKEN) the same names also reach the server (request_review,
+    """A local MCP server (stdio) for coding agents. Tools: what_to_prove, prove, check_query, request_review,
+    context, inbox, answer, note, report, scan, create_pr, update_pr. The PR tools publish to GitHub using local credentials.
+    The other tools read the stage files of one out dir and the repository; check_query
+    measures on a warm sandbox of generated data on this laptop; note writes one note to local knowledge (basis
+    claimed). When you are signed in (`codecop login` or CODECOP_TOKEN) shared tools also reach the server (request_review,
     report, the hosted inbox and scan); only their arguments leave the laptop. --no-remote or [mcp] remote = false turns
     that off. See docs/mcp.md."""
     import shutil
@@ -2188,6 +2195,15 @@ def mcp(
         stage = agentfacts.Stage(out_dir, repo)
         stage.learn_root = root
     console = None
+    if settings["remote"] and repo and remote is None and not (project or repo_name):
+        from .onboarding import state, destination, update
+        current = state(repo)
+        team = {} if current.get("local") else destination(repo, client.server_url(server), org)
+        settings["remote"] = bool(team or (settings.get("repo") and not current.get("local")))
+        if team != (current.get("team") or {}) and (team or client.load_token(client.server_url(server))):
+            update(repo, team=team)
+        if team:
+            org, project = team["org"], team["project"]
     if settings["remote"]:
         from .proofs.sync import repo_of
         # the same name the upload uses when one is set; else the scan's, else origin's (a checkout with no scan)
@@ -2805,7 +2821,9 @@ def profile(
     """Have your coding agent propose table sizes and column distributions for the sandbox data.
 
     Settings under the profile table of codecop.toml: width_bands (bands a column's size may have by the age of the row,
-    default 12), width_band_tolerance (neighbouring partitions within this factor share a band, default 1.25)."""
+    default 12), width_band_tolerance (neighbouring partitions within this factor share a band, default 1.25).
+    include_baseline asks the agent about tables used only by the baseline pass too (default false for SQLite, true
+    for other engines). The benchmark uses schema or catalog profiles for remaining tables."""
     from . import profile as profile_mod
     from .agent import AgentError, get_runner
 
@@ -2855,7 +2873,10 @@ def profile(
     if not rank_data["candidates"]:
         err.print("[yellow]rank.json has no candidates: nothing to profile.[/yellow]")
         raise typer.Exit(0)
+    from .scan_quality import profile_feedback
+    feedback = profile_feedback(out_dir, rank_data)
     rank_data = _profile_rank(root, out_dir, rank_data)
+    rank_data["empty_reads"] = feedback
     limit = max_budget if isinstance(max_budget, (int, float)) and not isinstance(max_budget, bool) else None
     if dry_run is True:
         # the plan, the estimate and the prompt the agent would be given; no agent is started
@@ -3064,7 +3085,12 @@ def bench(
     # a proof at the larger scale of baseline statements the first look showed something on (provelarge.py): their
     # candidates are made as the pass made them, nothing else of the pass is redone (no plan gate, baseline.json kept)
     only_ids = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
-    base_proof = narrowed and advisor_only is not True and scenarios_only is not True and any(x.startswith("B-") for x in only_ids)
+    # Reconstructed SQLite reads also get their matching rows and bound windows in baseline.extend.
+    # Rebuild that profile before narrowing or a follow-up can silently fall back to an empty match.
+    needs_fixtures = (rank_first or {}).get("engine") == "sqlite" and any(
+        c.get("finding") in only_ids and c.get("reconstruction") for c in rank_first.get("candidates") or [])
+    base_proof = narrowed and advisor_only is not True and scenarios_only is not True and (
+        needs_fixtures or any(x.startswith("B-") for x in only_ids))
     base_engine = None if narrowed and not base_proof else _baseline_engine(root, out_dir, rank_first, engine if isinstance(engine, str) else None)
     global ADVISOR_CAP
     from . import baseline as _bl
@@ -3185,7 +3211,11 @@ def bench(
         # their own variants (measured already), nothing of the advisor or the joins; the rest of bench.json stays as it was
         previous_bench = json.loads((out_dir / "bench.json").read_text()) if (out_dir / "bench.json").exists() else None
         again = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else set()
+        full_rank = rank_data
         rank_data, wanted_tables = _follow_up_rank(root, out_dir, rank_data, sel_loops or set(), sel_groups or set(), again)
+        if rank_data.get("engine") == "sqlite" and prof and wanted_tables:
+            from .sqlite_state import include_parents
+            rank_data, prof = include_parents(full_rank, rank_data, prof)
         adv_doc, joins = None, False
         err.print(f"[dim]  follow-up proof: {len(again)} statement(s) to prove (answered in this run, or shown something by the first "
                   f"look), {len(sel_loops or ())} loop member(s), "
@@ -3886,6 +3916,14 @@ def report(
     base_engine = _baseline_engine(root, out_dir, rank_first) if (baseline_mod.load(out_dir) or {}).get("statements") \
         and (out_dir / "bench.json").exists() else None
     base_cands = bool(base_engine) and bool((_with_baseline(root, out_dir, None, None, base_engine, save=False)[0] or {}).get("candidates"))
+    write_only = False
+    # Write-only scans have no rank or SELECT candidates. Use their measured write plan
+    # so the patterns-only report cannot discard the transaction outcomes.
+    if not has_rank and not base_cands and (out_dir / "bench.json").exists():
+        from . import writes as writes_mod
+        plan = writes_mod.load(out_dir) or {}
+        if plan.get("candidates") and plan.get("engine"):
+            base_engine, base_cands, write_only = plan["engine"], True, True
     # (a query pipeline whose bench could not finish: the other kinds' findings are the report, not dropped with it)
     if not has_rank and not base_cands and not (obs or {}).get("candidates") and not (scen or {}).get("runnable") and (
             kind_names is None or kinds_mod.QUERY not in kind_names or not (out_dir / "bench.json").exists()) and any(
@@ -3916,13 +3954,19 @@ def report(
     if not has_rank and not base_cands and pats is not None and not (obs or {}).get("candidates") and not (scen or {}).get("runnable"):
         # no ranked statement: the report is the call patterns, with the loop results the bench measured on the repository's
         # own schema (a SQLite repository, say); findings.json carries their outcomes so the bundle and `codecop ci` have them
-        repo = (json.loads((out_dir / "inventory.json").read_text()).get("repo") or {}) if (out_dir / "inventory.json").exists() else {}
-        from . import loopbench, scenarios_view
+        inv_doc = json.loads((out_dir / "inventory.json").read_text()) if (out_dir / "inventory.json").exists() else {}
+        repo = inv_doc.get("repo") or {}
+        from . import coverage as coverage_mod, loopbench, scenarios_view
         bench_now = json.loads((out_dir / "bench.json").read_text()) if (out_dir / "bench.json").exists() else None
         if bench_now is not None or budget_after or baseline_mod.load(out_dir) is not None:
             # something was measured or asked (an inventory alone has no findings), or a scan's baseline pass found
             # nothing to plan: its findings.json is empty, so the bundle is a finished scan, not an inventory
             data = report_mod.patterns_findings(pats, loopbench.load(out_dir), _groups_stage(root, out_dir), repo, bench_now)
+            if inv_doc:
+                data["coverage"] = coverage_mod.compute(inv_doc, bench=bench_now)
+                data["coverage"]["engine"] = data.get("engine") or base_engine or ""
+                if _repository_coverage(root, out_dir, data):
+                    groups_html += report_mod._repository_coverage_html(data)
             if budget_after:
                 data["agent_budget"] = budget_after
             data = _with_incomplete(out_dir, data)
@@ -3953,6 +3997,9 @@ def report(
     rank_data, prof, _ = _with_scenarios(out_dir, rank_data, prof, (rank_data or {}).get("engine") or engine or "clickhouse", scen, bench=bench_data or {})
     # the join candidates bench added, and every join statement CodeCop flagged (joins.py)
     rank_data, prof, joins_doc = _with_joins(root, out_dir, rank_data, prof, (rank_data or {}).get("engine") or engine)
+    if write_only and rank_data is None:
+        rank_data = {"engine": base_engine, "engine_version": (bench_data or {}).get("engine_version", ""),
+                     "candidates": [], "table_definitions": [], "agent": {}, "shortlist": [], "rejected": []}
     rank_data = _writes_saved(out_dir, rank_data)        # the write statements the last bench measured (writes.json)
     from . import yesno_merge       # the yes/no proofs (yesno.json): a proven EXISTS / LIMIT form is the finding's verified variant
     yesno_merge.attach(rank_data, bench_data, yesno_merge.load(out_dir))
@@ -4157,7 +4204,10 @@ def report(
 def _print_kinds(data: dict) -> None:
     """One line per other kind of finding: its call sites and findings by state, correctness harm counted apart, and how
     many are hot, warm, cold or not known (heat.py) with where that came from."""
-    from . import fixgroups, kinds as kinds_mod
+    from . import fixgroups, kinds as kinds_mod, reproduction
+    reproduced = [r for f in data.get("findings") or [] if (r := reproduction.result(f))]
+    if reproduced:
+        console.print(reproduction.counts(reproduced), markup=False, highlight=False)
     nr = (data.get("parts") or {}).get("not_read") if isinstance(data.get("parts"), dict) else None
     if isinstance(nr, dict) and nr.get("line"):     # before any count: what was not read (scanparts.not_read)
         console.print(nr["line"], markup=False, highlight=False)
@@ -4523,7 +4573,7 @@ def scan(
                                         "of an earlier scan of the same --out, marked as such."),
     exec_level: Optional[str] = typer.Option(None, "--exec-level", metavar="LEVEL", help="replay | snippets | functions: how far "
                                              "a proof may run repository code (only in the exec container). Default: your config, "
-                                             "else snippets; the repository's codecop.toml can only lower it (`codecop exec level`)."),
+                                             "else functions; the repository's codecop.toml can only lower it (`codecop exec level`)."),
     project: Optional[str] = typer.Option(None, "--project", help="The project this repository uploads to (it may hold several "
                                           "repositories). Default: name under [project] in codecop.toml, else the directory name."),
     sibling: list[Path] = typer.Option([], "--sibling", help="Another repository of the project, read for its table definitions "
@@ -4828,6 +4878,8 @@ def _bench_findings(out_dir: Path) -> dict[str, dict]:
         verdicts = [v.get("verdict") for v in f.get("variants") or []]
         out[f.get("finding")] = {"ok": bool(b.get("ok")), "baseline_bytes": b.get("read_bytes"), "wins": verdicts.count("win"),
                                  "verdicts": verdicts}
+        if f.get("reconstruction"):
+            out[f["finding"]]["reconstruction"] = f["reconstruction"]
     return out
 
 
@@ -4928,9 +4980,12 @@ def _groups_todo(root: Path, out_dir: Path, fresh=False, version: str | None = N
 
 
 def _profile_rank(root: Path, out_dir: Path, rank_data: dict, per_table: int = 3) -> dict:
-    """rank.json as the profile sees it: with the table definitions of every statement the run ranks (the baseline pass's
-    statements too, not only the agent's candidates), so each table a ranked statement reads gets a production size,
-    and a few of those statements per added table (`per_table`) for the agent to read the table's use from."""
+    """Keep all ranked dependencies together, including tables behind views.
+    SQLite's baseline supplies its own profiles for unrelated tables during bench.
+    """
+    cfg = load_config(root).get("profile") or {}
+    if not cfg.get("include_baseline", rank_data.get("engine") != "sqlite"):
+        return rank_data
     try:
         aug, _, _ = _with_baseline(root, out_dir, rank_data, None, rank_data.get("engine"), save=False)
     except Exception:       # noqa: BLE001 -- the agent's candidates alone, as before, rather than no profile
@@ -5067,7 +5122,18 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
     rank_data = json.loads(rank_path.read_text()) if rank_path.exists() else None
     from . import assemble as assemble_mod
     sites_now = {s["id"]: s for s in inv.get("call_sites") or [] if s.get("id")}
+    from . import reconstruction
+    excluded = set(set_aside or {}) | {s["id"] for s in plan.skipped} | {s["id"] for s, _ in plan.cached}
+    excluded.update(c["id"] for c in (rank_data or {}).get("candidates", []) if not c.get("reconstruction"))
+    trace = {s["id"]: s for s in reconstruction.planned(inv_s, root, engine, depth, include, excluded)}
+    # Route the whole builder through one investigation, even when some siblings already have SQL fragments.
+    items = [it for it in items if it["ref"] not in trace]
+    for sid, site in trace.items():
+        items.append(budget_mod.item("assembled", sid, label=f"{site['file']}:{site['line']}", file=site["file"],
+                                     line=site["line"], path=rank_mod.on_request_path(site), score=rank_mod.value_score(site)))
     for sid in assemble_mod.todo(rank_data, inv, asked_again=False):
+        if sid in trace:
+            continue
         if set_aside and sid in set_aside:
             continue        # ask = flagged: a variant of its family was measured with nothing flagged (askflags.py)
         s = sites_now.get(sid) or {}
@@ -5142,18 +5208,24 @@ def _agent_queue(root: Path, out_dir: Path, engine: str, version: str, *, depth:
     tables, upper = _profile_tables_todo(out_dir, plan)
     if tables:
         items.append(budget_mod.item("table_profile", "profile", label=f"{'up to ' if upper else ''}{tables} tables", units=tables, group="profile"))
+    from . import access_review, db_topology, file_roles
+    review = access_review.pending(inv, fresh is True)
     areas = rank_mod.group_areas(inv)[:80]
     stored = (rank_mod._read_json(out_dir / rank_mod.AREAS_FILE, {}) or {}).get("areas") or {}
-    # the code areas are asked inside the rank step: with no statement to rank they are never asked
-    if areas and (fresh is True or any(a["path"] not in stored for a in areas)) and not any(a.get("basis") == "agent" for a in inv.get("areas") or []) \
-            and _has_selects(out_dir, engine):
-        items.append(budget_mod.item("areas", "areas", label=f"{len(areas)} code areas", group="areas"))
+    # When the chosen engine has no reads, the same paid areas step can investigate a
+    # routing mismatch even though there is no rank stage to host it.
+    pending = fresh is True or file_roles.pending(inv) or db_topology.pending(inv) or any(a["path"] not in stored for a in areas)
+    mismatch = db_topology.pending(inv, fresh is True) and any(
+        s.get("statement") == "select" and not s.get("is_test") and s.get("engine") != engine for s in inv["call_sites"])
+    if (review or (areas and pending and (mismatch or _has_selects(out_dir, engine)))) and not any(
+            a.get("basis") == "agent" for a in inv.get("areas") or []):
+        items.append(budget_mod.item("areas", "areas", label="code areas and database APIs" if review else f"{len(areas)} code areas", group="areas"))
     if sandbox_notes:
         for c in plan.items:
             if c["id"] in sandbox_notes:
                 c["measured_text"] = ((c.get("measured_text") or "") + "\n" + sandbox_notes[c["id"]]).strip()
     est = plan.skip_estimate()
-    return {"items": items, "plan": plan, "answered_before": len(plan.cached) + sum(reused.values()),
+    return {"items": items, "plan": plan, "trace": list(trace), "answered_before": len(plan.cached) + sum(reused.values()),
             "answered_before_by_kind": {"statement": len(plan.cached), **reused}, "sandbox_set_aside": aside,
             "set_aside": {"items": est["skipped_by_rule"] + len(aside),
                           "codes": {**est["skipped_codes"], **({"sandbox": len(aside)} if aside else {})}},
@@ -5367,6 +5439,15 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     early_kinds = _early_kinds(root, other_kinds) if no_agent and not plan_only and _scan_cfg_of(root).get("steps_side_by_side") else []
     early_lane = _lane(lambda: _kind_stages(root, out_dir, early_kinds, {}, False, True, fresh_spec, agent, model), True) \
         if early_kinds else None
+    if query_on and engine == "sqlite" and not (plan_only or resume or area or (out_dir / "inventory.json").is_symlink()):
+        from . import sqlite_tests
+        if sqlite_tests.observe(root, out_dir, inv, include, lambda msg: console.print(msg, markup=False)):
+            _write_inventory(out_dir / "inventory.json", inv)
+    from . import reconstruction
+    restored = reconstruction.prune(root, out_dir, inv, engine, version, _bench_findings(out_dir), fresh_spec,
+                                    dry_run=plan_only) if query_on else set()
+    if restored:
+        console.print(f"  Reusing {len(restored)} source-checked queries that ran in the sandbox.")
     measured_first = False
     if not plan_only and query_on and (load_config(root).get("bench") or {}).get("keep_sandbox_between_passes") is not False:
         # one sandbox for every bench of this scan (the free measurements, the proof of the answers, the follow-up): a table
@@ -5380,6 +5461,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                            seal=None if testdata_mod.mode() == "hosted" else not changed_since)
     from . import baseline as baseline_mod
     bcfg = baseline_mod.settings_of(load_config(root).get("baseline"))
+    # A deliberately small scan should not build a larger database during its free first pass.
+    bcfg["max_rows"] = min(bcfg["max_rows"], max_rows)
     base_on = query_on and _baseline_engine(root, out_dir, None, engine) is not None
     if (pulled or base_on) and not plan_only and query_on:
         # Measure first: the baseline pass (every valid SELECT of the engine, planned on the sandbox schema, then measured
@@ -5405,7 +5488,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     if not measured_first and query_on and (out_dir / "bench.json").exists():
         _ask_flagged(root, out_dir, aside, notes)       # --plan and --resume: an earlier free pass's measurement prices the flagged order
     global SCAN_SET_ASIDE
-    SCAN_SET_ASIDE = set(aside)
+    reused = restored | reconstruction.fragments(out_dir, restored, fresh_spec)
+    SCAN_SET_ASIDE = set(aside) | reused
     estimator = budget_mod.Estimator(cfg, budget_mod.load_ledger(out_dir), out_dir)
     if AREA and not no_agent:
         from . import sizescan      # `--area N`: the step's area first, so every pick below is this step's (sizeplan.py)
@@ -5416,7 +5500,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             raise typer.Exit(2)
     if query_on:
         queue = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=fresh_spec, estimator=estimator, cfg=cfg,
-                             set_aside=aside, sandbox_notes=notes)
+                             set_aside={**aside, **dict.fromkeys(reused, "reused reconstruction")}, sandbox_notes=notes)
     else:
         queue = {"items": [], "answered_before": 0, "sandbox_set_aside": [], "set_aside": {"items": 0, "codes": {}}}
     # the other kinds' questions (kinds/): the same queue, the same budget, in the same value order
@@ -5675,17 +5759,67 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
         # what keeps going wrong here, from the fix history (history.py): new commits read, the learnings built when due by
         # one capped read-only pass of the scan's agent, before the kinds read their rules (kinds/listed); never fails
         from . import history as history_mod
-        history_mod.run(root, out_dir, allow_agent=not no_agent, log=lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True))
+        history_mod.run(root, out_dir, allow_agent=not no_agent, provider=agent, model=model,
+                        log=lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True))
+        # who owns each table's rows (proofs/scope.py): mined from the whole inventory, kept as guesses; never fails the scan
+        from .proofs import scope as proof_scope
+        proof_scope.on_scan(root, out_dir, log=lambda line: console.print(line, markup=False, highlight=False, soft_wrap=True))
     beside = bool(_scan_cfg_of(root).get("steps_side_by_side"))
     kinds_lane = _lane(lambda: _kinds_lane(root, out_dir, own_kinds, taken_kinds, chosen, over, no_agent, fresh_spec, agent, model,
                                            early=early_lane, early_kinds=early_kinds),
                        beside and bool(other_kinds))
     loops_lane = None
     interrupted = False
+    trace_ids = queue.get("trace", [])
+    SCAN_SET_ASIDE.update(trace_ids)
+
+    before_review = {s["id"] for s in inv["call_sites"]} if chosen.get("areas") and inv.get("access_review") else None
+
+    new_traces = False
+
+    def add_reviewed_reads(current: dict) -> None:
+        nonlocal new_traces
+        # Only newly discovered reads can join the queue here. Respect earlier cache and budget decisions.
+        if before_review is None:
+            return
+        new_traces = any(s.get("library_trace") and s["id"] not in before_review
+                         for s in scope_mod.restrict(current)["call_sites"])
+        room = budget_mod.room_now(RUN, "assemble") if RUN is not None else None
+        if room is not None and room <= float(cfg.get("min_call_usd") or 0):
+            return
+        for site in reconstruction.planned(scope_mod.restrict(current), root, engine, depth, include, before_review):
+            if site.get("access_method"):
+                trace_ids.append(site["id"])
+                chosen["assembled"].add(site["id"])
+                SCAN_SET_ASIDE.add(site["id"])
+
+    def trace_builders() -> None:
+        from . import sizeplan
+        scope = sizeplan.scope(out_dir)
+        ids = [i for i in trace_ids if i in chosen["assembled"] and (scope is None or i in (scope.get("site_area") or {}))]
+        if ids:
+            _require_sandbox(root, inv, engine, engine_version)
+            reconstruction.run(root, out_dir, engine, version, ids, _runner(agent, "assemble"), model,
+                               cfg["items_per_call"]["assemble"], lambda msg: console.print(msg, markup=False))
     try:
         if not no_agent and query_on and not _has_selects(out_dir, engine):
-            # no statement of this engine to ask about: no rank, so no sandbox is started for it
-            console.print(f"  No {engine} SELECT call sites: the rank step is not run.", markup=False, highlight=False)
+            if chosen.get("areas") and not (out_dir / "inventory.json").is_symlink():
+                from . import rank as rank_mod
+                from .agent import AgentError
+                try:
+                    area_runner = _runner(agent, "areas")
+                    budget_mod.tell(area_runner, "areas", 1)
+                    rank_mod.classify_areas(inv, root, area_runner, model=model, out_dir=out_dir, fresh=fresh is True)
+                    _write_inventory(out_dir / "inventory.json", inv)
+                    add_reviewed_reads(inv)
+                    console.print("  Checked database connections. Verified corrections apply on the next discovery.")
+                except AgentError:
+                    err.print("[yellow]Could not confirm database connections. Keeping parsed evidence.[/yellow]")
+            # A database call can have a traceable builder even when discovery found no standalone SELECT.
+            if trace_ids:
+                step(trace_builders)
+            else:
+                console.print(f"  No {engine} SELECT call sites: the rank step is not run.", markup=False, highlight=False)
         elif not no_agent and query_on:
             console.rule("[bold]4/7 ask[/bold]", align="left")
             if TOP_UP and not measured_first:      # the bench of the last scan is kept (resume): what this rank adds is proven with the late proof below
@@ -5697,6 +5831,9 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                                    require_sandbox=True, queue=chosen["statement"] if over or SCAN_SET_ASIDE else None,
                                    fresh_items=fresh_only if fresh_only else ("all" if fresh else None)),
                       again=TOP_UP and bool(chosen["statement"]))
+            if before_review is not None:
+                add_reviewed_reads(json.loads((out_dir / "inventory.json").read_text()))
+
             def top_up_statements(finished: frozenset = frozenset()) -> None:
                 for _round in range(int(cfg.get("top_up_rounds") or 0) if over and RUN is not None and RUN.budget is not None else 0):
                     # the plan cut the statements at its estimate; what was really spent may leave room: the next ones in value
@@ -5740,7 +5877,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 # what the rank could not resolve, written out from its builders (assemble.py): in the same run and budget
                 console.print(f"  {len(ids)} queries built at run time: the agent writes each out from its builder",
                               markup=False, highlight=False)
-                queue_now = sorted(chosen["assembled"]) if over else (ids if dropped else None)
+                queue_now = sorted(chosen["assembled"] & set(ids)) if over else (ids if dropped else None)
 
                 def ask(tier, queue_ids, fresh_ids):
                     step(lambda: rank(path=path, out=out, engine=engine, engine_version=engine_version, top=top, shortlist_size=shortlist_size,
@@ -5762,6 +5899,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                               f"{len(rest)} to the scan's model", markup=False, highlight=False)
                 if rest and (RUN is None or RUN.remaining() is None or RUN.remaining() > 0):
                     ask(model, rest, set(rest))
+            if trace_ids:
+                step(trace_builders)
             assemble_pass()
             rank_data = json.loads((out_dir / "rank.json").read_text()) if (out_dir / "rank.json").exists() else {"candidates": []}
             if (out_dir / OBSERVED_FILE).exists() and (not over or chosen["observed_variant"]):
@@ -5813,7 +5952,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 RUN.committed = committed
         # ---- prove ------------------------------------------------------------------------------------------------
         has_rank = (out_dir / "rank.json").exists() and bool(json.loads((out_dir / "rank.json").read_text()).get("candidates"))
-        first_bench = json.loads((out_dir / "bench.json").read_text()) if measured_first and (out_dir / "bench.json").exists() else None
+        first_bench = json.loads((out_dir / "bench.json").read_text()) if measured_first and not new_traces and (out_dir / "bench.json").exists() else None
         changed_findings = _asked_findings(out_dir, RUN) if first_bench is not None else None
         if asked_lg["loops"] or asked_lg["groups"]:
             # answered and not proven yet: a run that stops before the proof (or resumes past it) proves them in the follow-up
@@ -5837,7 +5976,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             if not changed_findings and not asked_lg["loops"] and not asked_lg["groups"] and larger:
                 run_stage("bench", provelarge.describe(larger), "bench",
                           lambda: bench(path=path, out=out, max_rows=max_rows, scales="1", runs=3, realism=",".join(bench_mod_realism()),
-                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(larger)),
+                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, engine=engine,
+                                        only=",".join(sorted(larger)),
                                         advisor=False, loop_sites=""))
             elif not changed_findings and not asked_lg["loops"] and not asked_lg["groups"]:
                 console.print("Prove: nothing new to measure since the free measurements.", markup=False, highlight=False)
@@ -5846,7 +5986,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 # insert side of an index is measured at the largest scale; _merge_follow_up_scales keeps that scale
                 run_stage("bench", "5/7 prove on the sandbox (what the agent answered)", "bench",
                           lambda: (bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
-                                         fit_rounds=1, engine_version=engine_version, fail_empty=False,
+                                         fit_rounds=1, engine_version=engine_version, fail_empty=False, engine=engine,
                                          only=",".join(sorted(set(changed_findings or ()) | set(larger))),
                                          advisor=False, loop_sites=",".join(sorted(asked_lg["loops"])),
                                          group_ids=",".join(sorted(asked_lg["groups"]))), cleared()))
@@ -5895,7 +6035,7 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
                 follow_scales = str((load_config(root).get("bench") or {}).get("follow_up_scales") or "1")
                 run_stage("bench", "6/7 follow up: prove the loop and group answers", "follow_up_proof",
                           lambda: (bench(path=path, out=out, max_rows=max_rows, scales=follow_scales, runs=3, realism=",".join(bench_mod_realism()),
-                                         fit_rounds=1, engine_version=engine_version, fail_empty=False,
+                                         fit_rounds=1, engine_version=engine_version, fail_empty=False, engine=engine,
                                          loop_sites=",".join(sorted(sites)), group_ids=",".join(sorted(gids))),
                                    _follow_up_pending(out_dir, {"loops": set(), "groups": set()})))
         # ---- the other kinds of finding: rules, their questions under the same budget, their verifier ---------------
@@ -5911,7 +6051,8 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
             if fresh_ids:
                 run_stage("bench", f"6/7 prove the statements asked with the money left ({len(fresh_ids)})", "late_proof",
                           lambda: bench(path=path, out=out, max_rows=max_rows, scales="0.1,1", runs=3, realism=",".join(bench_mod_realism()),
-                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, only=",".join(sorted(fresh_ids)),
+                                        fit_rounds=1, engine_version=engine_version, fail_empty=False, engine=engine,
+                                        only=",".join(sorted(fresh_ids)),
                                         advisor=False, loop_sites=""))
     except KeyboardInterrupt:
         interrupted = True
@@ -5963,8 +6104,12 @@ def _scan(path: Path, out: Optional[Path], out_dir: Path, *, engine, engine_vers
     # ---- after: what was spent and what it bought ------------------------------------------------------------------
     try:
         # what the sandbox set aside before the agent (measured cheap, fixed by rule) is not "not asked yet"
+        # A reconstructed query has already been asked, even if its sample data yielded no rows.
+        from . import rank as rank_mod
+        candidates = rank_mod._read_json(out_dir / "rank.json", {}).get("candidates", []) if query_on else []
+        answered = {c["id"]: "reconstructed" for c in candidates if c.get("reconstruction")}
         after = _agent_queue(root, out_dir, engine, version, depth=depth, include=include, fresh=False, estimator=estimator, cfg=cfg,
-                             set_aside=aside) if query_on else {"items": []}
+                             set_aside={**aside, **answered}) if query_on else {"items": []}
         after["items"] = list(after["items"]) + kinds_pipeline.queue_items(
             root, out_dir, json.loads((out_dir / "inventory.json").read_text()), own_kinds, load_config(root).get("kinds"),
             verdicts=verdicts_mod.Store(out_dir))
@@ -6164,7 +6309,7 @@ def _kinds_lane(root: Path, out_dir: Path, own: list[str], taken: list[str], cho
             from .provecli import stage as prove_stage
             prove_stage(root, out_dir, chosen, over, no_agent, agent)     # the leads no verifier measured: a replica each
         if general:
-            generalcli.prove_stage(root, out_dir, chosen, over, no_agent, agent)   # the general leads: their function run
+            generalcli.prove_stage(root, out_dir, chosen, over, no_agent, agent, fresh=fresh)   # the general leads: their function run
         elif "transaction" in own:
             from . import generalprove      # the stored general proofs back into the transaction stage it rewrote (no spend)
             generalprove.attach(out_dir)
@@ -6689,309 +6834,12 @@ def show(
             console.print(stmt, markup=False, highlight=False)
 
 
-@app.command()
-def doctor(
-    path: Optional[Path] = typer.Argument(None, help="A scanned repository: also say which server version its scan will be benchmarked on."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding inventory.json. Default: its out dir in CodeCop's state dir, outside the repository"),
-) -> None:
-    """Check what a scan needs: container runtime, sandbox images, agent CLI, disk space.
+from . import consolecli, doctorcli  # noqa: E402
 
-    Per engine: the versions the sandbox supports, the image a scan uses when a repository names no version, and the
-    images already pulled. With PATH: the version that repository targets and the one it will be benchmarked on,
-    which is another when the repository targets a server older than the sandbox supports."""
-    import shutil
-    import subprocess
-
-    ok = True
-
-    def line(good: bool, label: str, detail: str) -> None:
-        console.print(f"  {'[green]ok[/green]  ' if good else '[red]fail[/red]'} {label}: {detail}")
-
-    runtime = None
-    from .engines.base import runtime_on_path
-    for name in ("docker", "podman"):
-        if runtime_on_path(name):
-            running = subprocess.run([name, "info"], capture_output=True).returncode == 0
-            line(running, name, "running" if running else "installed but not running")
-            runtime = runtime or (name if running else None)
-    if runtime is None:
-        ok = False
-        line(False, "container runtime", "Docker or Podman must be installed and running for the sandbox")
-    else:
-        from . import engines
-        # one sandbox image per engine: an engine whose image is missing cannot be benchmarked, the others still can
-        pulled = []
-        root = path.resolve() if isinstance(path, Path) else None
-        inv_path = ((out if isinstance(out, Path) else None) or (statedir.default_out(root) if root else None))
-        inv = json.loads((inv_path / "inventory.json").read_text()) if inv_path and (inv_path / "inventory.json").exists() else None
-        if root and inv is None:
-            console.print(f"  [yellow]note[/yellow] no inventory.json in {inv_path}: run `codecop discover` to see which version this repository targets")
-        for name in engines.supported():
-            eng = engines.get(name)
-            if eng.in_process:
-                line(True, f"{eng.label} sandbox", eng.supported_text() + "; no image needed")
-                continue
-            have = subprocess.run([runtime, "image", "inspect", eng.doctor_image], capture_output=True).returncode == 0
-            line(have, f"{eng.label} sandbox image", (eng.doctor_image if have else
-                 f"{eng.doctor_image} is not pulled: `{runtime} pull {eng.doctor_image}`")
-                 + f" (the default: used when a repository names no version). Supported: {eng.supported_text()}")
-            local = subprocess.run([runtime, "images", "--format", "{{.Repository}}:{{.Tag}}", eng.image.split("/", 1)[-1]],
-                                   capture_output=True, text=True).stdout.split()
-            tags = sorted({t.rsplit(":", 1)[-1] for t in local if t.rsplit(":", 1)[0].endswith(eng.image.split("/", 1)[-1])} - {"<none>"},
-                          key=lambda t: (engines.version_numbers(t) or (10 ** 6,), t))
-            if tags:
-                console.print(f"        {eng.label} images already pulled: {', '.join(tags)}. A repository's own version is pulled on first use.")
-            if have:
-                pulled.append(eng.doctor_image)
-            if root and (inv or load_config(root).get("engine", {}).get("version")):
-                requested, source = _target_version(root, inv, name, None)
-                if requested:
-                    plan = eng.resolve_version(requested, source)
-                    there = engines.image_ready(plan["image"], runtime, pull=False)[0]
-                    line(there, f"{eng.label} for this repository",
-                         f"targets {requested} ({source}); benchmarked on {plan['version']}, image {plan['image']}"
-                         + ("" if there else f" is not pulled: `{runtime} pull {plan['image']}` (a scan pulls it before the first agent call)")
-                         + (f". {plan['note'][0].upper() + plan['note'][1:]}" if plan["note"] else ""))
-        ok = ok and bool(pulled)
-        if pulled:
-            df = subprocess.run([runtime, "run", "--rm", "--entrypoint", "df", pulled[0], "-Pk", "/"], capture_output=True, text=True)
-            try:
-                free_gb = int(df.stdout.strip().splitlines()[-1].split()[3]) / 1e6
-                line(free_gb >= 5, "sandbox disk", f"{free_gb:.1f} GB free" + ("" if free_gb >= 5 else ": under 5 GB, large benchmarks will fail"))
-                ok = ok and free_gb >= 1
-            except (IndexError, ValueError):
-                line(False, "sandbox disk", "could not measure")
-        else:
-            line(False, "sandbox disk", "could not measure: no sandbox image is pulled")
-    # kinds of finding with engines of their own (the regex kind: one engine per language runtime); never a failure
-    from . import kinds as kinds_mod
-    for k in kinds_mod.all_kinds():
-        for good, label, detail in (getattr(k, "doctor", None) or (lambda: []))():
-            console.print(f"  {'[green]ok[/green]  ' if good else '[yellow]none[/yellow]'} {k.label.lower()} {getattr(k, 'doctor_word', 'engine')} {label}: "
-                          + __import__("rich.markup", fromlist=["escape"]).escape(detail or "available")
-                          + ("" if good else f" ({getattr(k, 'doctor_missing', 'its patterns are reported as could not be judged')})"),
-                          markup=True, highlight=False)
-    # the agent a paid step would run now (--agent, CODECOP_AGENT, [agent] provider), its model, and the other providers
-    from . import agent as agent_mod
-    if root:
-        agent_mod.configure(load_config(root).get("agent"))
-    try:
-        st = agent_mod.status()
-        line(st["ok"], f"agent {st['agent']} ({st['provider']})", f"model {st['model']}; " + (
-            f"{st['how']}" if st["installed"] else f"the {st['binary']} CLI is not installed (needed for rank and profile)"))
-        ok = ok and st["installed"]
-        if st["ok"]:
-            console.print(f"  [yellow]note[/yellow] {agent_mod.runner_class()().billing_note()}", highlight=False)
-        for name in agent_mod.RUNNERS:
-            other = agent_mod.status(name)
-            if name != st["agent"]:
-                console.print(f"  {'[green]ok[/green]  ' if other['ok'] else '[yellow]none[/yellow]'} agent {name} ({other['provider']}, optional): "
-                              + (other["how"] if other["installed"] else f"the {other['binary']} CLI is not installed"), highlight=False)
-    except agent_mod.AgentError as e:
-        line(False, "agent", str(e))
-        ok = False
-    raise typer.Exit(0 if ok else 1)
-
-
-@app.command()
-def login(server: Optional[str] = typer.Option(None, "--server", help="Server URL. Default: CODECOP_SERVER, the saved one, or https://app.codecop.dev.")) -> None:
-    """Pair this machine with your CodeCop account (opens the browser)."""
-    import webbrowser
-    from . import client as api
-
-    url = api.server_url(server)
-    c = api.Client(url)
-    try:
-        start = c.device_start()
-        console.print(f"Open [bold]{start['verification_uri']}[/bold] and enter the code [bold]{start['user_code']}[/bold]")
-        webbrowser.open(start.get("verification_uri_complete") or start["verification_uri"])
-        granted = c.device_poll(start)
-    except api.ApiError as e:
-        err.print(f"[red]Login failed:[/red] {e}")
-        raise typer.Exit(1)
-    where = api.store_token(url, granted["access_token"])
-    orgs = granted.get("orgs") or []
-    org = orgs[0]["slug"] if len(orgs) == 1 else ""
-    if len(orgs) > 1:
-        for i, o in enumerate(orgs, start=1):
-            console.print(f"  {i}. {o['name']} ({o['slug']})")
-        org = orgs[typer.prompt("Which organisation should this CLI use?", type=int, default=1) - 1]["slug"]
-    settings = api.load_settings()
-    settings.pop("team", None)          # the key's name before organisations
-    settings.update(server=url, org=org)
-    api.save_settings(settings)
-    console.print(f"Signed in as {granted['user']['email']}, organisation {org or '(none)'}. Token stored in {where}.")
-    for line in granted.get("next") or []:
-        console.print(str(line), markup=False, highlight=False)
-
-
-@app.command()
-def logout(server: Optional[str] = typer.Option(None, "--server")) -> None:
-    """Remove the stored token for the server."""
-    from . import client as api
-
-    api.forget_token(api.server_url(server))
-    console.print("Signed out on this machine.")
-
-
-@app.command()
-def push(
-    path: Path = typer.Argument(Path("."), help="Repository that was scanned."),
-    out: Optional[Path] = typer.Option(None, "--out"),
-    server: Optional[str] = typer.Option(None, "--server"),
-    org: Optional[str] = typer.Option(None, "--org", help="Organisation slug. Default: the one chosen at login."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List exactly what would be sent and stop."),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask before uploading."),
-    include_unmatched_queries: bool = typer.Option(False, "--include-unmatched-queries",
-                                                   help="Also send the older list of real queries that match no call site (unmatched_queries). "
-                                                   "Their text goes up anyway unless observed text is off."),
-    observed_text: bool = typer.Option(True, "--observed-text/--no-observed-text",
-                                       help="Send the normalized text of the statements production ran (every literal is `?`, database "
-                                       "prefixes removed). Default on; [push] observed_text = false in codecop.toml turns it off for good."),
-    resume: bool = typer.Option(False, "--resume", help="Continue the upload that did not finish: only the parts the server "
-                                "does not have are sent. A plain `codecop push` does the same when it finds one."),
-    cancel: bool = typer.Option(False, "--cancel", help="Give up the upload that did not finish: the parts already sent "
-                                "are dropped and its run is shown as abandoned."),
-) -> None:
-    """Upload the last run to the organisation's console. --dry-run lists what is sent and what stays.
-
-    Settings under the push table of codecop.toml: observed_text (send the normalized text of the statements production ran,
-    default true), observed_text_max_chars (each such text is cut at this many characters in the upload, default 20000)."""
-    from . import client as api
-
-    _, out_dir = _stage_dir(path, out)
-    engine_subs = api.engine_dirs(out_dir) if not (resume is True or cancel is True) else []
-    if engine_subs:
-        # the root of a multi-engine scan: every engine that reached its report is uploaded, each as its own run
-        console.print(f"{out_dir} holds a scan of {len(engine_subs)} engine(s) with a report: "
-                      + ", ".join(s.name for s in engine_subs) + "; each is uploaded as its own run.")
-        for sub in engine_subs:
-            console.rule(f"[bold]{sub.name}[/bold]", align="left")
-            push(path=path, out=sub, server=server, org=org, dry_run=dry_run is True, yes=yes is True,
-                 include_unmatched_queries=include_unmatched_queries is True, observed_text=observed_text is not False,
-                 resume=False, cancel=False)
-        return
-    url = api.server_url(server)
-    pending = api.load_upload_state(out_dir)
-    if pending and pending.get("server") != url:
-        pending = None
-    if cancel:
-        if not pending:
-            console.print(f"No unfinished upload to {url} is recorded in {out_dir}.")
-            return
-        token = api.load_token(url)
-        if not token:
-            err.print("[red]Not signed in.[/red] Run `codecop login` first, or set CODECOP_TOKEN in CI.")
-            raise typer.Exit(1)
-        try:
-            api.Client(url, token).cancel_upload(pending["run_id"], "Upload cancelled with `codecop push --cancel`.")
-        except api.ApiError as e:
-            if e.status != 404:         # the run is gone from the server: nothing left to cancel
-                err.print(f"[red]Could not cancel:[/red] {e}")
-                raise typer.Exit(1)
-        api.clear_upload_state(out_dir)
-        console.print(f"Cancelled. The run is shown as abandoned: [bold]{pending.get('url', pending['run_id'])}[/bold]")
-        return
-    if resume and not pending:
-        err.print(f"[red]Nothing to resume:[/red] no unfinished upload to {url} is recorded in {out_dir}. Run `codecop push`.")
-        raise typer.Exit(1)
-    try:
-        push_cfg = api.push_settings(load_config(path.resolve()).get("push"))
-    except ValueError as e:
-        err.print(f"[red]{e}[/red]")
-        raise typer.Exit(2)
-    if observed_text is False:
-        push_cfg["observed_text"] = False
-    try:
-        bundle, events = api.build_bundle(out_dir, include_unmatched_queries=include_unmatched_queries is True,
-                                          observed_text=push_cfg["observed_text"], observed_text_max_chars=push_cfg["observed_text_max_chars"],
-                                          learnings_root=path.resolve(), artifacts=push_cfg["artifacts"],
-                                          max_artifact_bytes=push_cfg["max_artifact_bytes"])
-    except FileNotFoundError as e:
-        err.print(f"[red]{e}[/red]")
-        raise typer.Exit(2)
-    forbidden = api.find_forbidden(bundle)
-    if forbidden:
-        err.print(f"[red]Refusing to upload:[/red] the run files contain {', '.join(forbidden[:5])}")
-        raise typer.Exit(1)
-    from . import changed as changed_mod
-    if changed_mod.scope_of(out_dir) is not None:
-        err.print("[red]Refusing to upload:[/red] this is a `--changed-since` scan. It ranked only what one change touches, and "
-                  "the console would take it for the project's latest run.")
-        raise typer.Exit(1)
-    packed = api.pack(bundle)
-    console.print(f"[bold]This would be sent to {url}:[/bold]")
-    for item in api.describe_upload(bundle, packed):
-        console.print(f"  - {item}")
-    if dry_run:
-        return
-    token = api.load_token(url)
-    if not token:
-        err.print("[red]Not signed in.[/red] Run `codecop login` first, or set CODECOP_TOKEN in CI.")
-        raise typer.Exit(1)
-    settings = api.load_settings()
-    if not yes and not api.has_consent(settings, url, bundle["repo"]["name"]):
-        if not typer.confirm("Upload this to your organisation's console? (asked once per repository)", default=False):
-            raise typer.Exit(0)
-        api.record_consent(settings, url, bundle["repo"]["name"])
-    c = api.Client(url, token)
-    started = time.monotonic()
-
-    def progress(done: int, total: int, resumed: int) -> None:
-        if resumed:
-            console.print(f"  Continuing: the server already has {resumed} of {total} parts.")
-        elif total > 1 and err.is_terminal:
-            err.print(f"  sent part {done} of {total}", end="\r")
-
-    def send(run_id: str, run_url: str) -> dict:
-        # Written before the first byte, so whatever happens next can be continued or cancelled.
-        api.save_upload_state(out_dir, {"server": url, "project": bundle["repo"]["name"], "run_id": run_id, "url": run_url,
-                                        "sha256": packed.sha256})
-        return c.upload_bundle(run_id, bundle, packed=packed, on_progress=progress)
-
-    # A scan that reported live already has a run on this server, and so does a push that did not finish: the
-    # upload goes to that run, not to a second one.
-    state = live.load_state(out_dir) or {}
-    attached = state.get("server") == url and state.get("project") == bundle["repo"]["name"]
-    if pending and pending.get("project") != bundle["repo"]["name"]:
-        pending = None
-    run = done = None
-    try:
-        for known in ([pending] if pending else []) + ([state] if attached else []):
-            try:
-                done = send(known["run_id"], known.get("url", ""))
-                run = {"run_id": known["run_id"], "url": known.get("url", "")}
-                break
-            except api.ApiError as e:
-                if e.status != 404:     # the run was deleted on the server: start a new one
-                    raise
-        if run is None:
-            from .siblings import project_name
-            run = c.create_run({**bundle, "project": project_name(path.resolve(), load_config(path.resolve()))},
-                               org or api.org_setting(settings), heartbeat_s=api.UPLOAD_HEARTBEAT_S)
-            if events:
-                c.send_events(run["run_id"], events)
-            done = send(run["run_id"], run.get("url", ""))
-    except api.ApiError as e:
-        err.print(f"[red]Upload failed:[/red] {e}")
-        if e.status == 413 or e.code in ("invalid_bundle", "invalid_json", "forbidden_field", "unsupported_schema_version"):
-            # The server will not take this bundle as it is; sending it again changes nothing.
-            api.clear_upload_state(out_dir)
-            err.print("Nothing was stored. The run this push created is shown as abandoned, with this reason.")
-        elif api.load_upload_state(out_dir):
-            err.print("The parts that arrived are kept. `codecop push --resume` sends the rest; `codecop push --cancel` gives up "
-                      "and marks the run abandoned. Left alone, the run is shown as stalled and then abandoned.")
-        raise typer.Exit(1)
-    api.clear_upload_state(out_dir)
-    took = time.monotonic() - started
-    console.print(f"Uploaded {done.get('findings', 0)} findings and {done.get('call_sites', 0):,} call sites "
-                  f"({len(packed.body) / 1e6:.1f} MB compressed, {took:.1f} s).")
-    for g in done.get("unread_libraries") or []:
-        console.print(f"  [yellow]{g.get('said')}[/yellow]")
-    for g in done.get("patched") or []:
-        console.print(f"  {g.get('said')}", markup=False, highlight=False)
-    console.print(f"Dashboard: [bold]{done.get('url') or run.get('url')}[/bold]")
-
+app.command()(doctorcli.doctor)
+app.command()(consolecli.login)
+app.command()(consolecli.logout)
+app.command()(consolecli.push)
 
 from .dbcli import db_app  # noqa: E402
 
@@ -7024,6 +6872,14 @@ app.command("history")(history_cmd)
 app.add_typer(heat_app, name="heat")
 from .archmap.cli import arch_app  # noqa: E402
 app.add_typer(arch_app, name="arch")
+from . import prcli
+app.add_typer(prcli.app, name="pr")
+from .initcli import init_cmd
+app.command("init")(init_cmd)
+from .localview import view_cmd
+app.command("view")(view_cmd)
+from .worklog import work_cmd
+app.command("work")(work_cmd)
 from .huntcli import hunt_cmd  # noqa: E402
 
 app.command("hunt")(hunt_cmd)

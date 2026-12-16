@@ -617,3 +617,15 @@ def test_not_measured_lists_only_what_nothing_measured(finding, listed):
     from codecop import notmeasured
     doc = notmeasured.build({"findings": [{"finding": "X-1", "site": {"file": "a.py", "line": 1}, **finding}]})
     assert (doc["count"] == 1) is listed
+
+
+def test_dynamic_table_is_not_evidence_of_a_different_statement():
+    from codecop import ctxgate
+    f = {"id": "s", "kind": "query", "outcome": {"state": "fixed"},
+         "baseline_sql": "SELECT id FROM orders"}
+    source = {"tables": ["«self.table»"], "file": "data.py", "line": 10}
+    assert ctxgate.check(f, {}, {"s": source}) is None
+    source["tables"].append("shop.customers")
+    outcome, check = ctxgate.check(f, {}, {"s": source})
+    assert check == "statement" and outcome["reason"] == "context.other_statement"
+    assert outcome["evidence"]["context"]["value"] == ["customers"]

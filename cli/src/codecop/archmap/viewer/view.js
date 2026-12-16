@@ -746,7 +746,7 @@
     if (b.ra) evd.push(['disagrees', h('span', { class: 'tx' }, ev(b.ra))]);
     if ((b.ca || []).length) evd.push(['in the page', h('span', { class: 'tx' }, b.ca.map(function (x) { return [h('span', { class: 'quiet', text: x[0] + ' ' }), ev(x[1])]; }))]);
     if ((b.fa || []).length) evd.push(['filled at', h('span', { class: 'tx' }, b.fa.map(function (x) { var i = x.indexOf(' '); return [h('span', { class: 'quiet', text: x.slice(0, i) + ' ' }), ev(x.slice(i + 1))]; }))]);
-    if (b.u && b.says) evd.push(['unchecked', h('span', { class: 'tx plain', text: b.u })]);
+    if (b.u && b.says) evd.push(['unverified', h('span', { class: 'tx plain', text: b.u })]);
     evd.push(['lines', h('span', { class: 'tx' }, ev(b.at), (b.cites || []).map(function (x) { return ev(x); }))]);
     if ((b.f || []).length) evd.push(['reads', h('span', { class: 'tx only' }, b.f.map(function (x) { return h('code', { text: x }); }))]);
     if ((b.tr || []).length) evd.push(['traced', h('span', { class: 'tx' }, b.tr.map(function (x, i) { return [i ? h('span', { class: 'quiet', text: '→' }) : null, ev(x)]; }))]);
@@ -754,7 +754,7 @@
     return [h(to ? 'a' : 'div', { class: 'blk', href: to }, h('span', { class: 'chip k-' + b.k, text: b.k }), h('b', { text: b.n }),
       h('span', { class: 'bl' + (line ? '' : ' quiet'), title: b.said || null }, line || 'Not explained yet: ' + (b.why || 'no reason recorded'),
         line && b.h ? lo('its data is handed down from the page: the line is drawn from the page\'s routes, not checked for this block') : null,
-        line && b.u ? h('span', { class: 'lo', title: 'Not checked against the block\'s own code: ' + b.u, text: '?' }) : null,
+        line && b.u ? h('span', { class: 'flag', title: b.u, text: 'Unverified' }) : null,
         b.dif ? h('span', { class: 'flag', title: 'A number here is calculated in more than one place, and not the same way', text: 'calculated differently elsewhere' }) : null,
         (b.tr || []).length ? h('span', { class: 'tbm', title: 'Which data call feeds it was followed by AI, each step checked against its line: ' + b.tr.join(' → '), text: 'source found by AI' }) : null)),
       h('div', { class: 'bev' }, evd.map(function (x) { return h('div', { class: 'cl' }, h('span', { class: 'kw', text: x[0] }), x[1]); }))];
@@ -781,14 +781,15 @@
     add(box, wrap);
     add(wrap, h('div', { class: 'sum' }, h('span', {}, h('b', { text: num(L.pages.length) }), ' pages'),
       h('span', {}, h('b', { text: num(c.calc) }), ' calculated charts, tables, tiles and lists'),
-      h('span', {}, h('b', { text: num(c.lined) }), ' explained in words'),
+      h('span', {}, h('b', { text: num(c.lined) }), c.drafts == null ? ' explained in words' : ' supported by code'),
+      c.drafts ? h('span', { class: 'flag' }, h('b', { text: num(c.drafts) }), ' unverified') : null,
       ndif ? h('span', { class: 'flag' }, h('b', { text: num(ndif) }), ndif === 1 ? ' page shows a number calculated differently elsewhere' : ' pages show a number calculated differently elsewhere') : null,
       evb, h('a', { class: 'more', href: '#logic/l1/n', text: (L.areas || []).length ? 'All numbers by area ›' : 'All numbers ›' })));
     var why = not.map(function (w) { return num(c.not[w]) + ' ' + w; });
     var cov = h('p', { class: 'quiet covn', title: (why.length ? 'Not explained yet: ' + why.join('; ') + '. ' : '') + 'Plain lists and forms show or save rows as stored (record lists, edit forms, delete buttons): counted, not put in words.' });
     function covLine(all) {       // one line; every reason one click away
       cov.textContent = '';
-      add(cov, ['Read ' + num(c.read) + ' of ' + num(c.pages) + ' pages · ' + num(c.lined) + ' of ' + num(c.calc) + ' calculated charts, tables and tiles explained',
+      add(cov, ['Read ' + num(c.read) + ' of ' + num(c.pages) + ' pages',
         nn ? ' · ' + num(nn) + ' not explained yet (' + (all ? why : why.slice(0, 2)).join(', ') : null,
         !all && why.length > 2 ? [', ', h('button', { class: 'more', type: 'button', text: '+' + (why.length - 2) + ' more ' + (why.length === 3 ? 'reason' : 'reasons'), onclick: function () { covLine(true); } })] : null,
         nn ? ')' : null, ' · ' + num(c.plain) + ' plain lists and forms counted only']);
@@ -822,6 +823,7 @@
         h('span', { class: 'pgrt' }, h('span', { class: 'mono quiet', text: p.route }), hit ? h('span', { class: 'quiet', text: ' · has “' + hit.n + '”' }) : null),
         p.nc ? [h('span', { class: 'pgc' }, h('b', { text: num(p.nc) }), ' calculated'),
           h('span', { class: 'pgm' }, p.dif ? h('span', { class: 'flag', title: 'A number on this page is calculated in more than one place, and not the same way', text: 'calculated differently elsewhere' }) : null,
+            p.drafts ? h('span', { class: 'flag', text: num(p.drafts) + ' unverified' }) : null,
             p.nt ? h('span', { class: 'tbm nt', title: 'Calculated charts, tables and tiles on this page with no explanation yet: open the page for the reason of each', text: num(p.nt) + ' not explained yet' }) : null)]
           : h('span', { class: 'pgq quiet', text: can ? 'nothing calculated · ' + plainWords(p.np) : 'no chart, table, tile, list or form found in its files' }));
       add(pg, [h('div', { class: 'pgh' }, row, p.id != null ? h('a', { class: 'more', href: '#trace/' + p.id, title: 'What this page calls, reads and writes', text: 'Trace ›' }) : null), body]);

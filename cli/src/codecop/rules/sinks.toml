@@ -10,7 +10,14 @@
 
 [python]
 [[python.sink]]
-names = ["query", "query_df", "query_np", "query_arrow", "query_df_stream", "query_rows_stream",
+# Plain .query() also occurs on SQLite and PostgreSQL wrappers.
+names = ["query"]
+engine = ""
+args = [0]
+kwargs = ["query", "cmd"]
+
+[[python.sink]]
+names = ["query_df", "query_np", "query_arrow", "query_df_stream", "query_rows_stream",
          "query_row_block_stream", "query_column_block_stream", "raw_query", "raw_stream", "command"]
 engine = "clickhouse"
 args = [0]
@@ -28,6 +35,7 @@ clickhouse_connect = "clickhouse"
 clickhouse_driver = "clickhouse"
 chdb = "clickhouse"
 sqlite3 = "sqlite"
+sqlite_utils = "sqlite"
 aiosqlite = "sqlite"
 libsql = "sqlite"
 libsql_client = "sqlite"
@@ -36,6 +44,10 @@ psycopg = "postgres"
 psycopg2 = "postgres"
 psycopg_pool = "postgres"
 asyncpg = "postgres"
+pymysql = "mysql"
+MySQLdb = "mysql"
+aiomysql = "mysql"
+"mysql.connector" = "mysql"
 
 [rust]
 # Rust names: a bare name is a method call (`client.query(sql)`). A name with `::` is a

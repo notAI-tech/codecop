@@ -42,7 +42,7 @@ def add_statement_filters(m: Map, inv: dict, src: Source) -> int:
     from sqlglot import exp
 
     from ..sqlinfo import conjuncts, parse_tree
-    from .forms import WHERE_RX, Ctx, _qualify, _sql, _statement_place
+    from .forms import WHERE_RX, Ctx, _sql, _statement_place
     n = 0
     for s in app_sites(inv):
         if not s.get("sql") or s.get("statement") not in ("select", "update", "delete") or not s.get("parse_ok", True):
@@ -62,7 +62,7 @@ def add_statement_filters(m: Map, inv: dict, src: Source) -> int:
             if where is None:
                 continue
             for term in conjuncts(where):
-                t = _qualify(term, sel) if isinstance(sel, exp.Select) else term
+                t = ctx.qualify(term, sel) if isinstance(sel, exp.Select) else term
                 cols = [c for c in t.find_all(exp.Column) if not c.name.startswith("__qp")]
                 if not cols:
                     continue

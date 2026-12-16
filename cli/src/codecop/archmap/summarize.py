@@ -726,6 +726,16 @@ def _code_lines(m: Map, roots: dict[str, Path], eid: str, ufan: dict[str, int], 
     return out, at
 
 
+def _block_priority(b: dict) -> tuple:
+    """Spend limited calls on visible figures with evidence first. Word overlap alone is unreliable on shared routes."""
+    from .clientcalc import calculated as makes_number
+    arithmetic = makes_number(b)
+    mapped = any((b.get("values") or {}).values()) or any((b.get("inputs") or {}).values())
+    evidence = 3 if arithmetic or mapped else 2 if b.get("field_at") else 1 if b.get("fields") else 0
+    return (evidence, b.get("name_from") != "file", b.get("kind") in ("tile", "chart"),
+            not b.get("handed"), -len(b.get("routes") or []))
+
+
 def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only: str = "", cwd: Path | None = None,
                estimate: bool = False, roots: dict[str, Path] | None = None, settings: dict | None = None) -> dict:
     """One line per block. A block's answer is stored by the block itself and the records shown for its routes (and the
@@ -779,12 +789,20 @@ def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only
             route_cache[k] = (lines + (["  code on this route's own paths:"] + code if code else []), {**at, **cat})
         return route_cache[k]
 
-    def block_key(b: dict, kind: str = "") -> str:
+    def block_key(b: dict, kind: str = "", source: str = "") -> str:
         body = json.dumps({"n": b["name"], "k": kind or b["kind"], "l": [x[0] for x in b["labels"][:10]], "h": bool(b.get("handed")), "f": b.get("fields") or [],
                            **({"ca": [x.get("expr") for x in b["client"][:CLIENT_SHOWN]]} if b.get("client") else {}),
                            **({"fv": [behind(b, r) for r in b["routes"][:8] if r in m.things]} if by_field else {}),
                            "r": [[m.things[r].get("name", "")] + route_text(r)[0] for r in b["routes"][:8] if r in m.things]}, sort_keys=True)
-        return answers.key(PAGE_STEP, hashlib.sha256(body.encode()).hexdigest(), [], PAGE_VERSION, PAGE_MODEL) if answers else ""
+        digest = hashlib.sha256((body + source).encode()).hexdigest()
+        return answers.key(PAGE_STEP, digest, [], PAGE_VERSION, PAGE_MODEL) if answers else digest
+
+    def source_key(p: dict, b: dict) -> str:
+        # Two components can show the same text and arithmetic in different files. Their citations aren't interchangeable.
+        return json.dumps([p.get("repo"), b["at"], b.get("lines"), b["labels"][:10],
+                           [[x.get("at"), x.get("kind")] for x in (b.get("client") or [])[:CLIENT_SHOWN]],
+                           [[r, m.things[r].get("at"), route_text(r)[1]] for r in b["routes"][:8] if r in m.things]],
+                          sort_keys=True)
 
     def settle(b: dict, line: str, why: str, cites: list[str], rooted: bool, short: str = "") -> str:
         if line and is_plain(line, repos, 36) and rooted and not THIN.search(line):
@@ -798,7 +816,9 @@ def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only
         b["why"] = "says: " + why[:90] if not line and why and is_plain(why, repos, 20) else "no_line"
         return "rejected" if line else "no_line"
     stats = {"pages": 0, "blocks_asked": 0, "reused": 0, "lines": 0, "no_line": 0, "rejected": 0, "calls": 0, "cost_usd": 0.0}
-    todo = []
+    per_page = 14
+    candidates = []
+    keys = {}
     for p in (m.product.get("components") or {}).get("pages") or []:
         if only and not re.search(only, p["page"]):
             continue
@@ -808,8 +828,18 @@ def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only
             if not _waiting(b):
                 continue
             # a line stored when the block was read as another kind still describes it: the kind is a label, not the data
-            got = next((g for g in (answers.get(block_key(b, k)) for k in (b["kind"],) + tuple(k for k in BLOCK_KINDS if k != b["kind"])) if g is not None),
-                       None) if answers else None
+            source = source_key(p, b) if b.get("at") else ""
+            keys[id(b)] = block_key(b, source=source) if source or answers else id(b)
+            got = None
+            if answers:
+                kinds = (b["kind"],) + tuple(k for k in BLOCK_KINDS if k != b["kind"])
+                # Also try earlier keys without the citation locations, so existing maps can refresh offline.
+                got = answers.get(keys[id(b)])
+                if got is None:
+                    other = (block_key(b, k, source) for k in kinds[1:])
+                    got = next((hit for key in other if (hit := answers.get(key)) is not None), None)
+                if got is None and source:
+                    got = next((hit for k in kinds if (hit := answers.get(block_key(b, k))) is not None), None)
             if got is not None and (not estimate or runner is None):
                 a = got.get("answer") or {}
                 stats[settle(b, str(a.get("line") or ""), str(a.get("why") or ""), list(a.get("cites") or []), bool(a.get("rooted")),
@@ -820,19 +850,49 @@ def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only
             else:
                 stats["reused"] += 1
         if fresh:
-            todo.append((p, fresh[:14]))
+            fresh.sort(key=_block_priority, reverse=True)
+            candidates.append((p, fresh))
+    # Schedule the strongest pages first, preserving the displayed order of pages and blocks in the map.
+    candidates.sort(key=lambda pair: [_block_priority(b) for b in pair[1][:per_page]], reverse=True)
+    todo = []
+    selected = set()
+    copies = defaultdict(list)
+    waiting = []
+    for p, fresh in candidates:
+        ask, routes = [], set()
+        for b in fresh:
+            key = keys[id(b)]
+            needed = {r for r in (b.get("routes") or [])[:8] if r in m.things}
+            # Never pay for a block after earlier blocks used up the slots for its data calls.
+            if key in selected or len(ask) == per_page or len(routes | needed) > 8:
+                waiting.append(b)
+                continue
+            selected.add(key)
+            ask.append(b)
+            routes.update(needed)
+        if ask:
+            todo.append((p, ask))
+    for b in waiting:
+        if keys[id(b)] in selected:
+            copies[keys[id(b)]].append(b)
+    stats["duplicates"] = sum(map(len, copies.values()))
+    deferred = len(waiting) - stats["duplicates"]
+    stats["planned"] = len(selected)
     stats["pages"] = len(todo)
+    stats["deferred"] = deferred
+    if deferred and (runner is not None or estimate):
+        log(f"{deferred} more page blocks deferred (up to {per_page} blocks and 8 data calls per page per run).")
     low, high = budget.STEP_COST.get(PAGE_STEP, (0.10, 0.30))
     if runner is not None or estimate:
-        log(f"what is on each page: {len(todo)} pages to ask on {PAGE_MODEL} ({sum(len(f) for _, f in todo)} blocks; {stats['reused']} blocks "
-            f"have a stored answer), estimate ${low * len(todo):.2f} to ${high * len(todo):.2f}")
+        log(f"what is on each page: {len(todo)} pages to ask on {PAGE_MODEL} ({stats['planned']} distinct blocks; "
+            f"{stats['duplicates']} repeats; {stats['reused']} blocks have a stored answer), estimate ${low * len(todo):.2f} to ${high * len(todo):.2f}")
     if estimate or runner is None:      # no runner: the stored answers were applied, nothing is asked
         return stats
     for p, ask in todo:
         here[0] = p["page"]
         rids: dict[str, str] = {}
         for b in ask:
-            for r in b.get("routes") or []:
+            for r in (b.get("routes") or [])[:8]:
                 if r in m.things and len(rids) < 8:
                     rids.setdefault(r, f"R{len(rids) + 1}")
         ats: dict[str, str] = {}
@@ -886,9 +946,10 @@ def blocks_run(m: Map, runner, answers: verdicts.Answers | None, log=print, only
             if mine.get(k):     # a block told which values are behind its fields may cite no other value of its routes
                 rooted = rooted and all(str(c) in mine[k] for c in a.get("cites") or [] if re.fullmatch(r"R\d+\.V\d+", str(c)))
             if answers is not None:
-                answers.put(block_key(b), {"kind": PAGE_STEP, "answer": {"line": line, "short": short, "why": why, "cites": cites, "rooted": rooted},
+                answers.put(keys[id(b)], {"kind": PAGE_STEP, "answer": {"line": line, "short": short, "why": why, "cites": cites, "rooted": rooted},
                                            "model": PAGE_MODEL, "at": verdicts.now()})
-            stats[settle(b, line, why, cites, rooted, short)] += 1
+            for instance in [b, *copies.get(keys[id(b)], ())]:
+                stats[settle(instance, line, why, cites, rooted, short)] += 1
             stats["blocks_asked"] += 1
         if answers is not None:
             answers.save()
@@ -1124,6 +1185,7 @@ def blocks_check(m: Map, runner, answers: verdicts.Answers | None, log=print, ro
             b["summary"]["unchecked"] = str(a.get("why") or "")[:120] or "the code given does not settle it"
             stats["unchecked"] += 1
     todo = []
+    copies = {}
     for p in (m.product.get("components") or {}).get("pages") or []:
         if only and not re.search(only, p["page"]) or p.get("repo") not in roots:
             continue
@@ -1162,14 +1224,25 @@ def blocks_check(m: Map, runner, answers: verdicts.Answers | None, log=print, ro
             else:       # no verdict, or the earlier check's "not supported" with a runner at hand: asked (again)
                 if not estimate:
                     sm["unchecked"] = "not checked yet"
-                fresh.append((b, body, ck))
+                # A repeated component with identical code, line and evidence needs only one independent check.
+                key = (p["repo"], b.get("at"), body) if b.get("at") else id(b)
+                if key in copies:
+                    copies[key].append(b)
+                else:
+                    copies[key] = [b]
+                    fresh.append((copies[key], body, ck))
         if fresh:
             todo.append((p, fresh))
+    todo.sort(key=lambda pair: sorted((_block_priority(group[0]) for group, _, _ in pair[1]), reverse=True), reverse=True)
+    stats["duplicates"] = sum(len(group) - 1 for group in copies.values())
     stats["pages"], stats["blocks"] = len(todo), sum(len(f) for _, f in todo)
     low, high = budget.STEP_COST.get(CHECK_STEP, (0.05, 0.20))
     if runner is not None or estimate:
         log(f"each line against the block's own code: {len(todo)} pages to ask on {PAGE_MODEL} ({stats['blocks']} lines; {stats['reused']} have a stored "
             f"verdict), estimate ${low * len(todo):.2f} to ${high * len(todo):.2f}")
+    if not estimate:
+        # Include pages the budget never reaches and lines omitted from an answer.
+        stats["unchecked"] += stats["blocks"] + stats["duplicates"]
     if estimate or runner is None:
         return stats
     for p, fresh in todo:
@@ -1186,14 +1259,16 @@ def blocks_check(m: Map, runner, answers: verdicts.Answers | None, log=print, ro
         stats["calls"] += 1
         stats["cost_usd"] += res.cost_usd
         by = {str(a.get("block")): a for a in (res.output or {}).get("blocks") or []}
-        for k, (b, _, ck) in enumerate(fresh, 1):
+        for k, (group, _, ck) in enumerate(fresh, 1):
             a = by.get(f"B{k}")
             if a is None:
                 continue        # no verdict: the line stays unchecked and is asked again next time
             if answers is not None:
                 answers.put(ck, {"kind": CHECK_STEP, "answer": {"verdict": str(a.get("verdict")), "why": str(a.get("why") or ""),
                                                                 "evidence": a.get("evidence") or {}}, "model": PAGE_MODEL, "at": verdicts.now()})
-            take(b, a)
+            for b in group:
+                stats["unchecked"] -= 1
+                take(b, a)
         if answers is not None:
             answers.save()
     log(f"each line against the block's own code: {stats['kept']} supported, {stats['unchecked']} kept as not checked, {stats['dropped']} dropped; "

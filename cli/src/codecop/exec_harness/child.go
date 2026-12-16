@@ -21,7 +21,7 @@ import (
 
 var codecopClock = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-func codecopNow() time.Time                   { return codecopClock }
+func codecopNow() time.Time                  { return codecopClock }
 func codecopSince(t time.Time) time.Duration { return codecopClock.Sub(t) }
 func codecopUntil(t time.Time) time.Duration { return t.Sub(codecopClock) }
 
@@ -29,6 +29,7 @@ var codecopMathRand = mrand.New(mrand.NewSource(1))
 var codecopRandV2 = mrand2.New(mrand2.NewPCG(1, 2))
 var codecopCryptoRand = mrand.New(mrand.NewSource(2))
 var codecopNetCalls int
+var codecopCount func() uint64
 
 type codecopReaderT struct{}
 
@@ -70,10 +71,12 @@ func codecopPanicName(r any) string {
 	return "RuntimeError"
 }
 
-func main() {
+func codecopRun() {
+	reached := false
 	out := map[string]any{}
 	defer func() {
 		out["net"] = codecopNetCalls
+		out["reached"] = reached
 		b, _ := json.Marshal(out)
 		f := os.NewFile(3, "answer")
 		f.Write(b)
@@ -92,7 +95,14 @@ func main() {
 				out = map[string]any{"raised": codecopPanicName(r)}
 			}
 		}()
-		v := scenario(json.RawMessage(raw))
+		var v any
+		func() {
+			if codecopCount != nil {
+				before := codecopCount()
+				defer func() { reached = codecopCount() > before }()
+			}
+			v = scenario(json.RawMessage(raw))
+		}()
 		b, err := json.Marshal(v)
 		if err != nil {
 			out = map[string]any{"raised": "MarshalError"}

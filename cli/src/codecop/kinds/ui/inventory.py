@@ -515,6 +515,9 @@ def load_file(source: Source, resolver: Resolver, path: str) -> FileModel | str:
     if len(raw) > SETTINGS["max_file_bytes"]:
         return "too large"
     text = raw.decode("utf8", "replace")
+    # A TSX pragma can select a terminal renderer, even inside a web monorepo.
+    if re.search(r"(?m)^\s*(?:/\*+|\*|//)\s*@jsxImportSource\s+@opentui/(?:solid|react)\b", text[:2048]):
+        return "terminal renderer"
     lines = text.count("\n") + 1
     if len(text) / lines > SETTINGS["minified_avg_line"]:
         return "minified"

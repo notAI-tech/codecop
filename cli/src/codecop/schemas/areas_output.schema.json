@@ -1,8 +1,53 @@
 {
   "type": "object",
-  "required": ["areas"],
+  "required": ["areas", "connections", "database_calls"],
   "additionalProperties": false,
   "properties": {
+    "connections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "engine", "evidence", "description", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "engine": {"type": "string", "enum": ["postgres", "sqlite", "mysql", "mssql", "oracle", "unknown"]},
+          "evidence": {"type": "string"},
+          "description": {"type": "string"},
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+        }
+      }
+    },
+    "database_calls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "driver_file", "library", "engine", "method", "operation", "lines", "sample_columns"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"type": "string"},
+          "driver_file": {"type": "string"},
+          "library": {"type": "string"},
+          "engine": {"type": "string"},
+          "method": {"type": "string"},
+          "operation": {"type": "string", "enum": ["read", "write"]},
+          "sample_columns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "type", "line"],
+              "properties": {
+                "name": {"type": "string"},
+                "type": {"type": "string", "enum": ["int", "float", "str", "bytes", "bool"]},
+                "line": {"type": "integer"}
+              }
+            }
+          },
+          "lines": {"type": "array", "items": {"type": "integer"}}
+        }
+      }
+    },
     "areas": {
       "type": "array",
       "items": {

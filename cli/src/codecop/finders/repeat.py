@@ -20,6 +20,7 @@ All five walk discovery's call graph (finders/graph.py) and the inventory's stat
 
 from __future__ import annotations
 
+import ast
 import re
 
 from . import place
@@ -725,26 +726,48 @@ def find_search(ctx) -> list[dict]:
 
 # ---------------------------------------------------------------------------- serializer fields that query per row
 
-SER_FIELD = re.compile(r"^(\s*)def\s+(get_\w+)\s*\(\s*self\s*,\s*(\w+)\s*\)\s*(?:->[^:]*)?:", re.M)
+def _detail_only(sources):
+    """Skip getters only when all known uses are single-object DRF views."""
+    from .misc import _classes
+
+    detail, other = set(), set()
+    for _, cls in _classes(sources, "serializer_class"):
+        for node in cls.body:
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Name):
+                continue
+            if not any(isinstance(t, ast.Name) and t.id == "serializer_class" for t in node.targets):
+                continue
+            base = cls.bases[0] if len(cls.bases) == 1 else None
+            name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else ""
+            single = name in {"RetrieveAPIView", "RetrieveUpdateAPIView", "RetrieveDestroyAPIView", "RetrieveUpdateDestroyAPIView"}
+            (detail if single else other).add(node.value.id)
+    for s in sources:
+        if "many" in s.text:
+            other.update(re.findall(r"\b(\w+Serializer)\s*\([^)]{0,500}\bmany\s*=\s*True\b", s.code))
+    return detail - other
 
 
 def find_serializer(ctx) -> list[dict]:
-    """per_row_display, Django REST serializers: a `get_<field>(self, obj)` method that runs a query on the row (a
-    related manager's .all/.filter/.count/..., or two relation hops `obj.a.b.c`), so a list response runs it once per row
-    unless the view's queryset prefetches it."""
+    """A getter that queries a related manager or filters a model by its row argument.
+    Static evidence only: view-level prefetching or a bounded result can make this cheap."""
+    from .misc import _classes
+
+    sources = list(ctx.sources(("python",)))
+    single = _detail_only(sources)
     out = []
-    for s in ctx.sources(("python",)):
-        if "serializers" not in s.text or "rest_framework" not in s.text:
+    for s, cls in _classes(sources, "rest_framework"):
+        if cls.name in single or not ("Serializer" in cls.name or any(
+                "Serializer" in getattr(base, "attr", getattr(base, "id", "")) for base in cls.bases)):
             continue
-        for m in SER_FIELD.finditer(s.nocom):
-            n = s.line_of(m.start())
-            fn = s.func_at(n + 1) or {"start": n, "end": n + 15}
-            body = s.span(n + 1, max(fn["end"], n + 1), "code")
-            obj = re.escape(m.group(3))
-            q = re.search(rf"\b{obj}\.\w+\.(?:all|filter|count|exists|first|last|aggregate|get|values\w*|order_by|exclude|annotate)\s*\(", body) \
-                or re.search(rf"\b{obj}\.\w+\.\w+\.\w+", body)
-            if not q:
+        for method in cls.body:
+            if not isinstance(method, ast.FunctionDef) or not method.name.startswith("get_") or len(method.args.args) != 2:
                 continue
-            k = n + 1 + body[:q.start()].count("\n")
-            out.append(place("per_row_display", s, k, [f"serializer field {m.group(2)} runs on every row: {s.line(k).strip()[:120]}"]))
+            obj = re.escape(method.args.args[1].arg)
+            body = s.span(method.lineno, method.end_lineno, "code")
+            q = re.search(rf"\b{obj}\.\w+\.(?:all|filter|count|exists|first|last|aggregate|get(?=\s*\(\s*\w+\s*=)|values\w*|order_by|exclude|annotate)\s*\(", body) \
+                or re.search(rf"\b{obj}\.\w+\.\w+\.\w+", body) \
+                or re.search(rf"\b\w+\.objects\.(?:get|filter|exclude)\s*\([^)]{{0,500}}\b\w+\s*=\s*{obj}\b", body)
+            if q:
+                k = method.lineno + body[:q.start()].count("\n")
+                out.append(place("per_row_display", s, k, [f"serializer field {method.name} reads a relation per object: {s.line(k).strip()[:120]}"]))
     return out

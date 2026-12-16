@@ -168,7 +168,19 @@ async fn a(c: &Client, both: bool) {
 }
 '''})
     assert sites[0].sql == "SELECT 1 FROM a UNION ALL SELECT 2 FROM b" and sites[0].resolution == "template"
-    assert sites[1].sql == "CREATE TABLE a (x Int8);\nCREATE TABLE b (y Int8)" and sites[1].in_loop
+    assert [s.sql for s in sites[1:]] == ["CREATE TABLE a (x Int8)", "CREATE TABLE b (y Int8)"]
+    assert all(s.in_loop for s in sites[1:])
+
+
+def test_loop_over_queries_preserves_boundaries(tmp_path):
+    sites = run(tmp_path, {"src/lib.rs": '''
+use rusqlite::Connection;
+fn purge(tx: &Connection) {
+    let statements = ["DELETE FROM a WHERE name = 'x;y'", "DELETE FROM b", "DELETE FROM b"];
+    for statement in statements { tx.prepare(statement).unwrap(); }
+}
+'''})
+    assert [s.sql for s in sites] == ["DELETE FROM a WHERE name = 'x;y'", "DELETE FROM b"]
 
 
 # ---- wrappers -------------------------------------------------------------
@@ -256,3 +268,26 @@ fn a(filter: Sql) -> Sql {
 # ---- what is not recorded -------------------------------------------------
 
 
+
+
+def test_forward_migrations_inside_macro_keep_references_and_additions(tmp_path):
+    from codecop.discover import discover
+    from codecop.loopschema import sqlite_definition
+
+    (tmp_path / "migrations.rs").write_text('''
+use rusqlite_migration::{Migrations, M};
+fn db() {
+    Migrations::new(vec![
+        M::up("CREATE TABLE owners (id INTEGER PRIMARY KEY)"),
+        M::up_with_hook(
+            // stored with the parent
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES owners(id))", populate),
+        M::up("ALTER TABLE items ADD COLUMN note TEXT").down("ALTER TABLE items DROP COLUMN note")
+    ]);
+}
+''')
+    inv = discover(tmp_path)
+    definition = sqlite_definition(inv, "items")
+    assert "REFERENCES owners" in definition["create_sql"] and "note TEXT" in definition["create_sql"]
+    assert not definition["inferred"]
+    assert not any("DROP COLUMN" in (s.get("sql") or "") for s in inv["call_sites"])

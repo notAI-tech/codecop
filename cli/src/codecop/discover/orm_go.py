@@ -906,6 +906,9 @@ class Ev:
         lib = T.import_lib(gf.imports.get(pkg, ""))
         if lib not in ("squirrel", "xbuilder"):
             return None
+        return self._condition(gf, node, at, env, depth, lib, name)
+
+    def _condition(self, gf: GoFile, node: Node, at: Node, env: Env | None, depth: int, lib: str, name: str):
         body = node.child_by_field_name("body")
         elems = [e for e in (body.named_children if body is not None else ()) if e.type in ("keyed_element", "literal_element")]
         ops = {"Eq": "=", "NotEq": "<>", "Neq": "<>", "Lt": "<", "Gt": ">", "LtOrEq": "<=", "GtOrEq": ">=", "Lte": "<=", "Gte": ">=",

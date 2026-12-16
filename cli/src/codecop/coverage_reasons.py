@@ -62,15 +62,17 @@ def vocabulary() -> list[dict]:
 # obtained
 register("missed_by_discovery", "obtained", "Library discovery does not read", "add discovery for the library", "discover_library")
 register("no_statement_text", "obtained", "No statement text", "tag the query at the client helper", "add_query_tag")
-register("run_time_parts", "obtained", "Run-time parts not resolved", "ask the agent by heat (builder evaluation, on by default, ran TypeScript Drizzle and Prisma builders and did not resolve it)", "resolve_run_time_parts")
+register("run_time_parts", "obtained", "Run-time parts not resolved", "capture a representative statement or resolve the runtime expressions", "resolve_run_time_parts")
 register("sql_cut_off", "obtained", "Not measured: SQL cut off",
          "raise part_text_chars under [discover] in codecop.toml: a run-time part's text was longer", "raise_part_text_chars")
 # plans
 register("does_not_parse", "plans", "Does not parse", "report the statement: CodeCop's parser does not read it", "report_parser_gap")
 register("does_not_plan", "plans", "Does not plan against the schema", "check the table definitions CodeCop built", "fix_definitions")
+register("no_base_table", "plans", "No base table identified",
+         "check whether this is a standalone expression or part of a larger query", "check_statement_context")
 register("table_not_pulled", "plans", "Table in a database that was not pulled",
          "pull its database: codecop db pull --database <name> (repeatable; each database is kept)", "pull_database")
-register("reads_a_view", "plans", "Reads a view the repository defines", "views are not built in the sandbox yet", "build_views")
+register("reads_a_view", "plans", "Reads a view the repository defines", "the current view or its dependencies could not be built for this engine", "build_views")
 register("piece_whole_not_found", "plans", "Piece of a longer statement whose whole was not found",
          "tag the query at the client helper", "add_query_tag")
 # the baseline pass and its plan gate: a placeholder nothing types; the pass's own statement limit
@@ -110,6 +112,8 @@ register("budget_reached", "runs", "Run budget reached", "raise the budget", "ra
 register("not_a_candidate", "runs", "Not made a candidate", "run the baseline pass for every valid SELECT", "baseline_pass")
 register("evidence_only", "runs", "Shown as evidence, not benchmarked", "run the baseline pass for every valid SELECT", "baseline_pass")
 # outcome: its baseline ran
+register("measured_not_reviewed", "outcome", "Benchmarked, awaiting review", "review the measurement", "review_the_measurement")
+register("loop_awaiting_outcome", "outcome", "Loop member ran, verdict pending", "check the loop size and comparison", "see_comparison")
 register("variants_not_asked", "outcome", "Baseline ran, no variant asked for", "ask the agent for variants", "ask_agent_for_variants")
 register("join_not_asked", "outcome", "Join flagged, no variant asked for", "ask the agent for join variants", "ask_agent_for_join_variants")
 register("variants_not_covered", "outcome", "Baseline ran, variants not covered", "longer production window",

@@ -32,7 +32,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from . import __version__, fixgroups
+from . import __version__, fixgroups, reproduction
 
 ci_app = typer.Typer(add_completion=False, no_args_is_help=True,
                      help="For CI: compare a scan with the base branch, and keep one pull-request comment up to date.")
@@ -98,7 +98,7 @@ def _cost(finding: dict) -> dict | None:
 def _row(f: dict, engine: str) -> dict:
     site = f.get("site") or {}
     fix = fixgroups.fix_of(f, engine)
-    return {"finding": f.get("finding", ""), "id": f.get("id", ""), "title": f.get("title", ""), "severity": f.get("severity", ""),
+    return {**reproduction.result(f), "finding": f.get("finding", ""), "id": f.get("id", ""), "title": f.get("title", ""), "severity": f.get("severity", ""),
             "status": f.get("status", ""), "summary": f.get("summary", ""), "engine": engine,
             "file": site.get("file", ""), "line": site.get("line"), "symbol": site.get("symbol", ""),
             # the fix it shares with other findings, if any (fixgroups.py); only a proven finding is a verified fix (a
@@ -125,6 +125,12 @@ def site_span(f: dict, spans: dict | None) -> tuple[str, int, int]:
     site = f.get("site") if isinstance(f.get("site"), dict) else {}
     line = site.get("line") if isinstance(site.get("line"), int) else 0
     return str(site.get("file") or ""), line, max(line, int((spans or {}).get(f.get("id")) or 0))
+
+
+def not_reviewed(f: dict) -> bool:
+    """A finding measured whose review never ran (no money left): not judged, so neither a problem nor fine."""
+    o = f.get("outcome") if isinstance(f.get("outcome"), dict) else {}
+    return o.get("state") == "not_judged" and o.get("reason") == "measured_not_reviewed"
 
 
 def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_ids: set[str] | None = None,
@@ -167,7 +173,7 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
     from . import prowner
     touched = {str(t).replace('"', "").split(".")[-1].lower() for t in tables_changed or ()}
     result = {"engine": engine, "compared": base is not None or lines is not None, "new": [], "worse": [], "gone": [], "unchanged": 0,
-              "already_there": 0, "new_fine": 0, "already": [], "not_judged_again": 0,
+              "already_there": 0, "new_fine": 0, "already": [], "not_judged_again": 0, "not_reviewed": [],
               "judged_by": "base_run" if base is not None else "changed_lines" if lines is not None else "nothing"}
     counted = counted if counted is not None else set()
     sc = None if lines is None else {**((owner or {}).get("scope") or {"functions": {}}), "lines": lines}
@@ -212,6 +218,25 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
         row = _row(f, engine)
         problem = row["proof"] not in NOT_A_PROBLEM
         touched_lines = lines is None or on_lines(*site_span(f, spans), lines)
+        outcome = f.get("outcome") or {}
+        evidence = outcome.get("evidence") or {}
+        origin = evidence.get("change_origin")
+        if outcome.get("reason") == "ui.shown_on_base":
+            origin = "pre_existing"
+        if outcome.get("reason") in ("transaction.test_pins_it", "transaction.intent_not_stated") and evidence.get("check"):
+            if touched_lines or old is None:
+                question = ("Check the assertion in the cited test. Which result does it require?"
+                            if outcome["reason"] == "transaction.test_pins_it" else "Which behavior is intended?")
+                result.setdefault("disputed", []).append({**row, "question": question})
+            continue
+        if problem and origin in ("new", "worse", "pre_existing", "unknown"):
+            if origin == "pre_existing":
+                was_there(f, True, touched=True)
+            elif origin == "unknown":
+                result.setdefault("origin_unknown", []).append(row)
+            else:
+                result[origin].append({**row, "introduced": "base_replay"})
+            continue
         if old is None:
             own = "not_in_base" if sc is None else prowner.why(f, sc, head_leads, site_span(f, spans)[2])
             if not prowner.blames(own):
@@ -219,6 +244,9 @@ def compare(head: list[dict], base: list[dict] | None, engine: str = "", scope_i
                 was_there(f, problem, touched=own == "changed_function")
             elif problem:
                 result["new"].append({**row, "introduced": own})
+            elif not_reviewed(f):
+                # measured and the review never ran (budget): said as not reviewed, never counted as fine
+                result["not_reviewed"].append({**row, "introduced": own})
             else:
                 result["new_fine"] += 1
             continue
@@ -290,7 +318,10 @@ def threshold(results: list[dict], fail_on: str) -> list[str]:
     if fail_on in ("new", "any") and new:
         reasons.append(f"{len(new)} new finding{'s' if len(new) != 1 else ''}")
     if fail_on in ("worse", "any") and worse:
-        reasons.append(f"{len(worse)} quer{'ies' if len(worse) != 1 else 'y'} got worse")
+        if any(f.get("introduced") == "base_replay" for f in worse):
+            reasons.append(f"{len(worse)} worsened findings")
+        else:
+            reasons.append(f"{len(worse)} quer{'ies' if len(worse) != 1 else 'y'} got worse")
     if fail_on in SEVERITIES:
         level = SEVERITIES.index(fail_on)
         hits = [f for f in new + worse if f["severity"] in SEVERITIES and SEVERITIES.index(f["severity"]) >= level]
@@ -475,6 +506,9 @@ def headline(results: list[dict], flagged: int = 0, nothing_in_scope: bool = Fal
     bugs = sum(1 for r in results for f in r["new"] + r["worse"] if is_bug(f))
     if bugs:
         parts.append(f"{bugs} correctness bug{'s' if bugs != 1 else ''}")
+    failures = [f for r in results for f in r["new"] + r["worse"] if f.get("reproduced")]
+    if failures:
+        parts.append(reproduction.counts(failures))
     from .kinds import is_scale
     scale = sum(1 for r in results for f in r["new"] + r["worse"] if is_scale(f))
     if scale:
@@ -513,7 +547,8 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
            fail_on: str, reasons: list[str], project: str, head_commit: str = "", behind: dict | None = None,
            flags: list[dict] | None = None, nothing_in_scope: bool = False, questions: list[dict] | None = None,
            questions_shown: int = 10, questions_more: int = 0, likely: list[dict] | None = None, left=None,
-           cover: str = "", mostly_unread: bool = False, frontend: list[str] | None = None, proof: list[str] | None = None) -> str:
+           cover: str = "", mostly_unread: bool = False, frontend: list[str] | None = None, proof: list[str] | None = None,
+           look: list[dict] | None = None, unreviewed: list[dict] | None = None) -> str:
     """The pull-request comment. Its first line is the marker `codecop ci comment` finds it again by; the second the counts
     (new, worse, verified fixes), the third what was compared with what. `behind`: {commit, commits} of the base run.
     It leads with what the change introduced and stays short: what was there before, what was
@@ -535,6 +570,8 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         if likely:
             word = f"{len(likely)} likely issue{'s' if len(likely) != 1 else ''}"
             head = head.replace("No new findings", word) if head.endswith("No new findings") else f"{head} · {word}"
+        from . import prcomment as _pc     # leads the reviews disagree on, and leads never reviewed: counted, never "nothing"
+        head = _pc.head_with(head, look or [], len(unreviewed or []))
         if mostly_unread and head.endswith("No new findings"):     # never "nothing" for what was not looked at
             head = head.replace("No new findings", "Nothing found in the part read; most of the change was not read")
         lines.append(head)
@@ -558,10 +595,22 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
         missing = [r["engine"] for r in results if not r["compared"]]
         if missing:
             lines.append(f"No run of `{base_branch}` for {', '.join(missing)}: not compared.")
-    # the comment is short: what was scanned, what was not asked and what was there before are
-    # on the console; one short coverage line stays
+    # Keep context separate from the new/worse counts and gates.
+    for key, title in (("disputed", "Worth a look · questions for the coding agent"),
+                       ("already", "Pre-existing findings"), ("origin_unknown", "Origin unconfirmed")):
+        rows = [f for r in results for f in r.get(key) or [] if not (frontend and f.get("kind") == "ui")]
+        if rows:
+            lines += ["", f"#### {title} · {len(rows)}"]
+            for row in rows[:5]:
+                question = f" · {row['question']}" if row.get("question") else ""
+                lines.append(f"- {_where(row)} · {_cell(row.get('title'))}{question}")
+            if len(rows) > 5:
+                lines.append(f"- {len(rows) - 5} more in the scan report.")
     if cover:
         lines.append(cover)
+    from . import prcomment as _pc
+    if _pc.look_line(look or [], unreviewed or []):
+        lines.append(_pc.look_line(look or [], unreviewed or []))
     lines += proof or []        # what the change must prove and what has none (proofs/ci.py), before the findings
     from . import prflags        # new-code problems first: flagged with evidence, apart from what the sandbox verified
     lines += prflags.lines(flags or [], several, _cell, _where, MAX_ROWS)
@@ -578,6 +627,8 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
             verdict = (fixgroups.PROOF_WORDS.get(f.get("proof") or "", "") if f.get("proof") in ("possible", "good_practice")
                        or (f["status"] == "verified" and f.get("proof") not in (None, "proven"))
                        else STATUS_WORDS.get(f["status"], f["status"])) + (f": {f['summary'][:110]}" if f.get("summary") else "")
+            if f.get("reproduced"):
+                verdict = reproduction.label(f)
             label = f["finding"] + (f" ({f['engine']})" if several and f["engine"] else "") + (f", also {', '.join(f['also'])}" if f.get("also") else "")
             lines.append(f"| {_cell(label)} | {_cell(f['severity'])} | {_where(f)} | {_cell(f['title'])} | {_cell(verdict)} |")
         if len(new) > MAX_ROWS:
@@ -587,6 +638,11 @@ def render(results: list[dict], *, base_branch: str, bases: dict[str, dict | Non
             listed = wide.site_lines({"loop": f}, code=_code) if f.get("sites") else []
             if listed:
                 lines += ["", f"{_cell(f['finding'])} {_where(f)} {_cell(f['title'])}:"] + listed
+    regressions = [f for f in worse if f.get("introduced") == "base_replay"]
+    if regressions:
+        lines += ["", "#### Additional failing cases"]
+        lines.extend(f"- {_where(f)} · {_cell(f.get('title'))}" for f in regressions[:MAX_ROWS])
+        worse = [f for f in worse if f.get("introduced") != "base_replay"]
     if worse:
         lines += ["", f"#### Queries that read more than on `{base_branch}`", "",
                   f"| Finding | Severity | Where | On `{base_branch}` | Now | |", "|---|---|---|---|---|---|"]
@@ -822,6 +878,10 @@ def compare_cmd(
     shown = copy.deepcopy(results)     # the comment's rows; the counts and the gate stay on every finding
     shown_flags, left = prcomment.fold(shown, flags)
     likely = prcomment.likely_rows(scan_dir, lines, on_lines, left)
+    look = prcomment.look_rows(scan_dir, lines, on_lines)
+    unreviewed = prcomment.unreviewed_rows(scan_dir, lines, on_lines) + [
+        {"lead": f.get("finding"), "file": f.get("file"), "line": f.get("line"), "title": f.get("title"), "why": "measured, review not run"}
+        for r in results for f in r.get("not_reviewed") or []]
     cov = prcomment.coverage(scan_dir, lines, scope) if scope else None
     short = bool(_agent(runs).get("not_asked") or _agent(runs).get("stopped_by_budget"))
     body = render(shown, base_branch=base_branch, bases=bases, scope=scope, agent=_agent(runs), fail_on=fail_on, reasons=reasons,
@@ -829,7 +889,7 @@ def compare_cmd(
                   questions=asked["ask"], questions_shown=changequestions.settings_of(_ci_settings(root))["questions_max_shown"],
                   questions_more=asked["more"], likely=likely, left=left, cover=prcomment.coverage_text(cov, short),
                   mostly_unread=prcomment.mostly_unread(cov), frontend=_frontend_lines(runs, scan_dir),
-                  proof=proofci.section(proof, _cell, _code))
+                  proof=proofci.section(proof, _cell, _code), look=look, unreviewed=unreviewed)
     body = add_to_comment(body, scanparts.pr_line(head_parts)) if scanparts.pr_line(head_parts) else body
     body = add_to_comment(body, prcomment.budget_line(runs)) if prcomment.budget_line(runs) else body
     stopped = prcomment.incomplete(runs, scan_dir)     # a step that could not finish (a full disk, a crash) is said, not hidden
@@ -843,7 +903,7 @@ def compare_cmd(
     summary = {"schema_version": 1, "tool_version": __version__, "project": name, "base_branch": base_branch, "fail_on": fail_on,
                "failed": bool(reasons), "reasons": reasons, "exit_code": EXIT_THRESHOLD if reasons else 0,
                "new": sum(len(r["new"]) for r in results), "worse": sum(len(r["worse"]) for r in results), "flagged": flags,
-               "likely": likely, "comment_left_out": dict(left), "change_coverage": cov,
+               "likely": likely, "worth_a_look": look, "not_reviewed": unreviewed, "comment_left_out": dict(left), "change_coverage": cov,
                "questions": asked["ask"], "questions_not_asked": asked["quiet"],
                "verified_fixes": verified_fixes(results), "verified_call_sites": verified_sites(results),
                "already_there": sum(r["already_there"] for r in results), "new_fine": sum(r["new_fine"] for r in results),
@@ -931,6 +991,45 @@ def proofs_cmd(
     s = doc["summary"]
     from .proofs import store as proofstore
     print(f"{proofstore.count_line(s)}: {s['by']['change']} recorded by the agent, {s['by']['codecop']} run by CodeCop. {s['coverage']}")
+
+
+@ci_app.command("logic")
+def logic_cmd(
+    path: Path = typer.Argument(Path("."), help="Repository (a git checkout at the change's head)."),
+    out_dir: Optional[Path] = typer.Option(None, "--out", help="The check's out dir: logic.json is written here, stored answers "
+                                           "and call graphs under logic/. The pull request's title and description are read "
+                                           "from logic/pr.json ({title, body}) when it is there."),
+    base: str = typer.Option(..., "--base", help="The base the change is read against (for example origin/main)."),
+    no_model: bool = typer.Option(False, "--no-model", help="No model: the entry points touched and the changed lines in each."),
+) -> None:
+    """The change's logic per entry point, before and after (archmap/change.py), for the pull-request job: logic.json. One
+    model call when a model is set up for the check (CODECOP_LOGIC_USD caps it, else [logic] max_usd), none otherwise.
+    Never fails the check: `codecop ci proofs` carries it into the proof list and `ci compare` gives it one line."""
+    from .archmap import change as C
+    root = path.resolve()
+    scan_dir = out_dir or statedir.default_out(root)
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {}
+    try:
+        from .cli import load_config
+        cfg = load_config(root)
+    except Exception:       # noqa: BLE001 -- a broken codecop.toml: the defaults
+        cfg = {}
+    cap = os.environ.get("CODECOP_LOGIC_USD")
+    if cap:
+        try:
+            cfg = {**cfg, "logic": {**(cfg.get("logic") or {}), "max_usd": max(float(cap), 0.0)}}
+        except ValueError:
+            pass
+    try:
+        rec = C.run_job(root, scan_dir, base, config=cfg, use_model=not no_model and os.environ.get("CODECOP_LOGIC") != "off",
+                        log=lambda s: print(s, flush=True))
+    except (C.ChangeError, subprocess.CalledProcessError, OSError) as e:
+        C.save({"version": C.VERSION, "shown": False, "why": f"the change could not be read: {str(e)[:300]}"}, scan_dir / C.FILE)
+        err.print(f"codecop: the logic change could not be read: {e}", markup=False, highlight=False)
+        return
+    line = C.comment_line(rec)
+    print(line or f"No logic change: {rec.get('why') or 'nothing to describe'}.")
 
 
 def _intended_env() -> list[str]:
@@ -1303,17 +1402,26 @@ def _github(method: str, url: str, token: str, body: dict | None = None):
         raise GitHubError(f"cannot reach {urllib.parse.urlsplit(url).netloc}: {e.reason}") from e
 
 
-def upsert_comment(api_url: str, repo: str, number: int, token: str, body: str, marker: str = MARKER) -> tuple[str, dict]:
+def upsert_comment(api_url: str, repo: str, number: int, token: str, body: str, marker: str = MARKER,
+                   *, evidence: str = "") -> tuple[str, dict]:
     """Update the comment that carries `marker`, or create it. ('updated' | 'created', the comment)."""
+    from .proofs.github import MARKER as evidence_marker
+
+    def combined(old: str = ""):
+        scan, _, previous = old.partition(evidence_marker)
+        kept = evidence or (evidence_marker + previous if previous else "")
+        text = (body or scan or marker).rstrip()
+        return text + ("\n\n" + kept if kept else "")
+
     base = f"{api_url.rstrip('/')}/repos/{repo}"
     for page in range(1, 31):
         comments = _github("GET", f"{base}/issues/{number}/comments?per_page=100&page={page}", token) or []
         for c in comments:
             if marker in (c.get("body") or ""):
-                return "updated", _github("PATCH", f"{base}/issues/comments/{c['id']}", token, {"body": body}) or {}
+                return "updated", _github("PATCH", f"{base}/issues/comments/{c['id']}", token, {"body": combined(c["body"])}) or {}
         if len(comments) < 100:
             break
-    return "created", _github("POST", f"{base}/issues/{number}/comments", token, {"body": body}) or {}
+    return "created", _github("POST", f"{base}/issues/{number}/comments", token, {"body": combined()}) or {}
 
 
 def _pull_number() -> int | None:
@@ -1331,33 +1439,66 @@ def _pull_number() -> int | None:
     return int(parts[2]) if len(parts) >= 3 and parts[1] == "pull" and parts[2].isdigit() else None
 
 
+def _comment_token(token_env: str, api_url: str) -> str:
+    token = os.environ.get(token_env) or ""
+    if token or token_env != "GITHUB_TOKEN" or api_url != "https://api.github.com" or os.environ.get("GITHUB_ACTIONS"):
+        return token
+    try:
+        result = subprocess.run(["gh", "auth", "token", "--hostname", "github.com"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=10)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 @ci_app.command("comment")
 def comment_cmd(
-    file: Path = typer.Option(..., "--file", help="The comment, as written by `codecop ci compare --markdown`."),
+    file: Optional[Path] = typer.Option(None, "--file", help="The comment, as written by `codecop ci compare --markdown`."),
     repo: Optional[str] = typer.Option(None, "--repo", help="owner/name. Default: GITHUB_REPOSITORY."),
     pr: Optional[int] = typer.Option(None, "--pr", help="Pull request number. Default: from the GitHub Actions event."),
     api_url: Optional[str] = typer.Option(None, "--api-url", help="Default: GITHUB_API_URL, else https://api.github.com."),
     token_env: str = typer.Option("GITHUB_TOKEN", "--token-env", help="Name of the environment variable holding the GitHub token."),
+    evidence: bool = typer.Option(False, "--evidence", help="Update the PR with local proof without a scan file. Requires --pr. Media uses a separate branch (contents:write)."),
+    include_logs: bool = typer.Option(False, "--include-logs", help="Also publish reviewed UTF-8 log attachments."),
+    base: Optional[str] = typer.Option(None, "--base", help="Base reference for --evidence."),
 ) -> None:
     """Post the comparison on the pull request, or update the comment a previous push posted. One comment per pull request."""
-    repo = repo or os.environ.get("GITHUB_REPOSITORY") or ""
+    from .proofs import github, change, push
+    from .proofs.brief import unlink
+    api_url = (api_url or os.environ.get("GITHUB_API_URL") or github.API).rstrip("/")
+    if evidence and (file or pr is None or api_url != github.API):
+        raise typer.BadParameter("Use --evidence --pr N without --file, on GitHub.com.")
+    if not evidence and not file:
+        raise typer.BadParameter("Use --file for the scan comment or --evidence --pr N for local proof.")
+    root = Path.cwd()
+    repo = repo or os.environ.get("GITHUB_REPOSITORY") or (push.team_remote_name(root) if evidence else "")
     number = pr if isinstance(pr, int) else _pull_number()
-    token = os.environ.get(token_env) or ""
-    if not repo or "/" not in repo or number is None:
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or number is None or number < 1:
         err.print("[red]Which pull request?[/red] Pass --repo owner/name and --pr N (GitHub Actions sets both for pull_request events).")
         raise typer.Exit(2)
+    token = _comment_token(token_env, api_url)
     if not token:
         err.print(f"[red]{token_env} is not set.[/red] The job needs `permissions: pull-requests: write`.")
         raise typer.Exit(1)
-    if not file.exists():
-        err.print(f"[red]No file {file}.[/red]")
-        raise typer.Exit(2)
-    from .proofs.brief import unlink            # posted from CI, not by a console: the console's links are taken out
-    body = unlink(file.read_text())
-    if MARKER not in body:
-        body = MARKER + "\n" + body
+    body = ""
+    if file:
+        if not file.is_file():
+            err.print(f"[red]No file {file}.[/red]")
+            raise typer.Exit(2)
+        body = unlink(file.read_text())
+        if MARKER not in body:
+            body = MARKER + "\n" + body
+    section = ""
+    scan_dir = file.parent if file else None
+    if evidence or (api_url == github.API and github.available(root, scan_dir)):
+        try:
+            section = github.section(root, repo, number, token, base, include_logs, scan_dir)
+        except (change.ChangeError, ValueError, OSError, GitHubError) as e:
+            err.print(f"Local evidence omitted: {e}", markup=False)
+            if evidence:
+                raise typer.Exit(1)
     try:
-        action, comment = upsert_comment(api_url or os.environ.get("GITHUB_API_URL") or "https://api.github.com", repo, number, token, body)
+        action, comment = upsert_comment(api_url, repo, number, token, body, evidence=section)
     except GitHubError as e:
         err.print(f"[red]Comment not posted:[/red] {e}")
         raise typer.Exit(1)

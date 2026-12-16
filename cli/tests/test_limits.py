@@ -184,7 +184,7 @@ def test_note_with_no_scan_records_expected_values_outside_the_checkout_and_the_
     assert not res["isError"], text(res)
     assert "album_photo rows per album: up to 100,000 (user" in text(res)
     assert not (root / ".codecop-learnings").exists()          # CodeCop's store, never the code
-    assert list((statedir.out_dir(root, migrate=False) / "learnings").glob("*.md"))
+    assert (statedir.base() / "codecop.db").is_file()
     again = call(srv, "note", {"kind": "expect", "item": "album_photo", "path": "app/repo.py#album_photos",
                                "expected": ["album_photo rows per album: 50"]})
     assert "Kept as confirmed" in text(again)

@@ -98,3 +98,41 @@ def test_cli_bench_without_rank_benchmarks_sqlite_loops_on_the_schema(tmp_path):
     assert json.loads((out / "bench.json").read_text())["engine"] == "sqlite"
 
 
+
+
+def test_indexed_read_describes_sqlite_counters_even_when_no_full_scan():
+    from codecop.bench import reads_text
+    from codecop.engines.sqlite import SqliteMeasurement
+    base = SqliteMeasurement(ok=True, pages=46, read_bytes=46 * 4096, result_rows=1)
+    var = SqliteMeasurement(ok=True, pages=5, read_bytes=5 * 4096, result_rows=1)
+    text = reads_text(base, var)
+    assert "page accesses 46 → 5" in text and "full-scan steps 0 → 0" in text
+    assert "0 rows" not in text
+
+
+def test_single_quoted_sqlite_objects_reach_real_benchmark(tmp_path):
+    from codecop import definitions
+    from codecop.engines.sqlite import sqlite_object_names
+
+    script = """CREATE TABLE IF NOT EXISTS 'visits' (
+        item INTEGER, label TEXT DEFAULT 'x; CREATE TABLE ''other'' (a)'
+    ); CREATE INDEX 'by_item' ON 'visits' (item);"""
+    normalized = sqlite_object_names(script)
+    assert """DEFAULT 'x; CREATE TABLE ''other'' (a)'""" in normalized
+    assert 'CREATE INDEX "by_item" ON "visits"' in normalized
+    rank = {"engine": "sqlite", "table_definitions": [{"name": "visits", "create_sql": script}],
+            "candidates": [{"finding": "Q-001", "id": "s", "tables": ["visits"], "variants": [],
+                            "baseline_sql": "SELECT item FROM 'visits' ORDER BY item LIMIT 1", "params": {}}]}
+    assert definitions.split(rank["table_definitions"], "postgres")[0] == rank["table_definitions"]
+    updated, details = definitions.complete(rank, {})
+    assert not details.get("held_back") and "held_back" not in updated["candidates"][0]
+    profile = {"tables": [{"name": "visits", "rows": 100, "columns": [
+        {"name": "item", "kind": "int", "min": 1, "max": 100}], "fixtures": []}]}
+    engines.get("sqlite").work_dir = str(tmp_path)
+    try:
+        result = bench.run(updated, profile, max_rows=100, scales=(1.0,), runs=1, realism=())
+    finally:
+        engines.get("sqlite").work_dir = None
+    scale = result["scales"][0]
+    assert scale["tables"][0]["indexes"] == 1
+    assert scale["findings"][0]["baseline"]["result_rows"] == 1

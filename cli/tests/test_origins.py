@@ -474,3 +474,33 @@ class ReportDaoTest {
 # --------------------------------------------------------------------------- roles, areas, robustness
 
 
+
+
+def test_benchmark_and_example_callers_do_not_hide_library_queries(tmp_path):
+    inv = run(tmp_path, {
+        "store/read.py": '''
+def fetch():
+    return conn.execute("SELECT id FROM records")
+''',
+        "store/write.py": '''
+def save():
+    conn.execute("INSERT INTO events VALUES (?)", (1,))
+''',
+        "benchmark/run.py": '''
+from store.read import fetch
+if __name__ == "__main__":
+    fetch()
+    conn.execute("SELECT elapsed FROM timings")
+''',
+        "examples/run.py": '''
+from store.read import fetch
+if __name__ == "__main__":
+    fetch()
+    conn.execute("SELECT id FROM demos")
+''',
+    })
+    read = site(inv, "records")
+    assert {o["file"] for o in read["origins"]} == {"benchmark/run.py", "examples/run.py"}
+    assert read["role"] == site(inv, "events")["role"] == "unknown"
+    assert site(inv, "timings")["role"] == "tooling"
+    assert site(inv, "demos")["role"] == "script"

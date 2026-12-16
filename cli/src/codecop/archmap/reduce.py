@@ -155,6 +155,7 @@ class Ladder:
     _trees: dict = field(default_factory=dict)
     select: list = field(default_factory=list)          # only the values these entry points, stores or name patterns reach
     _picked: object = None
+    _declined: set[tuple[str, int]] = field(default_factory=set)
 
     def selected(self, f: Func) -> bool:
         """No selector: every value. Otherwise a value's function is on the path of a named entry point (its handler
@@ -599,7 +600,10 @@ class Ladder:
         return json.dumps(blocks, ensure_ascii=False, indent=0)
 
     def _ask(self, prompt: str, schema: dict, step: str, items: int, model: str) -> dict | None:
-        if self.runner is None:
+        # A large repository can queue thousands of batches. After a budget refusal,
+        # avoid rewriting the ledger for every identical request size. Smaller
+        # batches and the independent second read may still fit their own allowance.
+        if self.runner is None or (step, items) in self._declined:
             return None
         try:
             self.runner.tell(step, items)
@@ -608,6 +612,8 @@ class Ladder:
         try:
             res = self.runner.run(prompt, schema, self.src.root, model=model, max_budget_usd=2.0, timeout_s=900)
         except Exception as e:        # noqa: BLE001 - a call that fails leaves its steps unanswered (rung 3 with the reason)
+            if isinstance(self.runner, budget.BudgetRunner) and str(e).startswith("budget reached:"):
+                self._declined.add((step, items))
             self.log(f"  {step} call failed: {str(e)[:200]}")
             return None
         self.stats["calls"] += 1

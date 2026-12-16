@@ -12,14 +12,14 @@ A relation is
 `table.column` points at an existing row of `parent` (its `parent_column`), and every column in `same_as_parent` has
 the value that parent row has ("a feed's user_id is its category's user_id"). Relations come from two places:
 
-  declared   foreign keys in the table definitions (PostgreSQL: REFERENCES, FOREIGN KEY, ALTER TABLE ... ADD FOREIGN KEY).
+  declared   foreign keys in the table definitions (SQLite and PostgreSQL: REFERENCES, FOREIGN KEY, ALTER TABLE ... ADD FOREIGN KEY).
              A composite key (tenant_id, id) -> (tenant_id, id) becomes one relation on the identifying column with the
              other columns as `same_as_parent`.
   profile    `relations` on a profile table: what the agent read from joins, names and the code that writes the rows.
              This is the only source of `same_as_parent` for a single-column key, and the only source on ClickHouse.
              The developer can edit them in profile.json like every other number.
 
-How the sandbox realises one (engines/postgres.py, engines/clickhouse.py), per generated child row:
+How the sandbox realises one (engines/postgres.py, engines/clickhouse.py, sqlite_state.py), per generated child row:
 
   1. the row's own generated values are kept when they already agree: the key names an existing parent row and the
      shared columns have that row's values;
@@ -55,12 +55,17 @@ def table_columns(definition: dict, engine: str) -> tuple[list[str], list[str]]:
         return list(t.columns), next(([c.column for c in ix.columns] for ix in t.indexes if ix.primary), [])
     from .rank import _columns
     cols = _columns(sql, definition.get("name") or "")
+    if engine == "sqlite":
+        from .engines.pg_ddl import parse_definition
+        from .sqlite_state import relation_ddl
+        t = parse_definition(relation_ddl(sql), definition["name"])
+        return (list(cols[1]) if cols else list(t.columns)), next(([c.column for c in ix.columns] for ix in t.indexes if ix.primary), [])
     return (list(cols[1]) if cols else []), []
 
 
 def declared(definitions: list[dict], engine: str) -> list[dict]:
     """Relations from the foreign keys the definitions declare. ClickHouse has none."""
-    if engine != "postgres":
+    if engine not in ("postgres", "sqlite"):
         return []
     from .engines.pg_ddl import foreign_keys
     eng = engines.get(engine)
@@ -68,9 +73,18 @@ def declared(definitions: list[dict], engine: str) -> list[dict]:
     shape = {k: table_columns(d, engine) for k, d in by_key.items()}
     out, seen = [], set()
     for d in definitions:
-        for fk in foreign_keys(d.get("create_sql") or ""):
+        sql = d.get("create_sql") or ""
+        if engine == "sqlite":
+            from .sqlite_state import relation_ddl
+            sql = relation_ddl(sql)
+        for fk in foreign_keys(sql):
             child = by_key.get(_key(eng.canonical_table(fk["table"])))
             parent = by_key.get(_key(eng.canonical_table(fk["parent"])))
+            if engine == "sqlite" and child and not parent:
+                out.append({"table": child["name"], "column": fk["columns"][0], "parent": fk["parent"],
+                            "parent_column": (fk["parent_columns"] or ["primary key"])[0], "same_as_parent": [],
+                            "source": DECLARED, "basis": "FOREIGN KEY in the table definition"})
+                continue
             if child is None or parent is None:
                 continue                        # the parent is not a sandbox table: nothing to agree with
             pcols = fk["parent_columns"] or shape[_key(eng.canonical_table(parent["name"]))][1]
@@ -88,6 +102,7 @@ def declared(definitions: list[dict], engine: str) -> list[dict]:
             seen.add(mark)
             out.append({"table": child["name"], "column": lead[0], "parent": parent["name"], "parent_column": lead[1],
                         "same_as_parent": [{"column": c, "parent_column": p} for c, p in pairs if (c, p) != lead],
+                        **({"compound": True} if engine == "sqlite" and len(pairs) > 1 else {}),
                         "source": DECLARED, "basis": "FOREIGN KEY in the table definition"})
     return out
 
@@ -102,6 +117,7 @@ def stated(profile: dict | None) -> list[dict]:
             out.append({"table": t["name"], "column": r["column"], "parent": r["parent_table"], "parent_column": r["parent_column"],
                         "same_as_parent": [{"column": s["column"], "parent_column": s["parent_column"]}
                                            for s in r.get("same_as_parent") or [] if s.get("column") and s.get("parent_column")],
+                        **({"absent_value": r["absent_value"]} if isinstance(r.get("absent_value"), str) and "\0" not in r["absent_value"] else {}),
                         "source": PROFILE, "basis": r.get("basis") or ""})
     return out
 
@@ -124,7 +140,11 @@ def resolve(rank: dict, profile: dict | None) -> dict:
 
     merged: dict[tuple, dict] = {}
     skipped: list[dict] = []
-    for r in declared(definitions, engine) + stated(profile):
+    declared_links = declared(definitions, engine)
+    if engine == "sqlite" and declared_links:
+        from .sqlite_state import complete_keys
+        complete_keys(rank, declared_links)
+    for r in declared_links + stated(profile):
         ck, pk = _key(eng.canonical_table(r["table"])), _key(eng.canonical_table(r["parent"]))
         if ck not in by_key or pk not in by_key:
             skipped.append({**r, "reason": f"table {r['parent'] if ck in by_key else r['table']} is not one of the sandbox's tables"})

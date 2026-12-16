@@ -7,7 +7,6 @@ import html
 from .groupbench import WORDS
 from .fixgroups import STATE_LABEL as STATE_WORDS   # the words a person reads; groupbench.STATE_WORDS stays the hand-off's
 from .patterns_view import human_bytes, pct
-from .formerly import code as _code  # next-step codes stored before the rename
 
 KIND_TEXT = {"shared_scan": "Statements that read the same rows", "repeated_read": "One statement reads a CTE or subquery twice"}
 CONF_TEXT = {"code_path_traced": "run together: code path traced", "code_path_guessed": "run together: code path guessed",
@@ -151,7 +150,7 @@ def _card(g: dict) -> str:
                   for r in (g.get("run_together") or [])[:3])
     chips = (_tag(CONF_TEXT.get(g["confidence"], g["confidence"]), CONF_CLASS.get(g["confidence"], "")) + run
              + "".join(_tag(NOTE_TEXT.get(n, n), "dashed") for n in g.get("notes") or []) + "".join(_tag(x) for x in g.get("labels") or []))
-    nxt = f"<p class=muted>Next: {_e((_code(o.get('next_step')) or '').replace('_', ' '))} · hand-off: <code>codecop handoff {_e(g['id'])}</code></p>" if o else ""
+    nxt = f"<p class=muted>Next: {_e((o.get('next_step') or '').replace('_', ' '))} · hand-off: <code>codecop handoff {_e(g['id'])}</code></p>" if o else ""
     return (f"<section class=finding id='{_e(g['id'])}'><header><h3>{_e(g['id'])} · {_e(KIND_TEXT.get(g['kind'], g['kind']))}</h3>"
             f"<span class='muted mono'>{_e(g['fingerprint'])}</span></header><div class=chips>{chips}</div>"
             f"<div class=grp><div class=box><div class=grp-m>{''.join(rows)}</div></div><div class=arrow>→</div><div class=box>{scan}</div>"

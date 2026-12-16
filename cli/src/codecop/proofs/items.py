@@ -448,7 +448,7 @@ def discover(root: Path, change: dict, st: dict, config: dict) -> dict:
     by_path = {f["path"]: f for f in change["files"]}
     for f in change["files"][: int(st["max_changed_files"])]:
         cls, why = classify(root, f, st)
-        rows.append({"path": f["path"], "status": f["status"], "class": cls, "read": cls in ("source", "ui", "sql"), **({"why": why} if why else {})})
+        rows.append({"path": f["path"], "status": f["status"], "lines": f.get("lines") or [], "class": cls, "read": cls in ("source", "ui", "sql"), **({"why": why} if why else {})})
     for f in change["files"][int(st["max_changed_files"]):]:
         rows.append({"path": f["path"], "status": f["status"], "class": "skip", "read": False, "why": "over [prove] max_changed_files"})
     src = [r["path"] for r in rows if r["class"] in ("source", "ui") and os.path.splitext(r["path"])[1] in LANG_BY_EXT]
@@ -710,6 +710,13 @@ def _queries(root, change, by_path, inv, config, items, notes, ctx, used) -> Non
         ctx["changed_sites"].add(s.get("id"))
         if kind == "select" and text and "«" not in text and (by_key(text) or not NO_TABLE.search(text)):
             keyed += 1      # one row by its id: one index lookup on any table
+            if NO_TABLE.search(text):       # kept aside: on a table a tenant owns it still gets its tenant row (tenant.rows)
+                kid = item_id("query", *key, seen[key])
+                ctx.setdefault("keyed", []).append({"ref": {"site": s, "was": None}, "item": {
+                    "id": kid, "slot": sha("query", *place, order[place])[:16], "kind": "query", "file": s["file"], "line": int(s.get("line") or 0),
+                    "where": f"{s['file']}:{s.get('line')}", "symbol": s.get("symbol") or "", "what": _sql_name(s), "change": "new",
+                    "must_show": [], "fingerprint": sha("query", s.get("engine") or "", text)[:16],
+                    "detail": {"statement": kind, "engine": s.get("engine") or "", "tables": list(s.get("tables") or []), "sql": text[:400]}}})
             continue
         was = _was(s, before.get(s["file"]) or [], now_hashes) if kind == "select" else None
         iid = item_id("query", *key, seen[key])

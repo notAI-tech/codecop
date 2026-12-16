@@ -1509,8 +1509,7 @@ def _next_step_chips(ev: dict) -> list[str]:
     if gate.get("reason"):
         out.append(tag(f"gate: {gate['reason'].replace('_', ' ')}" + (f" · {gate['detail'][:120]}" if gate.get("detail") else ""), "failed"))
     if ev.get("next_step"):
-        from .formerly import code as _code       # a next step stored before the rename reads as the new one
-        step = _code(ev["next_step"])
+        step = ev["next_step"]
         out.append(tag("Next: " + NEXT_STEP_LABEL.get(step, step), "verified"))
     return out
 

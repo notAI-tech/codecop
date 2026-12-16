@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import re
+from math import prod
 
 from . import loopbench
 from .engines.pg_ddl import split_statements, statement_kind
@@ -77,27 +78,41 @@ def predicate_unknown(ix: dict) -> bool:
 
 def sqlite_definition(inventory: dict, name: str, near: list[str] | None = None) -> dict | None:
     """The CREATE TABLE (and its indexes) the repository runs for an SQLite table, comments dropped. A statement the code
-    labels SQLite wins over an unlabelled one, then the one nearest the statements that read the table (`near`: their
-    files; two stores of one repository can each have a table of that name), code outside tests over tests, the longest
+    defines outside tests wins over a fixture, then explicit SQLite over unlabelled, then proximity to readers
+    (`near`: their files; two stores of one repository can each have a table of that name), the longest
     over shorter copies; a statement SQLite itself does not accept is passed over. Without one, a definition written
     from the inventory's columns (`inferred`)."""
     import sqlite3
+    from . import sqlite_migrations
+    from .discover.schema import is_down_migration, superseded
     want = _bare(name)
+    table = next((t for t in (inventory or {}).get("tables") or [] if _bare(t["name"]) == want and not t.get("engine")), None)
     found: list[tuple[tuple, str, dict]] = []
     indexes: dict[str, str] = {}
     alters: list[str] = []
+    migrations: dict[str, list] = {}
     for s in (inventory or {}).get("call_sites") or []:
         if s.get("statement") not in ("ddl", "other", "unknown") or not _fits_engine(s, "sqlite"):
             continue
+        if table and superseded(table.get("schema_source"), (table.get("defined_at") or [""])[0], s.get("file") or ""):
+            continue
+        if is_down_migration(s.get("file") or ""):
+            continue
+        test = s.get("is_test") or s.get("role") == "test"
+        group = None if test else sqlite_migrations.group(s)
         for stmt in _statements(s):
+            if group is not None:
+                migrations.setdefault(group, []).append((f"{s['file']}:{s.get('line', 0)}", stmt))
             m = CREATE_TABLE.match(stmt)
             if m and _bare(m.group(1)) == want:
                 try:
                     sqlite3.connect(":memory:").execute(stmt)
                 except Exception:          # noqa: BLE001 - a statement SQLite rejects is not this table's SQLite definition
                     continue
-                found.append(((s.get("engine") == "sqlite", _nearness(s.get("file") or "", near or []), not s.get("is_test"), len(stmt)), stmt, s))
+                found.append(((not test, s.get("engine") == "sqlite", _nearness(s.get("file") or "", near or []), len(stmt)), stmt, s))
                 continue
+            if test:
+                continue  # test-only indexes and alterations must not modify the application's schema
             m = CREATE_INDEX.match(stmt)
             if m and _bare(m.group(2)) == want and s.get("engine") == "sqlite":
                 indexes.setdefault(_bare(m.group(1)), stmt)
@@ -105,18 +120,35 @@ def sqlite_definition(inventory: dict, name: str, near: list[str] | None = None)
             m = ALTER_ADD.match(stmt)
             if m and _bare(m.group(1)) == want and s.get("engine") == "sqlite":
                 alters.append(stmt)
-    table = next((t for t in (inventory or {}).get("tables") or [] if _bare(t["name"]) == want and not t.get("engine")), None)
     for ix in (table or {}).get("indexes") or []:
         if ix.get("name") and ix.get("columns") and not ix.get("primary") and _bare(ix["name"]) not in indexes \
                 and not predicate_unknown(ix):
+            cols = [_pg_ident(c) for c in ix["columns"]] if table.get("schema_source") == "declaration" else ix["columns"]
             indexes[_bare(ix["name"])] = (f"CREATE {'UNIQUE ' if ix.get('unique') else ''}INDEX \"{ix['name']}\" ON \"{want}\" "
-                                          f"({', '.join(ix['columns'])})" + (f" WHERE {ix['where']}" if ix.get("where") else ""))
+                                          f"({', '.join(cols)})" + (f" WHERE {ix['where']}" if ix.get("where") else ""))
+    fixture = False
+    if table and not table.get("test_only") and table.get("schema_source") != "test_fixtures" and table.get("columns"):
+        found = [entry for entry in found if entry[0][0]]
+    sqlite_migrations.reconcile(migrations)
+    if migrations and not any(entry[0][0] for entry in found):
+        # A rename may introduce the requested name without any CREATE under that name.
+        for folder in sorted(migrations, key=lambda d: -_nearness(d + "/", near or [])):
+            _, current = sqlite_migrations.current(migrations[folder], want)
+            if current:
+                return current
     if found:
         found.sort(key=lambda f: f[0], reverse=True)
-        _, stmt, site = found[0]
+        score, stmt, site = found[0]
+        group = sqlite_migrations.group(site)
+        if group is not None and group in migrations:
+            known, current = sqlite_migrations.current(migrations[group], want)
+            if known:
+                return current
+        fixture = not score[0]
         where = f"{site.get('file')}:{site.get('line')}"
-        inferred = False
+        inferred = fixture
     elif table and table.get("columns"):
+        fixture = table.get("test_only") or table.get("schema_source") == "test_fixtures"
         # a type SQLite cannot parse (a language's own spelling, `time.Time`, `[]string`) is built as text, never a failed table
         cols = [f'"{c["name"]}" {c.get("type") if re.fullmatch(r"[A-Za-z][\w ]*(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?", c.get("type") or "") else "TEXT" if c.get("type") else ""}'.rstrip()
                 for c in table["columns"]]
@@ -126,6 +158,8 @@ def sqlite_definition(inventory: dict, name: str, near: list[str] | None = None)
         if one is not None:
             # one integer key: the rowid, as an ORM builds it on SQLite (only the exact `INTEGER PRIMARY KEY` is)
             cols[one], pk = f'"{table["columns"][one]["name"]}" INTEGER PRIMARY KEY', ""
+        elif pk and table.get("schema_source") == "declaration":
+            pk = _pg_ident(pk)
         stmt = f'CREATE TABLE "{want}" (\n  ' + ",\n  ".join(cols) + (f",\n  PRIMARY KEY ({pk})" if pk else "") + "\n)"
         where = (table.get("defined_at") or [""])[0]
         inferred = True
@@ -134,7 +168,8 @@ def sqlite_definition(inventory: dict, name: str, near: list[str] | None = None)
     # an ALTER TABLE that adds a column the CREATE TABLE lacks: run after it, so a statement naming the column builds
     script = ";\n".join([stmt] + alters + list(indexes.values()))
     return {"name": want, "create_sql": script, "inferred": inferred, "source": "repository",
-            "basis": f"Written by CodeCop from the repository's definition at {where}" + (" (columns only)" if inferred else "") + "."}
+            "basis": f"Written by CodeCop from the repository's definition at {where}" +
+                     (" (test fixture)" if fixture else " (columns only)" if inferred else "") + "."}
 
 
 PG_TYPE_OF = [
@@ -197,6 +232,47 @@ def _filled_default(pg: str, key: bool) -> str:
     return " DEFAULT current_date" if pg == "date" else ""
 
 
+def _postgres_sibling(inventory: dict, table: dict) -> dict:
+    """A project may ship parallel mysql/, postgres/ and sqlite/ migrations.
+    The merged inventory keeps one column list. If another dialect won, rebuild
+    from the matching PostgreSQL migration tree, including its own indexes."""
+    from .discover import schema
+
+    paths = [d.rsplit(":", 1)[0] for d in table.get("defined_at") or []]
+    if len(paths) < 2:
+        return table
+    # Require sibling dialect directories. A similarly named table from an
+    # unrelated service is not a replacement for this one.
+    source = re.match(r"^((?:.*/)?)(?:mysql|sqlite3?)/", paths[0], re.I)
+    if not source:
+        return table
+    sibling = re.compile(re.escape(source[1]) + r"(?i:postgres(?:ql)?|pg)/")
+    pg_dirs = {m[0] for path in paths if (m := sibling.match(path))}
+    if len(pg_dirs) != 1:
+        return table
+    folder = pg_dirs.pop()
+    found, indexes, added, dropped = [], [], [], []
+    for site in inventory.get("call_sites") or []:
+        rel = site.get("file") or ""
+        if site.get("statement") != "ddl" or site.get("is_test") or not rel.startswith(folder) or schema.is_down_migration(rel):
+            continue
+        sql = site.get("sql") or ""
+        if rel in paths and re.search(r"\bCREATE\b", sql, re.I):
+            for candidate in schema.find_tables(rel, sql):
+                if candidate.name != table["name"] or candidate.engine:
+                    continue
+                start = int(site.get("line") or 1) - 1
+                candidate.defined_at = [f"{rel}:{int(loc.rsplit(':', 1)[1]) + start}" for loc in candidate.defined_at]
+                found.append(candidate)
+        if "INDEX" in sql.upper():
+            indexes.extend(schema.find_indexes(rel, sql))
+            dropped.extend(schema.find_dropped_indexes(rel, sql))
+        if "ALTER" in sql.upper():
+            added.extend(schema.find_added_columns(rel, sql))
+    merged = schema.merge_tables(found, indexes=indexes, added=added, dropped=dropped)
+    return merged[0].to_dict() if len(merged) == 1 and merged[0].columns else table
+
+
 def postgres_definition(inventory: dict, name: str, cfg: dict | None = None) -> dict | None:
     """A CREATE TABLE PostgreSQL builds for a table the repository defines (its models, Prisma schema or migrations,
     as discover recorded them in `tables`), written by CodeCop for a loop's statements when no ranked candidate reads the
@@ -211,6 +287,7 @@ def postgres_definition(inventory: dict, name: str, cfg: dict | None = None) -> 
              None) or _schema_tables(inventory).get(want)
     if t is None or not t.get("columns") or t.get("engine"):
         return None
+    t = _postgres_sibling(inventory, t)
     # as the statement names it: `auth.users` is built in its schema, `"LiteLLM_TeamTable"` keeps its case
     exact = ".".join(re.sub(r'[`"\[\]]', "", name).split(".")[-2:])
     pk = [c.strip().strip('"`') for c in re.split(r"\s*,\s*", t.get("primary_key") or "") if c.strip()]
@@ -277,6 +354,8 @@ def literals_by_column(inventory: dict, table: str, engine: str) -> dict[str, li
     out: dict[str, list[str]] = {}
     want = _bare(table)
     for s in (inventory or {}).get("call_sites") or []:
+        if s.get("is_test") or s.get("role") == "test":
+            continue
         if (s.get("engine") or "") != engine or want not in {_bare(t) for t in s.get("tables") or []}:
             continue
         for m in LITERAL.finditer(s.get("sql") or ""):
@@ -319,12 +398,43 @@ def column_spec_sqlite(col: str, declared: str, rows: int, *, rowid: bool, liter
     return spec
 
 
+def _expand_composite_keys(specs: list[dict], inventory: dict, name: str, rows: int) -> None:
+    """Two literal filters do not mean that their product can populate a composite unique index.
+    Let a name-like key take other values too, retaining the observed names for matching queries."""
+    if rows <= 1 or sum(s.get("kind") == "categorical" for s in specs) < 2:
+        return
+    table = next((t for t in (inventory or {}).get("tables") or [] if t["name"] == name and not t.get("engine")), {})
+    by_name = {s["name"]: s for s in specs}
+    for ix in table.get("indexes") or []:
+        names = ix.get("columns") or []
+        if len(names) < 2 or not ix.get("unique") or ix.get("partial") or ix.get("where"):
+            continue
+        keys = [by_name.get(c, {}) for c in names]
+        if not all(s.get("kind") == "categorical" for s in keys):
+            continue
+        if prod(len(s["values"]) for s in keys) >= rows:
+            continue
+        for key in reversed(keys):
+            if not NAMEISH.search(key["name"]) or key["values"][-1]["value"] != key["name"] + "-other":
+                continue
+            pinned = [{"value": v["value"], "share": 1 / rows} for v in key.pop("values")[:-1]]
+            key.update(kind="key", distinct=rows, distribution="uniform", pinned=pinned,
+                       source="schema only: varied to populate a composite unique key, including values from code")
+            break
+
+
 def schema_profile(d: dict, inventory: dict, engine: str, cfg: dict) -> dict:
     """A data profile for one table from its definition alone: no agent, no sample."""
     from .rank import _columns
     rows = int(cfg["schema_rows"])
     got = _columns(d.get("create_sql") or "", d.get("name") or "")
     literals = literals_by_column(inventory, d["name"], engine)
+    if engine == "sqlite":
+        from . import sqlite_json
+        documents = sqlite_json.columns(inventory, _bare(d["name"]))
+        if not got:
+            from .definitions import fts5_columns
+            got = (0, {name: f"{name} TEXT" for name in fts5_columns(d)})
     specs = []
     for col, text in (got[1] if got else {}).items():
         words = text.split()
@@ -333,8 +443,15 @@ def schema_profile(d: dict, inventory: dict, engine: str, cfg: dict) -> dict:
             col.lower() in {c.lower() for c in d.get("unique_columns") or []}      # a unique index of the schema: one row per value
         if re.search(r"\bGENERATED\b|\bAS\s*\(", text, re.I) and not re.search(r"\bGENERATED\s+BY\s+DEFAULT\s+AS\s+IDENTITY\b", text, re.I):
             continue        # computed by the database; a by-default identity key is generated like any key (the code's `id = 1` finds it)
+        if engine == "sqlite" and not rowid and (col.lower() in documents or re.match(r"^JSONB?\b", declared, re.I)):
+            values = sqlite_json.samples(literals.get(col.lower(), [])[:cfg["max_literal_values"]], documents.get(col.lower(), False))
+            specs.append(dict(name=col, kind="categorical", values=values, confidence="low", evidence="inferred",
+                              source="schema only: JSON declaration or JSON function input, synthetic document contents"))
+            continue
         specs.append(column_spec_sqlite(col, declared, rows, rowid=rowid, literals=literals.get(col.lower()), cfg=cfg)
                      if engine == "sqlite" else _known_spec(_generic_spec(col, declared, rows, rowid), d, inventory, engine))
+    if engine == "sqlite":
+        _expand_composite_keys(specs, inventory, d["name"], rows)
     # the partition key's columns (but its time) get a few values together (loadfit.per_column), not one per row or
     # nearly: a table partitioned by two uuids and the day made one partition, and one part, per row
     from .loadfit import partition_columns, per_column

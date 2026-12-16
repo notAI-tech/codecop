@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 from .. import budget, verdicts
+from ..agent import AgentError
 from .join import repo_of, split_route, template, tidy
 from .model import Map
 
@@ -77,7 +78,13 @@ def run(m: Map, roots: dict[str, Path], runner, answers: verdicts.Answers | None
             runner.tell(STEP, len(items))
         except AttributeError:
             pass
-        res = runner.run(text, SCHEMA, next(iter(roots.values())), model="sonnet", max_budget_usd=1.0, timeout_s=600)
+        try:
+            res = runner.run(text, SCHEMA, next(iter(roots.values())), model="sonnet", max_budget_usd=1.0, timeout_s=600)
+        except AgentError as exc:
+            # This is the last step before saving the map. Leave the routes open for a retry.
+            stats["unreviewed"] = len(items)
+            log(f"Cross-repository routes left for review: {len(items)} ({str(exc)[:120]})")
+            return stats
         out = res.output or {}
         stats["calls"] += 1
         stats["cost_usd"] += res.cost_usd

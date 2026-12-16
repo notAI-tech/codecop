@@ -190,7 +190,7 @@ def public(rec: dict) -> dict:
     for key, p in sorted((rec.get("parked") or {}).items(), key=lambda kv: (kv[1].get("name", ""), kv[1].get("rows", 0))):
         # another size of a table the same scans load (the baseline pass and the proof use different row counts)
         tables.append({"name": p.get("name", ""), "rows": int(p.get("rows") or 0), "bytes": int(p.get("bytes") or 0),
-                       "key": short_key(key), "target_rows": _planned(p.get("entry") or {}) or None, "reused": False,
+                       "key": short_key(key), "target_rows": _planned(p.get("entry") or {}) or None, "reused": bool(p.get("reused")),
                        "other_size": True})
     held = {t["name"] for t in tables}
     for name, f in sorted(fill.items()):
@@ -1050,6 +1050,10 @@ def finish(sb, log=lambda msg: None, unsealed: str = "") -> dict | None:
             return rec
         return None
     rec.update(_fill_record(att))       # sealed: the saved copy holds what this run filled
+    saved_sizes = (att.saved or {}).get("parked") or {}
+    rec["parked"] = {key: {**{k: v for k, v in p.items() if k != "this_run"},
+                            "reused": p["name"] in att.reused and key in saved_sizes}
+                     for key, p in used_parked.items()}
     if not changed:
         rec.update(state="sealed", changed=False)
         rec["tables"] = {n: {**t, "reused": True} for n, t in ((att.saved or {}).get("tables") or {}).items()}
@@ -1077,7 +1081,6 @@ def finish(sb, log=lambda msg: None, unsealed: str = "") -> dict | None:
     # a clean stop: the server writes everything out; the volume is then a consistent copy of its files
     _rt(att.runtime, "stop", "-t", "120", sb.name, timeout=300)
     size = volume_bytes(att.runtime, att.volume, att.image)
-    rec["parked"] = {k: {kk: vv for kk, vv in p.items() if kk != "this_run"} for k, p in used_parked.items()}
     rec.update(state="sealed", state_reason="", sealed_at=now_iso(), size_bytes=size, tables=tables, table_state=state,
                global_state=global_state, changed=True, dropped_at_seal=dropped[:200],
                created={"at": now_iso(), "by": "scan", **CONTEXT["scan"], "tool_version": _tool_version()})

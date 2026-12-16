@@ -104,7 +104,7 @@ async function startHarness(h) {
   const app = job.app, root = job.root;
   const dir = path.join(app, '.codecop-harness');
   fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(path.join(dir, 'stubs'), { recursive: true });
-  const stubs = { ...STUBS, ...(h.stubs || {}) };
+  const stubs = h.no_stubs ? {} : { ...STUBS, ...(h.stubs || {}) };
   const alias = [];
   for (const [mod, code] of Object.entries(stubs)) {
     const f = path.join(dir, 'stubs', mod.replace(/[^A-Za-z0-9]+/g, '_') + '.jsx'); fs.writeFileSync(f, code);

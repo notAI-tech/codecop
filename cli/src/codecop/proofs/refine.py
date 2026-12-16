@@ -69,7 +69,7 @@ At most {most} checks will be handed to the author. Your job is to choose them: 
 - SELECT at most {most} candidates (fewer, or none, if fewer are worth asking). Prefer the ones where the code really does what the candidate suspects at a size or on a path that matters.
 - A candidate with "kept" is backed by the tool's own analysis or measurement (the reason is in "kept"): KEEP it. You may sharpen it and order it; do not drop it.
 - DROP the rest that are not worth asking; give a one-line reason for each dropped candidate among the first 15. Drop only what you have read and found not worth asking.
-- SHARPEN each candidate you keep into one pointed question about this code, with the file:line it is about (a concrete size where you can). Keep its id (cid), its kind and its answer form: a pattern check stays a question about one text the pattern must match, one near miss it must not match, and how long it takes on a long near miss; a time-limit check stays about what bounds the wait; an event-loop check about work on the loop; a per-item check about calls per item; a long-run check about what is kept when the time limit hits.
+- SHARPEN each candidate you keep into one pointed question about this code, with the file:line it is about (a concrete size where you can). Keep its id (cid), its kind and its answer form: a pattern check stays a question about one text the pattern must match, one near miss it must not match, and how long it takes on a long near miss; a time-limit check stays about what bounds the wait; an event-loop check about work on the loop; a per-item check about calls per item; a long-run check about what is kept when the time limit hits; a state-kept check about how many entries are added per second and how long each stays; a key-lifetime check about where a key's lifetime is set and renewed (at most one key-lifetime check a change).
 - You may NOT add checks of your own, and you may not move a check to a different subject than the candidate's (same file, same kind of question).
 Do not fix anything and do not tell the author what the answer is; ask.
 
@@ -342,6 +342,20 @@ def _diff(root: Path, ch: dict) -> tuple[str, str]:
     return stat + "\n\n" + full[:DIFF_CHARS], note
 
 
+def pick_cap(root: Path, ch: dict, st: dict) -> float:
+    """What the picks of this change may spend: [prove] agent_pick_max_usd for a change of ordinary size, more in step
+    with the size of its diff (caps.scaled)."""
+    from .. import caps
+    base = float(st.get("agent_pick_max_usd", 2.0))
+    if not base or not ch.get("base"):
+        return base
+    try:
+        size = len(_diff_whole(root, ch)[1])
+    except Exception:       # noqa: BLE001 -- no diff to size: the setting as it is
+        return base
+    return caps.scaled(base, size)
+
+
 def filter_extra(cap: float, files: int) -> float:
     """What a large change adds to the cap for its filter pass: FILTER_FILE_USD for each file that touches filters
     past FILTER_LARGE, up to twice the cap, never past FILTER_MOST_USD a change."""
@@ -371,19 +385,27 @@ def ask_agent(root: Path, ch: dict, cands: list[dict], st: dict, runner=None, mo
     runner.repo_only = True     # its reads stay inside the repository (agent.ClaudeRunner: a read outside it is refused)
     out_dir = store._ready(root) / "refine"
     out_dir.mkdir(exist_ok=True)
-    settings = dict(budget.agent_settings(None))
-    turn = float(settings.get("turn_usd") or 0.0)
-    settings["min_call_usd"] = min(float(settings.get("min_call_usd") or 0.5), cap)
-    run = budget.Run(out_dir, cap + turn, settings=settings, billing=budget.billing_mode(runner), run_id=f"check-again-{store.now()}")
-    wrapped = run.wrap(runner, step="check_again")
-    try:
-        res = wrapped.run(prompt, SCHEMA, Path(root), max_budget_usd=cap, timeout_s=timeout)
-    except Exception as e:      # noqa: BLE001 -- the agent's trouble is said; the mechanical order stands in
-        return {"error": f"{type(e).__name__}: {str(e)[:200]}", "cost_usd": round(float(getattr(e, "cost_usd", 0.0) or run.spent or 0.0), 4),
-                "seconds": round(time.monotonic() - t0, 1)}
+    from .. import caps
+    held: dict = {}
+
+    def once(usd: float) -> dict:
+        settings = dict(budget.agent_settings(None))
+        turn = float(settings.get("turn_usd") or 0.0)
+        settings["min_call_usd"] = min(float(settings.get("min_call_usd") or 0.5), usd)
+        run = budget.Run(out_dir, usd + turn, settings=settings, billing=budget.billing_mode(runner), run_id=f"check-again-{store.now()}")
+        try:
+            held["res"] = run.wrap(runner, step="check_again").run(prompt, SCHEMA, Path(root), max_budget_usd=usd, timeout_s=timeout)
+        except Exception as e:      # noqa: BLE001 -- the agent's trouble is said; the mechanical order stands in
+            return {"error": f"{type(e).__name__}: {str(e)[:200]}", "cost_usd": round(float(getattr(e, "cost_usd", 0.0) or run.spent or 0.0), 4),
+                    "seconds": round(time.monotonic() - t0, 1)}
+        return {"cost_usd": round(float(held["res"].cost_usd or 0.0), 4)}
+    tried = caps.topped(once, cap)      # out of money: once more with more
+    if "error" in tried:
+        return tried
+    res = held["res"]
     got = validate(res.output, cands, most, AG.rules.SOURCE_MODEL if who_of(st) == "model" else AG.SOURCE_AGENT)
-    cost = round(float(res.cost_usd or 0.0), 4)
-    secs = round(float(res.duration_s or (time.monotonic() - t0)), 1)
+    cost = float(tried["cost_usd"])
+    secs = round(time.monotonic() - t0, 1)
     if got is None:
         return {"error": "the agent's answer did not read as asks of the list", "cost_usd": cost, "seconds": secs}
     return {"rows": got[0], "dropped": got[1], "cost_usd": cost, "seconds": secs, "model": res.model}
@@ -401,16 +423,21 @@ def _agent_call(root: Path, st: dict, runner, prompt: str, schema: dict, cap: fl
     runner.repo_only = True
     out_dir = store._ready(root) / "refine"
     out_dir.mkdir(exist_ok=True)
-    settings = dict(budget.agent_settings(None))
-    turn = float(settings.get("turn_usd") or 0.0)
-    settings["min_call_usd"] = min(float(settings.get("min_call_usd") or 0.5), cap)
-    run = budget.Run(out_dir, cap + turn, settings=settings, billing=budget.billing_mode(runner), run_id=f"{step}-{store.now()}")
-    try:
-        res = run.wrap(runner, step=step).run(prompt, schema, Path(root), max_budget_usd=cap, timeout_s=int(st.get("agent_pick_timeout_s", 180)) * slow)
-    except Exception as e:      # noqa: BLE001 -- said; nothing is asked
-        return {"error": f"{type(e).__name__}: {str(e)[:200]}", "cost_usd": round(float(getattr(e, "cost_usd", 0.0) or run.spent or 0.0), 4),
-                "seconds": round(time.monotonic() - t0, 1)}
-    return {"output": res.output, "cost_usd": round(float(res.cost_usd or 0.0), 4), "seconds": round(float(res.duration_s or (time.monotonic() - t0)), 1)}
+    from .. import caps
+
+    def once(usd: float) -> dict:
+        t1 = time.monotonic()
+        settings = dict(budget.agent_settings(None))
+        turn = float(settings.get("turn_usd") or 0.0)
+        settings["min_call_usd"] = min(float(settings.get("min_call_usd") or 0.5), usd)
+        run = budget.Run(out_dir, usd + turn, settings=settings, billing=budget.billing_mode(runner), run_id=f"{step}-{store.now()}")
+        try:
+            res = run.wrap(runner, step=step).run(prompt, schema, Path(root), max_budget_usd=usd, timeout_s=int(st.get("agent_pick_timeout_s", 180)) * slow)
+        except Exception as e:      # noqa: BLE001 -- said; nothing is asked
+            return {"error": f"{type(e).__name__}: {str(e)[:200]}", "cost_usd": round(float(getattr(e, "cost_usd", 0.0) or run.spent or 0.0), 4),
+                    "seconds": round(time.monotonic() - t1, 1)}
+        return {"output": res.output, "cost_usd": round(float(res.cost_usd or 0.0), 4), "seconds": round(float(res.duration_s or (time.monotonic() - t1)), 1)}
+    return caps.topped(once, cap)      # out of money: once more with more
 
 
 def _commit_words(root: Path, ch: dict) -> str:
@@ -529,7 +556,8 @@ def filter_pass(root: Path, ch: dict, st: dict, runner, cap: float, source: str,
 
 
 KEEP = ("id", "check", "file", "line", "where", "symbol", "ask", "rule_ask", "why", "cost", "evidence", "score", "tier", "fingerprint", "slot",
-        "source", "sharp_why", "pattern", "kept", "rank", "enters", "no_flag", "case_kind", "anchor", "input", "does", "should", "run")
+        "source", "sharp_why", "pattern", "kept", "rank", "enters", "no_flag", "case_kind", "anchor", "input", "does", "should", "run", "retain", "keys",
+        "pick_only")
 
 
 def _kept(r: dict) -> dict:
@@ -576,7 +604,7 @@ def pick(root: Path, ch: dict, cands: list[dict], st: dict, *, allow_agent: bool
     fallback?, gone}."""
     most = int(st.get("check_again_max", 5))
     max_picks = int(st.get("agent_pick_max_passes", 6))
-    max_usd = float(st.get("agent_pick_max_usd", 2.0))
+    max_usd = pick_cap(root, ch, st)
     min_score = int(st.get("check_min_score", 5))
     mode, why = mode_of(st)
     who = who_of(st)
@@ -606,7 +634,10 @@ def pick(root: Path, ch: dict, cands: list[dict], st: dict, *, allow_agent: bool
     fl = p.get("filters") if isinstance(p.get("filters"), dict) else {}
     ran_agent, save, cost_now = False, False, 0.0
     left_usd = round(max_usd - float(p["spent"]), 4)
-    if mode == "agent" and allow_agent and not fl.get("done"):
+    from .. import agent
+    provider = getattr(runner, "name", None) or agent.agent_name()
+    retry = fl.get("note") and fl.get("provider") != provider
+    if mode == "agent" and allow_agent and (not fl.get("done") or retry):
         from . import casepass as CP
         fm, cg = AG.filter_map(root, ch, st), CP.case_gate(root, ch, st)
         if fm["on"]:
@@ -618,7 +649,7 @@ def pick(root: Path, ch: dict, cands: list[dict], st: dict, *, allow_agent: bool
                   # "Could be smaller" items of the same call (kinds/smaller/unneeded.py): hints, never rows
                   **({"unneeded": got["unneeded"]} if got.get("unneeded") else {}),
                   **({"unneeded_dropped": got["unneeded_dropped"]} if got.get("unneeded_dropped") else {}),
-                  **({"note": got["error"][:200]} if got.get("error") else {}), **({"unread": got["unread"]} if got.get("unread") else {})}
+                  **({"note": got["error"][:200], "provider": provider} if got.get("error") else {}), **({"unread": got["unread"]} if got.get("unread") else {})}
             p["filters"] = fl
             if got["passes"]:
                 ran_agent = True
@@ -676,6 +707,7 @@ def pick(root: Path, ch: dict, cands: list[dict], st: dict, *, allow_agent: bool
                                  + (f"{max_picks} picks a change" if p["picks"] >= max_picks else f"[prove] agent_pick_max_usd = ${max_usd:.2f} spent") + ")")
             picked = [_row(c, AG.SOURCE_RULE) for c in AG.pick_mechanical(new, free, min_score)]
             save = True
+        picked = one_a_change(rows, picked)
         rows += picked
         if save:
             p["shown"] = list(p["shown"]) + [_kept(r) for r in picked]
@@ -694,8 +726,22 @@ def pick(root: Path, ch: dict, cands: list[dict], st: dict, *, allow_agent: bool
            "of": len(cands) + len(fl.get("rows") or []), "filter_passes": int(fl.get("passes") or 0),
            "dropped": list(p.get("dropped") or []), "gone": sum(1 for r in rows if r.get("gone")),
            "unneeded": list(fl.get("unneeded") or [])}
+    if fl.get("note"):
+        out["review_incomplete"] = True
     if p.get("fallback"):
         out["fallback"] = p["fallback"]
+    return out
+
+
+def one_a_change(rows: list[dict], picked: list[dict]) -> list[dict]:
+    """`picked` without a second question of a kind a change is asked once (rules.ONE_A_CHANGE), counting `rows`."""
+    have = {r.get("check") for r in rows if not r.get("gone")}
+    out = []
+    for r in picked:
+        if r.get("check") in AG.rules.ONE_A_CHANGE and r.get("check") in have:
+            continue
+        have.add(r.get("check"))
+        out.append(r)
     return out
 
 

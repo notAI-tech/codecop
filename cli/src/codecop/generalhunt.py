@@ -19,7 +19,7 @@ from pathlib import Path
 from . import budget
 
 FILE = "hunt_general.json"
-PROMPT_VERSION = "hunt-general-1"
+PROMPT_VERSION = "hunt-general-5"
 SETTINGS = {
     "general": True,                    # every paid scan reads the code for general leads once, in a pass of its own
     "general_tier": "opus",             # a cheaper tier reads too: it missed leads the best tier's proofs and reviews kept
@@ -63,6 +63,11 @@ SCHEMA = {"type": "object", "properties": {
         "confidence": {"type": "string", "enum": ["high", "medium", "low"]}},
         "required": ["id", "vertical", "title", "why", "matters", "confidence"]}},
     "not_read": {"type": "string"}}, "required": ["leads"]}
+# Keep the paired observations ephemeral. Only the usual cited leads pass through clean() to the prover.
+_COMPARISONS = {"type": "array", "items": {"type": "string"}, "maxItems": 5,
+                "description": "Up to five single-line pairs of inputs and predicted outputs, with a file:line for each contract tested by inspection."}
+CHANGE_SCHEMA = {**SCHEMA, "properties": {"comparisons": _COMPARISONS, **SCHEMA["properties"]},
+                 "required": ["comparisons", *SCHEMA["required"]]}
 LOCS = ("function_at", "act_at", "entry_point", "pinned_by_test")
 
 budget.register_queue_kind("hunt_general", step="hunt_general", label="code read for general leads", next_step="ask_agent_to_hunt",
@@ -123,7 +128,7 @@ def queue_items(out_dir: Path, st: dict) -> list[dict]:
     if not on(st) or answered(out_dir):
         return []
     return [budget.item("hunt_general", "hunt_general", label="read the code for general leads", path=True, score=9.5,
-                        units=max(int(st["general_passes"]), 1), why="logic, outside APIs, swallowed errors, caches, blocking calls")]
+                        units=max(int(st["general_passes"]), 1), why="freehand review, past mistakes, logic, outside APIs, swallowed errors, caches, blocking calls")]
 
 
 def smaller(st: dict, usd: float, per_pass: tuple | None = None) -> dict:
@@ -136,9 +141,11 @@ def smaller(st: dict, usd: float, per_pass: tuple | None = None) -> dict:
             "general_max_leads": max(int(int(st["general_max_leads"]) * share), 3)}
 
 
-def prompt(st: dict) -> str:
+def prompt(st: dict, *, change: bool = False) -> str:
     from .rank import load_prompt
-    return load_prompt("hunt_general").replace("{tool_calls}", str(int(st["general_tool_calls"]))) \
+    rules, change_review, whole_review, fields = load_prompt("hunt_general").split("<!-- section -->")
+    text = rules + (change_review if change else whole_review) + fields
+    return text.replace("{tool_calls}", str(int(st["general_tool_calls"]))) \
         .replace("{max_leads}", str(int(st["general_max_leads"])))
 
 
@@ -172,14 +179,18 @@ def clean(output: dict, root: Path, cap: int) -> tuple[list[dict], int]:
 
 
 def merge(passes: list[list[dict]], window: int) -> list[dict]:
-    """The general passes' leads, one per site (the act line, else the function line), numbered G1, G2, ..."""
+    """Keep separate defects at one site. Like checklist.twins, require a matching description as well as proximity."""
     from .hunt import _split
+
+    def site(lead):
+        return _split(lead.get("act_at") or lead.get("function_at") or lead.get("entry_point") or "")
+
     out: list[dict] = []
     for n, leads in enumerate(passes, 1):
         for ld in leads:
-            f, a = _split(ld.get("act_at") or ld.get("function_at") or ld.get("entry_point") or "")
-            same = next((k for k in out if f and _split(k.get("act_at") or k.get("function_at") or k.get("entry_point") or "")[0] == f
-                         and abs(_split(k.get("act_at") or k.get("function_at") or k.get("entry_point") or "")[1] - a) <= window), None)
+            f, a = site(ld)
+            same = next((k for k in out if f and site(k)[0] == f and abs(site(k)[1] - a) <= window
+                         and (k.get("title") == ld.get("title") or _overlap(k, ld) >= SAME_WORDS)), None)
             if same is not None:
                 same["passes"] = sorted(set(same.get("passes") or []) | {n})
                 continue
@@ -193,12 +204,34 @@ def ask(root: Path, out_dir: Path, runner, st: dict, log=None, files=None) -> di
     """The general passes (through the runner given: the run's BudgetRunner in a scan), all within general_budget_usd;
     writes hunt_general.json and joins the leads to hunt.json. A pass that fails after an earlier one keeps what was answered.
     `files`: one reading pass after the planned ones over these files (readmore.py); its leads are added to the stored ones."""
-    from . import hunt, huntplan, huntscope, proofdeps
+    from . import history, hunt, huntplan, huntscope, proofdeps
     say = log or (lambda t: None)
     if files is not None:
         st = {**st, "general_passes": 1}
     cap = float(st["general_budget_usd"]) or None
     got, spent, dropped, models, turns, not_read, reads = [], 0.0, 0, [], 0, "", []
+    scope = huntscope.load(out_dir)
+    targets = list(scope.get("places") or {}) if scope is not None else None
+    if files is not None:
+        targets = [p for p in files if targets is None or p in targets]
+    cases = history.regression_cases(Path(root), out_dir, targets, places=scope["places"] if scope else None)
+    if cases:
+        say(f"Freehand review · {len(cases)} regression scenarios from past fixes")
+    change = scope is not None and scope.get("mode") != "path"
+    review = prompt(st, change=change) + history.regression_prompt(cases)
+    from . import scenario_memory, verification
+    review += verification.knowledge(Path(root), out_dir, targets or [])
+    review += scenario_memory.lessons(Path(root), targets)
+    review += verification.context(verification.prepare(Path(root)), next(iter(targets or []), ""))
+    review += ("\nFor stateful changes, trace one short sequence of real operations from a valid initial state. "
+               "Compare the final observable state with a nearby control and cite the contract. "
+               "For mutable collections, compare public views after a write, including inherited operators "
+               "and writes during an in-progress read. Check which operations the contract supports. "
+               "For event-driven code, compare equivalent state transitions via different paths. Check "
+               "which observers were already subscribed at each transition, including inside callbacks. "
+               "Keep findings in scope and concrete.\n")
+    schema = CHANGE_SCHEMA if change else SCHEMA
+    scope_prompt = huntscope.prompt(out_dir)
     plan_meta: dict = {}
     for n in range(max(int(st["general_passes"]), 1)):
         left = None if cap is None else round(cap - spent, 4)
@@ -211,7 +244,7 @@ def ask(root: Path, out_dir: Path, runner, st: dict, log=None, files=None) -> di
                                             also_read={proofdeps._rel(Path(root), str(p)) for p in reads}, files=files)
         plan_meta = plan_meta or meta
         try:
-            result = runner.run(prompt(st) + huntscope.prompt(out_dir) + plan_text, SCHEMA, Path(root), model=st["general_tier"] or None,
+            result = runner.run(review + plan_text + scope_prompt, schema, Path(root), model=st["general_tier"] or None,
                                 max_budget_usd=left)
         except Exception:
             if not got:
@@ -233,7 +266,7 @@ def ask(root: Path, out_dir: Path, runner, st: dict, log=None, files=None) -> di
         attach(out_dir)
         say(f"general hunt: {doc['more'][-1]['leads']} new lead(s) from a pass over {len(files)} unread file(s), est. ${spent:.2f}")
         return doc
-    doc = {"schema_version": 1, "generated_at": hunt.now(), "source": "agent", "prompt_version": PROMPT_VERSION,
+    doc = {"schema_version": 1, "generated_at": hunt.now(), "source": "agent", "prompt_version": PROMPT_VERSION, "regression_cases": len(cases),
            "commit": hunt.commit_of(out_dir), "model": ", ".join(dict.fromkeys(m for m in models if m)), "passes": len(got),
            "scope_key": huntscope.key(out_dir), "cost_usd": round(spent, 4), "turns": turns, "dropped_uncited": dropped, "not_read": not_read, "leads": leads,
            "read_files": proofdeps.read_files(Path(root), reads), **({"plan": plan_meta} if plan_meta else {})}

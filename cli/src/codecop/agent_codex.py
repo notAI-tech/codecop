@@ -175,6 +175,8 @@ class CodexRunner(AgentRunner):
 
     def _call(self, prompt: str, schema: dict, cwd: Path, model: str, timeout_s: int) -> AgentResult:
         started = time.monotonic()
+        # Both subprocess cwd and codex --cd use this path. Resolve it once to avoid descending twice.
+        cwd = Path(cwd).resolve()
         with tempfile.TemporaryDirectory(prefix="codecop-codex-") as tmp:
             schema_file, last = Path(tmp) / "schema.json", Path(tmp) / "last.json"
             schema_file.write_text(json.dumps(strict_schema(schema)))
@@ -187,7 +189,7 @@ class CodexRunner(AgentRunner):
                    "-c", 'web_search="disabled"',
                    "--disable", "shell_tool",        # no commands: the three read-only tools below instead
                    "-c", "mcp_servers.codecop=" + toml_inline({
-                       "command": sys.executable, "args": ["-I", str(Path(__file__).with_name("agent_tools.py")), str(Path(cwd).resolve())],
+                       "command": sys.executable, "args": ["-I", str(Path(__file__).with_name("agent_tools.py")), str(cwd)],
                        "default_tools_approval_mode": "approve", "required": True, "supports_parallel_tool_calls": True}),
                    "--model", model, "--cd", str(cwd),
                    "--output-schema", str(schema_file), "--output-last-message", str(last)]

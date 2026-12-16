@@ -2177,7 +2177,28 @@ for a hosted repository: `POST /api/v1/orgs/{org}/runs/{run_id}/hunt/prove` with
 `console_prove_lead`, or Prove on the lead's row: a hosted scan in agent mode that proves that lead too (the runner passes
 CODECOP_PROVE_LEADS); a lead whose title differs in that scan's hunt is not proved.
 
-## 10d. The general hunt and its prover: the repository's own function, run as it is and fixed (every paid scan)
+## 10d. Finding and reproducing problems in application code
+
+`codecop init` and general review collect a bounded list of package manifests, test files, setup helpers and
+schema files. The index contains paths and possible declaration locations. Discovery runs no application code.
+On local scans, the checkout's setup record in `codecop.db` keeps the index. Review uses applicable project
+notes and previous scenarios as hints. The agent must check the current contract in the repository.
+
+For package checks, the prover receives relevant test paths, verified synthetic relationships when available,
+and the dependency group that previously ran on this target. It builds synthetic state through real APIs,
+then compares a trigger with a nearby control. Installation is separate from offline execution. Python, Node
+and Go package runs check target execution on repeated calls. See `target_execution` for the granularity
+of the check. A file-level check supports a weaker claim than a function-level check.
+
+Across local output directories, CodeCop keeps up to 64 package scenarios per checkout. The record includes
+the generated driver, cases and their citations. Keep the state directory private. Reuse requires a matching lead,
+execution level, package identity and source evidence. CodeCop reruns the scenario and asks for a new review if
+it observes a failure. Repair proposals and previous verdicts are excluded from replay. `--fresh` skips saved
+scenario reuse. Within a scan directory the existing proof cache can also reuse completed measurements.
+Hosted jobs do not read the local scenario store.
+
+A failure can be reproduced without proposing a repair. A repair gets a separate verdict after execution
+and independent review. Timing scenarios must account for the frozen clock in the Node sandbox.
 
 A second read-only pass (`generalhunt.py`, `prompts/hunt_general.md`), after the database hunt and apart from it (its own
 call, its own lead slots; the database pass's prompt and slots are unchanged), proposes general leads: `logic` (a wrong
@@ -2190,8 +2211,9 @@ behaviour it calls a bug says so (`pinned_by_test`).
 - `async_blocking` goes to the event-loop and calls kinds: a rule site at the lead's line is tagged and measured as the
   rule measures it; a lead no rule takes stays proposed, not measured, and is logged by library (`hunt_general.json`
   `misses`).
-- The others (Python, TypeScript, JavaScript and Go; a lead in another language, or one the hunt says nothing could run,
-  stays proposed, not measured) go to the general prover (`generalprove.py`). One read-only call
+- Python, TypeScript, JavaScript, Go, Rust and Java leads can go to the general prover (`generalprove.py`).
+  At the functions level, the prover first tries a real package. Rust and Java require that route.
+  For an extracted snippet in the other languages, one read-only call
   (`prompts/prove_general.md`) returns: the names to lift (`lift.py` or `lift_node.py`, followed across files),
   `stand_ins` (names a prelude defines instead, each citing the real definition), a `driver` with in-process fakes for
   outside calls, clock and storage, trigger cases with the intended output, control cases, and a fix as text
@@ -2290,11 +2312,33 @@ still not a verified win. A size nobody gave becomes an open question (`question
 
 Three levels; the lowest that can prove a finding is used and the proof says which (`proof.level`, shown "Proven by"):
 `replay` (CodeCop's harness calls the library on generated inputs; no line of the repository runs), `snippet` (lines
-lifted from the repository by `lift.py`, run by a CodeCop template), `function` (later). The setting `[exec] level` is
-`replay` | `snippets` (the default) | `functions`, from, highest first: `codecop scan --exec-level`, `CODECOP_EXEC_LEVEL`
+lifted from the repository by `lift.py`, run by a CodeCop template), `function` (real package or browser interaction). The setting `[exec] level` is
+`replay` | `snippets` | `functions` (the default), from, highest first: `codecop scan --exec-level`, `CODECOP_EXEC_LEVEL`
 (a hosted job: the console's Code execution settings), the user's own config (`codecop exec level`, or `[exec]` in the file
 `CODECOP_CONFIG` names), the default. A `codecop.toml` in the checkout can lower it (and lower the limits), never raise it,
 and never set the image, the runtime or the index. A fork pull request and a `prove` job are `replay`.
+
+**General code checks.** To limit verification to isolated snippets, use `codecop scan --exec-level snippets` for one scan
+or `codecop exec level snippets` to save that choice. CodeCop tries the actual package API with targeted trigger and control inputs. It can import
+Python, Node and Go packages and compile Rust libraries and Java classes with their declared dependencies. It does not run arbitrary repository test commands. For UI leads with installation
+enabled and a supported lockfile, it tries the application or a real React component in Chromium and records a
+screenshot and probe. The report distinguishes these routes from isolated tests and identifies stand-ins.
+A missing dependency or unavailable browser is an execution limitation, never evidence that a feature works.
+
+For package checks, CodeCop suggests nearby tests that exercise the target and asks the agent to adapt their setup
+with an ordinary control and one changed input. It rechecks test dependencies before reusing a scenario.
+Go commands and single-file generators explicitly referenced by Go generation directives can use a same-package
+test harness. CodeCop checks active files with the native build tool and never runs generation directives.
+
+At the functions level, a SQLite query scan can run up to eight selected Python unittest or pytest tests in the
+offline execution container to resolve dynamic table names and update assignments. This also applies to
+`--no-agent` scans. Use `--exec-level replay` to disable project execution. Only successful tests can contribute
+a representative statement. The trace keeps parameter types and omits bound values. The benchmark uses synthetic
+data. Observing a statement alone earns no measurement credit and creates no finding.
+
+A failure needs a measured mismatch, a repository contract and independent review. The report records
+`reproduced` and `repair_verified` separately. A proposed change must also pass the trigger cases, leave controls
+unchanged and survive review. A failed repair leaves the reproduced issue visible. The checkout stays unchanged.
 
 **Lifting** (`lift.py`, `ast` only): the wanted definitions and what they use, to `lift_max_depth` files away; standard
 library and third-party imports are kept as imports, a name from another repository module is lifted from that module's
@@ -2318,7 +2362,46 @@ one result line with the nonce: numbers, hashes and codes from fixed lists, chec
 the child counts network calls, writes outside `/work` and programs started; any network call or outside write refuses the
 run (`exec_refused`); the container's own limits enforce them regardless.
 
-**Packages**: before a run, the top-level packages the snippet imports are installed, wheels only (no install script runs),
+**Repository package dependencies.** At the functions level, CodeCop looks for a supported package and its enclosing
+workspace inside the selected repository. It stages declared siblings for npm, pnpm, Yarn, uv and Go workspaces
+(`go.work`). Source and manifest changes invalidate the package result. A large source archive travels in batches
+via a temporary read-only volume. The limits are 128 workspace members for those readers, 4,000 source files
+and 10 MiB of source per package check, subject to the configured input limit.
+Installation runs in a separate container. The package runs offline with the resulting volume mounted read-only.
+Local scans reuse the installation until the manifest, lock, image setting or registry changes. Hosted volumes
+belong to one job. Set `[exec] install = false` to skip package downloads. Installation failures appear in scan
+progress and `exec_audit.jsonl`. CodeCop still tries the code offline if the affected imports are unnecessary.
+
+* Python resolves a single wheel set from requirements (including nested files and constraints), pyproject,
+  Pipenv and static setup metadata. It uses unambiguous version pins from uv, Poetry, PDM and pylock files.
+  It does not enforce artifact hashes. Development groups are retried after a missing import.
+  Set `[exec] index_url` in your local CodeCop configuration for a private HTTPS index.
+* Node reads npm, pnpm or Yarn locks and installs the frozen dependency tree including development dependencies.
+  Without a lock it uses the declared package manager or npm and retries with development packages on a missing
+  import. Lifecycle scripts stay disabled. Use `CODECOP_NPMRC_FILE` locally or the console's private npm settings.
+* Go prefers vendored packages. Otherwise it downloads and verifies modules from `go.mod` and `go.sum`.
+  For a private proxy set `CODECOP_EXEC_GO_PROXY` locally to a single HTTPS endpoint serving all modules.
+  Scope `CODECOP_EXEC_GO_NOSUMDB` to the private module patterns that must avoid public checksum lookups.
+
+* Rust uses Cargo library targets, including multi-crate workspaces. A separate Cargo fetch reads manifests and
+  the lockfile and downloads crates.io dependencies. Build scripts and procedural macros run during the offline
+  build. The selected source must appear in the compiled library's dependency file. Binary-only targets and custom
+  native toolchains are outside this route.
+* Java uses JDK 21 and Maven Central. CodeCop reads Maven POMs and static Gradle declarations, including common
+  multi-module layouts, version catalogs and lock entries. It compiles the target and referenced sources with
+  `javac` and checks that the target class loads from the compiled checkout. It does not run project wrappers,
+  Gradle scripts, Maven build plugins or annotation processors. Generated sources and dynamic builds may fail.
+
+Rust and Java use separate processes for each case and repeat each observation. They require matching JSON
+results. Missing, invalid or inconsistent results leave the lead unverified. Their audit records container
+isolation without counting individual network and write attempts. The stock images are `rust:1-bookworm`
+and `maven:3.9-eclipse-temurin-21`.
+
+Direct Git dependencies, custom Rust or Java registries, undeclared local paths and source-only Python packages
+can still require manual setup.
+Private Python and Go endpoints are local settings. The hosted installers use public PyPI and the Go module proxy.
+
+**Extracted Python snippets.** Before a run, the top-level packages the snippet imports are installed, wheels only (no install script runs),
 at the version the repository's requirements, pyproject or lock file states, else the latest, into a cache volume keyed by
 package==version and image (`[exec] cache_volume`), so the next scan installs nothing. Only that install container has
 network; the run container mounts the cache read-only and has none. A package that cannot be installed this way ends the
@@ -2350,7 +2433,7 @@ non-dumpable; the nonce, the pipe, the result line and its schema are the Python
 
 Only the loop kind's Node helper uses it so far (section 9c); `op` is `loop_helper` (modes `before`, `worker`).
 
-Settings `[exec]`: `level`, `image`, `node_image`, `go_image`, `go_cache_volume`, `runtime` (a stronger container runtime such as `runsc`; hosted runners use their own
+Settings `[exec]`: `level`, `image`, `node_image`, `go_image`, `rust_image`, `java_image`, `go_cache_volume`, `runtime` (a stronger container runtime such as `runsc`; hosted runners use their own
 sandbox runtime), `cpus` (2), `memory` (4g), `pids` (256), `timeout_s` (300), `max_seconds` (1800) and `max_runs` (200)
 per scan (then `budget_reached`), `scratch_size`, `max_input_mb`, `max_result_kb`, `install` (true), `install_timeout_s`,
 `install_max_mb` (pip's temporary space), `install_retry_days`, `index_url`, `lift_max_lines` (400), `lift_max_depth` (3);
@@ -2393,8 +2476,8 @@ words that mean no change of behaviour), `questions_asked` (3). Not built: metho
 
 Hosted: the scan container never runs repository code. The CLI there asks the runner's Docker filter for the exec
 container (label `codecop.isolated=1`, `codecop.exec=1`): the filter forces no network, a read-only root, no capabilities,
-user 65534 and the job's limits, and allows only the stock `python` and `node` images (started, and pulled when the host
+user 65534 and the job's limits, and allows only the stock `python`, `node`, `golang`, `rust` and `maven` images (started, and pulled when the host
 does not have them, by the same filtered calls: run detached, wait, inspect, logs, remove). The install step (label `codecop.install=1`)
-runs only CodeCop's pip program (one requirement, a name and an exact version or none, an https index, a `/cache` target)
+runs only the fixed pip, Node, Go, Cargo or Maven installer
 on the job's own install network `qj-<job>-pip`, with only its cache volume; a fork pull request's job has no install
 network. The cache volume is the job's (removed with it).

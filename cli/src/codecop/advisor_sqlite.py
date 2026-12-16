@@ -1,6 +1,6 @@
-"""SQLite: an index tested for a lookup the baseline measured as a full scan.
+"""SQLite: index experiments for full scans and expensive repeated lookups.
 
-Not a port of the PostgreSQL advisor (advisor.py): one candidate per statement, proved on the SQLite sandbox file with
+Not a port of the PostgreSQL advisor (advisor.py): bounded candidates per statement, proved on the SQLite sandbox file with
 the PostgreSQL advisor's bench (advisor_bench.run_table), worth (advisor_worth.py) and growth (advisor_growth.py), so a
 suggestion leaves in the shared `table_suggestion` shape like any other.
 
@@ -9,7 +9,8 @@ suggestion leaves in the shared `table_suggestion` shape like any other.
      the ORDER BY columns. One suggestion per distinct key per table (`max_indexes_per_table`, most statements first).
   2. Gate (`gate`, on the loaded file, before the index is built). The key's first column must lead no index the table
      has (its primary key included), and one statement it serves must read, as a full scan, at least `full_scan_share`
-     of the table's rows (SQLITE_STMTSTATUS_FULLSCAN_STEP). Otherwise the suggestion is dropped: it was never one.
+     of the table's rows (SQLITE_STMTSTATUS_FULLSCAN_STEP). Joins and correlated extrema can instead qualify
+     through repeated page accesses per result. For correlated extrema the whole key must be missing.
   3. Proof: advisor_bench.run_table. Pages decide, the same rows by the result hash, the no-match run where a lookup can
      stop early (nomatch.py), the table's other statements checked for regressions.
   4. Insert side (`write_cost`): the same rows inserted into two copies of the empty table in a scratch file, one with
@@ -55,15 +56,8 @@ def _index_name(table: str, cols: list[tuple[str, bool]]) -> str:
     return base + "_idx"
 
 
-def _key_of(c: dict, cfg: dict, declared: dict | None = None) -> tuple[str, list[tuple[str, bool]]] | None:
-    """(table, [(column, desc)]) of one runnable statement, or None when it is not an equality lookup on one table."""
-    tables = c.get("tables") or []
-    if len(tables) != 1 or not c.get("baseline_sql") or isinstance(c.get("write"), dict):
-        return None
-    t = A.short(tables[0])
-    tree, runtime = A.parse(c["baseline_sql"])
-    if tree is None or runtime or len(list(tree.find_all(A.exp.Select))) != 1:
-        return None
+def _key_of(tree, t, cfg):
+    """Equality lookup and optional ordering on a single table."""
     reads = A.reads_of(tree, {t: set()}, cfg)
     if len(reads) != 1:
         return None
@@ -75,10 +69,65 @@ def _key_of(c: dict, cfg: dict, declared: dict | None = None) -> tuple[str, list
     cols = [(k, False) for k in r.eq] + [(s["column"], bool(s.get("desc"))) for s in r.sort if s["column"] not in r.eq]
     if not cols:
         return None
-    # a flag as the code declares it (an ORM's boolean mode is stored as INTEGER, so the sandbox's type does not say)
-    if cfg["skip_boolean_keys"] and all((declared or {}).get((t, k.lower()), "").startswith("bool") for k, _ in cols):
-        return None
-    return t, cols[: int(cfg["max_key_columns"])]
+    return cols[:int(cfg["max_key_columns"])]
+
+
+def _lookup_keys(c, cfg):
+    """Offer bounded access paths. Only the sandbox can establish their benefit."""
+    tables = {A.short(t): set() for t in c.get("tables") or []}
+    if not 1 <= len(tables) <= 2 or int(cfg["max_key_columns"]) < 1:
+        return
+    text, runtime = A.prepare_sql(c["baseline_sql"])
+    try:
+        tree = A.sqlglot.parse_one(text, read="sqlite")
+    except Exception:
+        return
+    E = A.exp
+    if runtime or not isinstance(tree, E.Select):
+        return
+    selects = list(tree.find_all(E.Select))
+    if len(tables) == 1 and len(selects) == 1:
+        table = next(iter(tables))
+        if cols := _key_of(tree, table, cfg):
+            yield table, cols, "full_scan_lookup"
+        return
+    if any(v.get("kind") == "index" and v.get("setup_sql") for v in c.get("variants") or []):
+        return  # already has a separate index experiment
+    if len(tables) == 2 and len(selects) == 1 and cfg["join_keys"] and len(tree.args.get("joins") or []) == 1:
+        # Even two indexed probes can visit every row belonging to a busy
+        # parent. Try filtering on the opposite side before starting the join.
+        for r in A.reads_of(tree, tables, cfg):
+            if r.partners and len(r.eq) == 1 and not (r.wrapped or r.runtime_where):
+                key = next(iter(r.eq))
+                if not key.startswith("expr:"):
+                    yield r.table, [(key, False)], "join_lookup"
+        return
+    if len(tables) != 1 or len(selects) != 2 or int(cfg["max_key_columns"]) < 2:
+        return
+    # SELECT MIN/MAX(value) FROM t inner WHERE inner.key = outer.key.
+    # A single-column key still visits every row in the group per invocation.
+    inner = selects[1]
+    if not isinstance(inner.parent, E.Subquery) or len(inner.expressions) != 1 or inner.args.get("group"):
+        return
+    sources = [s.args.get("from_") or s.args.get("from") for s in selects]
+    if any(not f or not isinstance(f.this, E.Table) for f in sources) or tree.find(E.Join, E.CTE):
+        return
+    if any(A.short(f.this.name) not in tables for f in sources):
+        return
+    left, right = (f.this.alias_or_name.lower() for f in sources)
+    agg = inner.expressions[0]
+    where = inner.args.get("where")
+    if left == right or not isinstance(agg, (E.Min, E.Max)) or not isinstance(agg.this, E.Column):
+        return
+    if agg.this.table.lower() not in ("", right) or not where or not isinstance(where.this, E.EQ):
+        return
+    a, b = where.this.this, where.this.expression
+    if not isinstance(a, E.Column) or not isinstance(b, E.Column):
+        return
+    if a.table.lower() == left:
+        a, b = b, a
+    if a.table.lower() == right and b.table.lower() == left and a.name.lower() != agg.this.name.lower():
+        yield next(iter(tables)), [(a.name, False), (agg.this.name, False)], "correlated_extreme"
 
 
 def advise(rank: dict | None, settings: dict | None = None, inventory: dict | None = None) -> dict | None:
@@ -90,6 +139,7 @@ def advise(rank: dict | None, settings: dict | None = None, inventory: dict | No
                 for t in (inventory or {}).get("tables") or [] for col in t.get("columns") or [] if isinstance(col, dict)}
     keys: dict[str, dict[tuple, list[dict]]] = {}
     statements, refs = [], {}
+    priority = ("full_scan_lookup", "join_lookup", "correlated_extreme")
     for c in rank.get("candidates") or []:
         if not c.get("baseline_sql") or not c.get("id") or c.get("sql_from") == "query_log" or isinstance(c.get("write"), dict):
             continue
@@ -99,9 +149,11 @@ def advise(rank: dict | None, settings: dict | None = None, inventory: dict | No
                            "finding": c.get("finding"), "file": site.get("file"), "line": site.get("line"), "sql_from": c.get("sql_from")})
         for t in c.get("tables") or []:
             refs.setdefault(A.short(t), []).append(ref)
-        got = _key_of(c, cfg, declared)
-        if got:
-            keys.setdefault(got[0], {}).setdefault(tuple(got[1]), []).append(statements[-1])
+        for table, columns, source in _lookup_keys(c, cfg):
+            if cfg["skip_boolean_keys"] and all(declared.get((table, k.lower()), "").startswith("bool") for k, _ in columns):
+                continue
+            columns = [(name.lower(), desc) for name, desc in columns]
+            keys.setdefault(table, {}).setdefault(tuple(columns), []).append({**statements[-1], "lookup": source})
     suggestions = []
     for t in sorted(keys):
         ranked = sorted(keys[t].items(), key=lambda kv: (-len(kv[1]), kv[0]))[: int(cfg["max_indexes_per_table"])]
@@ -111,9 +163,10 @@ def advise(rank: dict | None, settings: dict | None = None, inventory: dict | No
             ddl = f"CREATE INDEX {_ident(name)} ON {_ident(t)} ({', '.join(_ident(c) + (' DESC' if d else '') for c, d in cols)})"
             suggestions.append({
                 "id": f"IX-{len(suggestions) + 1:03d}", "fingerprint": hashlib.sha1(f"{ENGINE}|index|{t}|{ddl}".encode()).hexdigest()[:12],
-                "engine": ENGINE, "kind": "index", "table": t, "name": name, "ddl": [ddl], "source": "full_scan_lookup",
+                "engine": ENGINE, "kind": "index", "table": t, "name": name, "ddl": [ddl],
+                "source": max((x["lookup"] for x in served), key=priority.index),
                 "key": {"columns": [{"column": c, "expression": False, "desc": d} for c, d in cols], "include": [], "where": "", "method": "btree"},
-                "serves": [{"statement": x["ref"], "finding": x["finding"], "site_ids": x["site_ids"], "sql_from": x["sql_from"],
+                "serves": [{"statement": x["ref"], "lookup": x["lookup"], "finding": x["finding"], "site_ids": x["site_ids"], "sql_from": x["sql_from"],
                             "file": x["file"], "line": x["line"], "weight": 1.0, "share": round(1 / len(refs.get(t) or [1]), 4),
                             "basis": "static"} for x in served],
                 "basis": {"weights": "static"}})
@@ -129,16 +182,18 @@ def advise(rank: dict | None, settings: dict | None = None, inventory: dict | No
 
 # ---- on the loaded sandbox file ------------------------------------------------------------------------------------
 
-def _leading(sb, table: str) -> set[str]:
-    """The first column of every index the table has, its primary key included."""
+def _leading(sb, table: str, columns: list[str]) -> bool:
+    """A usable key prefix on the sandbox table, including primary keys."""
     q = sb._q(table)
     out = {str(c["name"]).lower() for c in sb.rows(f"PRAGMA table_info({q})") if int(c.get("pk") or 0) == 1}
+    if len(columns) == 1 and columns[0] in out:
+        return True
     for ix in sb.rows(f"PRAGMA index_list({q})"):
         info = sb.rows(f"PRAGMA index_info({_ident(ix['name'])})")
-        first = next((i for i in info if int(i.get("seqno") or 0) == 0), None)
-        if first and first.get("name"):
-            out.add(str(first["name"]).lower())
-    return out
+        prefix = [str(c["name"] or "").lower() for c in sorted(info, key=lambda c: c["seqno"])]
+        if prefix[:len(columns)] == columns:
+            return True
+    return False
 
 
 def gate(settings: dict | None):
@@ -150,7 +205,7 @@ def gate(settings: dict | None):
     def check(sb, table: str, s: dict, served: dict) -> str:
         cols = [str(c.get("column") or "").lower() for c in (s.get("key") or {}).get("columns") or []]
         try:
-            if cols[0] in _leading(sb, table):
+            if _leading(sb, table, cols if s.get("source") == "correlated_extreme" else cols[:1]):
                 return "already_indexed"
             types = {str(c["name"]).lower(): str(c.get("type") or "").upper() for c in sb.rows(f"PRAGMA table_info({sb._q(table)})")}
             # a flag: declared boolean, or (an ORM's boolean mode stores 0/1 in an INTEGER) two values at most
@@ -162,9 +217,18 @@ def gate(settings: dict | None):
         except QueryError:
             return "sandbox_could_not_run"
         n = rows[table]
-        if not n or not any(m.ok and m.read_rows >= share * n for m in served.values()):
-            return "not_a_full_scan"
-        return ""
+        lookups = {x["statement"]: x.get("lookup") for x in s.get("serves") or []}
+        for ref, m in served.items():
+            if not m.ok:
+                continue
+            if (lookups.get(ref) or s.get("source")) == "full_scan_lookup":
+                if n and m.read_rows >= share * n:
+                    return ""
+            elif m.result_rows > 0 and m.pages >= max(16, 8 * m.result_rows):
+                # A join or correlated lookup may visit many pages without
+                # a full scan. Require substantial work per populated result.
+                return ""
+        return "not_a_full_scan"
     return check
 
 

@@ -48,6 +48,16 @@ TAIL_END = re.compile(r"^\s*\\?[\"'`]\s*$|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP
                       r"(?:TABLE|DATABASE|VIEW|MATERIALIZED|DICTIONARY|INDEX|UNIQUE|FUNCTION)\b", re.M | re.I)
 NOT_COLUMNS = {"index", "projection", "constraint", "primary", "foreign", "unique", "check", "key"}
 
+# MySQL KEY idx (column) is an index. PostgreSQL and SQLite allow a column
+# named key, including length-bearing types such as key VARCHAR(64).
+KEY_INDEX = re.compile(r"^\s*KEY\s+(?:USING\b|\w+\s*(?:USING\s+\w+\s*)?\(\s*[^\s\d])", re.I)
+
+
+def _is_column(part: str, match: re.Match) -> bool:
+    name = match.group(1).lower()
+    return (name not in NOT_COLUMNS or part.lstrip()[:1] in ('"', '`')
+            or (name == "key" and not KEY_INDEX.match(part)))
+
 
 @dataclass
 class Table:
@@ -225,7 +235,7 @@ def find_tables(rel: str, text: str, consts: dict[str, set[str]] | None = None) 
                     table.primary_key = ", ".join(_bare(c.strip()) for c in pk.group(1).split(",") if c.strip())
             cm = COLUMN.match(part)
             # a quoted name is a column even when it is a keyword (`index` UInt64)
-            if cm and (cm.group(1).lower() not in NOT_COLUMNS or part.lstrip()[:1] in "`\""):
+            if cm and _is_column(part, cm):
                 ctype = cm.group(2)
                 op =part.find("(", cm.start(2))
                 if op >= 0 and part[cm.start(2):op].strip().isidentifier():
@@ -515,7 +525,7 @@ def _unique_constraint(part: str, table: str, at: str) -> list[dict]:
                      "at": at, "constraint": True}]
         return []
     cm = COLUMN.match(part)
-    if cm and cm.group(1).lower() not in NOT_COLUMNS and COLUMN_UNIQUE.search(part[cm.end():]) \
+    if cm and _is_column(part, cm) and COLUMN_UNIQUE.search(part[cm.end():]) \
             and not re.search(r"\bCHECK\s*\(", part, re.I):
         return [{"name": f"{table.split('.')[-1]}_{cm.group(1)}_key", "unique": True, "columns": [cm.group(1)], "at": at, "constraint": True}]
     return []
@@ -551,6 +561,15 @@ def _top_dir(location: str) -> str:
     return path.split("/", 1)[0] if "/" in path else ""
 
 
+def superseded(source: str | None, location: str, candidate: str) -> bool:
+    """A complete schema supersedes the upgrade chain beside it, not a different service's migrations."""
+    if source != "declaration":
+        return False
+    folder = location.rpartition("/")[0]
+    prefix = folder + "/" if folder else ""
+    return candidate.startswith(prefix) and candidate[len(prefix):].partition("/")[0] in {"upgrades", "migrations"}
+
+
 def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], several: dict[str, set[str]],
                  dropped: list[dict] | None = None) -> None:
     """Columns that later migrations add, then the secondary indexes the repository creates, onto the merged tables.
@@ -572,6 +591,8 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
         t = cands[0] if cands else None
         if t is None or t.engine:          # a ClickHouse table's skip indexes are part of its definition
             return None
+        if superseded(t.schema_source, t.defined_at[0], at):
+            return None
         # ... unless the kept table merged a definition from the statement's own directory (a model and its migrations)
         if len(several.get(t.name.split(".")[-1].lower(), ())) > 1 and _top_dir(at) not in {_top_dir(d) for d in t.defined_at}:
             return None
@@ -587,14 +608,21 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
         if t is not None and not any(c["name"].lower() == a["column"].lower() for c in t.columns):
             t.columns.append({"name": a["column"], "type": a["type"]})
             t.added_columns.append(a["at"])
-    drops: dict[str, list[tuple]] = {}
+    drops: dict[str, list[str]] = {}
     for d in dropped or []:
-        drops.setdefault(d["name"].lower(), []).append(_order_key(d["at"]))
+        drops.setdefault(d["name"].lower(), []).append(d["at"])
+
+    def later_drop(table: Table, ix: dict) -> bool:
+        if not ix.get("name") or not ix.get("at"):
+            return False
+        return any(not superseded(table.schema_source, table.defined_at[0], at) and _order_key(at) > _order_key(ix["at"])
+                   for at in drops.get(ix["name"].lower(), []))
+
     for ix in indexes:
         t = target(ix["table"], ix["at"])
         if t is None:
             continue
-        if ix.get("name") and any(k > _order_key(ix["at"]) for k in drops.get(ix["name"].lower(), [])):
+        if later_drop(t, ix):
             continue            # a later migration drops it
         have = {c["name"].lower() for c in t.columns}
         if ix.get("columns") and not all(c.lower() in have for c in ix["columns"]):
@@ -606,8 +634,7 @@ def apply_alters(found: list[Table], indexes: list[dict], added: list[dict], sev
             t.indexes.append(rec)
     if drops:
         for t in found:
-            t.indexes = [i for i in t.indexes if not (i.get("name") and i.get("at") and any(
-                k > _order_key(i["at"]) for k in drops.get(str(i["name"]).lower(), [])))]
+            t.indexes = [i for i in t.indexes if not later_drop(t, i)]
 
 
 # Migration tools that give each migration a folder of its own with a fixed file name (`<stamp>_<name>/migration.sql`:
@@ -698,6 +725,13 @@ def merge_tables(found: list[Table], referenced: set[str] | None = None, renames
             continue
         locations = cur.defined_at + [d for d in t.defined_at if d not in cur.defined_at]
         locations.sort(key=lambda d: -_source_rank(d))
+        if superseded(cur.schema_source, cur.defined_at[0], t.defined_at[0]):
+            cur.defined_at = locations
+            continue
+        if superseded(t.schema_source, t.defined_at[0], cur.defined_at[0]):
+            t.defined_at = [t.defined_at[0]] + [d for d in locations if d != t.defined_at[0]]
+            by_name[key] = t
+            continue
         better = (_source_rank(t.defined_at[0]), bool(t.engine), len(t.columns)) > (
             _source_rank(cur.defined_at[0]), bool(cur.engine), len(cur.columns))
         keep = t if better else cur

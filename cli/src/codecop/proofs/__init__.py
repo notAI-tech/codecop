@@ -22,7 +22,8 @@ from . import change as CH, items as IT, store
 
 SCHEMA_VERSION = 1
 # the seven [prove] keys a person sets (docs/mcp.md, `codecop prove --help`)
-SETTINGS = ("base", "check_again", "agent_pick", "agent_pick_max_usd", "required", "scratch_globs", "sizes_where")
+SETTINGS = ("base", "check_again", "agent_pick", "agent_pick_max_usd", "required", "scratch_globs", "sizes_where", "tenant_check",
+            "tenant_agent", "tenant_report", "retention", "key_life", "event_loop_through")
 DEFAULTS: dict[str, Any] = {
     "base": "",                     # the base ref; "": origin/HEAD, origin/main, origin/master, main, master, else HEAD
     "check_again": True,            # false: no questions
@@ -37,6 +38,12 @@ DEFAULTS: dict[str, Any] = {
     # where `prove` runs a new read's three sizes when `codecop mcp` is signed in to a console: "hosted" (also ""): on
     # CodeCop's runner, this machine when no runner can take it; "local": on this machine (hostedsizes.py)
     "sizes_where": "",
+    # "Rows of one tenant only" (tenant.py): on each new or changed query on a table a tenant owns, when the repository has
+    # tenants. tenant_agent: CodeCop's own agent reads the call path where the run and the call graph could not settle it
+    # (one read-only call a change, inside agent_pick_max_usd; false: such rows read "Not checked")
+    # tenant_report: a query a request reaches whose run returned another tenant's row, with no ownership check found, reads
+    # Problem found (and gets the pull-request line); false (the default): said quietly as Not checked, Optional
+    "tenant_check": True, "tenant_agent": True, "tenant_agent_max_usd": 0.6, "tenant_report": False,
     # ---- constants (still read from codecop.toml; not documented) ----
     "max_changed_files": 5000, "max_file_bytes": 2_000_000, "resolve_imports": True, "resolve_siblings": True,
     "max_sibling_files": 400, "max_resolve_files": 3000,
@@ -66,9 +73,16 @@ DEFAULTS: dict[str, Any] = {
     # the Long run question (proofs/lostrun.py); `long_run_held`: only a loop that holds its results until it ends is asked
     # (false: any loop with slow work per item; measured at about half the precision on replayed changes)
     "long_run": True, "long_run_held": True,
-    "smaller": True,                # the two "Could be smaller" hints (kinds/smaller/change.py): never rows, never Required
+    # three readers of what a change keeps (proofs/retention.py, keylife.py, again._event_loop_through): State kept, Key
+    # lifetimes, and the event-loop question through an unchanged call; one on/off each
+    # quiet by default: their precision on open-source repositories was under half, or not shown (scratchpad load33)
+    "retention": False, "key_life": False, "event_loop_through": False,
+    "smaller": True,                # the "Could be smaller" hints (kinds/smaller/change.py): never rows, never Required
     # with them, what the change adds that is not needed, from the same read-only pass as Filters and Case (unneeded.py)
     "smaller_unneeded": True,
+    # the two security readers on the change's added lines (secreaders.py): a check turned off with no exception note
+    # recorded for its line is one Security exception question (never Required)
+    "security_verify_off": True, "security_auth_off": True,
 }
 
 
@@ -218,6 +232,12 @@ def check_rows(root: Path, ch: dict, found: dict, st: dict, refine_agent: bool, 
             return [], {}
         RF.cands_save(root, key, got)
     cands = got["candidates"]
+    try:        # the security readers: never cached, since a note recorded since closes them (secreaders.py)
+        from . import secreaders as SR
+        shown = {s["id"] for s in (RF._cache_load(root).get("pick") or {}).get("shown") or [] if isinstance(s, dict)}
+        cands = SR.raise_for(root, ch, st, cands, shown)
+    except Exception as e:      # noqa: BLE001 -- said in the notes; the other questions stand
+        found["notes"].append(f"security readers not run ({type(e).__name__}: {str(e)[:120]})")
     meta = RF.pick(root, ch, cands, st, allow_agent=refine_agent, runner=runner)
     meta["words"] = RF.words(meta)
     meta["raised"] = (got.get("notes") or {}).get("raised") or {}
@@ -242,6 +262,10 @@ def check_item(r: dict) -> dict:
                        **({"enters": r["enters"]} if r.get("enters") else {}),
                        # a Long run question: the unit, its limit, the loop (expect.py asks the two numbers and closes it)
                        **({"run": dict(r["run"])} if r.get("run") else {}),
+                       # a State kept question: the collection, how it loses entries, the pass over it (expect.py closes it)
+                       **({"retain": dict(r["retain"])} if r.get("retain") else {}),
+                       # a Key lifetimes question: the key families and where each one's lifetime is set (keylife.py)
+                       **({"keys": dict(r["keys"])} if r.get("keys") else {}),
                        # a Case question: its kind (case, failure, access), the input it names, what the code does, what it should
                        **({"case": {k: r[k] for k in ("case_kind", "input", "does", "should") if r.get(k)}} if r.get("check") == "case" else {})}}
 
@@ -268,13 +292,25 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
         found["ctx"]["scratch"] = len(ch.get("scratch") or [])
         expected = _expected(root, ch, found, st, config)
         checks, meta = check_rows(root, ch, found, st, refine_agent, runner)
+        tenant = _tenant(root, ch, found, st, config, refine_agent, runner)
+        if tenant:      # rows of one tenant only: its asks join the missing expected values; Filters' tenant questions go
+            checks = _tenant_after(found, checks, tenant, expected)
     try:        # a Long run question: its two numbers asked first, and closed by CodeCop's arithmetic once both are recorded
         from . import expect as EX
         entries = EX.entries_of(root)
         EX.close_runs(checks, entries)
+        EX.close_kept(checks, entries)
         expected = EX.with_runs(expected, checks, entries)
     except Exception as e:      # noqa: BLE001 -- the list stands without it
         found["notes"].append(f"long run numbers not read ({type(e).__name__}: {str(e)[:120]})")
+    exceptions = {"added": [], "unconfirmed": 0}
+    try:        # a Security exception question closes by the note recorded for its line; the change's own exceptions
+        from . import secreaders as SR
+        from .. import exceptions as X
+        SR.close(checks, root)
+        exceptions = X.change_part(root, ch)
+    except Exception as e:      # noqa: BLE001 -- the list stands without them
+        found["notes"].append(f"security exceptions not read ({type(e).__name__}: {str(e)[:120]})")
     found["items"] += checks
     found["ctx"]["check_again"] = meta
     store.apply_required(found["items"], st["required"])
@@ -292,14 +328,42 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
            "items": items, "coverage": cov, "hints": hints(found, items, st), "own": found["own"],
            "check_again": check_meta(found["ctx"].get("check_again") or {}, st),
            "strip": {**cov["strip"], "line": store.strip_line(cov["strip"]), "sentence": store.strip_sentence(cov["strip"])},
-           "expected": expected}
+           "expected": expected, "exceptions": exceptions, **({"tenant": {k: v for k, v in tenant.items() if k != "asks"}} if tenant else {})}
     if st.get("smaller"):       # hints, not rows: at most 5, no answer needed (kinds/smaller/change.py, unneeded.py)
         from ..kinds.smaller import change as smaller_change, unneeded
         doc["smaller"] = unneeded.finish(root, ch["base"], smaller_change.hints(root, ch, max_hints=20),
                                          (found["ctx"].get("check_again") or {}).get("unneeded"))
+    from . import advice, messages
+    suggestions = advice.collect(doc.get("smaller") or {}, messages.hints(root, ch))
+    if suggestions:
+        doc["review_suggestions"] = suggestions
     if not items:
         doc["said"] = ("No file changed against " + ch["base_ref"] + "." if not ch["files"] else nothing_line(cov))
     return doc, {**found, "change": ch}, st, config
+
+
+def _tenant(root: Path, ch: dict, found: dict, st: dict, config: dict, allow_agent: bool, runner) -> dict:
+    """The tenant pass (tenant.py): {} when the repository has no tenants. Never fails the list: what broke is a note."""
+    from . import tenant as TN
+    try:
+        return TN.settle(root, ch, found, st, config, found["items"], allow_agent=allow_agent, runner=runner)
+    except Exception as e:      # noqa: BLE001 -- the list stands without it
+        found["notes"].append(f"rows of one tenant only not checked ({type(e).__name__}: {str(e)[:160]})")
+        return {}
+
+
+def _tenant_after(found: dict, checks: list[dict], tenant: dict, expected: dict) -> list[dict]:
+    from . import scope as SC, tenant as TN
+    if tenant.get("asks"):
+        most = max(rules_missing_max(), len(tenant["asks"]))
+        expected["missing"] = (list(tenant["asks"]) + list(expected.get("missing") or []))[:most]
+        expected["how"] = " ".join(x for x in (expected.get("how") or "", SC.HOW) if x)
+    found["notes"] += tenant.get("notes") or []
+    return TN.absorb_filters(checks, [it for it in found["items"] if TN.STATE in (it.get("must_show") or [])])
+
+
+def rules_missing_max() -> int:
+    return store.rules.EXPECTED_MISSING_MAX
 
 
 def _expected(root: Path, ch: dict, found: dict, st: dict, config: dict) -> dict:
@@ -343,7 +407,7 @@ def check_meta(meta: dict, st: dict) -> dict:
             "cost_now": float(meta.get("cost_now") or 0.0), "raised": meta.get("raised") or {}, "required": req,
             "seconds_raise": float(meta.get("seconds_raise") or 0.0), "picks": int(meta.get("picks") or 0),
             "max_picks": int(meta.get("max_picks") or st.get("agent_pick_max_passes", 6)), "gone": int(meta.get("gone") or 0),
-            "dropped": list(meta.get("dropped") or [])[:40], **{k: meta[k] for k in ("fallback", "mode") if meta.get(k)}}
+            "dropped": list(meta.get("dropped") or [])[:40], **{k: meta[k] for k in ("fallback", "mode", "review_incomplete") if meta.get(k)}}
 
 
 def what_to_prove(repo: Path | str, base: str | None = None, head: str | None = None, all: bool = False) -> dict:  # noqa: A002

@@ -1,6 +1,5 @@
-"""The lead prover's harness: a replica of one code path (agent-written SQL run by psql, or mongosh JS; never repository
-code) measured inside the transaction kind's PostgreSQL sandbox or the MongoDB engine sandbox, through `<runtime> exec`
-on that container. One fresh database per run.
+"""The lead prover's harness: a replica of one code path (SQLite SQL, psql or mongosh JS; never repository
+code) measured inside the SQLite, PostgreSQL or MongoDB sandbox. One fresh database per run.
 
 Modes (`spec.mode`):
   concurrent  the program `sessions` times one after another (the serial reference), then `sessions` at once from a
@@ -44,7 +43,10 @@ def spec_of(raw: dict, settings: dict) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     mode = raw.get("mode") if raw.get("mode") in MODES else "concurrent"
     iso = str(raw.get("isolation") or "read committed").lower().replace("_", " ").strip()
-    out = {"engine": "mongodb" if raw.get("engine") == "mongodb" else "postgres", "mode": mode,
+    engine = raw.get("engine") if raw.get("engine") in ("sqlite", "mongodb") else "postgres"
+    if engine == "sqlite":
+        iso = "serializable"
+    out = {"engine": engine, "mode": mode,
            "sessions": max(2, min(int(_num(raw.get("sessions"), 2)), int(settings["prove_sessions_max"]))) if mode == "concurrent" else 1,
            "repeats": max(1, min(int(_num(raw.get("repeats"), 3)), int(settings["prove_repeats"]))),
            "gap_ms": max(0.0, min(_num(raw.get("gap_ms"), 20), 5000.0)),
@@ -153,7 +155,10 @@ class Mongo:
                 "err": err[-400:], "s": time.monotonic() - t0}
 
 
-def engine_for(spec: dict, pg=None, mongo=None):
+def engine_for(spec: dict, pg=None, mongo=None, *, root=None):
+    if spec["engine"] == "sqlite":
+        from .sqlite_replica import SQLiteSandbox
+        return SQLiteSandbox(root)
     return Mongo(mongo, spec) if spec["engine"] == "mongodb" else Pg(pg, spec)
 
 
@@ -192,6 +197,8 @@ def _prepare(eng, files: dict, db: str, variant: str, var: dict, timeout: float)
 
 
 def _read(eng, files: dict, db: str, var: dict, key: str, timeout: float) -> str:
+    if hasattr(eng, "read_one"):
+        return eng.read_one(db, files[key], var, timeout)
     r = eng.run(db, files[key], var, "", timeout)
     if r["state"] != "ok":
         raise ReplicaError(f"{key} failed: {r['err'][-300:]}")
@@ -247,6 +254,11 @@ def run_variant(eng, spec: dict, files: dict, variant: str, sessions: int, size,
                 rs = list(ex.map(lambda i: _session(eng, spec, files[variant], db, {**var, "sid": i}, barrier, timeout), range(1, sessions + 1)))
         else:
             rs = [_session(eng, spec, files[variant], db, {**var, "sid": i}, "", timeout) for i in (order or range(1, sessions + 1))]
+        if spec["engine"] == "sqlite":
+            # A partial transaction or a busy database must not look like a wrong end state.
+            for r in rs:
+                if r["state"] != "ok":
+                    raise ReplicaError(f"{variant}: {r['state']}: {r['err'][:250]}")
         wall = time.monotonic() - t0
         state = _read(eng, files, db, var, "check", timeout)
     finally:
@@ -263,6 +275,8 @@ def smoke(eng, spec: dict, files: dict, timeout: float = 120) -> str:
         missing.append("oracle")
     if missing:
         return "missing file(s): " + ", ".join(missing)
+    if hasattr(eng, "isolated"):
+        return eng.isolated("smoke", spec, files, timeout)
     n = min(spec["sessions"], 3)
     probs = []
     for variant in ("before", "after"):
@@ -291,6 +305,8 @@ def measure(eng, spec: dict, files: dict, deadline: float | None = None, timeout
             raise ReplicaError("the lead's time ([hunt] prove_seconds) ran out")
         return timeout if deadline is None else max(5.0, min(timeout, deadline - time.monotonic()))
     try:
+        if hasattr(eng, "isolated"):
+            return eng.isolated("measure", spec, files, left(), max_orders)
         if spec["mode"] == "concurrent":
             n, reps = spec["sessions"], spec["repeats"]
             sb = run_variant(eng, spec, files, "before", n, None, False, left())
@@ -322,6 +338,8 @@ def measure(eng, spec: dict, files: dict, deadline: float | None = None, timeout
             for s in spec["sizes"] if spec["mode"] == "size" else [None]:
                 b = run_variant(eng, spec, files, "before", 1, s, False, left())
                 a = run_variant(eng, spec, files, "after", 1, s, False, left())
+                if spec["engine"] == "sqlite" and b["oracle"] != a["oracle"]:
+                    raise ReplicaError("SQLite oracle changed between the two seeded runs")
                 rows.append({"size": s, "before": b, "after": a, "before_ok": b["state"] == b["oracle"], "after_ok": a["state"] == a["oracle"]})
             res["runs"] = {"sizes": rows}
             shows = [r["size"] for r in rows if not r["before_ok"]]

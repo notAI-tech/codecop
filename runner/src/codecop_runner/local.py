@@ -84,7 +84,7 @@ def build_doc(repo: str, *, pr: int | None, ref: str | None, free: bool, budget:
         "db": {"connections": []}, "console": {"url": "", "job_url": ""}, "input": None,
         # the execution level (docs/kinds.md section 11): the console's default unless CODECOP_EXEC_LEVEL says otherwise
         "exec": {"level": os.environ.get("CODECOP_EXEC_LEVEL") if os.environ.get("CODECOP_EXEC_LEVEL") in ("replay", "snippets", "functions")
-                 else "snippets", "fork": False},
+                 else "functions", "fork": False},
         "scope": {"parts": [], "paths": list(paths or [])} if paths else None,
         "map": {"steps": [x for x in (map_steps or "").split(",") if x], "mode": "free"} if map_steps is not None else None,
     }

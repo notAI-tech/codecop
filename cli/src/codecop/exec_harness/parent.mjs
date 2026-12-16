@@ -17,7 +17,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // the exception names a result may carry; anything else is `other`
 const EXC_ALLOW = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError',
   'AggregateError', 'AssertionError', 'ValidationError', 'ZodError', 'AbortError', 'TimeoutError']);
-const CODES = new Set(['not_deterministic', 'inputs_not_generatable', 'dependency_missing', 'import_failed', 'timeout',
+const CODES = new Set(['not_deterministic', 'inputs_not_generatable', 'target_not_reached', 'dependency_missing', 'import_failed', 'timeout',
   'out_of_memory', 'needs_network', 'other', 'no_answer']);
 
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);

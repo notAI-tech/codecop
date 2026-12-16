@@ -69,9 +69,8 @@ def config_of(root: Path | None) -> dict:
     """codecop.toml of the repository (or the file `CODECOP_CONFIG` names), as cli.load_config reads it."""
     import os
     import tomllib
-    from . import formerly
     other = os.environ.get("CODECOP_CONFIG")
-    path = Path(other) if other else (formerly.repo_config(root) if root else None)
+    path = Path(other) if other else (Path(root) / "codecop.toml" if root else None)
     try:
         return tomllib.loads(path.read_text()) if path and path.exists() else {}
     except (OSError, ValueError):

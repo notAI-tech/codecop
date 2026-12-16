@@ -10,7 +10,7 @@ The shape is documented in schemas/run_bundle.schema.json under `$defs.coverage`
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -535,15 +535,23 @@ class EngineRun:
         for u in (f.get("outcomes") or {}).get("unanswered") or []:
             if u.get("id"):
                 oc.setdefault(u["id"], {"state": u.get("state"), "reason": u.get("reason")})
+        from .reconstruction import signature
+        representatives = {c["id"]: c for c in self.rank.get("candidates", []) if c.get("reconstruction")}
+        executed = set()
         base_ok: dict[str, bool] = {}
         for sc in self.bench.get("scales") or []:
             for bf in sc.get("findings") or []:
                 b = bf.get("baseline") or {}
+                if b.get("ok") and bf.get("reconstruction"):
+                    executed.add((bf.get("finding"), bf["reconstruction"]))
                 base_ok[bf.get("finding")] = base_ok.get(bf.get("finding"), False) or (bool(b.get("ok")) and (b.get("read_rows") or 0) > 0)
         label_of = {x["id"]: x.get("finding") for x in f.get("findings") or [] if x.get("id")}
         by_hash: dict[str, dict] = {}
         ran: set[str] = set()
         for qid, o in oc.items():
+            c = representatives.get(qid)
+            if c and (c["finding"], signature(c)) not in executed:
+                continue
             h = hash_of.get(qid)
             if not h:
                 continue
@@ -560,13 +568,22 @@ class EngineRun:
         return by_hash, asked, ran
 
     def loop_states(self) -> dict[str, str]:
-        """site id -> the best state of a loop pattern it is a member of."""
+        """Only the member's own benchmark is evidence. A pattern can contain skipped siblings."""
         out: dict[str, str] = {}
+        priority = {"ran": 1, "nothing_to_gain": 2, "blocked": 3, "fixed": 4}
         for pat in self.loops.get("patterns") or []:
-            st = (pat.get("outcome") or {}).get("state") or ""
             for mem in pat.get("members") or []:
                 sid = mem.get("site_id")
-                if sid and (st in JUDGED_STATES or sid not in out):
+                result = mem.get("result") or {}
+                if not sid or result.get("skip") or result.get("site_id", sid) != sid:
+                    continue
+                baselines = (run.get("baseline") for run in (result.get("runs") or {}).values() if isinstance(run, dict))
+                if not any(isinstance(b, dict) and b and b.get("ok") is not False for b in baselines):
+                    continue
+                verdict = (mem.get("outcome") or {}).get("state")
+                # A verified batch can still be waiting for review or a real item count.
+                st = verdict if verdict in JUDGED_STATES else "ran"
+                if priority[st] > priority.get(out.get(sid, ""), 0):
                     out[sid] = st
         return out
 
@@ -648,6 +665,8 @@ UNKNOWN_ALSO = ("engine_unknown",)
 def kind_of(row: dict) -> str:
     """read (SELECT), write (INSERT/UPDATE/DELETE) or kind_unknown (no statement text, or found only by a probe): a site
     of unknown kind may be a read, so the read view counts it."""
+    if row.get("access_method"):
+        return row["access_method"]["operation"]
     st = row.get("statement") or "unknown"
     return "read" if st == "select" else "write" if st in WRITES else "kind_unknown"
 
@@ -702,12 +721,23 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
     hash_of = {s["id"]: s.get("sql_hash") for s in all_sites if s.get("id")}
     run_engines = {r.engine for r in runs}
     per_engine = {}
+    representatives = {}
     for r in runs:
-        by_hash, asked, ran = r.outcomes(hash_of)
+        # An empty or shared template hash cannot identify the particular branch the agent traced.
+        keys = {c["id"]: "representative:" + c["id"] for c in r.rank.get("candidates", []) if c.get("reconstruction")}
+        representatives.update({(r.engine, sid): key for sid, key in keys.items()})
+        by_hash, asked, ran = r.outcomes({**hash_of, **keys})
         per_engine[r.engine] = (by_hash, asked, ran, r.loop_states())
     if probes is None:
         probes = inventory.get("probes") if isinstance(inventory.get("probes"), dict) else None
-    missed = (probes or {}).get("missed") or []
+    from .file_roles import tests
+    excluded = tests(inventory)
+    learned = defaultdict(list)
+    for s in sites:
+        if s.get("access_method"):
+            learned[s["file"]].append((s["line"], s.get("end_line") or s["line"]))
+    missed = [m for m in (probes or {}).get("missed") or [] if m.get("file") not in excluded
+              and not any(a <= m.get("line", 0) <= b for a, b in learned.get(m.get("file"), ()))]
 
     rows: list[dict] = []
     left_out: Counter = Counter()
@@ -722,23 +752,30 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
             left_out[_left_out_kind(s, mech)] += 1
             continue
         eng = s.get("engine") or ""
+        if not eng and len(run_engines) == 1 and (next(iter(run_engines)), s.get("id")) in representatives:
+            eng = next(iter(run_engines))
+        representative = representatives.get((eng, s.get("id")))
         h = s.get("sql_hash")
         state, frm, basis, reason_o, asked, ran_ = "", "", "", "", False, False
+        loop_ran = False
         if eng in per_engine:
             by_hash, asked_h, ran_h, loops = per_engine[eng]
             # a run-time-built site is measured through its family's variant, whose finding carries the site's own id
             # (so its outcome is filed under the site's own hash): either hash finds it
-            hs = [x for x in (h, own_hash) if x]
+            hs = [representative] if representative else [x for x in (h, own_hash) if x]
             o = next((by_hash[x] for x in hs if (by_hash.get(x) or {}).get("state") in JUDGED_STATES), None) \
                 or next((by_hash[x] for x in hs if x in by_hash), {})
             state, frm, reason_o = o.get("state") or "", o.get("from") or "", o.get("reason") or ""
             basis = (o.get("evidence") or {}).get("basis") or ""
             asked, ran_ = any(x in asked_h for x in hs), any(x in ran_h for x in hs)
+            loop_ran = s.get("id") in loops
             if loops.get(s.get("id")) in JUDGED_STATES and (state not in JUDGED_STATES or
                                                            (loops[s["id"]] == "fixed" and state != "fixed")):
                 # a loop fixed by batching is the site's fix even when one run of its statement is at the floor
                 state, frm, reason_o = loops[s["id"]], "sandbox", "loop"
-        if fam_state and state not in JUDGED_STATES:
+        # Variants can share SQL across drivers. A sibling engine's sandbox outcome
+        # cannot establish a measurement for a driver the scan never started.
+        if fam_state and state not in JUDGED_STATES and (eng in per_engine or fam_from == "catalog"):
             state, frm, ran_ = fam_state, fam_from, ran_ or ran_family
             basis = "catalog" if fam_from == "catalog" else basis
         if state not in JUDGED_STATES and site_role(s) == "migration" and not is_test(s):
@@ -749,6 +786,19 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         row = {"id": s.get("id"), "file": s.get("file"), "line": s.get("line"), "engine": eng or "unknown",
                "statement": s.get("statement") or "unknown", "mechanism": mech, "obtained": got,
                "state": state if judged else "not_judged", "measured": measured}
+        row["role"] = site_role(s)
+        if s.get("access_method"):
+            row["access_method"] = {**s["access_method"], "method": s["sink"]}
+        if (s.get("built") or {}).get("basis") == "python_stringified_values":
+            row["representative"] = True
+        if s.get("library_trace"):
+            row["representative"] = True
+            row["trace_statements"] = len(s["library_trace"]["statements"])
+        if representative:
+            row["representative"] = True
+            if ran_ or measured:
+                row.update(obtained="obtained", statement="select")
+                got = "obtained"
         if judged:
             row["basis"] = "measured" if measured else ("catalog" if basis == "catalog" else "runs_once" if basis == "runs_once" else "agent")
             if reason_o == "loop":
@@ -756,17 +806,33 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         flags_obtained = judged or got == "obtained"
         plan = s.get("plan")
         flags_plans = judged or (flags_obtained and bool(s.get("parse_ok")) and not (isinstance(plan, dict) and plan.get("ok") is False))
-        flags_runs = judged or (flags_plans and ran_)
+        flags_runs = judged or loop_ran or (flags_plans and ran_)
         if isinstance(plan, dict) and plan.get("ok") and plan.get("repaired"):
             row["plan_repaired"] = True         # planned after the plan gate repaired its assembled schema or a stand-in
         row["stage"] = "outcome" if judged else "runs" if flags_runs else "plans" if flags_plans else "obtained" if flags_obtained else "sites"
-        if not judged:
+        if not judged and ran_ and reason_o == "measured_not_reviewed":
+            # A successfully executed template may still look partial in source.
+            # Keep it out of the judged total until review reaches a decision.
+            row.update(stage="runs", reason=reason_o)
+        elif not judged and loop_ran:
+            row["reason"] = "loop_awaiting_outcome"
+        elif not judged:
             row["reason"] = _reason_of(s, got, run_engines, {"state": state, "reason": reason_o, "asked": asked, "ran": ran_})
         rows.append(row)
+    roles_by_file: dict[str, set[str]] = {}
+    for row in rows:
+        roles_by_file.setdefault(row["file"], set()).add(row["role"])
     for m in missed:
+        # Use the same scope as neighboring code. A command can legitimately
+        # ship from scripts/. Mixed files keep uncertain calls in the app total.
+        neighbors = roles_by_file.get(m.get("file"))
+        role = site_role(m) if m.get("file") else "unknown"
+        if neighbors and role != "migration":
+            role = next(iter(neighbors)) if len(neighbors) == 1 else "unknown"
         rows.append({"id": None, "file": m.get("file"), "line": m.get("line"), "engine": "unknown", "statement": "unknown",
                      "mechanism": "missed", "obtained": "none", "state": "not_judged", "measured": False, "stage": "sites",
-                     "reason": "missed_by_discovery", "library": m.get("library")})
+                     "reason": "missed_by_discovery", "library": m.get("library"),
+                     "role": role})
 
     n = len(rows)
     order = {k: i for i, k in enumerate(STAGES)}
@@ -775,6 +841,18 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         d = d or n
         return round(100 * k / d, 1) if d else 0.0
 
+    # Preserve the whole-repository funnel for history and checks. Show what
+    # actually runs in the application separately, including unresolved probes.
+    def scope(group: list[dict]) -> dict:
+        total = len(group)
+        judged_count = sum(r["state"] != "not_judged" for r in group)
+        measured_count = sum(r["measured"] for r in group)
+        return {"sites": total, "judged": judged_count, "judged_measured": measured_count,
+                "judged_share": share(judged_count, total), "judged_measured_share": share(measured_count, total),
+                "suspected": sum(r["mechanism"] == "missed" for r in group)}
+
+    application = scope([r for r in rows if r["role"] not in ONE_OFF_ROLES])
+    one_off = scope([r for r in rows if r["role"] in ONE_OFF_ROLES])
     once_n = sum(1 for r in rows if r.get("basis") == "runs_once")
     reached = {st: sum(1 for r in rows if order[r["stage"]] >= order[st]) for st in STAGES}
     judged_rows = [r for r in rows if r["state"] != "not_judged"]
@@ -831,8 +909,10 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         "judged": len(judged_rows), "judged_share": share(len(judged_rows)),
         "judged_measured": measured_n, "judged_measured_share": share(measured_n),
         "judged_on_word": len(judged_rows) - measured_n, "judged_on_word_share": share(len(judged_rows) - measured_n),
-        # the share without the statements judged by the runs-once rule (migrations, seeds, backfills): what the app sends
-        "runs_once": once_n, "app_judged_share": share(len(judged_rows) - once_n, n - once_n) if n - once_n else 0.0,
+        "runs_once": once_n, "app_judged_share": application["judged_share"],
+        "application": application, "one_off": one_off,
+        "representative_measured": sum(bool(r.get("representative")) and r["measured"] for r in rows),
+        "learned_calls": dict(Counter(r["access_method"]["library"] for r in rows if r.get("access_method"))),
         "outcomes": outcomes,
         "funnel": funnel,
         "not_judged": [{"reason": k, "sites": v, **{f: getattr(R.get(k), f) for f in ("stage", "label", "next_step", "action")}}
@@ -841,8 +921,7 @@ def repository(inventory: dict, runs: list[EngineRun], probes: dict | None = Non
         "by_engine": dict(sorted(by_engine.items(), key=lambda kv: -kv[1]["sites"])),
         "left_out": {"sites": sum(left_out.values()), **dict(left_out.most_common())},
         "missed_by_discovery": {"counted": probes is not None, "sites": len(missed),
-                                "by_library": {k: v.get("missed_new", v.get("missed", 0)) for k, v in ((probes or {}).get("by_library") or {}).items()
-                                               if v.get("missed_new", v.get("missed", 0))}},
+                                "by_library": dict(Counter(m["library"] for m in missed if m.get("library")))},
         "production": _production(runs, rows, hash_of, inventory),
         "reasons": R.vocabulary(),
         "reads": kind_view(rows, ("read", "kind_unknown")),
@@ -923,6 +1002,8 @@ def from_out_dir(out_dir: Path, repo_root: Path | None = None, *, with_sites: bo
                                                   {**{k: out[k] for k in ("sites", "judged", "judged_measured")}, "top_reason": top_reason})
     except Exception:  # noqa: BLE001 - the judged share is counted without it
         out["checked"] = None
+    from . import scan_quality
+    out["quality_checks"] = scan_quality.checks(inventory, rows, runs, scanned=(top / "scan.json").exists())
     from . import coverage_parts     # per engine and part, and what failed (coverage_parts.py)
     for key, fn in (("engine_parts", lambda: coverage_parts.engines(top, runs, rows, index)),
                     ("failures", lambda: coverage_parts.failures(top, index, runs, rows, ((out.get("checked") or {}).get("budget") or {}).get("command") or ""))):
@@ -1038,8 +1119,21 @@ def check(cov: dict, settings: dict, previous: dict | None) -> tuple[bool, list[
 def one_line(cov: dict, previous: dict | None = None) -> str:
     """For the PR comment and logs: "coverage 20.0% of 1,000 query and write sites (3.0% measured), -0.4"."""
     s = f"coverage {cov['judged_share']:.1f}% of {cov['sites']:,} query and write sites ({cov['judged_measured_share']:.1f}% measured)"
-    if cov.get("runs_once"):
+    if (app := cov.get("application")) and (app["sites"] != cov["sites"] or app["suspected"]):
+        s += f" · app {app['judged_measured']:,}/{app['sites']:,} measured"
+        if app["suspected"]:
+            noun = "site" if app["suspected"] == 1 else "sites"
+            s += f" (includes {app['suspected']:,} suspected {noun})"
+    elif cov.get("runs_once"):
         s += f", {cov['app_judged_share']:.1f}% without migrations and seeds"
+    pending = sum(r["sites"] for step in cov.get("funnel") or [] if step["stage"] == "outcome"
+                  for r in step.get("lost") or [] if r["reason"] == "measured_not_reviewed")
+    if pending:
+        s += f" · {pending} more benchmarked, awaiting review"
+    if cov.get("representative_measured"):
+        s += f" · {cov['representative_measured']} measured with representative SQL"
+    if cov.get("learned_calls"):
+        s += f" · {sum(cov['learned_calls'].values())} database calls identified by agent"
     if previous and previous.get("judged_share") is not None:
         s += f", {cov['judged_share'] - float(previous['judged_share']):+.1f}"
     if cov.get("frontend"):
@@ -1052,6 +1146,8 @@ def scan_line(cov: dict) -> str:
     """The end of every scan in the terminal: one_line, plus the census (an independent read) and what the ledger carried
     from earlier scans, when present, each as short counts. The rest is `codecop coverage`."""
     s = one_line(cov)
+    if checks := cov.get("quality_checks"):
+        s += " · " + checks[0]["message"]
     ch = cov.get("checked") or {}
     c = ch.get("census")
     if c:
@@ -1077,7 +1173,13 @@ def text_lines(cov: dict, previous: dict | None = None, settings: dict | None = 
     """`codecop coverage` in the terminal."""
     n = cov["sites"] or 1
     head = f"Judged   {cov['judged_share']:.1f}% of {cov['sites']:,} query and write sites"
-    if cov.get("runs_once"):
+    if (app := cov.get("application")) and (app["sites"] != cov["sites"] or app["suspected"]):
+        head += (f" · app and background tasks {app['judged_measured']:,}/{app['sites']:,} measured"
+                 f" ({app['judged_measured_share']:.1f}%) · {cov['one_off']['sites']:,} one-off sites")
+        if app["suspected"]:
+            noun = "site" if app["suspected"] == 1 else "sites"
+            head += f" · {app['suspected']:,} suspected {noun} included in app total"
+    elif cov.get("runs_once"):
         head += (f" · {cov['app_judged_share']:.1f}% of the {cov['sites'] - cov['runs_once']:,} the app sends "
                  f"({cov['runs_once']:,} migration or seed statements judged by rule)")
     tail = []
@@ -1129,6 +1231,8 @@ def text_lines(cov: dict, previous: dict | None = None, settings: dict | None = 
     lo = cov["left_out"]
     if lo.get("sites"):
         lines += ["", "left out of the sites, counted apart: " + ", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in lo.items() if k != "sites")]
+    for issue in cov.get("quality_checks") or []:
+        lines.append("Check scan assumptions · " + issue["message"])
     md = cov["missed_by_discovery"]
     if not md["counted"]:
         lines.append("sites discovery missed were not counted: the repository is not on this machine (pass --repo)")

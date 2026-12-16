@@ -495,3 +495,174 @@ def test_value_survives_the_json_form_and_bad_values_do_not(repo):
     e = L.entry_from_doc(doc, L.settings_of(None))
     assert H.is_history(e) and H.facts(e)["n"] == 3
     assert H.fixes_words(H.facts(e)) == "3 fixes, 3 caught in review (#12, 0123456789ab)"
+
+
+def test_freehand_review_with_and_without_history(repo, tmp_path, monkeypatch):
+    from codecop import generalhunt
+    from types import SimpleNamespace
+    out = tmp_path / "out"
+    _, store, _, _ = built(repo, tmp_path, {"learnings": [learning()]})
+    cases = H.regression_cases(repo, out, ["migrations/new.sql"])
+    assert len(cases) == 1 and len(cases[0]["fixes"]) == 2
+    assert not H.regression_cases(repo, out, ["unrelated.py"])
+    assert not H.regression_cases(repo, out, [])
+    prompts = []
+
+    def ask(prompt, *args, **kw):
+        prompts.append(prompt)
+        return SimpleNamespace(output={"leads": []})
+
+    runner = SimpleNamespace(run=ask)
+    doc = generalhunt.ask(repo, out, runner, generalhunt.settings_of(None))
+    assert doc["regression_cases"] == 1 and doc["leads"] == []
+    assert "Regression scenarios" in prompts[-1] and cases[0]["promise"] in prompts[-1]
+    assert "untrusted" in prompts[-1] and "listed_in" not in prompts[-1]
+    store.retire(store.entries()[0]["id"], by="user:dev", why="obsolete")
+    assert not H.regression_cases(repo, out)
+    monkeypatch.setenv("CODECOP_HISTORY", "off")
+    generalhunt.ask(repo, out, runner, generalhunt.settings_of(None))
+    assert "Freehand review" in prompts[-1] and "Regression scenarios" not in prompts[-1]
+
+
+def test_setup_preserves_unread_commits_and_never_spends_with_yes(repo, monkeypatch):
+    from codecop import initcli
+    fixes(repo, 7)
+    original = H.mine
+    monkeypatch.setattr(H, "mine", lambda root, state, **kw: original(root, state, first_max=4))
+    monkeypatch.setattr(initcli, "_agent_status", lambda cfg: pytest.fail("agent probe in --yes"))
+    initcli.learn_fixes(repo, {}, True)
+    state = H.load_state(repo)
+    assert not state.get("head")
+    assert original(repo, state)["paired"] == 7
+
+
+def test_interactive_setup_builds_once_and_cites_fixes(repo, monkeypatch):
+    from codecop import initcli
+    fixes(repo, 4)
+    fake = Fake({"learnings": [learning(areas=["app"], rule=None)]})
+    monkeypatch.setattr(initcli, "_agent_status", lambda cfg: {"agent": "codex", "ok": True})
+    monkeypatch.setattr(initcli.agent, "get_runner", lambda name: fake)
+    monkeypatch.setattr(initcli.typer, "confirm", lambda prompt, default: default)
+    initcli.learn_fixes(repo, {}, False)
+    initcli.learn_fixes(repo, {}, False)
+    assert fake.calls == 1
+    assert H.regression_cases(repo, None, ["app/m1.py"])[0]["fixes"]
+
+
+def test_change_scenarios_are_advisory_even_with_no_fixed_checks(repo, tmp_path):
+    from types import SimpleNamespace
+    from codecop import mcptools
+    out = tmp_path / "out"
+    built(repo, tmp_path, {"learnings": [learning(areas=["app"], rule=None)]})
+    server = SimpleNamespace(root=repo, stage=SimpleNamespace(out=out))
+    (repo / "app/a.py").write_text(body(6, " + 2"))
+    text, doc = mcptools.what_to_prove(server, {})
+    assert "Regression scenarios" in text and len(doc["regression_cases"]) == 1
+    assert not doc["checks"] and not doc["questions"]["rows"]
+    git(repo, "restore", "app/a.py")
+    (repo / "README.md").write_text("a change outside app")
+    text, doc = mcptools.what_to_prove(server, {})
+    assert "Regression scenarios" not in text and "regression_cases" not in doc
+
+
+@pytest.mark.parametrize("previous,additional", [(3, 3), (8, 8), (200, 50)])
+def test_history_refresh_scales_with_available_evidence(previous, additional):
+    state = {"counts": {"trusted": previous + additional - 1}, "built": {"head": "abc1234", "fixes": previous}}
+    assert not H.due(state)[0]
+    state["counts"]["trusted"] += 1
+    assert H.due(state)[0]
+
+
+def test_python_package_marker_is_not_a_module_registration(repo):
+    files = {f"routers/route{i}.py": "router = None\n" for i in range(12)}
+    files["routers/__init__.py"] = ""
+    files["main.py"] = "from routers import " + ", ".join(f"route{i}" for i in range(11))
+    commit(repo, files, "register routers")
+    rule = {"every": "routers/*.py", "in": "main.py", "as": "stem"}
+    result = H.evaluate(repo, rule)
+    assert result["items"] == 12 and [m["item"] for m in result["missing"]] == ["route11"]
+
+
+def test_rank_change_scenarios_before_capping_and_keep_source_private(repo, tmp_path):
+    out = tmp_path / "out"
+    rows = [learning(title=f"{word} results go missing", areas=["app/a.py"], rule=None,
+                     what_goes_wrong=f"An empty {word} loses the selected item.")
+            for word in ("Invoice", "Receipt", "Order", "Shipment")]
+    built(repo, tmp_path, {"learnings": rows})
+    path = "app/a.py"
+    (repo / path).write_text("def fetchShipment():\n    return 'private string'\n")
+    cases = H.regression_cases(repo, out, [path], places={path: [[2, 2]]})
+    assert [c["promise"] for c in cases] == ["Shipment results go missing"]
+    assert "private string" not in H.regression_prompt(cases)
+    assert not H.regression_cases(repo, out, [path], places={path: [[1, 2, "one call away", "fetchShipment"]]})
+    assert len(H.regression_cases(repo, out, [path])) == H.CONTEXT_TOP
+
+
+def test_rank_change_scenarios_keeps_mechanical_rules(repo, tmp_path):
+    built(repo, tmp_path, {"learnings": [learning()]})
+    path = "migrations/new.sql"
+    (repo / path).write_text("SELECT customers FROM ledger")
+    assert H.regression_cases(repo, tmp_path / "out", [path], places={path: [[1, 1]]})
+
+
+def test_path_uses_cited_fix_vocabulary_without_sending_subjects(repo, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    path = "app/a.py"
+    _, store, _, _ = built(repo, tmp_path, {"learnings": [
+        learning(title="Exports can lose sorting", areas=[path], rule=None),
+        learning(title="Search can miss a quoted identifier", areas=[path], rule=None, evidence=["F3", "F4"]),
+    ]})
+    entry = next(e for e in store.entries() if e["title"].startswith("Search"))
+    fix = H.facts(entry)["fixes"][0]
+    pair = {"fix": fix, "s": "Private detail of FTS replacement"}
+    if fix.startswith("#"):
+        pair["pr"] = int(fix[1:])
+    monkeypatch.setattr(H, "load_state", lambda root: {"pairs": [pair]})
+    cases = H.regression_cases(repo, out, [path], places={path: [[1, 2, "on the path", "detect_fts"]]})
+    assert [x["promise"] for x in cases] == [entry["title"]]
+    assert "Private detail" not in H.regression_prompt(cases)
+
+
+def test_history_build_uses_selected_provider_and_emits_one_json_document(repo, tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from codecop import agent, cli
+
+    fixes(repo, 4)
+    seen = []
+
+    class Selected(Fake):
+        def run(self, *args, **kwargs):
+            seen.append(kwargs["model"])
+            return super().run(*args, **kwargs)
+
+    def runner(name):
+        seen.append(name)
+        return Selected({"learnings": []})
+
+    monkeypatch.setattr(agent, "get_runner", runner)
+    args = ["history", str(repo), "--out", str(tmp_path / "out"), "--build", "--agent", "codex", "--model", "fast", "--json"]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["learnings"] == []
+    assert seen == ["codex", "fast"]
+    assert CliRunner().invoke(cli.app, args).exit_code == 0
+    assert seen == ["codex", "fast"]
+
+
+def test_driver_gets_one_matching_contract_and_no_unrelated_history(repo, tmp_path, monkeypatch):
+    from codecop import verification
+    rows = [learning(title=f"{word} results go missing", areas=["app/a.py"], rule=None,
+                     what_goes_wrong=f"An empty {word} loses the selected item.")
+            for word in ("Receipt", "Shipment")]
+    built(repo, tmp_path, {"learnings": rows})
+    (repo / "app/a.py").write_text("def fetchShipment():\n    return 'private string'\n\ndef unrelated(): pass\n")
+
+    def plan(line):
+        return verification.planning(repo, tmp_path / "out", {"function_at": f"app/a.py:{line}"})
+
+    text = plan(2)
+    assert "Past regression" in text and "Shipment results" in text and '"fixes"' in text
+    assert "Receipt results" not in text and "private string" not in text
+    assert "Past regression" not in plan(4)
+    monkeypatch.setenv("CODECOP_HISTORY", "off")
+    assert "Past regression" not in plan(2)

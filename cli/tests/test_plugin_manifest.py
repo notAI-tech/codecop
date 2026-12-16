@@ -46,3 +46,41 @@ def test_the_stand_in_says_what_to_install_when_nothing_can_run_the_cli(tmp_path
     # Claude Code replaces the command's name in the error it shows: the line it shows does not use it
     assert "codecop" not in answer["error"]["message"].lower()
     assert "pipx install codecop" in got.stderr
+
+
+def test_codex_marketplace_ships_the_shared_skill_and_server():
+    market = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text())
+    entry, = market["plugins"]
+    assert ROOT / entry["source"]["path"] == PLUGIN
+    manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
+    assert market["name"] == entry["name"] == manifest["name"] == "codecop"
+    assert entry["policy"]["authentication"] == "ON_USE"
+    skill = PLUGIN / manifest["skills"] / "codecop/SKILL.md"
+    # Codex drops symlinks when copying into its plugin cache.
+    assert not skill.is_symlink()
+    assert skill.read_bytes() == (ROOT / "cli/src/codecop/skill/SKILL.md").read_bytes()
+    servers = json.loads((PLUGIN / manifest["mcpServers"]).read_text())["mcpServers"]
+    assert list(servers) == ["codecop"]
+
+
+@pytest.mark.parametrize("available,expected", [
+    (["codecop", "uvx", "pipx"], "codecop mcp"),
+    (["uvx", "pipx"], "uvx codecop mcp"),
+    (["pipx"], "pipx run codecop mcp"),
+    ([], "pipx install codecop"),
+])
+def test_codex_launcher(tmp_path, available, expected):
+    config = json.loads((PLUGIN / "codex.mcp.json").read_text())["mcpServers"]["codecop"]
+    # Exclude machine-wide tools so the test never downloads anything.
+    script = config["args"][1].replace(":/opt/homebrew/bin:/usr/local/bin", "")
+    for name in available:
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\necho "${0##*/} $*"\npwd\n')
+        tool.chmod(0o755)
+    result = subprocess.run([config["command"], config["args"][0], script], cwd=tmp_path,
+                            env={"PATH": str(tmp_path), "HOME": str(tmp_path)}, capture_output=True, text=True)
+    if available:
+        assert result.returncode == 0
+        assert result.stdout.splitlines() == [expected, str(tmp_path.resolve())]
+    else:
+        assert result.returncode == 127 and expected in result.stderr

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 
+from ... import pywalk
 from .inloop_py import Typed
 
 
@@ -33,10 +34,7 @@ def value_canon(v, al, known, canon) -> str:
 class Clients:
     def __init__(self, tree, al, known: set[str], canon):
         self.al, self.known, self.canon = al, known, canon
-        self.parents: dict = {}
-        for p in ast.walk(tree):
-            for c in ast.iter_child_nodes(p):
-                self.parents[c] = p
+        self.parents = pywalk.parents(tree)
         self.module_names: dict[str, str] = {}
         for st in tree.body:
             if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
@@ -45,7 +43,7 @@ class Clients:
                     if c and isinstance(t, ast.Name):
                         self.module_names[t.id] = c
         self.class_attrs: dict = {}
-        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        for cls in (n for n in pywalk.statements(tree) if isinstance(n, ast.ClassDef)):
             got = {}
             for a in ast.walk(cls):
                 if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None:

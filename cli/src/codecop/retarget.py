@@ -9,7 +9,7 @@ deployment finds nothing. With an explicit engine:
 - a statement an ORM of several dialects writes (the text is the ORM's, so it is written in the dialect it is run on)
   moves to the chosen engine, unless its text carries a dialect of its own (basis `sql`);
 - a statement that took the repository's engine only because nothing of its own decided (scope `project`) moves too;
-- raw SQL whose text, handle or package names an engine stays where it is.
+- raw SQL stays on its engine except for shared syntax on a store with confirmed alternatives.
 
 Each moved site keeps where it was (`engine_retargeted_from`); whether the chosen engine can run its text is decided later
 as for any site (rank.eligible: the engine's skip rules).
@@ -23,7 +23,7 @@ from __future__ import annotations
 MULTI_DIALECT = frozenset({
     "bun", "gorm", "xorm", "ent", "goqu", "squirrel", "sqlbuilder", "xbuilder",
     "sqlalchemy", "django", "peewee", "activerecord", "ecto",
-    "knex", "kysely", "typeorm", "sequelize", "mikro-orm", "objection",
+    "knex", "redbean-node", "kysely", "typeorm", "sequelize", "mikro-orm", "objection",
     "diesel", "sea-orm", "seaorm", "hibernate", "jpa",
 })
 MOVABLE_SCOPES = ("project",)
@@ -36,7 +36,11 @@ def movable(site: dict, engine: str) -> bool:
         return False
     if site["engine"] not in ROW_ENGINES or engine not in ROW_ENGINES:
         return False        # an ORM's statement for a row store is not one for ClickHouse, nor the other way
-    if site.get("engine_basis") in FIXED_BASES or site.get("kind") == "sql_file":
+    if site.get("kind") == "sql_file":
+        return False
+    if site.get("engine_basis") == "sql" and engine == "sqlite" and site["engine"] == "postgres":
+        return engine in (site.get("engine_candidates") or ())
+    if site.get("engine_basis") in FIXED_BASES:
         return False
     library = str((site.get("orm") or {}).get("library") or "").lower()
     if library in MULTI_DIALECT:

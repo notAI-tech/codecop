@@ -125,7 +125,7 @@ def walk_tree(node, stop: tuple[str, ...] = ()):
                 return
 
 
-TEST_PATH = re.compile(r"(^|/)(tests?|testdata|__tests__|page_tests|fixtures|testutils?|test_utils?|testhelpers?|test_helpers?|testing)(/|$)|(^|/)test_[^/]*$|_test\.[a-z]+$|(^|/)conftest\.py$|(^|/)tests\.rs$|_tests\.rs$|"
+TEST_PATH = re.compile(r"(^|/)(tests?|testdata|__tests__|page_tests|fixtures|testutils?|test_utils?|testhelpers?|test_helpers?|testing)(/|$)|(^|/)test_[^/]*$|_test\.[a-z]+$|(^|/)(?:conftest|tests?)\.py$|_tests\.py$|(^|/)tests\.rs$|_tests\.rs$|"
                        r"[.-](?:test|spec|e2e|integration-test|integration|smoke|mock|mocks|fixture|fixtures)\.[cm]?[jt]sx?$|_spec\.rb$")
 
 

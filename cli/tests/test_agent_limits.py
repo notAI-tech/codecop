@@ -65,17 +65,19 @@ def test_the_codex_agent_has_no_shell_and_reads_only_inside_the_repository(monke
                         {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 400_000, "output_tokens": 100_000}})
 
     def run(cmd, **kw):
-        seen.update(cmd=cmd, env=kw.get("env"))
+        seen.update(cmd=cmd, env=kw.get("env"), cwd=kw["cwd"])
         return Proc()
     monkeypatch.setattr(agent_codex.subprocess, "run", run)
     monkeypatch.setenv("OPENAI_API_KEY", "placeholder")
     monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.chdir(tmp_path)
     r = agent.CodexRunner().run("p", {"type": "object", "properties": {"n": {"type": "integer"}, "note": {"type": "string"}}, "required": ["n"]},
-                                repo, model="balanced")
+                                repo.relative_to(tmp_path), model="balanced")
     cmd = seen["cmd"]
     assert cmd[cmd.index("--disable") + 1] == "shell_tool" and cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "--ignore-user-config" in cmd and root in " ".join(cmd)
+    assert seen["cwd"] == cmd[cmd.index("--cd") + 1] == root
     assert r.output == {"n": 1} and r.model == "gpt-6.2-sol"
     assert r.cost_usd == pytest.approx(0.6 * 2.00 + 0.4 * 0.10 + 0.1 * 10.00)
 

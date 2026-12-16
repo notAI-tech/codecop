@@ -219,7 +219,10 @@ def check(f: dict, ctx: dict, sites: dict, root=None) -> tuple[dict, str] | None
     # statement: the measured statement reads none of the tables of the call site's own statement
     s = sites.get(str(f.get("id") or ""))
     if kind == "query" and s and state in ("fixed", "blocked") and f.get("baseline_sql"):
-        mine = {str(t).lower().split(".")[-1] for t in s.get("tables") or []} or _tables_of(s.get("sql") or "")
+        # A dynamic identifier says nothing about which table the caller chose.
+        # Filter before splitting schema names, as an expression can contain dots.
+        names = s.get("tables") or _tables_of(s.get("sql") or "")
+        mine = {str(t).lower().split(".")[-1] for t in names if "«" not in str(t)}
         theirs = _tables_of(f["baseline_sql"]) or {str(t).lower().split(".")[-1] for t in f.get("tables") or []}
         if mine and theirs and not (mine & theirs):
             fact = {"value": sorted(mine)[:6], "basis": "code", "at": f"{s.get('file')}:{s.get('line')}", "reader": "inventory"}

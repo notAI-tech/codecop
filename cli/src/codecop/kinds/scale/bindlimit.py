@@ -17,7 +17,10 @@ from __future__ import annotations
 import ast
 import json
 import re
+from collections import deque
 from pathlib import Path
+
+from ... import pywalk
 
 try:
     import tomllib
@@ -342,6 +345,18 @@ def _others_sqlalchemy(text: str, fn, call) -> int:
     return 0
 
 
+def _own_calls(fn):
+    """Visit each function once in ast.walk order. Nested defs get their own analysis."""
+    pending = deque([fn])
+    while pending:
+        node = pending.popleft()
+        if node is not fn and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Call):
+            yield node
+        pending.extend(ast.iter_child_nodes(node))
+
+
 def python_sites(root: Path, files: list[str]) -> list[dict]:
     deps = python_deps(Path(root))
     tortoise = _has(deps, "tortoise-orm") and not _has(deps, "django")
@@ -354,13 +369,9 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
             tree = ast.parse(text)
         except (SyntaxError, ValueError):
             continue
-        fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-        for fnode in fns:
-            inner = {id(n) for g in fns if g is not fnode and any(g is x for x in ast.walk(fnode)) for n in ast.walk(g) if n is not g}
+        for fnode in (n for n in pywalk.statements(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
             fn = None
-            for call in ast.walk(fnode):
-                if not isinstance(call, ast.Call) or id(call) in inner:
-                    continue
+            for call in _own_calls(fnode):
                 arg, lib, others = None, "", 0
                 if isinstance(call.func, ast.Attribute) and call.func.attr in ("in_", "not_in", "notin_") and len(call.args) == 1:
                     arg, lib = call.args[0], "sqlalchemy"

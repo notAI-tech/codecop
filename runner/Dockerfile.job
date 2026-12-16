@@ -49,7 +49,7 @@ COPY cli/src /opt/codecop/src
 # pg8000 (a core dependency): the transaction and connection sandboxes reach their PostgreSQL with it; checked here so an
 # image without it fails its build instead of every scan's sandbox
 # pytest (the dev extra): a build job runs the tests of the files its change touched
-RUN pip install "/opt/codecop[postgres,dev]" && rm -rf /opt/codecop && codecop --help >/dev/null \
+RUN pip install "/opt/codecop[dev]" && rm -rf /opt/codecop && codecop --help >/dev/null \
     && python -c "import pg8000.native"
 
 RUN set -eux; \

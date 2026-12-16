@@ -90,9 +90,12 @@ COUNTED = {"proven": "done", "skipped": "done", "approved": "approved", "not_nee
 # ---- questions (rows of kind `check`) -----------------------------------------------------------------------------------
 
 STATE = "answer"                    # the one state a question must show
-CHECKS = ("event_loop", "pattern", "timeout", "per_item", "filter", "case", "long_run")
+CHECKS = ("event_loop", "pattern", "timeout", "per_item", "filter", "case", "long_run", "exception", "retention", "key_life")
 CHECK_WORDS = {"event_loop": "Event loop", "pattern": "Pattern", "timeout": "Time limit", "per_item": "In a loop", "filter": "Filters",
-               "case": "Case", "long_run": "Long run"}
+               "case": "Case", "long_run": "Long run", "exception": "Security exception", "retention": "State kept",
+               "key_life": "Key lifetimes"}
+# kinds of which a change is asked at most one question (the pick chooses which)
+ONE_A_CHANGE = ("key_life",)
 # a Case question names an input the changed logic gets wrong; the same pass also asks what happens when a call fails
 # midway (failure) and who may call it or whose data it reaches (access), labelled
 CASE_KINDS = ("case", "failure", "access")
@@ -104,9 +107,10 @@ SOURCE_MODEL, ASKED_AGENT, ASKED_MODEL = "Reworded by CodeCop's model", "Asked b
 NOT_RULE = (SOURCE_AGENT, SOURCE_MODEL, ASKED_AGENT, ASKED_MODEL)
 # Required answers: which unanswered asks may fail the pull-request check (the hosted setting proof.required, locally
 # [prove] required). A question not listed is asked and shown, and tagged Optional.
-REQUIRED_KINDS = ("query_figures", "event_loop", "pattern", "timeout", "per_item", "filter", "case", "long_run")
+REQUIRED_KINDS = ("query_figures", "event_loop", "pattern", "timeout", "per_item", "filter", "case", "long_run", "tenant")
 REQUIRED_LABELS = {"query_figures": "A new query's timings", "event_loop": "Event loop", "pattern": "Pattern",
-                   "timeout": "Time limit", "per_item": "In a loop", "filter": "Filters", "case": "Case", "long_run": "Long run"}
+                   "timeout": "Time limit", "per_item": "In a loop", "filter": "Filters", "case": "Case", "long_run": "Long run",
+                   "tenant": "Rows of one tenant only"}
 REQUIRED_DEFAULT = ("query_figures",)
 NOT_REQUIRED = "not required here"
 GONE_WHY = "no longer raised: the code changed; answer it (found fixed, when you fixed it)"
@@ -167,17 +171,36 @@ FORMS: dict = {
                  "limit above the worst case",
         "at": "file:line of the save, the resume point, the time check, the cap, or the limit",
         "worst_case": "the most items in one run times the longest an item takes (for example `4,000 x 2 s = 2.2 h`), or 'not known'"},
+    # a security exception (a check turned off on a changed line): closed by a note of kind exception, or by the check
+    # coming back; answered here only when it is not on purpose
+    "exception": {
+        "on_purpose": "yes or no: the check is off on purpose (yes: record it with note {kind: \"exception\", ...} instead)",
+        "why": "one line: what you changed to turn the check back on",
+        "at": "file:line of the check as it is now"},
+    # state kept per request in memory: how its entries leave, and how many it holds
+    "retention": {
+        "removed_by": "how an entry leaves, one of: when done, by age, count cap, never",
+        "at": "file:line of the removal or the cap, or of the code you read",
+        "most_held": "added per second times how long each is kept (for example `100/s x 1,800 s = 180,000`), or 'not known'"},
+    # cache keys that must live together, or a lease: where the lifetime is set again while the key is in use
+    "key_life": {
+        "renewed_at": "file:line where this key's lifetime is set again while it is in use, or 'nowhere'",
+        "result": "as intended, fixed or left",
+        "why": "one line: why the lifetimes are right, what you fixed, or why you leave it"},
 }
+# the choices of a State kept answer's `removed_by`
+RETENTION_REMOVED = {"when done": "removed when its request, stream or session ends", "by age": "removed by age",
+                     "count cap": "capped at a number of entries", "never": "never removed"}
 # the choices of a Long run answer's `keeps`, and the words each one closes the question with
 LONG_RUN_KEEPS = {"saves each item": "saves each item or batch as it goes", "resumes": "resumes from where it stopped",
                   "stops before the limit": "stops at a time budget under the limit and keeps what is done",
                   "input capped": "its input is capped so the worst case fits", "limit above the worst case": "the limit is above the worst case"}
 FILTER_RESULTS = {"as intended": "nothing", "fixed": "fixed", "left": "left"}
 # the forms that say what the answer led to in their own fields (`result` and a line of text): no outer `found`
-RESULT_FORMS = {"filter": "found", "case": "why"}
+RESULT_FORMS = {"filter": "found", "case": "why", "key_life": "why"}
 CHECK_FORMS = {k: tuple(v) for k, v in FORMS.items()}
 YES_NO_FIELDS = {"event_loop": ("off_the_loop", "ran"), "pattern": ("ran",), "timeout": ("ran",), "per_item": ("batched", "ran"), "filter": (),
-                 "case": (), "long_run": ()}
+                 "case": (), "long_run": (), "exception": ("on_purpose",), "retention": (), "key_life": ()}
 
 # a query row's answer: the agent's measurement of a new or edited read at three sizes (its state `figures`; the form is
 # LIMIT_FORM below, and CodeCop computes the limit from it)
@@ -194,7 +217,8 @@ LABELS = {"largest_input": "Largest input", "time_at_that_size_ms": "Time at tha
           "plan": "Plan", "command": "Command", "filter": "Filter", "compared_at": "Compared at", "compares": "Compares", "value": "Value tried",
           "rows_without": "Rows without it", "rows_with": "Rows with it", "found": "What you found",
           "input": "The input", "now": "What happens now", "should": "What should happen", "why": "Why", "test": "Test",
-          "keeps": "Kept at the limit by", "worst_case": "Worst case"}
+          "keeps": "Kept at the limit by", "worst_case": "Worst case", "removed_by": "Removed by", "most_held": "Most held",
+          "renewed_at": "Renewed at"}
 
 # what the `prove` tool's fields mean, said the same way by the local and the hosted tool
 FIELD_TEXT = {
@@ -340,7 +364,9 @@ def answer_call(item_id: str, kind: str, form: dict | None = None, spec: dict | 
     ans = {k: "<" + str(v).split(":")[0].split(",")[0][:70] + ">" for k, v in (form or {}).items()}
     if "keeps" in ans:      # a Long run answer's choices, written out
         ans["keeps"] = "<" + " | ".join(LONG_RUN_KEEPS) + ">"
-    if kind == "check" and "result" in (form or {}) and ("compared_at" in form or "now" in form):
+    if "removed_by" in ans:     # a State kept answer's choices
+        ans["removed_by"] = "<" + " | ".join(RETENTION_REMOVED) + ">"
+    if kind == "check" and "result" in (form or {}) and ("compared_at" in form or "now" in form or "renewed_at" in form):
         # a Filters or a Case answer says what it led to in its own fields
         return "prove " + json.dumps({"item": item_id, "answer": ans}, ensure_ascii=False)
     return "prove " + json.dumps({"item": item_id, "answer": ans, "found": "nothing | fixed | left",
@@ -406,6 +432,24 @@ def case_problem(out: dict, in_repo=None) -> str:
     return ""
 
 
+def key_life_problem(out: dict, in_repo=None) -> str:
+    """'' when a Key lifetimes answer holds what it must, else what to fix: `result` is one of FILTER_RESULTS; `renewed_at`
+    cites a file:line of the repository or says 'nowhere' (then only with fixed or left, or a reason); `as intended` and
+    `left` say why in a few words."""
+    res = " ".join(str(out.get("result") or "").lower().split())
+    if res not in FILTER_RESULTS:
+        return f"`result` is one of: {', '.join(FILTER_RESULTS)}; got {str(out.get('result'))[:80]!r}"
+    at = " ".join(str(out.get("renewed_at") or "").split())
+    if at.lower().strip("'\"`. ") not in ("nowhere", "nothing", "none"):
+        got = cites(at)
+        if not got or (in_repo is not None and not any(in_repo(p) for p, _l in got)):
+            return (f"`renewed_at` is the file:line of this repository where the key's lifetime is set again while it is in use, or "
+                    f"'nowhere'; got {at[:160]!r}; for example {CITE_EXAMPLE}")
+    if res in ("as intended", "left") and len(str(out.get("why") or "").split()) < 4:
+        return f"`why` is the reason it is {res}, in a few words (a bare word is not a reason); got {str(out.get('why'))[:80]!r}"
+    return ""
+
+
 def answer_of(check: str, answer, in_repo=None, enters: str = "") -> dict:
     """A question's answer checked against its form. Raises ValueError naming the fields to fix. `enters`: for a Filters
     question, the file:line where the filter's value enters (never the line where it is compared)."""
@@ -419,6 +463,8 @@ def answer_of(check: str, answer, in_repo=None, enters: str = "") -> dict:
     unknown = [k for k in answer if k not in form]
     if unknown:
         raise ValueError(f"not fields of this question's answer: {', '.join(unknown)}; its fields are: {', '.join(form)}")
+    if check == "exception" and (answer.get("on_purpose") is True or str(answer.get("on_purpose") or "").strip().lower().startswith("yes")):
+        raise ValueError(EXCEPTION_BY_NOTE)
     out: dict = {}
     missing = []
     for k in form:
@@ -461,6 +507,17 @@ def answer_of(check: str, answer, in_repo=None, enters: str = "") -> dict:
         if why:
             raise ValueError(why)
         out["result"] = " ".join(str(out["result"]).lower().split())
+    if check == "key_life":
+        why = key_life_problem(out, in_repo)
+        if why:
+            raise ValueError(why)
+        out["result"] = " ".join(str(out["result"]).lower().split())
+    if check == "retention":
+        k = " ".join(str(out["removed_by"]).lower().replace("_", " ").split()).strip(" .")
+        got = next((c for c in RETENTION_REMOVED if k == c or k.startswith(c)), None)
+        if got is None:
+            raise ValueError(f"`removed_by` is one of: {', '.join(RETENTION_REMOVED)}; got {str(out['removed_by'])[:80]!r}")
+        out["removed_by"] = got
     if check == "long_run":
         k = " ".join(str(out["keeps"]).lower().replace("_", " ").split()).strip(" .")
         got = next((c for c in LONG_RUN_KEEPS if k == c or k.startswith(c)), None)
@@ -549,6 +606,14 @@ def apply_required(items: list, required) -> list:
             else:
                 nc[FIGURES_STATE] = FIGURES_NOT_REQUIRED
             it["not_checked"] = nc
+        if it.get("kind") == "query" and TENANT_STATE in (it.get("must_show") or []):
+            nc = dict(it.get("not_checked") or {})
+            if "tenant" in want:
+                if nc.get(TENANT_STATE) == TENANT_NOT_REQUIRED:
+                    nc.pop(TENANT_STATE)
+            elif TENANT_STATE not in nc:
+                nc[TENANT_STATE] = TENANT_NOT_REQUIRED
+            it["not_checked"] = nc
     return items
 
 
@@ -600,7 +665,7 @@ def required_state(item: dict, state: str) -> bool:
     timings while `query_figures` is. A skip of one stays open until a person approves it; any other skip counts as done."""
     if item.get("kind") == "check":
         return bool(item.get("required"))
-    return item.get("kind") == "query" and state == FIGURES_STATE and state not in not_checked(item)
+    return item.get("kind") == "query" and state in (FIGURES_STATE, TENANT_STATE) and state not in not_checked(item)
 
 
 def state_standing(status: str, state: str, item: dict, require_shown: bool = False) -> str:
@@ -619,7 +684,7 @@ def judged(item: dict) -> list:
     """The states a row is judged by: all of them, but a query's timings that are not required and not given are left
     out while the row has other states (they are asked, never held against the row)."""
     rows = item.get("proof") or []
-    rest = [p for p in rows if not (p["state"] == FIGURES_STATE and p["status"] == "not_checked")]
+    rest = [p for p in rows if not (p["state"] in (FIGURES_STATE, TENANT_STATE) and p["status"] == "not_checked")]
     return rest or rows
 
 
@@ -706,9 +771,10 @@ def _always_fresh(rec: dict, item: dict) -> tuple:
 
 def closed_of(it: dict) -> dict | None:
     """{status: shown | not_shown, result} when CodeCop's own arithmetic answers the question (`closed` on the item, or in
-    its detail): the numbers recorded for a Long run are under its limit (Shown) or over it (Problem found). None else."""
+    its detail): the numbers recorded for a Long run are under its limit (Shown) or over it (Problem found); a security
+    exception recorded for the row's line (Claimed: by an agent; Approved: confirmed by a person). None else."""
     c = it.get("closed") if isinstance(it.get("closed"), dict) else (it.get("detail") or {}).get("closed") if isinstance(it.get("detail"), dict) else None
-    if not isinstance(c, dict) or c.get("status") not in ("shown", "not_shown") or it.get("kind") != "check":
+    if not isinstance(c, dict) or c.get("status") not in ("shown", "not_shown", "claimed", "approved") or it.get("kind") != "check":
         return None
     return {"status": c["status"], "result": " ".join(str(c.get("result") or "").split())[:400]}
 
@@ -1321,6 +1387,41 @@ def run_closed(load: dict, limit_s, where: str = "") -> dict | None:
     k = max(int(load.get("at_once") or 1), 1)
     over = -(-int(items) // k) * float(each) > float(limit_s) * 1000.0
     return {"status": "not_shown" if over else "shown", "result": line, "over": over}
+
+
+PASS_MS_MAX = 20.0      # one pass over kept state on the event loop past this many ms holds up every other request
+BUSY_MAX = 0.5          # passes that take this share of every second of the event loop (or more) leave too little for the rest
+
+
+def kept_closed(rate_s, kept_s, never: bool = False, most=None, pass_words: str = "", pass_ms=None, kept_from: str = "",
+                per_s=None) -> dict | None:
+    """A State kept question answered by CodeCop's own arithmetic once its numbers are recorded: how many it holds (added
+    per second x how long each is kept; `most`: a bound your user gave instead) and, when a request path goes through all
+    of it, the time of one pass at that size (`pass_ms`, measured by CodeCop on its own data) and, when the pass runs on
+    each add, `per_s` passes a second. {status: shown | not_shown, result, size}; None while a number is missing. Never
+    removed with entries still added reads as grows without bound."""
+    if most:
+        return {"status": "shown", "result": f"Holds up to {num_words(most)} entries (your user's bound)", "size": float(most)}
+    if not rate_s:
+        return None
+    if never:
+        day = float(rate_s) * 86400
+        return {"status": "not_shown", "size": None,
+                "result": f"Grows without bound: about {num_words(rate_s)} added a second and nothing removes them, {num_words(day)} a day "
+                          "until the process restarts"}
+    if not kept_s:
+        return None
+    size = float(rate_s) * float(kept_s)
+    line = (f"Holds up to {num_words(size)} entries ({num_words(rate_s)} a second × kept {ms_words(float(kept_s) * 1000)}"
+            + (f", {kept_from}" if kept_from else "") + ")")
+    if pass_ms is None:
+        return {"status": "shown", "result": line, "size": size}
+    busy = float(per_s) * float(pass_ms) / 1000.0 if per_s else 0.0
+    over = float(pass_ms) >= PASS_MS_MAX or busy >= BUSY_MAX
+    tail = f" {num_words(per_s)} times a second, about {ms_words(busy * 1000)} of every second" if per_s else ""
+    return {"status": "not_shown" if over else "shown", "size": size,
+            "result": f"{line}; {pass_words or 'a pass over all of it'} takes about {ms_words(float(pass_ms))} at that size (CodeCop's own data of "
+                      f"that size), on the event loop{(',' + tail) if tail else ''}" + (": every other request waits behind it" if over else "")}
 
 
 # ---- a new query's limit ("Holds up to") -------------------------------------------------------------------------------------
@@ -1989,3 +2090,265 @@ def limit_line(it: dict) -> str:
             line = "CodeCop ran it: " + line + (" (" + "; ".join(str(n) for n in (f.get("notes") or [])[:2]) + ")" if f.get("notes") else "")
         return line
     return ""
+
+
+# ---- rows of one tenant only (the CLI's proofs/tenant.py) -------------------------------------------------------------------
+# A new or changed query on a table whose rows belong to a tenant (an organisation, a workspace, an account, a user) gets
+# the state TENANT_STATE. CodeCop settles it itself: a run with two tenants' rows, the call path read for an ownership
+# check, its own agent's read of that path (a cited line, checked), or a recorded exception. Optional unless `tenant` is a
+# Required answer. Which column limits a table's rows is a scope fact: an `expect` note whose value is
+# {"scope": {table, column | via | shared, source, basis, confirmed_by?, at?}}.
+
+TENANT_STATE = "rows of one tenant only"
+TENANT_NOT_REQUIRED = "asked, not required here: rows of one tenant only ([prove] required, proof.required)"
+SCOPE_SOURCES = ("code", "developer", "user")
+_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,126}(\.[A-Za-z_][A-Za-z0-9_$]{0,126}){0,2}$")
+
+
+def clean_scope(value) -> dict | None:
+    """An expect note's scope fact {"scope": {table, column? | via? | shared?, source, basis?, confirmed_by?, at?}}: the
+    column that limits the table's rows to one tenant, a way through a parent ("<column> -> <table>.<column>"), or shared
+    (rows every tenant reads). None when it is not that shape."""
+    s = value.get("scope") if isinstance(value, dict) else None
+    if not isinstance(s, dict) or not isinstance(s.get("table"), str) or not _NAME.match(s["table"]):
+        return None
+    out: dict = {"table": s["table"].split(".")[-1]}
+    via = re.fullmatch(r"\s*([A-Za-z_]\w{0,126})\s*->\s*([A-Za-z_]\w{0,126})\.([A-Za-z_]\w{0,126})\s*", str(s.get("via") or ""))
+    if s.get("shared") is True:
+        out["shared"] = True
+    elif isinstance(s.get("column"), str) and _NAME.match(s["column"]) and "." not in s["column"]:
+        out["column"] = s["column"]
+    elif via:
+        out["via"] = f"{via.group(1)} -> {via.group(2)}.{via.group(3)}"
+    else:
+        return None
+    src = s.get("source") if s.get("source") in SCOPE_SOURCES else "developer"
+    out["source"] = src
+    for k, n in (("basis", 200), ("confirmed_by", 80), ("at", 10), ("guard", 120)):
+        if isinstance(s.get(k), str) and s[k].strip():
+            out[k] = " ".join(s[k].split())[:n]
+    return {"scope": out}
+
+
+SCOPE_ARG = re.compile(r"^\s*(?:(shared|global|none|not scoped)|([A-Za-z_]\w{0,126})\s*->\s*([A-Za-z_]\w{0,126})\.([A-Za-z_]\w{0,126})|"
+                       r"([A-Za-z_]\w{0,126}))\s*$", re.I)
+SCOPE_ARG_WORDS = 'scope is the column that limits the rows (`tenant_id`), "<column> -> <parent table>.<column>", or "shared"'
+
+
+def scope_value(table: str, raw, source: str = "developer") -> dict:
+    """A note's `scope` argument for `table` as a scope fact's value: a column, "<column> -> <table>.<column>", or "shared"
+    (also "none", "not scoped"). Raises ValueError naming what to fix."""
+    m = SCOPE_ARG.match(str(raw or ""))
+    if not m:
+        raise ValueError(SCOPE_ARG_WORDS)
+    f: dict = {"table": str(table or "").strip().split(".")[-1], "source": "user" if source == "user" else "developer"}
+    if m.group(1):
+        f["shared"] = True
+    elif m.group(2):
+        f["via"] = f"{m.group(2)} -> {m.group(3)}.{m.group(4)}"
+    else:
+        f["column"] = m.group(5)
+    f["basis"] = "said by the agent's user" if source == "user" else "said by the agent"
+    v = clean_scope({"scope": f})
+    if v is None:
+        raise ValueError("name the table in `item` (letters, digits and _ only)")
+    return v
+
+
+def scope_guess(scope: dict) -> bool:
+    """A scope fact nobody confirmed: mined from the code or said by an agent, not a person's."""
+    return scope.get("source") != "user" and not scope.get("confirmed_by")
+
+
+def scope_words(scope: dict) -> str:
+    """"`orders`: rows limited by `tenant_id` (guess: 12 of 14 queries compare it)"."""
+    t = scope.get("table") or "table"
+    if scope.get("shared"):
+        what = "rows shared by every tenant"
+    elif scope.get("via"):
+        col, _, par = str(scope["via"]).partition(" -> ")
+        what = f"rows limited through `{col}` to `{par}`"
+    else:
+        what = f"rows limited by `{scope.get('column')}`"
+    who = (f"confirmed by {scope['confirmed_by']}" if scope.get("confirmed_by") else "said by your user" if scope.get("source") == "user"
+           else GUESS + (f": {scope['basis']}" if scope.get("basis") else ""))
+    return f"`{t}`: {what} ({who})"
+
+
+TENANT_WORDS = {
+    "run": "Returns only the caller's rows (ran with two tenants' data).",
+    "path": "Ownership is checked at {at} before this call.",
+    "agent": "Ownership is checked at {at} (checked by CodeCop's agent).",
+    "leak_own": "Returns another tenant's rows even with the caller's own values: nothing in the statement limits `{table}` to the caller.",
+    "leak": ("`{name}` returns another tenant's `{table}` row when given its {column}, and nothing on the way to it checks the row "
+             "belongs to the caller ({where}). Add the tenant condition, or check ownership before this call."),
+    "no_agent": "Not checked: no agent available to read the call path.",
+    "not_run": "Not run on this engine ({engine}).",
+    "exception": "Meant to read all tenants: {why} ({who}).",
+}
+
+
+def clean_guard(value) -> dict | None:
+    """An expect note's learned ownership check {"guard": {name, area, basis, source, confirmed_by?}}: a function (or a
+    decorator) most request handlers of a folder call before they reach scoped queries. None when not that shape."""
+    g = value.get("guard") if isinstance(value, dict) else None
+    if not isinstance(g, dict) or not isinstance(g.get("name"), str) or not re.fullmatch(r"[A-Za-z_][\w.]{0,126}", g["name"]):
+        return None
+    out = {"name": g["name"], "area": re.sub(r"[^\w./-]+", "", str(g.get("area") or ""))[:200],
+           "source": g.get("source") if g.get("source") in SCOPE_SOURCES else "code"}
+    for k, n in (("basis", 200), ("confirmed_by", 80)):
+        if isinstance(g.get(k), str) and g[k].strip():
+            out[k] = " ".join(g[k].split())[:n]
+    return {"guard": out}
+
+# ---- security exceptions (a note of kind `exception`, docs/learnings.md) ---------------------------------------------------
+# Something left insecure on purpose, written down where reviewers and the next agent see it: what, where (path, line), why,
+# until when, and who accepted it. Recorded by an agent it reads "recorded by the agent, not yet confirmed" until a person
+# confirms it on the console's Knowledge page. The secret's value is never stored.
+
+EXCEPTION_TOPICS = ("auth", "verification", "secret", "origin", "tenant", "other")
+EXCEPTION_TOPIC_WORDS = {"auth": "sign-in", "verification": "verification", "secret": "credential", "origin": "origin",
+                         "tenant": "tenant scope", "other": "other"}
+EXCEPTION_MAX = {"what": 200, "why": 300, "until": 120, "path": 300}
+EXCEPTION_BY_NOTE = ("on purpose: record it as a security exception instead, and the question closes by itself: note {kind: "
+                     "\"exception\", path, line, what, why, until, topic}. Never include the secret itself")
+RECORDED_BY_AGENT = "recorded by the agent, not yet confirmed"
+# what the value of a credential looks like in a note's words: refused, never stored (the setting's name is fine)
+_SECRET_SHAPES = (
+    (re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE)"), "a key or certificate"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abps]-[A-Za-z0-9-]{10,}|"
+                r"\bAIza[0-9A-Za-z_-]{30,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "an API key or token"),
+    (re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"), "a connection string with a password"),
+    (re.compile(r"(?i)\b(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_ -]?key|private[_ -]?key|credentials?|client[_ -]?secret)"
+                r"[\w.-]*\s*(?:=|:|\bis\b|\bof\b|\bto\b)\s*(?:[\"'`][^\"'`\s]{3,}[\"'`]|(?=[^\s,.;)]*\d)[^\s\"'`,;)]{4,})"), "a credential's value"),
+    (re.compile(r"(?i)\b(?:pass(?:word|wd|phrase)?|secret|token|key|credentials?)\b[^\"'`\n]{0,24}[\"'`][^\"'`\s]{4,}[\"'`]"), "a credential's value"),
+    (re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9+/_=-]{24,}(?![\w/.-]))(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[A-Za-z0-9+/_=-]{24,}"), "a long key-like value"),
+)
+
+
+def secret_in(text) -> str:
+    """What in `text` looks like a credential's value ("" when nothing does): a key, a token, a connection string with a
+    password, a quoted value next to a secret's name, a long key-like run of characters. A setting's or a variable's name
+    (ADMIN_PASSWORD, verify_ssl) is fine."""
+    t = str(text or "")
+    for rx, why in _SECRET_SHAPES:
+        if rx.search(t):
+            return why
+    return ""
+
+
+def _one_line(v, most: int) -> str:
+    return " ".join(str(v or "").split())[:most]
+
+
+DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def until_date(until) -> str:
+    """The date `until` names (YYYY-MM-DD), or "" when it is free text."""
+    m = DATE.match(str(until or "").strip())
+    if not m:
+        return ""
+    y, mo, d = (int(x) for x in m.groups())
+    return f"{y:04d}-{mo:02d}-{d:02d}" if 1 <= mo <= 12 and 1 <= d <= 31 else ""
+
+
+def exception_fields(raw: dict) -> dict:
+    """The fields of a new exception from what was sent ({what, path, line, why, until?, topic?}), checked. Raises
+    ValueError naming what to fix; a credential's value anywhere is refused, never stored."""
+    if not isinstance(raw, dict):
+        raise ValueError("an exception is {what, path, line, why, until, topic}")
+    for k in ("what", "why", "until"):
+        why = secret_in(raw.get(k))
+        if why:
+            raise ValueError(f"not saved: `{k}` holds what looks like {why}. Never write the secret itself: name the setting or "
+                             "variable that holds it (for example ADMIN_PASSWORD), and nothing was stored")
+    path, line = str(raw.get("path") or "").strip(), raw.get("line")
+    m = re.match(r"^(.*?):(\d+)(?:-\d+)?$", path)
+    if m and line in (None, ""):
+        path, line = m.group(1), m.group(2)
+    path = path.removeprefix("./")
+    try:
+        line = int(line)
+    except (TypeError, ValueError):
+        line = 0
+    if not path or path.startswith("/") or ".." in path.split("/") or len(path) > EXCEPTION_MAX["path"]:
+        raise ValueError("`path`: the file, relative to the repository")
+    if line < 1:
+        raise ValueError("`line`: the line number in that file where the check is off")
+    what, why = _one_line(raw.get("what"), EXCEPTION_MAX["what"]), _one_line(raw.get("why"), EXCEPTION_MAX["why"])
+    if not what:
+        raise ValueError("`what`: one plain sentence, e.g. \"POST /internal/reindex has no sign-in check\"")
+    if not why:
+        raise ValueError("`why`: why it is on purpose, e.g. \"reachable only inside the VPN\"")
+    topic = str(raw.get("topic") or "other").strip().lower()
+    if topic not in EXCEPTION_TOPICS:
+        raise ValueError(f"`topic`: one of {', '.join(EXCEPTION_TOPICS)}")
+    return {"what": what, "path": path, "line": line, "why": why, "until": _one_line(raw.get("until"), EXCEPTION_MAX["until"]),
+            "topic": topic, "accepted_by": ""}
+
+
+def clean_exception(value) -> dict | None:
+    """A stored exception note's value ({"exception": {...}}) as it may be kept, or None when it is not one."""
+    ex = value.get("exception") if isinstance(value, dict) else None
+    if not isinstance(ex, dict):
+        return None
+    try:
+        out = exception_fields({k: ex.get(k) for k in ("what", "path", "line", "why", "until", "topic")})
+    except ValueError:
+        return None
+    out["accepted_by"] = _one_line(ex.get("accepted_by"), 80)
+    for k in ("confirmed_at", "dismissed_at"):
+        if until_date(ex.get(k)):
+            out[k] = until_date(ex.get(k))
+    if ex.get("dismissed_by"):
+        out["dismissed_by"] = _one_line(ex.get("dismissed_by"), 80)
+    if isinstance(ex.get("line_sha"), str) and re.fullmatch(r"[0-9a-f]{16}", ex["line_sha"]):
+        out["line_sha"] = ex["line_sha"]
+    return {"exception": out}
+
+
+def exception_text(ex: dict) -> str:
+    """The note's text: what, where, why, until."""
+    return (f"{ex['what']} ({ex['path']}:{ex['line']}), on purpose: {ex['why']}." + (f" Until: {ex['until']}." if ex.get("until") else ""))
+
+
+def exception_title(ex: dict) -> str:
+    return f"Security exception: {ex['what']}"[:80]
+
+
+def exception_state(ex: dict, basis: str = "") -> str:
+    """Who stands behind it, in words: "confirmed by asha, 2026-11-02", or "recorded by the agent, not yet confirmed"."""
+    if ex.get("accepted_by"):
+        return f"confirmed by {ex['accepted_by']}" + (f", {ex['confirmed_at']}" if ex.get("confirmed_at") else "")
+    if basis == "user":
+        return "recorded by a person"
+    return RECORDED_BY_AGENT
+
+
+def exception_confirmed(ex: dict, basis: str = "") -> bool:
+    return bool(ex.get("accepted_by")) or basis == "user"
+
+
+def past_its_date(ex: dict, today: str) -> bool:
+    """Whether `until` is a date that has passed (`today`: YYYY-MM-DD). Free text never passes."""
+    d = until_date(ex.get("until"))
+    return bool(d) and d < today
+
+
+def confirm_exception(value: dict, who: str, today: str) -> dict:
+    """The value once a person confirmed it: accepted by them, today."""
+    ex = dict((clean_exception(value) or {}).get("exception") or {})
+    ex.update(accepted_by=_one_line(who, 80), confirmed_at=today)
+    return {"exception": ex}
+
+
+# the readers' questions on a change's own added lines (cli proofs/secreaders.py), per reader; {at}: `path:line`
+EXCEPTION_ASKS = {
+    "tls": "TLS certificate checks are off for this connection ({at}). On purpose? Record why with note {{kind: \"exception\", "
+           "path, line, topic: \"verification\", what, why, until}}, or turn the check on.",
+    "token": "Token signature or expiry checks are off here ({at}). On purpose? Record why with note {{kind: \"exception\", "
+             "path, line, topic: \"verification\", what, why, until}}, or turn the check on.",
+    "auth": "This route is reachable without signing in ({at}). On purpose? Record why with note {{kind: \"exception\", path, "
+            "line, topic: \"auth\", what, why, until}}, or add the check.",
+}

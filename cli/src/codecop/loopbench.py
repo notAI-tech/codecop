@@ -578,6 +578,8 @@ not null offset on only or order placing primary references returning select ses
 true union unique user using variadic when where window with authorization binary collation concurrently cross freeze full ilike
 inner is isnull join left like natural notnull outer overlaps right similar tablesample verbose""".split())
 VALUE_SLOT = re.compile(r"(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bILIKE)\s*$", re.I)
+# A translated string comparison can put a constant prefix before the bound operand.
+LIKE_PREFIX = re.compile(r"\bI?LIKE\s+'(?:[^']|'')*'\s*\|\|\s*$", re.I)
 LIMIT_SLOT = re.compile(r"\b(LIMIT|OFFSET)\s*$", re.I)
 # an item of an IN list or of a VALUES row, the array of ANY / ALL, a bound of BETWEEN
 LIST_SLOT = re.compile(r"(?:\b(?:IN|ANY|ALL)\s*\(|\bVALUES\s*(?:\((?:[^()]|\([^()]*\))*\)\s*,\s*)*\()(?:[^()]|\([^()]*\))*$|"
@@ -655,7 +657,7 @@ def member_text(site: dict | None, engine: str, limit_value: int = 50, lists: bo
             inner = m.group(1).strip()
             slot = bool(VALUE_SLOT.search(before)) or (bound and bool(LIST_SLOT.search(("".join(out[-40:]) + before)[-1500:])))
             listed = lists and bool(BARE_IN_SLOT.search(before))
-            slot = slot or listed
+            slot = slot or listed or (res == "orm" and bool(LIKE_PREFIX.search(before)))
             # a value: a name, a field, an item of a mapping, or one call on such a value (`str(row.id)`)
             plain = re.fullmatch(r"(?:[\w.]+\()*[\w.]+(?:\[[\w.'\"]+\])*(?:\.\w+)*\)*", inner) and inner.count("(") == inner.count(")")
             # an ORM's list: one expression that makes it (`keys.map(&:last)`, `ids`), never words describing it

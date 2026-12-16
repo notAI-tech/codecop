@@ -1,9 +1,11 @@
-"""Two "Could be smaller" hints on a change (while building in `what_to_prove`, one line on the pull request).
+"""Advisory "Could be smaller" hints on a change (while building in `what_to_prove`, one line on the pull request).
 
   same     a NEW function at least SAME (80%) the same as an existing one, or as another new one: "this new function is
            84% the same as `x` at path:line: call or extend it; about N lines"
   unread   a NEW export nothing reads: no caller and its name nowhere else in the repository (git grep, every tracked and
            untracked file, templates and configs included)
+
+  refactor   a repeated block or substantial growth in a long function or file (refactor.py)
 
 Never Required, never blocking, never a row: at most MAX together, no answer needed. When the agent removes the code or
 reuses the other function, the hint is gone on the next call. A new function is one whose lines the change added for
@@ -110,6 +112,13 @@ def _declared(text_head: str) -> bool:
     return bool(COPYNOTE.search(text_head[:3000]))
 
 
+def _test_case(path: str, name: str) -> bool:
+    # Test inputs often differ only in literals, which whole-function matching masks.
+    # Keep looking for duplicate helpers, but don't suggest calling one test from another.
+    from .finders import TESTP
+    return bool(TESTP.search(path) and re.match(r"(?:[Tt]est(?:_|[A-Z])|[Ff]uzz[A-Z]|[Bb]enchmark[A-Z])", name))
+
+
 def hints(root: Path, ch: dict, out: Path | None = None, max_hints: int = MAX) -> dict:
     """{hints: [{kind, where, file, line, end, name, what, do, lines}], lines (about how many the change could lose),
     looked (new functions read), seconds}. Never raises."""
@@ -122,6 +131,7 @@ def hints(root: Path, ch: dict, out: Path | None = None, max_hints: int = MAX) -
 
 
 def _hints(root: Path, ch: dict, out: Path | None, max_hints: int, t0: float) -> dict:
+    from . import refactor
     from .finders import GEN, TESTP, _decorated
     added = {f: s for f, s in _new_ranges(ch.get("files") or []).items() if not GEN.search(f)}
     added = {f: s for f, s in added.items() if (root / f).is_file() and not CG.set_aside_reason(root, f, _read(root, f, 4000))}
@@ -138,12 +148,10 @@ def _hints(root: Path, ch: dict, out: Path | None, max_hints: int, t0: float) ->
             new.append(fn)
         else:
             old_here.append(fn)
-    if not new:
-        return {"hints": [], "lines": 0, "looked": 0, "seconds": round(time.monotonic() - t0, 1)}
     found = []
     sh_new = {}
     for fn in new:
-        if fn.end - fn.start + 1 < MIN_LINES:
+        if fn.end - fn.start + 1 < MIN_LINES or _test_case(fn.file, fn.name):
             continue
         toks = CG.tokens(fn.file, lines[fn.file], fn.start, fn.end)
         if len(toks) >= MIN_TOKENS:
@@ -151,6 +159,7 @@ def _hints(root: Path, ch: dict, out: Path | None, max_hints: int, t0: float) ->
     if sh_new:
         found += _same(root, new, old_here, sh_new, lines, out)
     found += _unread(root, [fn for fn in new if not TESTP.search(fn.file)], facts, lines, _decorated)
+    found += refactor.hints(root, ch, fns, lines, added, found)
     found.sort(key=lambda h: -h["lines"])
     seen, kept = set(), []
     for h in found:
@@ -184,14 +193,14 @@ def _same(root: Path, new: list, old_here: list, sh_new: dict, lines: dict, out:
     cands: dict = {}
     for f in doc["functions"]:
         rel = doc["files"][f["file"]] if f["file"] < len(doc["files"]) else ""
-        if not f.get("fp") or rel in changed:
+        if not f.get("fp") or rel in changed or _test_case(rel, f["name"]):
             continue
         key = ("g", f["id"])
         cands[key] = (rel, f["name"], f["lines"][0], f["lines"][1])
         for b in _bands(f["fp"]):
             bands[b].append(key)
     for fn in old_here:
-        if fn.end - fn.start + 1 < MIN_LINES:
+        if fn.end - fn.start + 1 < MIN_LINES or _test_case(fn.file, fn.name):
             continue
         toks = CG.tokens(fn.file, lines[fn.file], fn.start, fn.end)
         if len(toks) < MIN_TOKENS:
@@ -297,6 +306,8 @@ def _mentions(root: Path, name: str) -> int:
 
 def line(h: dict) -> str:
     """One hint as the agent reads it."""
+    if not h.get("lines"):
+        return f"{h['file']}:{h['line']} {h['what']}. {h['do'].capitalize()}."
     return f"{h['file']}:{h['line']}" + (f"-{h['end']}" if h.get("end") and h["end"] != h["line"] else "") + \
         f": {h['what']}: {h['do']}; about {h['lines']} line{'s' if h['lines'] != 1 else ''}"
 
@@ -309,6 +320,9 @@ def pr_line(sec: dict | None) -> str:
     n = int(sec.get("lines") or 0)
     left = f"about {n} line{'s' if n != 1 else ''}"
     done = count_line(sec.get("count"))
+    if sec.get("hints") and not n:
+        what = "function" if sec["hints"][0].get("kind") == "long_function" else "file"
+        return (done + ". " if done else "") + f"Consider splitting a long {what} in this change"
     if done:
         return done + (f"; {left} more could go" if sec.get("hints") else "")
     return f"This change could be about {n} line{'s' if n != 1 else ''} smaller" if sec.get("hints") else ""

@@ -18,10 +18,12 @@ from . import FRONTEND_DIR, PROFILE_FILE, settings as settings_of
 from . import stage
 
 STEP = "ui_render_profile"
-VERSION = "render-profile-2"        # built.asked counts only under this version: an older profile is asked again once
+VERSION = "render-profile-3"        # built.asked counts only under this version: an older profile is asked again once
 budget_mod.STEP_COST.setdefault(STEP, (0.2, 1.5))     # one profile call: reads a dozen files, best tier
 
 _STR = {"type": "string"}
+# Strict output schemas cannot express arbitrary dictionary keys. Decode only these fields.
+_MAP = {"type": "string", "description": "JSON-encoded object, for example {}"}
 SCHEMA = {
     "type": "object",
     "required": ["app_dir", "targets"],
@@ -33,25 +35,25 @@ SCHEMA = {
             "css": {"type": "array", "items": _STR, "description": "global CSS files to import, relative to app_dir"},
             "aliases": {"type": "array", "items": {"type": "object", "required": ["find", "replacement"], "properties": {
                 "find": _STR, "replacement": _STR, "regex": {"type": "boolean"}, "root": {"enum": ["app", "repo"]}}}},
-            "stubs": {"type": "object", "additionalProperties": _STR, "description": "module name -> ES module source that replaces it"},
+            "stubs": {**_MAP, "description": "JSON-encoded object mapping module names to ES module source"},
             "providers": {"type": "string", "description": "an ES module (JSX) whose default export wraps {children} in the app's providers and layout"},
             "html_class": _STR,
-            "env": {"type": "object", "additionalProperties": _STR}}},
+            "env": _MAP}},
         "dev_server": {"type": "object", "properties": {
             "bin": {"type": "string", "description": "a file in node_modules/.bin, e.g. next or vite"},
             "args": {"type": "array", "items": _STR}, "port": {"type": "integer"}, "ready_path": _STR,
-            "env": {"type": "object", "additionalProperties": _STR}}},
+            "env": _MAP}},
         "mocks": {"type": "array", "items": {"type": "object", "properties": {
             "url": {"type": "string", "description": "a glob (** any path, * one segment) or the exact URL"}, "regex": _STR,
-            "method": _STR, "status": {"type": "integer"}, "json": {}, "body": _STR, "content_type": _STR}}},
+            "method": _STR, "status": {"type": "integer"}, "json": {"type": "string", "description": "JSON-encoded response body"}, "body": _STR, "content_type": _STR}}},
         "cookies": {"type": "array", "items": {"type": "object", "properties": {"name": _STR, "value": _STR}}},
-        "local_storage": {"type": "object", "additionalProperties": _STR},
+        "local_storage": _MAP,
         "targets": {"type": "array", "items": {"type": "object", "required": ["id", "method"], "properties": {
             "id": {"type": "string", "description": "short, letters, digits, - and _"},
             "method": {"enum": ["harness", "dev_server"]},
             "component": {"type": "string", "description": "harness: the component's file, relative to app_dir"},
             "export": {"type": "string", "description": "harness: the export name; default for the default export"},
-            "props": {"type": "object"},
+            "props": _MAP,
             "props_js": {"type": "string", "description": "harness: an ES module whose default export is the props (for functions)"},
             "path": {"type": "string", "description": "dev_server: the route to open, e.g. /projects/p1"},
             "wait_for": {"type": "string", "description": "a CSS selector that shows the page is ready"},
@@ -138,6 +140,29 @@ def _chunks(focus: list[dict], n: int) -> list[list[dict]]:
         first.setdefault(str(f.get("file") or "").rsplit("/", 1)[0], i)
     by = sorted(focus, key=lambda f: (first[str(f.get("file") or "").rsplit("/", 1)[0]], str(f.get("file") or "")))
     return [by[i:i + max(1, n)] for i in range(0, len(by), max(1, n))]
+
+
+def _decode_profile(output: dict) -> dict:
+    def decode(obj, key, *, arbitrary=False):
+        if isinstance(obj, dict) and isinstance(obj.get(key), str):
+            try:
+                value = json.loads(obj[key])
+            except (ValueError, RecursionError):
+                value = None
+            if arbitrary or isinstance(value, dict):
+                obj[key] = value
+            else:
+                obj.pop(key)
+
+    decode(output, "local_storage")
+    decode(output.get("harness"), "stubs")
+    for section in ("harness", "dev_server"):
+        decode(output.get(section), "env")
+    for target in output.get("targets") or []:
+        decode(target, "props")
+    for mock in output.get("mocks") or []:
+        decode(mock, "json", arbitrary=True)
+    return output
 
 
 def _merge(base: dict | None, cand: dict) -> dict:
@@ -253,7 +278,7 @@ def build(root: Path, out_dir: Path, runner, *, focus: list[dict] | None = None,
         spent += float(res.cost_usd or 0.0)
         asked |= {str(f.get("id")) for f in chunk if f.get("id")}
         agent_s = round(time.monotonic() - t, 1)
-        cand = _merge(current, dict(res.output or {}))
+        cand = _merge(current, _decode_profile(dict(res.output or {})))
         cand["schema_version"] = 1
         summary = render(root, out_dir, cand, widths=widths, themes=themes, settings=settings)
         errs = _errors(summary)

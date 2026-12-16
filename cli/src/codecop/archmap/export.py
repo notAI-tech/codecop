@@ -197,6 +197,11 @@ def lines(m: Map, depth: str = "line", only: set[str] | None = None) -> list[str
                 r = recs.get(v)
                 if r:
                     out.append(_row("   " + _short(m, v), "=", record_text(m, r), m.things[v]["at"]))
+            b = e.get("behaviour") if isinstance(e.get("behaviour"), dict) else None
+            if b and b.get("clauses"):      # written back by a merged change's logic change (change.py write_back)
+                out.append(_row("   behaviour", f"as of {str(b.get('commit') or '')[:7]}", b.get("from") or "logic change"))
+                for c in b["clauses"]:
+                    out.append(_row(f"      {c.get('part')}", c.get("says") or "", c.get("at") or ""))
         if depth == "path":
             for l in m.links:
                 if l["from"] == e["id"]:

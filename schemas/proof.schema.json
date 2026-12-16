@@ -4,6 +4,56 @@
   "description": "One line of <state dir>/repos/<repository>/prove/records.jsonl: a proof of one state of one changed item, a blocker (a skip, with its reason), an approval, or what the agent says a check led to (`said`). Version 1. Written by the CLI (codecop prove, the MCP tool prove); the newest record of an item and state stands. Rules every reader keeps: basis `claimed` (a recording someone else made) is shown as Claimed, never as Shown; outcome `trade_off` is a trade-off, never proven better; outcome `does_not_hold` is not proof; a record whose `at.fingerprint` no longer equals the item's fingerprint, or whose cited lines are gone, is stale, never proven. A blocker whose `at.base` is not the change's base commit is stale. A record may carry `found` and `because`: what checking the row or state led to, in the agent's (or a person's) words; never proof, never a status, shown as \"Agent says\"; `fixed` is flagged \"said fixed, code unchanged\" while the item's fingerprint equals `at.asked`. A Check again row (kind `check`, `$defs.check_item`) is answered by a proof record on its state `answer` whose `evidence.answer` holds exactly its form's fields (Claimed: \"Answered (Claimed)\"); CodeCop's own run of it again is a record of its own (`evidence.rerun`). A query row's figures from the agent are `evidence.figures` on its state `figures`: Claimed, never Shown. No row value of any table and no file content is in it.",
   "oneOf": [{"$ref": "#/$defs/proof"}, {"$ref": "#/$defs/blocker"}, {"$ref": "#/$defs/approval"}, {"$ref": "#/$defs/said"}],
   "$defs": {
+    "logic_part": {
+      "type": "object",
+      "description": "Not a record line: the `logic` part of a change's proof list (proofs.json `list.logic`, the push's `list.logic`, the console's stored list), written by `codecop ci logic` / `codecop arch change` (cli archmap/change.py). Per entry point the change reaches (the architecture map's entry ids), what it did before and does now in the map's parts: reads (takes in), checks, logic (works out), effects (writes, calls and returns). Rules every reader keeps: an entry point with status `not read` has no clauses and is never shown as a change; `shown` false means no logic change (and no line in the pull-request comment); a mismatch of kind `unstated` points at a changed clause (`clause`, an id E<n>.C<m> of that read) and one of kind `not_in_code` quotes the stated text; approving an entry point means its logic was reviewed, never that the code was. Version 1.",
+      "required": ["version", "base", "head", "shown", "why", "rule", "entry_points", "not_described", "not_read", "mismatches", "model"],
+      "properties": {
+        "version": {"const": 1}, "base": {"type": "string"}, "head": {"type": "string", "description": "\"\" for a working tree (dirty)."},
+        "dirty": {"type": "boolean"}, "prompt_version": {"type": "string"}, "shown": {"type": "boolean"}, "why": {"type": "string"},
+        "rule": {"type": "object", "required": ["logic_lines", "least", "changed_clauses"],
+                 "properties": {"logic_lines": {"type": "integer"}, "least": {"type": "integer"}, "changed_clauses": {"type": "integer"}}},
+        "entry_points": {"type": "array", "items": {"$ref": "#/$defs/logic_entry"}},
+        "by_function": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/logic_entry"}], "description": "Changed code no entry point the call graph knows reaches, described by function."},
+        "reached": {"type": "integer"}, "more": {"type": "integer", "description": "Entry points reached by other paths, not described."},
+        "not_described": {"type": "array", "items": {"type": "object", "required": ["at", "why", "by"],
+                          "properties": {"at": {"type": "string"}, "why": {"type": "string"}, "by": {"enum": ["codecop", "model"]}}}},
+        "not_read": {"type": "array", "items": {"type": "object", "required": ["files", "count", "why"]}},
+        "no_entry": {"type": "array", "items": {"type": "string"}},
+        "mismatches": {"type": "array", "items": {"type": "object", "required": ["kind", "text", "weight"],
+                       "properties": {"kind": {"enum": ["unstated", "not_in_code"]}, "text": {"type": "string"},
+                                      "weight": {"enum": ["check", "write", "call", "value", "wording"]}, "clause": {"type": "string"},
+                                      "entry": {"type": "string"}, "label": {"type": "string"}, "at": {"type": "string"},
+                                      "part": {"type": "string"}, "quote": {"type": "string"}}}},
+        "compared_with": {"type": "string"}, "compare_why": {"type": "string"},
+        "model": {"type": "object", "required": ["read", "why", "cost_usd", "calls", "cached"],
+                  "properties": {"read": {"type": "boolean"}, "why": {"type": "string"}, "cost_usd": {"type": "number"},
+                                 "calls": {"type": "integer"}, "cached": {"type": "integer"}, "name": {"type": "string"}, "seconds": {"type": "number"}}},
+        "map": {"type": "object", "description": "used: entry points whose stored behaviour in the map was current at the base and given as their base side; written: entry points written back into the map."},
+        "disclaimer": {"type": "string"}, "seconds": {"type": "number"}, "base_ref": {"type": "string"}
+      }
+    },
+    "logic_entry": {
+      "type": "object",
+      "required": ["entry", "kind", "name", "label", "at", "status", "summary", "clauses", "changed_lines"],
+      "properties": {
+        "entry": {"type": "string", "description": "The architecture map's entry id (entry:<repo>/<name>), as archmap.json and `arch entry` give it; \"\" for by_function."},
+        "kind": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "at": {"type": "string"},
+        "also": {"type": "array", "items": {"type": "string"}}, "also_ids": {"type": "array", "items": {"type": "string"}},
+        "distance": {"type": ["integer", "null"]}, "summary": {"type": "string"},
+        "status": {"enum": ["read", "stored", "not read"]}, "key": {"type": "string", "description": "What a review of it is of (archmap/change.review_key)."},
+        "clauses": {"type": "array", "items": {"$ref": "#/$defs/logic_clause"}},
+        "changed_lines": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}}
+      }
+    },
+    "logic_clause": {"type": "object", "required": ["c", "part", "change", "before", "after", "before_at", "after_at", "at", "code_hash", "found", "check"],
+          "description": "One clause in the map's clause form (archmap reduce.py / cite.py): what it says, where (path:line on the base side `before_at`, on the head side `after_at`), the hash of the code it cites (`code_hash`, both sides; `hash_now`, the head side only), how it was found (read: a model, checked) and the mechanical checks (`ok`, `cites no changed line`, `marked same, cites a changed line`). A clause whose cited line does not exist is never stored.",
+          "properties": {"c": {"const": "behaviour"}, "part": {"enum": ["reads", "checks", "logic", "effects"]},
+                         "change": {"enum": ["same", "changed", "added", "removed"]}, "says": {"type": "string"}, "was": {"type": "string"},
+                         "before": {"type": "string"}, "after": {"type": "string"},
+                         "before_at": {"type": "array", "items": {"type": "string"}}, "after_at": {"type": "array", "items": {"type": "string"}},
+                         "at": {"type": "string"}, "code_hash": {"type": "string"}, "hash_now": {"type": "string"}, "found": {"const": "read"},
+                         "model": {"type": "string"}, "check": {"type": "array", "items": {"type": "string"}}}},
     "check_item": {
       "type": "object",
       "description": "A question of a what_to_prove list (kind check; the console's subtitle \"Check again\"): one pointed question on a changed line with a fixed answer form; its one state is `answer`. Required when its `check` is in [prove] required (hosted: proof.required); otherwise it is tagged Optional and never fails the pull-request check.",

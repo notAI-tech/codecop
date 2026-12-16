@@ -210,14 +210,17 @@ class Run(Ev):
             all_notes = (notes or []) + st.notes
             if all_notes:
                 orm["notes"] = "; ".join(dict.fromkeys(all_notes))
-            if lib == "bun":
+            if lib in ("bun", "local_builder"):
                 orm["mechanism"] = "query_builder"
             elif lib == "ent":
                 orm["mechanism"] = "orm_api_in_loop" if loop else "orm_api"
+            receiver = gf.ctx.handles.receiver_driver(gf, func)
+            engine = st.engine or receiver or gf.file_engine()
             site = OrmSite(
                 file=gf.rel, line=call.start_point[0] + 1, end_line=call.end_point[0] + 1, language="go", kind="call",
                 sink=sink, symbol=gf.symbol(call), sql=sql, resolution="orm", expr=trim(_txt(call)), in_loop=loop,
-                engine_hint=st.engine or gf.file_engine(), is_test=gf.test, known_sink=True, orm=orm)
+                engine_hint=engine, is_test=gf.test, known_sink=True, orm=orm,
+                engine_evidence={"basis": "receiver"} if receiver and receiver == engine else None)
             self.sites.append(site)
             if not gf.test:
                 self.stats.statements[lib] += 1
@@ -545,6 +548,13 @@ def extract(ctx, existing: list[RawSite]) -> list[RawSite]:
     written out (`sql, args, _ := query.ToSql()` then `db.Select(&rows, sql, args...)`)."""
     LAST["summary"], LAST["tables"], LAST["untranslated"], LAST["replaced"] = {}, [], [], []
     types = Types(ctx)
+    from . import go_local_builder
+    local = go_local_builder.extract(ctx, types)
+    if local:
+        # A second statement can share a line. Replace only the driver call that
+        # the raw extractor could not follow through the builder.
+        replaced = {(s.file, s.line, s.sink) for s in local}
+        existing = [s for s in existing if s.sql or (s.file, s.line, s.sink) not in replaced] + local
     if not types.libs:
         return existing
     held_globals = set(ctx.used_globals)

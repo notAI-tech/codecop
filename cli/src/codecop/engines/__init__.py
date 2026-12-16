@@ -447,6 +447,10 @@ class Sqlite(Engine):
         s -= min(sql.count("«") * 0.75, 4.0)
         return s
 
+    def merge_scripts(self, best_sql: str, other_sqls: list[str]) -> tuple[str, list[str]]:
+        from ..sqlite_views import merge_scripts
+        return merge_scripts(best_sql, other_sqls)
+
     def prompt_context(self, inventory: dict, names: set[str]) -> str:
         from .pg_hints import index_hints
         root = (inventory.get("repo") or {}).get("root") or ""

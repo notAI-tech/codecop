@@ -24,6 +24,7 @@ class Console:
         self._lock = threading.Lock()
         self.failed = ""        # why the last read failed, "" when it did not
         self._told = ""
+        self._exc_at, self._exc = 0.0, []       # the project's security exceptions (exceptions.py), retired ones too
 
     def entries(self) -> list[dict]:
         """The console's active expect notes as local entries (each line marked `from: console`); [] when none or unread."""
@@ -38,6 +39,24 @@ class Console:
                 self._got, self.failed = [], (str(e)[:160] if isinstance(e, RuntimeError) and str(e) else f"{type(e).__name__}: {str(e)[:160]}")
             return self._got
 
+    def scope_entries(self) -> list[dict]:
+        """The console's scope facts (expect notes with value.scope, scope.py), read with the expected values."""
+        self.entries()
+        return list(getattr(self, "_scope", []) or [])
+
+    def exceptions(self) -> list[dict]:
+        """The console's notes of kind exception (retired too: a Dismiss there hides the same one here); [] when unread."""
+        refresh = float((self.remote.settings or {}).get("remote_refresh_s") or 300)
+        with self._lock:
+            if self._exc_at and time.monotonic() - self._exc_at < refresh:
+                return self._exc
+            self._exc_at = time.monotonic()
+            try:
+                self._exc = self._read("exception")
+            except Exception:       # noqa: BLE001 -- the local ones stand (entries() says why a read fails)
+                self._exc = []
+            return self._exc
+
     def note(self) -> str:
         """One line when the read failed, said once until the reason changes."""
         if self.failed and self.failed != self._told:
@@ -45,7 +64,7 @@ class Console:
             return f"expected values on the console not read ({self.failed}); the ones recorded here are used"
         return ""
 
-    def _read(self) -> list[dict]:
+    def _read(self, kind: str = "expect") -> list[dict]:
         from .. import client as api, learnings as L
         from . import rules
         r = self.remote
@@ -67,15 +86,22 @@ class Console:
             org = orgs[0]["slug"] if len(orgs) == 1 else None
         if not org:
             return []
-        got = c.request("GET", f"/api/v1/orgs/{quote(org)}/projects/{quote(r.project)}/learnings?status=active&kind=expect",
+        got = c.request("GET", f"/api/v1/orgs/{quote(org)}/projects/{quote(r.project)}/learnings?status={'active' if kind == 'expect' else 'all'}&kind={kind}",
                         timeout=timeout) or {}
         settings = dict(L.DEFAULTS)
+        if kind == "exception":
+            return [e for e in (L.entry_from_doc(raw, settings) for raw in got.get("items") or got.get("data") or []) if e and e.get("kind") == "exception"]
         out = []
+        self._scope = []
         for raw in got.get("items") or got.get("data") or []:
             e = L.entry_from_doc(raw, settings)
             if e is None or e.get("kind") != "expect" or e.get("status") != "active":
                 continue
-            value = rules.clean_expected(e.get("value"))
+            if rules.clean_scope(e.get("value")):       # a table's scope fact (scope.py): kept apart from the expected values
+                self._scope.append({**e, "from": "console"})
+                continue
+            from .expect import table_expectation
+            value = rules.clean_expected(e.get("value")) or table_expectation(e)
             if value is None:
                 continue
             value["expected"]["lines"] = [{**ln, "from": "console"} for ln in value["expected"]["lines"]]

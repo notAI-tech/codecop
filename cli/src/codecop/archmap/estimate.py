@@ -97,7 +97,8 @@ def values_run(m: Map, inv: dict, src, settings: dict, runner=None, answers=None
         funcs += 1
         steps += len(todo)
         values += len(set(names))
-    return {"_estimate": True, "functions": funcs, "steps": steps, "values": values, "reused": reused}
+    from .. import access_review, db_topology, file_roles
+    return {"_estimate": True, "file_role_calls": int(bool(file_roles.pending(inv) or db_topology.pending(inv) or access_review.pending(inv))), "functions": funcs, "steps": steps, "values": values, "reused": reused}
 
 
 def build(m: Map, values: dict | None, *, roots: dict[str, Path], answers, settings: dict) -> dict:
@@ -115,13 +116,22 @@ def build(m: Map, values: dict | None, *, roots: dict[str, Path], answers, setti
     lo, hi = _cost(entrylines.STEP, ln.get("todo_calls", 0))
     out["lines"] = {"calls": ln.get("todo_calls", 0), "entries": ln.get("todo_entries", 0), "reused": ln.get("reused", 0),
                     "low_usd": lo, "high_usd": hi}
-    v = values or {}
+    # join.merge keeps one estimate per checkout. Each one gets its own batches.
+    parts = list(values.values()) if values and len(roots) > 1 else [values or {}]
+    checks = sum(part.get("file_role_calls", 0) for part in parts)
+    if checks:
+        lo, hi = _cost("areas", checks)
+        out["areas"]["calls"] += checks
+        out["areas"]["low_usd"] += lo
+        out["areas"]["high_usd"] += hi
+    v = {k: sum(part.get(k, 0) for part in parts) for k in ("functions", "steps", "values", "reused")}
     per = int(settings.get("steps_per_call") or 30)
-    steps = int(v.get("steps") or 0)
+    batches = sum(math.ceil(part.get("steps", 0) / per) for part in parts)
+    steps = v["steps"]
     rl, rh = _cost(reduce.STEP_REDUCE, steps)
     cl, ch = _cost(reduce.STEP_READ, steps)       # the claims re-read: about one per step answered
     wl, wh = _cost(summarize.STEP, int(v.get("values") or 0))
-    out["values"] = {"calls": math.ceil(steps / per) * 2 + int(v.get("values") or 0) if steps else 0, "steps": steps,
+    out["values"] = {"calls": batches * 2 + v["values"] if steps else 0, "steps": steps,
                      "values": int(v.get("values") or 0), "functions": int(v.get("functions") or 0),
                      "reused": int(v.get("reused") or 0), "low_usd": round(rl + cl + wl, 4), "high_usd": round(rh + ch + wh, 4)}
     for k in out:

@@ -1,10 +1,12 @@
 {
   "name": "codecop",
-  "description": "CodeCop's local MCP server (the codecop CLI, on the repository you work in) and the codecop skill: a coding agent reads what is known before editing, proves what its change must prove, and answers CodeCop's questions. Signed in (codecop login), the same server also reaches your CodeCop console.",
-  "version": "0.3.0",
+  "description": "Give Claude Code project memory, checks for code changes and structured GitHub pull requests with evidence. Work locally or connect the team console.",
+  "license": "MIT",
+  "version": "0.4.0",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "privacyPolicyUrl": "https://app.codecop.dev/privacy",
+  "hooks": "./hooks/claude-model.json",
   "mcpServers": {
     "codecop": {
       "command": "codecop",

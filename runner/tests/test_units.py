@@ -136,8 +136,10 @@ WITH_NPM = df.FilterContext(job_id="job_X", network="qj-job_X-sbx", install_netw
     ("install: another mount", _exec_body(INSTALL, _install_cmd(), Binds=["qj-pip:/cache", "qj-out:/out"]), WITH_PIP, "denied"),
     ("install: CodeCop's Node program in the render image",
      {**_exec_body(INSTALL, _node_install_cmd(), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "install"),
+    ("install: frozen Bun workspace",
+     {**_exec_body(INSTALL, _node_install_cmd(manager="bun"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "install"),
     ("install: the Node program with another manager",
-     {**_exec_body(INSTALL, _node_install_cmd(manager="bun"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "denied"),
+     {**_exec_body(INSTALL, _node_install_cmd(manager="other"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "denied"),
     ("install: the Node program with a plain-http registry",
      {**_exec_body(INSTALL, _node_install_cmd(registry="http://evil/"), Binds=["qj-ui:/cache"]), "Image": "codecop-ui-render:1"}, WITH_PIP, "denied"),
     ("render: the render image, no network", {**_exec_body({"codecop.isolated": "1"}), "Image": "codecop-ui-render:1"}, CTX, "render"),
@@ -414,12 +416,14 @@ def test_pr_steps_follow_engines():
     from codecop_runner.phases.scan import pr_budget
     assert pr_budget(grows.job) == {"floor_usd": 5.0, "cap_usd": 15.0} and pr_budget({**grows.job, "kind": "scan"}) is None
     steps = pr_steps(ctx, engine_dirs(eng))
-    assert [s[0] for s in steps] == ["questions", "proofs", "compare", "apply-clickhouse", "apply-postgres", "suggest"]
+    assert [s[0] for s in steps] == ["questions", "logic", "proofs", "compare", "apply-clickhouse", "apply-postgres", "suggest"]
+    steps = [s for s in steps if s[0] != "logic"]       # the logic change before the proof list: test_the_logic_step
     assert steps[0][2] is False         # a question never fails the job
     # the change's proof list before the comparison; never fails the job. The proof gate's settings (job.pr.proof) reach
     # the two commands that apply them; without them a row without proof is only reported
     assert steps[1][2] is False and "--only-codecop-proof" not in steps[1][1] and "--require-proof" not in steps[2][1]
-    pr = lambda proof: pr_steps(SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "pr": {**FIXTURE["job"]["pr"], "proof": proof}}}), ["/out"])  # noqa: E731
+    pr = lambda proof: [s for s in pr_steps(SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "pr": {**FIXTURE["job"]["pr"], "proof": proof}}}), ["/out"])  # noqa: E731
+                        if s[0] != "logic"]
     gated = pr({"mode": "required", "only_codecop_proof": True})
     assert "--only-codecop-proof" in gated[1][1] and "--require-proof" in gated[2][1]
     assert "proofs" not in [s[0] for s in pr({"mode": "off"})]       # proof on pull requests off: no proof step
@@ -753,6 +757,38 @@ def test_trap_fixture_is_inert_in_the_tree_and_live_in_a_copy(tmp_path):
     assert not [p for p in repo.rglob("*") if p.name.startswith(("dot-", "inert-"))]
 
 
+def test_the_logic_step():
+    """The change's logic per entry point (`codecop ci logic`): before the proof list, never failing the job, off with
+    proof on pull requests; it reads the job's model only in agent mode and within logic.max_usd; the pull request's
+    title and description are written where it reads them."""
+    from types import SimpleNamespace
+    from codecop_runner import agentenv
+    from codecop_runner.phases.scan import logic_env, pr_steps, seed_logic
+    ctx = SimpleNamespace(job=FIXTURE["job"], fetched={"base_ref": "main"}, base_out="", agent_mode="agent", console=True, cli_has=lambda w: True)
+    steps = pr_steps(ctx, ["/out"])
+    (step,) = [s for s in steps if s[0] == "logic"]
+    assert step == ("logic", ["codecop", "ci", "logic", f"/src/{FIXTURE['job']['repo']['name']}", "--out", "/out", "--base", "origin/main"], False)
+    assert [s[0] for s in steps].index("logic") < [s[0] for s in steps].index("proofs")
+    off = SimpleNamespace(**{**ctx.__dict__, "job": {**FIXTURE["job"], "pr": {**FIXTURE["job"]["pr"], "proof": {"mode": "off"}}}})
+    assert "logic" not in [s[0] for s in pr_steps(off, ["/out"])]
+    old_cli = SimpleNamespace(**{**ctx.__dict__, "cli_has": lambda w: w != "ci logic"})
+    assert "logic" not in [s[0] for s in pr_steps(old_cli, ["/out"])]
+    secrets = {"agent": {"key": "k", "provider": "anthropic"}}
+    job = {**FIXTURE["job"], "pr": {**FIXTURE["job"]["pr"], "logic_usd": 0.3}}
+    base = {"X": "1", **agentenv.env(job, secrets["agent"])}
+    env = logic_env(SimpleNamespace(job=job, agent_mode="agent", secrets=secrets), dict(base))
+    assert env["CODECOP_LOGIC_USD"] == "0.3" and env["ANTHROPIC_API_KEY"] == "job" and "CODECOP_LOGIC" not in env
+    zero = logic_env(SimpleNamespace(job={**job, "pr": {**job["pr"], "logic_usd": 0}}, agent_mode="agent", secrets=secrets), dict(base))
+    assert zero == {"X": "1", "CODECOP_LOGIC": "off"}
+    assert logic_env(SimpleNamespace(job=job, agent_mode="free", secrets=secrets), {"X": "1"}) == {"X": "1", "CODECOP_LOGIC": "off"}
+    ran = []
+    seeded = SimpleNamespace(job={**job, "pr": {**job["pr"], "title": "Orders", "body": "Refuses empty orders."}}, SCAN_UID="1:1",
+                             run_container=lambda role, argv, **kw: ran.append((role, argv[-1], kw["stdin"])) or 0, sink=None)
+    seed_logic(seeded, [("vol", "/out", False)])
+    assert ran[0][0] == "logic-seed" and ran[0][1].endswith("/out/logic/pr.json")
+    assert json.loads(ran[0][2]) == {"title": "Orders", "body": "Refuses empty orders."}
+
+
 def test_the_proof_step_picks_with_the_job_s_model_only_when_one_is_set_up():
     from types import SimpleNamespace
     from codecop_runner import agentenv
@@ -816,3 +852,51 @@ def test_the_sizes_settings_reach_ci_proofs():
     job = {**FIXTURE["job"], "pr": {**FIXTURE["job"]["pr"], "proof": {"pick_usd": 0}}}
     assert not proof_picks(SimpleNamespace(job=job, agent_mode="agent"))
     assert proof_picks(SimpleNamespace(job={**job, "pr": {**job["pr"], "proof": {"pick_usd": 0.5}}}, agent_mode="agent"))
+
+
+def test_execution_default_and_runner_restrictions(monkeypatch):
+    from types import SimpleNamespace
+    from codecop_runner.phases.scan import exec_env
+
+    monkeypatch.delenv("CODECOP_EXEC_LEVEL", raising=False)
+    doc, _ = build_doc("https://github.com/example/demo", pr=None, ref=None, free=True, budget=None, engine="auto")
+    assert doc["job"]["exec"]["level"] == "functions"
+    ctx = SimpleNamespace(job={"id": "sample"}, networks={})
+    assert exec_env(ctx)["CODECOP_EXEC_LEVEL"] == "functions"
+    ctx.job["exec"] = {"level": "snippets"}
+    assert exec_env(ctx)["CODECOP_EXEC_LEVEL"] == "snippets"
+    ctx.job["pr"] = {"fork": True}
+    assert exec_env(ctx)["CODECOP_EXEC_LEVEL"] == "replay"
+
+
+def test_package_install_programs_match_cli():
+    from codecop import godeps, wheelset
+    wheels = wheelset.command("wheels-" + "a" * 32, ["idna==3.10"])
+    go = ["sh", "-c", godeps.GO_SCRIPT, "modules", "YQ==", ""]
+    for cmd in (wheels, go):
+        assert df.install_cmd_ok(cmd)
+        assert not df.install_cmd_ok(cmd + ["extra"])
+        assert not df.install_cmd_ok([*cmd[:-1], "not base64"])
+        assert not df.install_cmd_ok([cmd[0], "other", *cmd[2:]])
+    assert not df.install_cmd_ok([*wheels[:4], "/tmp/other", *wheels[5:]])
+
+
+@pytest.mark.parametrize("lang", ["rust", "java"])
+def test_compiled_package_job(lang):
+    from codecop import javapackage, rustpackage
+    adapter = rustpackage if lang == "rust" else javapackage
+    installer = [adapter.CARGO_SCRIPT, "cargo"] if lang == "rust" else [adapter.JAVA_SCRIPT, "deps"]
+    cmd = ["sh", "-c", *installer, "YWJj"]
+    body = {**_exec_body(INSTALL, cmd, Binds=["qj-cache:/cache"]), "Image": adapter.IMAGE}
+    updated, volumes = df.rewrite_create(body, WITH_PIP)
+    assert volumes == ["qj-cache"] and updated["HostConfig"]["NetworkMode"] == WITH_PIP.install_network
+    with pytest.raises(df.Denied):
+        df.rewrite_create(body, CTX)
+    with pytest.raises(df.Denied):
+        df.rewrite_create({**body, "Image": "node"}, WITH_PIP)
+    assert not df.install_cmd_ok(cmd + ["extra"])
+    assert not df.install_cmd_ok([*cmd[:-1], "a" * 120001])
+    offline = {**_exec_body(EXEC, Binds=["qj-cache:/deps:ro"]), "Image": adapter.IMAGE}
+    updated, _ = df.rewrite_create(offline, WITH_PIP)
+    assert updated["HostConfig"]["NetworkMode"] == "none"
+    assert updated["User"] == "65534:65534"

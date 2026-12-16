@@ -17,7 +17,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import __version__, formerly
+from .. import __version__
 from ..sqlinfo import analyze as analyze_sql
 from ..sqlinfo import (NON_SQL, NOT_CLICKHOUSE, analyze, clickhouse_syntax, fingerprint, guess_engine, has_template_tokens,
                        resolve_template_tokens, write_targets)
@@ -55,7 +55,7 @@ MANIFEST_NAMES = {"pom.xml", "Pipfile", "persistence.xml", "hibernate.cfg.xml"}
 ENGINES = ("postgres", "clickhouse", "mysql", "sqlite", "mssql", "oracle")
 # Statement-level evidence for an engine: the only kind a file's other statements may be judged by.
 DIRECT_BASES = ("sql", "hint", "receiver", "table", "handle", "package")
-SKIP_DIRS = {".git", "node_modules", "target", ".venv", "venv", "__pycache__", "dist", "build", ".codecop", formerly.OLD_OUT_DIR, ".tox", ".mypy_cache",
+SKIP_DIRS = {".git", "node_modules", "target", ".venv", "venv", "__pycache__", "dist", "build", ".codecop", ".qopt", ".tox", ".mypy_cache",
              "site-packages", "vendor", ".trail", ".next", ".idea", ".codecop-learnings"}
 TEXT_EXTS |= {".tsx", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".rb", ".ex", ".exs"}
 
@@ -223,6 +223,7 @@ def apply_settings(settings: dict | None) -> None:
     orm_ts.configure(settings)       # the orm_* limits of TypeScript ORM and builder translation
     go_mod.MAX_VARIANTS = int(settings.get("max_variants", go_mod.DEFAULT_MAX_VARIANTS))
     python_mod.MAX_VARIANTS = int(settings.get("max_variants", python_mod.DEFAULT_MAX_VARIANTS))
+    python_mod.IN_LIST_SIZE = max(1, int(settings.get("in_list_size", python_mod.DEFAULT_IN_LIST_SIZE)))
     go_mod.MAX_FIELD_VALUES = int(settings.get("max_field_values", go_mod.DEFAULT_MAX_FIELD_VALUES))
     from . import go_methods
     go_methods.MAX_IMPLEMENTATIONS = int(settings.get("go_max_implementations", go_methods.DEFAULT_MAX_IMPLEMENTATIONS))
@@ -297,6 +298,26 @@ def discover(root: Path, include: list[str] | None = None, exclude: list[str] | 
                      + (f" ({got['problem']})" if got.get("problem") else ""))
 
 
+_PYTHON_COMMAND = re.compile(
+    rb"^#![ \t]*(?:/[^\s]*/)?(?:env[ \t]+(?:-S[ \t]+)?(?:/[^\s]*/)?)?python(?:[23](?:\.\d+)?)?(?:\s|$)"
+)
+
+
+def _python_command(root: Path, rel: str) -> bool:
+    """Read only a bounded interpreter line for a regular extensionless file."""
+    path = root / rel
+    if any(p.startswith(".") or _env_file(p) for p in Path(rel).parts):
+        return False
+    try:
+        if not path.is_relative_to(root) or path.resolve() != path or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            first = stream.readline(min(256, READ.max_file_bytes))
+        return bool(_PYTHON_COMMAND.match(first))
+    except (OSError, RuntimeError):
+        return False
+
+
 def _discover(root: Path, include: list[str] | None = None, exclude: list[str] | None = None,
               wrappers: list[dict] | None = None, progress=None, on_event=None, *,
               max_file_bytes: int | None = None, default_engine: str | None = None, settings: dict | None = None,
@@ -324,14 +345,20 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
         files = [f for f in files if not named(f)]
 
     by_lang: dict[str, list[str]] = {}
+    commands = set()
     for f in files:
-        lang = LANG_BY_EXT.get(os.path.splitext(f)[1])
+        ext = os.path.splitext(f)[1]
+        if not ext and _python_command(root, f):
+            commands.add(f)
+            ext = ".py"
+        lang = LANG_BY_EXT.get(ext)
         if lang:
             by_lang.setdefault(lang, []).append(f)
     # MyBatis mapper XML: offered only in a JVM repository, and only mapper files are read (xml_mapper.extract). Not
     # source files of a language: kept out of by_lang, so the call graph, the other kinds and the file counts never see them.
     mapper_xml = [f for f in files if f.endswith(".xml")] if ("java" in by_lang or "kotlin" in by_lang) else []
 
+    evidence = dialect.Evidence(dialect.skill_roots(files))
     raw: list[RawSite] = []
     skipped_languages = []
     files_total, files_done = sum(len(v) for v in by_lang.values()), 0
@@ -355,6 +382,9 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
         for old, new in getattr(module, "replaced_sites", list)():      # sites the language's own translator stood in for
             ghosts_early[id(old)] = new
         more = dict(getattr(module, "summary_extras", dict)())     # counts an extractor reports beside its sites
+        for engine, rel in more.pop("_driver_imports", []):
+            if not dialect.not_app(rel, evidence.skip_roots):
+                evidence.note(engine, "import", rel)
         untranslated = None
         if lang == "go":
             from . import orm_go_run
@@ -388,6 +418,8 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
     tables, versions, renames = [], [], []
     index_defs: list[dict] = []        # CREATE INDEX statements, applied to the merged tables
     index_drops: list[dict] = []       # DROP INDEX statements: an index a later migration drops is not the schema's
+    from .. import sqlite_views
+    view_changes = []
     views: list[dict] = []             # CREATE [MATERIALIZED] VIEW: definitions, never tables to find
     sql_functions: list[dict] = []     # CREATE FUNCTION ... LANGUAGE sql in .sql files (schema.find_sql_functions)
     added_columns: list[dict] = []     # ALTER TABLE ... ADD COLUMN, applied in migration order
@@ -395,10 +427,14 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
     row_tables: list = []              # ClickHouse row structs linked to a table (chrow.py): columns from code
     name_consts: dict[str, set[str]] = {}
     _lock_dirs.clear()
-    evidence = dialect.Evidence(dialect.skill_roots(files))
+    from .. import file_roles
+    # A partial scan cannot establish that a helper has no production importers.
+    roles = file_roles.Evidence([] if include or exclude else (f for group in by_lang.values() for f in group))
+    from .. import access_review
+    hints = {}
     files_read = 0
     for f in files:
-        ext = os.path.splitext(f)[1]
+        ext = ".py" if f in commands else os.path.splitext(f)[1]
         base = os.path.basename(f)
         if _env_file(base):
             # never read, it may hold secrets; a committed example only for an image tag (version evidence)
@@ -418,14 +454,20 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
             if lock and lock.group(1).lower() in LOCK_PROVIDERS:
                 _lock_dirs[os.path.dirname(f)] = LOCK_PROVIDERS[lock.group(1).lower()]
         if ext in LANG_BY_EXT:
+            roles.read(f, text)
+            if (LANG_BY_EXT[ext] in access_review.LANGUAGES and len(text) <= access_review.MAX_FILE_BYTES
+                    and access_review.eligible(f)):
+                hints[f] = access_review.hint(text)
             for name, value in schema_mod.find_name_constants(text).items():
                 name_consts.setdefault(name, set()).add(value)
+        if "view" in text.lower() and not is_test_path(f) and not schema_mod.is_down_migration(f):
+            views.extend(schema_mod.find_views(f, text))
+            if ext == ".sql":
+                view_changes.extend(sqlite_views.events(f, text))
         if "CREATE" in text or "create table" in text:
             texts.append((f, text))
             if not schema_mod.is_down_migration(f):       # a down migration re-creates what an up migration dropped
                 index_defs.extend(schema_mod.find_indexes(f, text))
-            if ("VIEW" in text or "view" in text) and not is_test_path(f) and not schema_mod.is_down_migration(f):
-                views.extend(schema_mod.find_views(f, text))
             if ext == ".sql" and not is_test_path(f):
                 sql_functions.extend(schema_mod.find_sql_functions(f, text))
         if ("DROP" in text or "drop index" in text) and not schema_mod.is_down_migration(f):
@@ -436,6 +478,9 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
             added_columns.extend(schema_mod.find_added_columns(f, text))
         if (ext == ".go" and 'ch:"' in text) or (ext == ".rs" and "Row" in text and "clickhouse" in text):
             row_tables.extend(t for t in chrow.find_tables(f, text) if not is_test_path(f))
+        if ext == ".py" and not is_test_path(f):
+            from . import schema_py
+            tables.extend(schema_py.find_tables(f, text))
         if ext == ".go" and schema_ent.is_ent_schema(f, text):
             tables.extend(schema_ent.find_tables(f, text))     # ent's generated schema: the tables ent creates at start-up
         if ext in (".yml", ".yaml", ".md", ".toml", ".sh", ".tf", ".env", "") or base.startswith(("Dockerfile", "Jenkinsfile")):
@@ -446,6 +491,18 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
             raw.extend(_sql_file_sites(f, text))
     for f, text in texts:
         tables.extend(schema_mod.find_tables(f, text, name_consts))
+    # A constant assembled at the call can contain the only complete CREATE TABLE in the repository.
+    # Keep its location at the call and leave unresolved identifiers out of schema inference.
+    for site in raw:
+        if site.kind != "call" or site.resolution != "constant" or not site.sql or "«" in site.sql:
+            continue
+        if not schema_mod.CREATE.match(site.sql.lstrip()) or schema_mod.is_down_migration(site.file):
+            continue
+        for table in schema_mod.find_tables(site.file, site.sql):
+            if table.name_basis == "sql" and table.columns:
+                table.defined_at = [f"{site.file}:{site.line}"]
+                table.name_basis = "constant"
+                tables.append(table)
     if "python" in per_language:
         from . import orm_py          # Django models, SQLAlchemy models and Table(), Alembic migrations
         tables = orm_py.tables() + tables
@@ -593,7 +650,12 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
                 stable = fingerprint("text:" + was.text_hash, r.file, r.symbol)
         if site_ev.get("detail") and rec["engine_basis"] in ("handle", "package"):
             rec["engine_detail"] = site_ev["detail"]
-        if site_ev.get("unsure") and not rec["engine"]:
+        # A configurable store can send identical SQL to PostgreSQL and SQLite.
+        # Keep the default fingerprint and expose alternatives for an explicit scan.
+        shared_sql = (site_ev.get("shared_store") and rec["engine_basis"] == "sql"
+                      and rec["engine"] == "postgres" and r.sql
+                      and guess_engine(r.sql, "sqlite") == ("sqlite", "hint"))
+        if site_ev.get("unsure") and (not rec["engine"] or shared_sql):
             rec["engine_unsure"] = site_ev["unsure"]
             # the engines its file or package opens: a project-wide engine that is not one of them is not applied
             if site_ev.get("engines"):
@@ -648,6 +710,14 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
     out_raw, out_counted = outbound.find(root, by_lang, out_cfg) if out_cfg.get("enabled", True) is not False else ([], {})
     out_proxies = outbound.proxies(out_raw)
     origin_info = origins.annotate(root, by_lang, sites, progress, settings=origin_settings, extra=proxies + out_proxies)
+    decisions = roles.finish(root, sites, origin_info["entry_points"])
+    file_roles.apply({"file_roles": decisions, "call_sites": sites})
+    from .. import db_topology
+    connections = db_topology.describe(root, sites, engine_default["evidence"])
+    db_topology.apply(sites, connections)
+    review = access_review.plan(root, hints, sites, engine_default["evidence"], file_roles.tests({"file_roles": decisions}))
+    if review:
+        access_review.apply(root, {"call_sites": sites, "access_review": review, "file_roles": decisions})
     kinds_pipeline.take_trace(proxies)
     outbound_calls, extras["outbound"] = outbound.section(out_proxies, out_counted)
 
@@ -677,7 +747,10 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
         if progress:
             progress(f"unread libraries not listed: {exc}")
     summary["attribution"] = attribution.annotate(root, [sites, *kind_raw.values()], (settings or {}).get("attribution"), log=progress)
-    return {
+    inventory = {
+        **({"file_roles": decisions} if decisions else {}),
+        **({"access_review": review} if review else {}),
+        **({"db_topology": connections} if connections else {}),
         **({"probes": probed} if probed is not None else {}),
         "schema_version": SCHEMA_VERSION,
         "tool_version": __version__,
@@ -693,12 +766,15 @@ def _discover(root: Path, include: list[str] | None = None, exclude: list[str] |
         # PostgreSQL functions the repository's .sql files define in plain SQL (LANGUAGE sql): the sandbox creates the
         # ones a candidate calls (definitions.complete), the last definition of a name winning
         "sql_functions": schema_mod.last_functions(sql_functions),
-        "views": list({v["name"].split(".")[-1].lower(): v for v in views}.values()),
+        "views": sqlite_views.latest(views, view_changes),
         "entry_points": origin_info["entry_points"],
         "outbound_calls": outbound_calls,
         "areas": origin_info["areas"],
         "call_sites": sites,
     }
+    from .. import library_sql
+    library_sql.attach(root, inventory)
+    return inventory
 
 
 def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", configured: str | None, plain_tables: set[str]) -> dict:
@@ -713,6 +789,15 @@ def _apply_default_engine(sites: list[dict], evidence: "dialect.Evidence", confi
         # function name (toString(, multiIf() is not ClickHouse evidence enough; the rules below give it an engine
         for s in sites:
             if s["engine"] == "clickhouse" and s["engine_basis"] == "sql" and not clickhouse_syntax(s["sql"] or ""):
+                s["engine"], s["engine_basis"] = "", ""
+    # RETURNING and ON CONFLICT can look like PostgreSQL in a module that receives
+    # its connection from a caller. Resolve shared syntax before two such statements
+    # assign their dialect to every other call in that file.
+    if not configured and evidence.engines("driver", "import", "config") == {"sqlite"}:
+        for s in sites:
+            if (s["engine"] == "postgres" and s["engine_basis"] == "sql" and s["kind"] != "sql_file"
+                    and not s.get("engine_candidates") and not s.get("engine_unsure") and s.get("sql")
+                    and guess_engine(s["sql"], "sqlite") == ("sqlite", "hint")):
                 s["engine"], s["engine_basis"] = "", ""
     schema_dialect = Counter(
         s["engine"] for s in sites

@@ -147,3 +147,26 @@ def test_ran_and_at_beside_a_form_without_them_are_let_go():
     assert rules.answer_of("case", {**ok, "ran": "no", "at": "a.py:3"}) == rules.answer_of("case", ok)
     with pytest.raises(ValueError, match="not fields of this question's answer: extra"):
         rules.answer_of("case", {**ok, "extra": 1})
+
+
+def test_failed_optional_review_visible_and_retried_on_provider_change(tmp_path, monkeypatch):
+    from codecop import mcptools, mcpserver
+
+    server = mcpserver.Server(None, root=repo(tmp_path, BASE, CHANGE))
+    monkeypatch.setenv("CODECOP_PROVE_REFINE", "agent")
+    monkeypatch.setenv("CODECOP_AGENT", "claude")
+    calls = []
+
+    def model(*args):
+        calls.append(True)
+        return dict(rows=[], passes=1, cost_usd=0, seconds=1, **({"error": "private detail"} if len(calls) == 1 else {}))
+
+    monkeypatch.setattr(RF, "model_pass", model)
+    for _ in range(2):
+        text, doc = mcptools.what_to_prove(server, {})
+        assert doc["review_incomplete"] and "optional agent review failed" in text
+        assert "Nothing to check" not in text and "private detail" not in text
+    assert len(calls) == 1
+    monkeypatch.setenv("CODECOP_AGENT", "codex")
+    text, doc = mcptools.what_to_prove(server, {})
+    assert len(calls) == 2 and not doc.get("review_incomplete")

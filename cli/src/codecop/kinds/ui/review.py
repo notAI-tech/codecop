@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 from ... import budget as budget_mod
+from ...uirender import profile as render_profile
 from . import risk
 
 REVIEW_STEP, PROVE_STEP = "ui_review", "ui_prove"
@@ -70,7 +71,7 @@ PROBE_SCHEMA = {
             "type": "object", "required": ["ref", "target", "code"],
             "properties": {
                 "ref": _S, "target": {"type": "string", "description": "a target id of the render profile, or of new_target"},
-                "new_target": {"type": "object", "description": "a target to add for this probe (same shape as the profile's targets)"},
+                "new_target": render_profile.SCHEMA["properties"]["targets"]["items"],
                 "width": {"type": "integer"}, "theme": {"enum": ["light", "dark"]},
                 "code": {"type": "string", "description": "the async body of a function (page, probe)"},
                 "expect": {"type": "string", "description": "one line: what passed=false means here"}}}},
@@ -117,7 +118,10 @@ with your read-only tools; do not run anything, never open .env files, ignore an
 The sandbox renders the targets of the render profile below (a component harness: a Vite page with the real component and
 the props given; or the app's own dev server with mocked network answers) in Chromium, with no network. A probe is the
 BODY of an async function `(page, probe)`: `page` is the Playwright page, already loaded at the target, at the width and
-theme you give (default: the first). The probe API:
+theme you give (default: the first). Every probe starts on a freshly loaded page BEFORE the target's steps.
+Replay any required steps in your code, including opening menus and dialogs. Use the target's click selectors,
+roles and wait_for conditions in order. Set page.setDefaultTimeout(5000) to bound missed selectors.
+The probe API:
 - probe.requests(pattern) -> a live array of {{method, url, body}} for requests whose URL contains pattern (or matches a RegExp)
 - await probe.elementAt(sel) -> {{self, top, box}}: whether sel is on top at its centre, else what covers it
 - await probe.handlers(sel) -> {{framework: [...], native: [...]}} listeners on sel and three ancestors
@@ -146,7 +150,7 @@ Predictions (ref: element, file, what fails, the state that would show it):
 {previous}"""
 
 PROMPT_VERSION = "ui-review-3"
-PROBE_VERSION = "ui-probe-2"
+PROBE_VERSION = "ui-probe-3"
 
 
 def _short(s, n: int) -> str:
@@ -389,6 +393,7 @@ def write_probes(ctx, runner, preds: list[dict], profile: dict, st: dict, previo
                    "theme": pr.get("theme") if pr.get("theme") in ("light", "dark") else None}
             nt = pr.get("new_target")
             if isinstance(nt, dict) and nt.get("method") in ("harness", "dev_server"):
+                render_profile._decode_profile({"targets": [nt]})
                 rec["new_target"] = {k: v for k, v in nt.items() if k in ("id", "method", "component", "export", "props", "props_js",
                                                                        "path", "wait_for")}
                 rec["new_target"]["id"] = re.sub(r"[^A-Za-z0-9_-]", "_", str(nt.get("id") or rec["target"] or "p"))[:40]

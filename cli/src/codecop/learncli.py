@@ -27,7 +27,7 @@ from . import learnings as L
 
 learn_app = typer.Typer(add_completion=False, invoke_without_command=True,
                         help="Short, dated notes about this repository, each with its basis and source: written by scans, by "
-                             "people and by coding agents; read by CodeCop's agent and by yours. Files in .codecop-learnings/.")
+                             "people and by coding agents; read by CodeCop's agent and by yours. Saved locally in SQLite by default.")
 console = Console()
 err = Console(stderr=True)
 
@@ -61,7 +61,7 @@ def _index(path: Path, out: Optional[Path], about: str, kind: str, status: str, 
     entries = st.entries()
     shown = L.select(entries, about=about, kind=kind, status=status, q=q, scope=scope, basis=basis, by=by, root=st.root)
     if as_json:
-        print(json.dumps({"dir": str(st.dir), "counts": L.counts(entries), "entries": [L.to_doc(e) for e in shown],
+        print(json.dumps({"dir": str(st.local.path.parent if st.local else st.dir), "counts": L.counts(entries), "entries": [L.to_doc(e) for e in shown],
                           "unreadable": [{"file": f, "why": w} for f, w in st.unreadable]}, indent=1, ensure_ascii=False))
         return
     title = "" if not (about or kind or status or q or scope or basis or by) else f"Learnings matching the filter: {len(shown)} of {len(entries)}"
@@ -71,7 +71,7 @@ def _index(path: Path, out: Optional[Path], about: str, kind: str, status: str, 
     if answers:
         _answers(st, about)
     if not entries and not st.dir.exists():
-        _say(f"No learnings yet in {st.dir}. A scan writes what it measured; `codecop learn add` adds yours.")
+        _say(f"No learnings yet in {st.local.path if st.local else st.dir}. A scan writes what it measured; `codecop learn add` adds yours.")
 
 
 def _answers(st: L.Store, about: str) -> None:
@@ -346,7 +346,7 @@ def _report(rep: dict) -> None:
 def pull(project: str = typer.Option(..., "--project", help="The project in the console (its slug)."),
          org: Optional[str] = typer.Option(None, "--org"), server: Optional[str] = typer.Option(None, "--server"),
          path: Path = PATH_OPT, out: Optional[Path] = OUT_OPT) -> None:
-    """The console's learnings into .codecop-learnings/ (the same sync rule as an upload, the other way: the later revision
+    """The console's learnings into local knowledge (the same sync rule as an upload, the other way: the later revision
     wins, a newer console revision becomes one more history line here). `codecop push` sends the files up. Also caches the
     console's "Your answers" for `codecop learn --answers` and MCP `learnings`."""
     import urllib.parse
@@ -374,7 +374,7 @@ def pull(project: str = typer.Option(..., "--project", help="The project in the 
         except OSError:
             pass
     _say(f"From the console: {rep['written']} new, {rep['updated']} updated, {rep['same']} the same, {rep['kept']} newer here "
-         f"(sent by the next `codecop push`). Files: {st.dir}")
+         f"(sent by the next `codecop push`). Store: {st.local.path if st.local else st.dir}")
 
 
 @learn_app.command("sizes")
@@ -422,3 +422,20 @@ def sizes(source: Optional[str] = typer.Argument(None, help="The query's output 
     _say(f"Saved {len(got['tables'])} table sizes ({len(doc['tables'])} stored) in {where}"
          + (f"; {len(got['unknown'])} never counted by the catalog (left out, not read as empty)" if got["unknown"] else "")
          + (f"; {got['refused']} lines not read" if got["refused"] else "") + ". The next `codecop report` or scan judges worth with them.")
+
+
+@learn_app.command("sync")
+def sync_cmd(path: Path = PATH_OPT, resolve: bool = typer.Option(False, "--resolve", help="Review conflicting notes one by one.")):
+    """Retry pending team writes and refresh saved knowledge, including offline edits."""
+    from . import onboard_sync
+    root = path.resolve()
+    team = onboard_sync.connected(root)
+    if not team:
+        _say("No connected team for this checkout. Run codecop init to connect.")
+        return
+
+    def compare(key, local, remote):
+        _say(f"{key}\nLocal · {local['text']}\nTeam · {remote['text']} ({remote['by']}, {remote['updated']})")
+        return typer.confirm("Use the team's revision and discard your pending change?", default=False)
+
+    _say(onboard_sync.sync(root, team, resolve=compare if resolve else None))

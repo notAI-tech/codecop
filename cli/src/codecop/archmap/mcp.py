@@ -132,6 +132,16 @@ class Answers:
         return out
 
     # -- find ----------------------------------------------------------------------------------------------------------
+    def overview(self) -> str:
+        grouped = self.m.product.get("areas") or {}
+        lines = [self.head() + " · grouped by " + grouped.get("by", "folders")]
+        for area in grouped.get("areas", []):
+            if not area.get("tooling"):
+                lines.append(f"{area['repo']} · {area['name']} · {len(area['entries'])} entry points")
+        if len(lines) == 1:
+            lines.append("No application areas found.")
+        return self.fit(lines, True)
+
     def find(self, q: str, full: bool = False) -> str:
         words = set(_words(q))
         if not words:

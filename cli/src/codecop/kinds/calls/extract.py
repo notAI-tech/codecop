@@ -21,6 +21,7 @@ import ast
 import re
 from pathlib import Path
 
+from ... import pywalk
 from ...discover.base import read_text
 from .. import clientcode
 from ..regex.extract import _ancestors, _line, _t, _walk, browser_path, parser, vendored
@@ -97,7 +98,7 @@ class _Aliases:
             tree._codecop_aliases = self.names
         except AttributeError:
             pass
-        for n in ast.walk(tree):
+        for n in pywalk.statements(tree):
             if isinstance(n, ast.Import):
                 for a in n.names:
                     if a.asname:
@@ -260,10 +261,7 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
     al = _Aliases(tree)
     lines = src.splitlines()
     out: list[dict] = []
-    parents: dict = {}
-    for p in ast.walk(tree):
-        for c in ast.iter_child_nodes(p):
-            parents[c] = p
+    parents = pywalk.parents(tree)
     # module-level names bound to a requests.Session(): their verb calls are session calls
     module_sessions = set()
     for st in tree.body:
@@ -311,7 +309,7 @@ def _py_file(rel: str, src: str, tree, process_timeout, adapters_with_timeout) -
         out.append(d)
 
     sessions_by_fn: dict = {}
-    for n in ast.walk(tree):
+    for n in parents:
         if not isinstance(n, ast.Call):
             continue
         name = _canon(al.resolve(n.func))

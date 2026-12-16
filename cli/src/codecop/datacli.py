@@ -61,6 +61,14 @@ def _save(rec: dict) -> None:
     td.write_record(path, {k: v for k, v in rec.items() if k != "_path"})
 
 
+def _saved_tables(record: dict) -> dict[str, list[dict]]:
+    """Group all retained sizes, including baseline-only copies parked between passes."""
+    sizes = {name: [t] for name, t in (record.get("tables") or {}).items()}
+    for t in (record.get("parked") or {}).values():
+        sizes.setdefault(t["name"], []).append(t)
+    return sizes
+
+
 @data_app.command("list")
 def list_(path: Path = typer.Argument(Path(".")), out: Optional[Path] = typer.Option(None, "--out"),
           as_json: bool = typer.Option(False, "--json", help="The records as the console gets them (metadata only).")) -> None:
@@ -78,13 +86,29 @@ def list_(path: Path = typer.Argument(Path(".")), out: Optional[Path] = typer.Op
     for c in ("id", "kind", "engine", "state", "size", "tables", "data clock", "last used", "uses"):
         t.add_column(c)
     for r in recs:
-        tables = r.get("tables") or {}
+        tables = _saved_tables(r)
+        sizes = [t for group in tables.values() for t in group]
+        rows = sum(int(t.get("rows") or 0) for t in sizes)
+        extra = f", {len(sizes)} copies" if len(sizes) > len(tables) else ""
+        if console.width < 125:
+            engine = f"{r.get('engine', '')} {r.get('engine_version', '')}".strip() or r.get("kind")
+            console.print(f"{r.get('id')} · {engine} · {r.get('state')} · {_size(int(r.get('size_bytes') or 0))}", markup=False)
+            last = r.get("last_run") or {}
+            if r.get("kind") == "database":
+                console.print(f"  {len(tables)} table{'' if len(tables) == 1 else 's'} · {rows:,} rows{extra} · {last.get('tables_reused', 0)} reused last run")
+            else:
+                console.print(f"  {r.get('items') or 0} inputs")
+            console.print(f"  Last used {r.get('last_used_at') or '—'} · {r.get('uses', 0)} uses")
+            if r.get("data_clock"):
+                console.print(f"  Data clock {r['data_clock']}")
+            continue
         t.add_row(r.get("id", ""), r.get("kind", ""), f"{r.get('engine', '')} {r.get('engine_version', '')}".strip(),
                   "Problem found, no fix yet" if r.get("state") == "blocked" else str(r.get("state", "")),
                   f"{_size(int(r.get('size_bytes') or 0))} of {_size(s['max_bytes'])}" if s["max_bytes"] else _size(int(r.get("size_bytes") or 0)),
-                  f"{len(tables)} ({sum(int(x.get('rows') or 0) for x in tables.values()):,} rows)",
+                  f"{len(tables)} ({rows:,} rows{extra})",
                   str(r.get("data_clock", "")), str(r.get("last_used_at", "")), str(r.get("uses", 0)))
-    console.print(t)
+    if t.row_count:
+        console.print(t)
     for r in recs:
         targets = (r.get("targets") or {}).get("tables") or {}
         if targets or (r.get("targets") or {}).get("scale"):
@@ -112,19 +136,23 @@ def grow(path: Path = typer.Argument(Path(".")), out: Optional[Path] = typer.Opt
          rows: Optional[int] = typer.Option(None, "--rows", min=1), scale: Optional[float] = typer.Option(None, "--scale", min=1.0),
          force: bool = typer.Option(False, "--force", help="Over the budget ([testdata] max_bytes): keep the request anyway.")) -> None:
     """Populate with more data: one table to a row count, or every table a scale larger. The next scan loads it."""
-    if not ((table and rows) or scale):
+    if not ((table and rows and scale is None) or (scale and table is None and rows is None)):
         err.print("[red]Give --table T --rows N, or --scale X.[/red]")
         raise typer.Exit(2)
     out_dir = _out(path, out)
     recs = _pick(out_dir, engine)
     if table:
-        recs = [r for r in recs if table in (r.get("tables") or {})] or recs[:1]
+        matches = [r for r in recs if table in _saved_tables(r)]
+        if len(matches or recs) > 1:
+            err.print("Specify --engine to select the saved database for this table.")
+            raise typer.Exit(2)
+        recs = matches or recs
     s = _settings(path)
-    for r in recs[:1] if table else recs:
-        tables = r.get("tables") or {}
+    for r in recs:
+        tables = _saved_tables(r)
         size = int(r.get("size_bytes") or 0)
         if table:
-            t = tables.get(table) or {}
+            t = max(tables.get(table, []), key=lambda x: int(x.get("rows") or 0), default={})
             per_row = (int(t.get("bytes") or 0) / max(int(t.get("rows") or 0), 1)) if t else 0
             more = int(per_row * max(rows - int(t.get("rows") or 0), 0))
         else:

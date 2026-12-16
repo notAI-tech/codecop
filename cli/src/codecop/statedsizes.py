@@ -205,9 +205,11 @@ def ask_line(cov: dict, engine: str, min_findings: int) -> str:
     """One line asking for real sizes when the worth of at least `min_findings` findings assumed a table's size."""
     if not cov or cov.get("findings_assumed", 0) < max(int(min_findings), 1):
         return ""
-    return (f"The worth of {cov['findings_assumed']} measured fixes assumed the size of {len(cov['assumed'])} tables: give real sizes "
-            f"with `codecop learn sizes --query {engine if engine in QUERIES else 'postgres'}` (one read-only catalog query), "
-            "then `codecop learn sizes table_sizes.json`.")
+    prefix = f"Estimates for {cov['findings_assumed']} measured fixes used assumed sizes for {len(cov['assumed'])} tables. "
+    if engine not in QUERIES:
+        return prefix + "Supply row counts as a JSON object mapping table names to counts with `codecop learn sizes table_sizes.json`."
+    return (prefix + f"Get the read-only catalog query with `codecop learn sizes --query {engine}`. "
+            "Import its output with `codecop learn sizes table_sizes.json`.")
 
 
 def summary(data: dict, adv: dict | None, root: Path | None) -> dict | None:

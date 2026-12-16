@@ -16,6 +16,7 @@ import os
 import re
 from pathlib import Path
 
+from ... import pywalk
 from ...discover.base import read_text
 
 # api -> the harness mode (what the call computes): match (anchored at the start), full, search (first match), all
@@ -176,7 +177,7 @@ def _py_list(node, consts: _PyConsts, depth: int = 0):
 def _re_aliases(tree) -> tuple[set, dict]:
     """Names the `re` (or `regex`) module goes by in a file, and functions imported from it (`from re import search`)."""
     mods, funcs = set(), {}
-    for n in ast.walk(tree):
+    for n in pywalk.statements(tree):
         if isinstance(n, ast.Import):
             for a in n.names:
                 if a.name in ("re", "regex"):
@@ -292,8 +293,10 @@ def _py_walk(rel: str, text: str, imported: dict, parsed=None) -> dict:
     """The sites of one file and the compiled patterns they use ((file, name) pairs). Depends on the file and on
     `imported` (the one compiled pattern each imported name stands for, from another file) only."""
     tree, mods, funcs, consts = parsed or _py_parsed(text)
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
+    if not (mods or funcs or imported):
+        return {"sites": [], "used": []}
+    for child, parent in pywalk.parents(tree).items():
+        if not isinstance(child, (ast.expr_context, ast.operator, ast.unaryop, ast.cmpop, ast.boolop)):
             child._codecop_parent = parent       # noqa: SLF001 -- what a compile call sits in
     out: list[dict] = []
     used: set = set()
@@ -320,7 +323,7 @@ def python_sites(root: Path, files: list[str]) -> list[dict]:
                 return None
             trees[rel] = got
             return {"compiled": got[3].compiled,
-                    "froms": [[a.asname or a.name, a.name] for n in ast.walk(got[0]) if isinstance(n, ast.ImportFrom) for a in n.names]}
+                    "froms": [[a.asname or a.name, a.name] for n in pywalk.statements(got[0]) if isinstance(n, ast.ImportFrom) for a in n.names]}
         f = filecache.cached("regex.py.facts", rel, text, first)
         if f is None:
             continue
@@ -554,13 +557,9 @@ def _ts(lang: str):
     return Parser(L)
 
 
-_PARSERS: dict = {}
-
-
 def parser(lang: str):
-    if lang not in _PARSERS:
-        _PARSERS[lang] = _ts(lang)
-    return _PARSERS[lang]
+    # Drivers use this parser concurrently during package verification.
+    return _ts(lang)
 
 
 def _t(n) -> str:

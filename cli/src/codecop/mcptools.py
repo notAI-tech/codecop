@@ -1,6 +1,6 @@
-"""The ten tools `codecop mcp` lists (mcpserver.py), the same names as the server's MCP endpoint:
+"""Tools listed by `codecop mcp` (mcpserver.py), including two checkout-only GitHub tools:
 
-    what_to_prove, prove, check_query, request_review, context, inbox, answer, note, report, scan
+    what_to_prove, prove, check_query, request_review, context, inbox, answer, note, report, scan, create_pr, update_pr
 
 Each maps onto what the CLI already has; nothing is reimplemented here.
 
@@ -10,7 +10,8 @@ Each maps onto what the CLI already has; nothing is reimplemented here.
     answer         check_answer (checks.py)
     note           learn (learnmcp.py)
     scan           findings in state fixed, not_asked (agentfacts.py); never starts a local scan
-    what_to_prove, prove    the proof list (prooflist.py, when this CLI version has it)
+    what_to_prove, prove    the proof list (prooflist.py)
+    create_pr, update_pr    publish a PR or refresh the review from the local checkout (prcli.py)
     request_review, report  the server's, with the saved login
 
 A tool with a local and a hosted form runs locally when this directory has a scan, and on the server with
@@ -24,146 +25,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from . import prooflist
+from .mcpschema import TOOLS, props, remote_tool
 from .proofs import rules
-
-NAMES = ("what_to_prove", "prove", "check_query", "request_review", "context", "inbox", "answer", "note", "report", "scan")
-
-S, I, B, N = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}, {"type": "number"}
-STRS = {"type": "array", "items": S}
-
-
-def _d(schema: dict, text: str) -> dict:
-    return {**schema, "description": text}
-
-
-WHERE = _d({"type": "string", "enum": ["local", "hosted"]},
-           "local: this directory's last scan (the default when there is one). hosted: the CodeCop server you are signed in to.")
-VERDICTS = ("Proven means CodeCop ran it: Fixed (measured in a sandbox, same output) or Shown. Claimed is recorded (your "
-            "word or your file), not proven. A trade-off is named by its cost and is never a win.")
-PAID = ("Spends money: without `confirm` nothing starts and the answer is a preview with the estimate; show it to the "
-        "person and call again with `confirm: true` and the `budget_usd` they gave. Never choose a budget yourself.")
-
-# name -> title, description, the local form's arguments, required, whether it writes, whether it has a local form
-TOOLS: dict[str, dict] = {
-    "what_to_prove": {
-        "title": "What this change must prove",
-        "description": "After writing a change that touches a screen, a query, a loop or a model call: one list in two parts. "
-                       "Checks: the rows CodeCop can run or you record (id, kind, where, must_show, words). Questions: at "
-                       "most 5 pointed questions on your changed lines, each with why, its cost, answer_form and answer_with. "
-                       "Do one of three things with each row: answer it (prove {item}, or its answer_with filled in), skip it "
-                       "with the reason (prove {item, skip}), or record your user's approval. If a row shows a real problem in "
-                       "your change, fix it. No rows: nothing to prove, stop there.",
-        "props": {"ref": _d(S, "A branch or commit. Default: the working tree."),
-                  "all": _d(B, "Also list every other changed function as a row (default: one count; no rule checks them)."),
-                  "pr_number": _d(I, "A pull request: its list as the server holds it (after `codecop prove push` or its check).")},
-        "local": True, "hosted": True, "write": False},
-    "prove": {
-        "title": "Answer one row, skip it, or record your user's approval",
-        "description": "One row of `what_to_prove` (`item`): with nothing else, CodeCop runs it (a query, a loop, a model call) "
-                       "and it reads Shown or Problem found. `answer`: a question's answer in its answer_form, or a query row's "
-                       "own timings; with `found` and `because`. Run it where you can; say ran: no with file:line where you "
-                       "cannot; never invent numbers. `skip`: why you are not doing it (it reads Skipped and counts as done, "
-                       "never as proven; a Required answer stays open until a person approves it). "
-                       "`approved` + `user_confirmed: true`: only after you asked your user and they said yes (it reads "
-                       "Approved, never proven). `found` + `because` alone: what checking it led to; `item` may be "
-                       "`path:symbol` for a problem you found on your own. `file`: your own recording (Claimed). " + VERDICTS,
-        "props": {"item": _d(S, rules.FIELD_TEXT["item"]), "state": _d(S, rules.FIELD_TEXT["state"]),
-                  "answer": _d({"type": "object"}, rules.FIELD_TEXT["answer"]),
-                  "found": {"type": "string", "enum": list(rules.FOUND), "description": rules.FIELD_TEXT["found"]},
-                  "because": _d(S, rules.FIELD_TEXT["because"]), "skip": _d(S, rules.FIELD_TEXT["skip"]),
-                  "approved": _d(S, rules.FIELD_TEXT["approved"]), "user_confirmed": _d(B, rules.FIELD_TEXT["user_confirmed"]),
-                  "file": _d(S, rules.FIELD_TEXT["file"])},
-        "required": ["item"], "local": True, "hosted": True, "write": True},
-    "check_query": {
-        "title": "Check one SQL statement, or plan a new one",
-        "description": "Check ONE SQL statement you are writing or changing, before you commit it: `sql` and/or `at` (file:line, "
-                       "finding id or call-site id of a statement the last scan found); optional `candidates` (your alternatives, "
-                       "each a string or {sql, setup: [CREATE INDEX ...], note}). Before writing a new query: `intent` (the data "
-                       "you need, in words) and/or `spec` with no `sql`. Answer: the verdict first, the statement to use, rows read "
-                       "as ratios with a same-rows check, an index's insert cost, caveats and an ask `id`; read it again with "
-                       "`id` (`cancel: true` stops it). `sandbox`: status, up or down of the warm sandbox it measures on. A "
-                       "candidate that returns other rows or was not measured is never called better. Say the verdict in the "
-                       "words people see: Fixed; a trade-off by its `label` (\"Faster · inserts 1.3× slower\"), never a win; "
-                       "Nothing to fix; Problem found, no fix yet; Couldn't test. effort: instant = rules and schema only; quick "
-                       "= measured (seconds once warm); auto (default) = instant at once, plus quick when it lands within wait_s.",
-        "props": {"sql": _d(S, "The statement (one SELECT in this version)."),
-                  "at": _d(S, "file:line, finding id (Q-011) or call-site id of a statement the last scan found."),
-                  "candidates": {"type": "array", "maxItems": 10, "description": "Your alternatives.",
-                                 "items": {"anyOf": [S, {"type": "object", "properties": {
-                                     "sql": S, "setup": _d(STRS, "CREATE INDEX statements only."), "note": S}, "required": ["sql"]}]}},
-                  "intent": _d(S, "For a new query: the data you need, in words."),
-                  "spec": _d({"type": "object"}, "{from, fields, filter: [{col, op}], sort: [{col, dir}], page: {size}}."),
-                  "effort": {"type": "string", "enum": ["instant", "quick", "auto"]},
-                  "wait_s": _d({"type": "number", "minimum": 0}, "Seconds to block for the measured answer; 0 returns the id at once."),
-                  "id": _d(S, "An ask id (ask_...) to read again."), "cancel": B,
-                  "sandbox": _d({"type": "string", "enum": ["status", "up", "down"]}, "The warm sandbox instead of a statement.")},
-        "local": True, "hosted": True, "write": True},
-    "request_review": {
-        "title": "Ask for a review of a pull request",
-        "description": "CodeCop reviews a pull request's changed lines on the server (a draft is enough): problems it can prove, "
-                       "and questions for you in place of doubtful findings. `pr_number` starts it; `id` reads the result. "
-                       "Needs `codecop login`. " + PAID,
-        "props": {"pr_number": _d(I, "The pull request."), "id": _d(S, "A review's id, to read its state and result."),
-                  "budget_usd": _d(N, "Most it may spend, in US dollars (an estimate). The person's figure."), "confirm": B},
-        "local": False, "hosted": True, "write": True},
-    "context": {
-        "title": "What is known about files and tables, before you edit",
-        "description": "Before editing: for the `files` and/or `tables` you will touch, one compact answer from the last scan: "
-                       "the notes about them (each with its basis), the statements there with what the sandbox measured and "
-                       "their state, loops that query per item, open checks, and a table's definition, indexes and real size. "
-                       "`at` (file:line, a finding id or a call-site id): one statement's evidence and hand-off. No arguments: "
-                       "what to work on first, ranked by measured production load. Every figure names its source: "
-                       "[production], [sandbox] a ratio on generated data, [claimed] not measured. " + VERDICTS,
-        "props": {"files": _d(STRS, "Paths (files or directories) you are about to edit."), "tables": _d(STRS, "Table names."),
-                  "at": _d(S, "file:line, a function name, a finding id (Q-011) or a call-site id."),
-                  "limit": _d({"type": "integer", "minimum": 1, "maximum": 100}, "Items per part."),
-                  "all": _d(B, "Everything, not only what was proven on trustworthy ground.")},
-        "local": True, "hosted": True, "write": False},
-    "inbox": {
-        "title": "What waits for you",
-        "description": "What waits for you: the checks and questions the last scan could not settle (for the `files` you work "
-                       "on, else the most valuable), each with where to look, what was measured, what is not known and the "
-                       "`answer` call; when signed in, also the server's: results of the reviews you asked for and replies to "
-                       "your reports. Read it when a tool answer says something waits.",
-        "props": {"files": _d(STRS, "Paths (files or directories) you are working on."),
-                  "limit": _d({"type": "integer", "minimum": 1}, "How many."), "all": _d(B, "Also the answered ones.")},
-        "local": True, "hosted": True, "write": False},
-    "answer": {
-        "title": "Answer a check or a question",
-        "description": "Answer one item of the `inbox` (`id`) with what you can verify in the code: `size` (a number in the "
-                       "check's unit), `no_limit`, `yes`, `intended` or `not_a_problem` with a `reason`; `evidence` path:line "
-                       "that shows it; `commit` when you changed it. A line reference is checked at once and settles by itself; "
-                       "a size is measured by the next scan; a reason is kept as Claimed.",
-        "props": {"id": S, "size": {"type": ["number", "string"]}, "no_limit": B, "yes": B, "intended": B, "not_a_problem": B,
-                  "reason": S, "evidence": _d(S, "path:line"), "commit": S},
-        "required": ["id"], "local": True, "hosted": True, "write": True},
-    "note": {
-        "title": "Save what the code cannot tell the next person",
-        "description": "Record ONE short note for people and later agents: a decision taken while building (kind decision), a "
-                       "known gap (gap), something tried and dropped with why (ruled_out), a watch-out (caveat); `about` "
-                       "file:<path>, dir:<path>, symbol:<file>#<name>, table:<name> or area:<tag>, a one-line `title` (required "
-                       "for code) and `text`. An expected size answers an open question: {kind: expect, about, value, ask}. "
-                       "Correct a note: {id, text, why}; {retire: id, why}. No secrets, connection details or rows. Saved as "
-                       "Claimed: people see it now, CodeCop's own agent after a person accepts it.",
-        "props": {}, "local": True, "hosted": True, "write": True},     # props: learnmcp.WRITE_TOOL's, filled in below
-    "report": {
-        "title": "Tell CodeCop it looks wrong, and read the reply",
-        "description": "When a CodeCop result looks wrong, a scan or review failed, or you have an idea or a question for "
-                       "CodeCop: `kind`, `title` and `body` file a report. `id` reads it with CodeCop's reply; `id` with `body` "
-                       "replies. Goes to the server: needs `codecop login`. Never include secrets, connection strings or rows.",
-        "props": {"kind": {"type": "string", "enum": ["problem", "idea", "question"]}, "title": S, "body": S,
-                  "id": _d(I, "A report, to read it or reply."), "close": B},
-        "local": False, "hosted": True, "write": True},
-    "scan": {
-        "title": "The full repository scan: read it, or start it",
-        "description": "The whole-repository scan. Here: what the last local scan proved (Fixed: measured in a sandbox with the "
-                       "same output; a trade-off is never a win), and what it has not asked or judged yet, with the command "
-                       "that does. A local scan is started by a person in a shell (`codecop scan`), never by this tool. "
-                       "`where: \"hosted\"` reads the server's scan and previews starting it. " + PAID,
-        "props": {"limit": _d({"type": "integer", "minimum": 1, "maximum": 100}, "How many of each."),
-                  "all": _d(B, "Everything, not only what was proven on trustworthy ground.")},
-        "local": True, "hosted": True, "write": False},
-}
 
 # What the older tools' answers call each other, said with the names listed (longest first).
 RENAMED = (("Fetch one with result {id}.", "Read one with check_query {id}."), ("result {id", "check_query {id"),
@@ -177,38 +41,6 @@ def renamed(text: str) -> str:
     for old, new in RENAMED:
         text = text.replace(old, new)
     return text
-
-
-def _props(name: str) -> dict:
-    if name == "note":
-        from .learnmcp import WRITE_TOOL
-        return WRITE_TOOL["inputSchema"]["properties"]
-    return TOOLS[name]["props"]
-
-
-def _remote(server, name: str) -> dict | None:
-    """The server's tool of this name when signed in and it offers one."""
-    if server.remote is None or not TOOLS[name]["hosted"]:
-        return None
-    return next((t for t in server.remote.tools() if t.get("name") == name), None)
-
-
-def listing(server) -> list[dict]:
-    """The ten tools. A tool the server also offers takes the server's arguments too, and `where`."""
-    out = []
-    for name in NAMES:
-        spec, props = TOOLS[name], dict(_props(name))
-        rt = _remote(server, name)
-        if rt:
-            props = {**((rt.get("inputSchema") or {}).get("properties") or {}), **props}
-            if spec["local"]:
-                props["where"] = WHERE
-        out.append({"name": name, "title": spec["title"], "description": spec["description"],
-                    "inputSchema": {"type": "object", "properties": props, "required": list(spec.get("required") or []),
-                                    "additionalProperties": False},
-                    "annotations": {"title": spec["title"], "readOnlyHint": not spec["write"], "destructiveHint": False,
-                                    "idempotentHint": not spec["write"], "openWorldHint": bool(rt) or not spec["local"]}})
-    return out
 
 
 # --- the inbox line ---------------------------------------------------------------------------------------------------
@@ -245,7 +77,7 @@ def _why_not_hosted(server, name: str) -> str:
     state = server.remote.state()
     if state != "ok":
         state = server.remote.refresh()     # a login since the last look
-    if state == "ok" and _remote(server, name):
+    if state == "ok" and remote_tool(server, name):
         return ""
     if state == "ok":
         return f"The CodeCop server you are signed in to does not offer `{name}` yet."
@@ -254,6 +86,12 @@ def _why_not_hosted(server, name: str) -> str:
 
 def _note_to_console(server, args: dict) -> str:
     """A note written here also goes to the console at once when connected: "" when not connected, else one line."""
+    if server.remote is not None and server.root:
+        from . import onboard_sync, onboarding
+        root = Path(server.root)
+        if onboarding.state(root).get("team"):
+            result = onboard_sync.sync(root, onboard_sync.connected(root, server.remote))
+            return "\n" + (result or "Kept locally. Check this project's team before sharing.")
     if server.remote is None or _why_not_hosted(server, "note"):
         return ""
     sent = server.remote.call("note", dict(args), server.client)
@@ -270,11 +108,70 @@ def _hosted(server, name: str, args: dict) -> dict:
 
 
 def call(server, name: str, args: Any) -> dict:
-    """One of the ten, as an MCP tool result."""
+    result = _dispatch(server, name, args)
+    if getattr(server, "work_session", None) and not (isinstance(args, dict) and "work" in args):
+        try:
+            from . import workevents
+            workevents.observe(server, name, result)
+        except Exception:  # a recording failure cannot interrupt a review
+            pass
+    return result
+
+
+def _dispatch(server, name: str, args: Any) -> dict:
+    """Route checkout-only actions before considering the connected server."""
+    if name in ("create_pr", "update_pr") or (name == "note" and isinstance(args, dict) and "manage_prs" in args):
+        from . import prmcp
+        try:
+            text, data = prmcp.run(server, name, args)
+            return _text(server, text, data=data)
+        except (ValueError, OSError) as exc:
+            return _text(server, str(exc), True)
+    result = _call(server, name, args)
+    if name == "context" and server.root:
+        try:
+            from .prprefs import guidance
+            first = result["content"][0]
+            before, marker, after = first["text"].rpartition("\nInbox:")
+            hint = guidance(Path(server.root))
+            first["text"] = (before + "\n" + hint + marker + after) if marker else after + "\n" + hint
+        except Exception:  # A missing preference must never suppress a context response.
+            pass
+    return result
+
+
+def _call(server, name: str, args: Any) -> dict:
     args = dict(args) if isinstance(args, dict) else {}
+    if name == "context" and server.root and args.get("where") != "hosted":
+        from . import onboarding, statedir
+        root = Path(server.root)
+        try:
+            if server.remote is not None and args.get("where") != "local" and "work" not in args:
+                from . import onboard_sync
+                from time import monotonic
+                if monotonic() >= getattr(server, "knowledge_due", 0) or "knowledge" in args:
+                    server.knowledge_due = monotonic() + 60
+                    result = onboard_sync.sync(root, onboard_sync.connected(root, server.remote))
+                    if result and server.stage:
+                        server.stage._learnings = None
+            if args.get("setup"):
+                return _text(server, onboarding.context(root, explicit=True))
+            if args.get("architecture"):
+                from .archmap.mcp import answers_for
+                answers = answers_for(root, statedir.default_out(root))
+                query = str(args["architecture"])
+                return _text(server, answers.overview() if query == "overview" else answers.find(query))
+            if "knowledge" in args:
+                from . import learnmcp, agentfacts
+                st = agentfacts.Stage(statedir.default_out(root), root)
+                st.learn_root = root
+                value = str(args["knowledge"])
+                return _text(server, learnmcp.read(st, {"id" if value.startswith("L-") else "q": value}))
+        except (OSError, ValueError) as exc:
+            return _text(server, str(exc), True)
     where = args.pop("where", None)
     spec = TOOLS[name]
-    only_hosted = sorted(set(args) - set(_props(name)))
+    only_hosted = sorted(set(args) - set(props(name)))
     if name in ("what_to_prove", "prove") and where != "hosted" and only_hosted and set(only_hosted) <= LABELS_ONLY:
         # the server's form names who answers; it does not pick a pushed change, so the row stays this checkout's
         for k in only_hosted:
@@ -285,9 +182,56 @@ def call(server, name: str, args: Any) -> dict:
                                  or (where != "local" and (bool(only_hosted) or (needs_scan and server.stage is None))))
     if name == "what_to_prove" and args.get("pr_number") is not None and where != "local" and spec["hosted"]:
         hosted = True       # a pull request's list is the server's (prooflist.py refuses it here)
-    if name == "answer" and not hosted and where != "local" and _remote(server, name) and not _local_check(server, args.get("id")):
+    if name == "answer" and not hosted and where != "local" and remote_tool(server, name) and not _local_check(server, args.get("id")):
         hosted = True
-    here = hosted and server.stage is None and where != "hosted" and not only_hosted
+    if name in ("note", "context") and "work" in args:
+        if where == "hosted" or len(args) != 1:
+            return _text(server, "Use work alone on the local server.", True)
+        from . import worklog
+        import sqlite3
+        try:
+            text, data = worklog.handle(_root(server), server.client, name == "note", args["work"],
+                                        remote=server.remote if where != "local" else None)
+            if name == "note":
+                session = data["work"][0]
+                server.work_session = (str(_root(server).resolve()), session["id"]) if session["status"] == "open" else None
+        except (ValueError, Unavailable) as exc:
+            return _text(server, str(exc), True)
+        except (OSError, sqlite3.Error):
+            return _text(server, "Work log unavailable. Check the local state directory and retry.", True)
+        return _text(server, text, data=data)
+    if name == "note" and args.get("kind") == "logic":
+        # the agent's optional statement of an entry point's logic change: kept beside this repository's state for the
+        # change, compared by `codecop arch change`; never a learning, never sent to the console's notes
+        try:
+            from .archmap import change as logic_change
+            root = _root(server)
+            base = ""
+            try:
+                from .proofs import change as CH
+                base = logic_change.merge_base(root, CH.base_ref(root, None, _prove_base(root)), None)
+            except Exception:       # noqa: BLE001 -- no base to tie it to: kept for any base
+                base = ""
+            about = args.get("about")
+            entry = (about[0] if isinstance(about, list) and about else about) or args.get("title") or ""
+            row = logic_change.add_statement(root, str(entry).removeprefix("entry:"), str(args.get("text") or ""), base, f"agent:{server.client}")
+        except Exception as e:      # noqa: BLE001 - a refusal is a result the agent can read
+            return _text(server, f"CodeCop: {e}", True)
+        return _text(server, f"Kept your statement of {row['entry'] or 'the change'} for this change. `codecop arch change` compares "
+                             "it with the logic change CodeCop computes; it is optional.", False)
+    if name == "note" and where == "local" and not only_hosted:
+        from .localnotes import local_only
+        flag = local_only.set(True)
+        try:
+            text, data = (note if server.stage else _note_here)(server, args)
+            return _text(server, text, False, data)
+        except (ValueError, OSError, Unavailable) as exc:
+            return _text(server, str(exc), True)
+        finally:
+            local_only.reset(flag)
+    here = server.stage is None and where != "hosted" and not only_hosted
+    if here and server.remote is None and name in ("scan", "check_query", "answer"):
+        return _text(server, NO_SCAN, True)
     if here and name == "note":
         # no scan here: the note goes to CodeCop's own store for this repository (its state dir), never the code. Connected
         # or not: what_to_prove and prove read their expected values from there, and the push carries them to the console
@@ -301,7 +245,7 @@ def call(server, name: str, args: Any) -> dict:
     if here and name == "context":
         # no scan here: what this checkout holds (notes, history, the change's missing expected values, when to call
         # what_to_prove), then what the console holds when one is connected
-        connected = not _why_not_hosted(server, name)
+        connected = where != "local" and not _why_not_hosted(server, name)
         try:
             text = _context_here(server, args, connected)
         except Exception as e:  # noqa: BLE001 - what could not be read is said, never a failed tool
@@ -314,7 +258,7 @@ def call(server, name: str, args: Any) -> dict:
             if said and not got.get("isError"):
                 text += "\n\nOn the console:\n" + said
         return _text(server, text, False)
-    if here and name == "inbox" and _why_not_hosted(server, name):
+    if here and name == "inbox" and (where == "local" or _why_not_hosted(server, name)):
         # no scan here and no server to ask: a plain answer with what this checkout holds, not an error
         try:
             return _text(server, _inbox_here(server, args), False)
@@ -324,7 +268,7 @@ def call(server, name: str, args: Any) -> dict:
     if hosted:
         return _hosted(server, name, args)
     if only_hosted:
-        return _text(server, f"Unknown argument(s): {', '.join(only_hosted)}. `{name}` takes: {', '.join(_props(name))}.", True)
+        return _text(server, f"Unknown argument(s): {', '.join(only_hosted)}. `{name}` takes: {', '.join(props(name))}.", True)
     if needs_scan and server.stage is None:
         return _text(server, NO_SCAN, True)
     missing = [k for k in spec.get("required") or [] if args.get(k) in (None, "")]
@@ -335,6 +279,8 @@ def call(server, name: str, args: Any) -> dict:
         got = LOCAL[name](server, args)
         text, data = got if isinstance(got, tuple) else (got, None)
         if name == "note" and where != "local":
+            if args.get("line_sha"):        # a security exception: the cited line's hash goes with it (learnmcp.write_exception)
+                sent_args["line_sha"] = args["line_sha"]
             text += _note_to_console(server, sent_args)     # with a scan too: on the console now, not at the next sync
         if name in ("prove", "what_to_prove") and getattr(server, "sync", None) is not None:
             server.sync.soon()          # connected to a console: the proof goes there by itself (proofs/sync.py)
@@ -382,17 +328,6 @@ def _max_chars(server) -> int:
     return max(1000, int((server.settings or {}).get("max_chars") or 16000))
 
 
-# --- proof: the CLI's proof list (prooflist.py), when this version has it ---------------------------------------------
-
-def _prooflist():
-    try:
-        from . import prooflist
-    except ImportError:
-        raise Unavailable("This CodeCop version cannot list what a change must prove yet: upgrade the CLI. Nothing was "
-                          "looked at, so this is not \"nothing to prove\".") from None
-    return prooflist
-
-
 def _root(server) -> Path:
     root = server.root or (server.stage.repo if server.stage is not None else None)
     if root is None:
@@ -417,17 +352,28 @@ def _row(it: dict) -> str:
 
 
 def what_to_prove(server, a: dict):
-    doc = _prooflist().what_to_prove(_root(server), server.stage.out if server.stage is not None else None,
-                                     ref=str(a.get("ref") or ""), pr_number=a.get("pr_number"), all=a.get("all") is True)
+    doc = prooflist.what_to_prove(_root(server), server.stage.out if server.stage else None,
+                                  ref=str(a.get("ref") or ""), pr_number=a.get("pr_number"), all=a.get("all") is True)
     checks, q = doc["checks"], doc["questions"]
     smaller = _smaller_part(doc.get("could_be_smaller"), doc.get("could_be_smaller_count") or "")
+    from .proofs import advice
+    customer = advice.lines(doc, "customer_message")
+    if customer:
+        smaller = "\n".join(filter(None, [smaller, "Review customer-facing messages before publishing", *customer]))
+    from . import history
+    logic = _logic_hint(server)
+    scenarios = history.regression_prompt(doc.get("regression_cases") or [])
+    warning = ("The optional agent review failed. Check the configured agent with `codecop doctor` and review the diff manually."
+               if doc.get("review_incomplete") else "")
     if not checks and not q["rows"]:
         ex = _expected_text(doc.get("expected"))
-        return ((doc.get("said") or "Nothing to check in this change, which is fine.") + " Go on with your own review of the change."
-                + ("\nExpected values:\n" + ex if ex else "") + ("\n" + smaller if smaller else "")), doc
+        return ((warning or (doc.get("said") or "Nothing to check in this change, which is fine.") + " Go on with your own review of the change.")
+                + ("\nExpected values:\n" + ex if ex else "") + ("\n" + smaller if smaller else "") + ("\n" + logic if logic else "") + scenarios), doc
     conf = [it for it in checks + q["rows"] if it.get("confirmed")]
     out = ([f"Problems you confirmed and did not fix ({len(conf)}): fix each, or ask your user and record their approval to leave it.",
             *(f"- {it['id']} {it['where']}: {it['confirmed'].get('because') or it['what']}" for it in conf)] if conf else [])
+    if warning:
+        out.append(warning)
     c = doc["counts"]
     out.append(" · ".join(x for x in (c["line"], c["agent"]) if x) + ".")
     if checks:
@@ -442,10 +388,44 @@ def what_to_prove(server, a: dict):
     if ex:
         out.append("Expected values:\n" + ex)
     out.append(doc["coverage"])
+    if logic:
+        out.append(logic)
+    if scenarios:
+        out.append(scenarios.strip())
     if doc["also_worth_a_look"]:
         out += ["Also worth a look (not rows):", *(f"- {h}" for h in doc["also_worth_a_look"])]
     out.append(doc["how_to_answer"])
     return "\n".join(out), doc
+
+
+def _prove_base(root) -> str:
+    """`[prove] base` of codecop.toml ("" when not set or unreadable): the base what_to_prove reads the change against."""
+    try:
+        from .proofs import settings_of, config_of
+        return str(settings_of(config_of(root)).get("base") or "")
+    except Exception:       # noqa: BLE001 -- the default base, as before
+        return ""
+
+
+def _logic_hint(server) -> str:
+    """At most one line pointing at the change's logic change (archmap/change.py) when the change is big enough to have
+    one; "" otherwise, or when it cannot be read. No call graph and no model here: the line counts, the CLI describes."""
+    try:
+        from .archmap import change as logic_change
+        from .proofs import change as CH
+        root = _root(server)
+        base = logic_change.merge_base(root, CH.base_ref(root, None, _prove_base(root)), None)
+        n = logic_change.logic_lines(logic_change.diff(root, base, None))
+        if n < logic_change.LOGIC_LINES:
+            return ""
+        last = logic_change.summary(json.loads((logic_change.local_dir(root) / "last.json").read_text())) \
+            if (logic_change.local_dir(root) / "last.json").exists() else None
+        if last and last["read"] and last["shown"] and last["entries"]:
+            k = last["entries"]
+            return f"Logic change: {k} entry point{'s' if k != 1 else ''} changed when last read; `codecop arch change` shows it."
+        return f"Logic change: {n} changed lines of logic; `codecop arch change` shows what each entry point did before and does now."
+    except Exception:       # noqa: BLE001 -- the list never fails over it
+        return ""
 
 
 def _smaller_part(hints, count: str = "") -> str:
@@ -467,13 +447,17 @@ def _expected_text(sec) -> str:
 def prove(server, a: dict):
     if a.get("answer") is not None and not isinstance(a.get("answer"), dict):
         raise ValueError("`answer` is a JSON object")
-    row = _prooflist().prove(_root(server), server.stage.out if server.stage is not None else None, item=str(a["item"]),
-                             state=str(a.get("state") or ""), file=str(a.get("file") or ""), skip=str(a.get("skip") or ""),
-                             by=server.client, approved=str(a.get("approved") or ""), user_confirmed=a.get("user_confirmed") is True,
-                             found=str(a.get("found") or ""), because=str(a.get("because") or ""),
-                             answer=a.get("answer") if isinstance(a.get("answer"), dict) else None)
+    row = prooflist.prove(_root(server), server.stage.out if server.stage else None, item=str(a["item"]),
+                          state=str(a.get("state") or ""), file=str(a.get("file") or ""), skip=str(a.get("skip") or ""),
+                          by=server.client, approved=str(a.get("approved") or ""), user_confirmed=a.get("user_confirmed") is True,
+                          found=str(a.get("found") or ""), because=str(a.get("because") or ""),
+                          answer=a.get("answer") if isinstance(a.get("answer"), dict) else None)
     said = (row.get("proof") or {}).get("answer") or ""
-    return _row(row) + ("\n" + str(said) if said else ""), row
+    text = _row(row) + ("\n" + str(said) if said else "")
+    if server.remote is None and (a.get("file") or a.get("found") in ("fixed", "left")):
+        text += ("\nWhen the developer requests a merge request, use create_pr to include local evidence "
+                 "and recordings, or update_pr to refresh an existing one.")
+    return text, row
 
 
 # --- the older local tools, under the ten names -----------------------------------------------------------------------
@@ -507,6 +491,12 @@ def context(server, a: dict):
         before = _went_wrong(learnmcp.store_of(st), files[:limit], server.root or getattr(st, "repo", None))
         if before:
             parts.append(("Keeps going wrong here", before))
+        known = _known_here(server, files[:limit], st.out if st is not None else None)
+        if known:
+            parts.append(("Security exceptions here", known))
+        keys = _keys_here(server, files[:limit])
+        if keys:
+            parts.append(("Cache keys here (where each one's lifetime is set)", keys))
     if files or tables:
         ex = _expected_part(server, files[:limit], tables[:limit])
         if ex:
@@ -540,6 +530,28 @@ def _went_wrong(store, files: list, root) -> str:
             return ""
         return "\n".join(history.context_lines(store.entries(), [str(f) for f in files], root))
     except Exception:   # noqa: BLE001 - context never fails over a note
+        return ""
+
+
+def _known_here(server, files: list, out=None) -> str:
+    """The security exceptions recorded for the folders being edited (exceptions.py): at most 3, confirmed first. ""
+    when none, or when they cannot be read."""
+    try:
+        from . import exceptions
+        root = server.root or (server.stage.repo if server.stage is not None else None)
+        return "\n".join(exceptions.context_lines(root, [str(f) for f in files], out=out)) if root is not None else ""
+    except Exception:   # noqa: BLE001 - context never fails over a note
+        return ""
+
+
+def _keys_here(server, files: list) -> str:
+    """The key-lifetime table of the folders being edited (proofs/keylife.py): one line a key family. "" when none, or
+    when it cannot be read."""
+    try:
+        from .proofs import keylife
+        root = server.root or (server.stage.repo if server.stage is not None else None)
+        return "\n".join(f"- {x}" for x in keylife.context_lines(root, [str(f) for f in files])) if root is not None else ""
+    except Exception:   # noqa: BLE001 - context never fails over a table
         return ""
 
 
@@ -586,6 +598,12 @@ def _context_here(server, a: dict, connected: bool = False) -> str:
         before = _went_wrong(st, files[:limit], root)
         if before:
             out.append("Keeps going wrong here:\n" + before)
+        known = _known_here(server, files[:limit])
+        if known:
+            out.append(known)
+        keys = _keys_here(server, files[:limit])
+        if keys:
+            out.append("Cache keys here (where each one's lifetime is set):\n" + keys)
     ex = _expected_part(server, files[:limit], tables[:limit])
     if ex:
         out.append("Expected:\n" + ex)

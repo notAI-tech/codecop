@@ -19,8 +19,8 @@ What the code itself says about such a table is enough to build one the sandbox 
 
 Every definition is labelled (`inferred`, `from_usage`, `schema_only`, and a basis that says it was assembled from N
 statements and the sort key is a guess): a finding on it is "assembled", never a claim about production's table.
-Settings: `[baseline] usage_definitions` (on) and `usage_engines` (the engines it applies to: clickhouse, postgres;
-for PostgreSQL the guessed key is one index).
+Settings: `[baseline] usage_definitions` (on) and `usage_engines` (the engines it applies to: clickhouse, postgres, sqlite;
+PostgreSQL guesses one index, SQLite guesses none).
 Nothing here needs a database.
 """
 
@@ -67,7 +67,7 @@ def settings_of(config: dict | None) -> dict:
     """`[baseline] usage_definitions` (bool) and `usage_engines` (a list or a comma-separated string)."""
     cfg = config or {}
     on = cfg.get("usage_definitions", True)
-    engines = cfg.get("usage_engines", ["clickhouse", "postgres"])
+    engines = cfg.get("usage_engines", ["clickhouse", "postgres", "sqlite"])
     if isinstance(engines, str):
         engines = [e.strip() for e in engines.split(",") if e.strip()]
     return {"enabled": on if isinstance(on, bool) else True, "engines": [str(e) for e in engines or []], **DEFAULTS}
@@ -182,6 +182,10 @@ def columns_used(sql: str, engine: str) -> dict[str, dict[str, bool]] | None:
     from sqlglot import exp
     from sqlglot.optimizer.scope import traverse_scope
     from .definitions import PSEUDO, _find_source, _in_settings, _parse
+    if engine == "sqlite":
+        from .typedparams import placeholders
+        for bind in reversed(placeholders(sql)):
+            sql = sql[:bind.start()] + "?" + sql[bind.end():]
     tree = _parse(sql, engine)
     if tree is None:
         return None
@@ -218,6 +222,8 @@ def columns_used(sql: str, engine: str) -> dict[str, dict[str, bool]] | None:
                     if isinstance(src, exp.Table) and parts[1].lower() not in PSEUDO:
                         add([src], parts[1], len(parts) > 2)
                     continue
+                if engine == "sqlite":
+                    continue  # unknown qualifier, not a JSON path
                 root = parts[0]
                 if root.lower() in named or derived or not tables:
                     continue
@@ -226,6 +232,9 @@ def columns_used(sql: str, engine: str) -> dict[str, dict[str, bool]] | None:
             name = parts[0]
             if name.lower() in PSEUDO or name.lower() in named or derived or not tables:
                 continue
+            if engine == "sqlite" and (len(tables) != 1 or
+                                       (col.this.args.get("quoted") and isinstance(col.parent, exp.Func))):
+                continue  # assigning an ambiguous column to every table changes the join
             add(tables, name, False)
     return out
 
@@ -248,18 +257,24 @@ def _index(inventory: dict, engine: str) -> dict:
     memo: dict[str, object] = {}
     for s in (inventory or {}).get("call_sites") or []:
         sql = s.get("sql") or ""
-        if (s.get("engine") or "") != engine or not sql.strip() or s.get("is_test") or "«" in sql:
+        if (s.get("engine") or "") != engine or not sql.strip() or s.get("is_test") or s.get("role") == "test" or "«" in sql:
             continue
         if s.get("statement") not in ("select", "insert", "update", "delete", "other", "unknown"):
             continue
+        if engine == "sqlite" and ";" in sql.strip().rstrip(";"):
+            continue  # multiple statements can use unrelated tables
         if sql not in memo:
             memo[sql] = columns_used(sql, engine)
         per: dict[str, dict[str, bool]] = {t: dict(c) for t, c in (memo[sql] or {}).items()}
         hint = hints_of(sql)
         eq = {m.group("c").lower() for m in EQ.finditer(sql)}
         rng = {m.group("c").lower() for m in RANGE.finditer(sql)}
+        inserted = set()
         for m in INSERT_COLS.finditer(sql):
+            if engine == "sqlite" and sql[:m.start()].strip():
+                continue
             cols = [c.strip().strip('`"') for c in m.group(2).split(",") if re.fullmatch(r"\s*[`\"]?\w+[`\"]?\s*", c)]
+            inserted.update((_bare(m.group(1)), c.lower()) for c in cols)
             per.setdefault(_bare(m.group(1)), {}).update({c: False for c in cols})
         for t in s.get("tables") or []:
             b = _bare(t)
@@ -286,6 +301,13 @@ def _index(inventory: dict, engine: str) -> dict:
             for c, is_json in cols.items():
                 if not re.fullmatch(r"\w+", c or ""):
                     continue
+                if engine == "sqlite":
+                    c = c.lower()
+                    if c in ("rowid", "oid", "_rowid_"):
+                        continue
+                    entry.setdefault("uses", {}).setdefault(c, set()).add(sql)
+                    if (b, c) in inserted:
+                        entry.setdefault("inserted", set()).add(c)
                 if is_json:
                     entry["json"].add(c)
                 hints = entry["columns"].setdefault(c, Counter())
@@ -305,13 +327,15 @@ def _index(inventory: dict, engine: str) -> dict:
 def definition(inventory: dict, name: str, engine: str, config: dict | None = None) -> dict | None:
     """A CREATE TABLE for `name` assembled from the statements of `engine` that use it, or None when no statement names a
     column of it (or the engine is not one this applies to)."""
-    if engine not in ("clickhouse", "postgres") or not applies(engine, config):
+    if engine not in ("clickhouse", "postgres", "sqlite") or not applies(engine, config):
         return None
     s = settings_of(config)
     t = _index(inventory, engine).get(_bare(name))
     if not t or not t["columns"]:
         return None
     cols = {c: "JSON" if c in t["json"] else _type_of(c, h) for c, h in sorted(t["columns"].items(), key=lambda kv: kv[0].lower())}
+    if engine == "sqlite":
+        return _sqlite(name, t, cols)
     n = max(t["statements"], 1)
     lower = {c.lower(): c for c in cols}
     key = [c for c, k in t["eq"].most_common() if k / n >= s["min_key_share"] and c.lower() in lower
@@ -365,6 +389,22 @@ def _pg_ident(name: str) -> str:
     return ".".join('"' + p.replace('"', '""') + '"' for p in name.split("."))
 
 
+def _sqlite_type(typ: str) -> str:
+    return {NUM: "INTEGER", BOOL: "INTEGER", FLOAT: "REAL"}.get(typ, "TEXT")
+
+
+def _sqlite(name: str, t: dict, cols: dict[str, str]) -> dict | None:
+    """A synthetic schema with only observed columns. Never invent indexes or attached databases."""
+    bare = _bare(name)
+    if not re.fullmatch(r"(?:main\.)?[a-z_]\w*", name, re.I) or bare.startswith("sqlite_"):
+        return None
+    body = [f'{_pg_ident(c)} {_sqlite_type(typ)}' for c, typ in cols.items()]
+    return {"name": bare, "create_sql": f'CREATE TABLE {_pg_ident(bare)} (' + ", ".join(body) + ")",
+            "inferred": True, "from_usage": True, "schema_only": True, "source": "repository",
+            "inferred_from": t["statements"],
+            "basis": f"Assembled from {t['statements']} statement(s). Column types estimated, no indexes assumed."}
+
+
 def _postgres(name: str, t: dict, cols: dict[str, str], key: list[str], typed: int) -> dict:
     exact = ".".join(re.sub(r"[`\"]", "", name).split(".")[-2:])
     body = ",\n  ".join(f"{_pg_ident(c)} {pg_type(typ)}" for c, typ in cols.items())
@@ -389,8 +429,13 @@ def complete(d: dict, inventory: dict, engine: str, config: dict | None = None) 
     """A repository definition (not a pulled catalog's) with the columns its statements read and it lacks: a table the
     repository defines only in part (a test fixture or a doc that names the columns it needs) is read by statements that
     name more. The added columns are typed as `definition` types them, and the basis says how many were added."""
-    if engine not in ("clickhouse", "postgres") or not applies(engine, config) or d.get("source") == "real catalog" \
-            or d.get("from_usage"):
+    if engine not in ("clickhouse", "postgres", "sqlite") or not applies(engine, config) or d.get("source") == "real catalog" \
+            or d.get("from_usage") or d.get("migration_schema"):
+        return d
+    # Module-level declarations supply the full column order. Appending obsolete fields
+    # named by old migrations breaks positional INSERTs against the current schema.
+    if any(table.get("schema_source") == "declaration" and table.get("name") == d.get("name")
+           for table in (inventory or {}).get("tables") or []):
         return d
     t = _index(inventory, engine).get(_bare(d.get("name") or ""))
     if not t or not t["columns"]:
@@ -400,7 +445,20 @@ def complete(d: dict, inventory: dict, engine: str, config: dict | None = None) 
     if got is None:
         return d
     have = {c.strip("`\"").lower() for c in got[1]}
-    if engine == "postgres":
+    if engine == "sqlite":
+        # A lone reference could be a typo or a quoted string. Require independent evidence before
+        # extending an existing definition. ALTERs already present in the script take precedence.
+        from .loopschema import ALTER_ADD
+        from .rank import CREATE_COLUMNS
+        script = d.get("create_sql") or ""
+        for stmt in script.split(";"):
+            if m := ALTER_ADD.match(stmt):
+                added = stmt[m.end():].split()
+                if added:
+                    have.add(_bare(added[0]))
+        adds = [f'{_pg_ident(c)} {_sqlite_type(_type_of(c, h))}' for c, h in sorted(t["columns"].items())
+                if c not in have and (c in t.get("inserted", ()) or len(t["uses"][c]) >= 2)]
+    elif engine == "postgres":
         adds = [f"{_pg_ident(c)} {pg_type(_type_of(c, h))}" for c, h in sorted(t["columns"].items())
                 if c.lower() not in have and c not in t["json"]]
     else:
@@ -408,7 +466,14 @@ def complete(d: dict, inventory: dict, engine: str, config: dict | None = None) 
                 if c.lower() not in have]
     if not adds:
         return d
-    script = _add_columns(d.get("create_sql") or "", d["name"], adds)
+    if engine == "sqlite":
+        # SQLite column declarations must precede table constraints.
+        create = CREATE_COLUMNS.search(script)
+        if not create or _bare(create.group(1)) != _bare(d["name"]):
+            return d
+        script = script[:create.end()] + ", ".join(adds) + ", " + script[create.end():]
+    else:
+        script = _add_columns(d.get("create_sql") or "", d["name"], adds)
     if script == d.get("create_sql"):
         return d
     return {**d, "create_sql": script, "inferred": True, "usage_columns": len(adds), "inferred_from": t["statements"],

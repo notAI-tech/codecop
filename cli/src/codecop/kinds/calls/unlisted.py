@@ -18,6 +18,7 @@ import ast
 import re
 import sys
 
+from ... import pywalk
 from ..standin_builds import MODEL_LOADERS
 from .extract import PY_CLIENTS, _canon, _py_client_aside
 
@@ -56,10 +57,7 @@ def _file(rel: str, src: str, tree, repo_tops: set[str], skip) -> list[dict]:
         except (SyntaxError, ValueError, RecursionError):
             return out
     al = _Aliases(tree)
-    parents: dict = {}
-    for p in ast.walk(tree):
-        for c in ast.iter_child_nodes(p):
-            parents[c] = p
+    parents = pywalk.parents(tree)
     lines = src.splitlines()
 
     def chain(n):
@@ -68,7 +66,7 @@ def _file(rel: str, src: str, tree, repo_tops: set[str], skip) -> list[dict]:
             yield p
             p = parents.get(p)
 
-    for n in ast.walk(tree):
+    for n in parents:
         if not isinstance(n, ast.Call):
             continue
         name = _canon(al.resolve(n.func))

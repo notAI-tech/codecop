@@ -84,7 +84,7 @@ CHECKS = ("overflow", "covered", "no_handler", "console_error", "no_name", "not_
 # Why an element or a target was not rendered (coverage reasons).
 REASONS = {
     "runtime_not_available": "no container runtime",
-    "no_lockfile": "no package-lock.json, pnpm-lock.yaml or yarn.lock",
+    "no_lockfile": "no package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock or bun.lockb",
     "install_failed": "the dependency install failed",
     "stage_failed": "the repository's files could not be copied to the sandbox",
     "too_large": "the repository's files are larger than the stage limit",

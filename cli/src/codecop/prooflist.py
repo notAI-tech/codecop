@@ -88,17 +88,23 @@ def what_to_prove(repo: Path, out: Path | None = None, *, ref: str = "", pr_numb
         doc = proofs.what_to_prove(Path(repo), None, ref or None, all)
     except ChangeError as e:
         raise ValueError(str(e)) from e
+    from . import history
+    paths = [f["path"] for f in doc.get("change", {}).get("files", []) if f.get("path")]
+    places = {f["path"]: f["lines"] for f in doc["change"]["files"] if f.get("lines")}
+    cases = history.regression_cases(Path(repo), out, paths, places=places)
     cov = doc["coverage"]
     meta = doc.get("check_again") or {}
     checks = [row(it) for it in doc["items"] if it["kind"] != "check"]
     questions = [row(it) for it in doc["items"] if it["kind"] == "check"]
-    return {"how_to_answer": HOW if checks or questions else "", "checks": checks,
+    return {**({"review_incomplete": True} if meta.get("review_incomplete") else {}),
+            **({"regression_cases": cases} if cases else {}), "how_to_answer": HOW if checks or questions else "", "checks": checks,
             "questions": {"rows": questions, "asked": len(questions), "possible": meta.get("of", 0), "picked": meta.get("words") or "",
                           "required": [rules.REQUIRED_LABELS[k] for k in meta.get("required") or [] if k in rules.REQUIRED_LABELS]},
             "counts": {**{k: cov["proof"][k] for k in ("of", "done", "approved", "open", "optional")}, "line": rules.count_line(cov["proof"]),
                        "agent": rules.agent_line(cov.get("agent") or {}), "strip": doc["strip"]["line"], "sentence": doc["strip"]["sentence"]},
             "coverage": cov["line"], "notes": cov["notes"], "also_worth_a_look": doc.get("hints") or [], "own": doc.get("own") or [],
-            "could_be_smaller": [{k: h[k] for k in ("id", "file", "line", "end", "name", "what", "do", "lines") if k in h} for h in (doc.get("smaller") or {}).get("hints") or []],
+            "review_suggestions": doc.get("review_suggestions") or [],
+            "could_be_smaller": [{k: h[k] for k in ("id", "kind", "file", "line", "end", "name", "what", "do", "lines", "size", "other") if k in h} for h in (doc.get("smaller") or {}).get("hints") or []],
             **({"could_be_smaller_count": (doc.get("smaller") or {})["count_line"]} if (doc.get("smaller") or {}).get("count_line") else {}),
             "change": {k: doc["change"][k] for k in ("base_ref", "base", "head", "commit", "dirty")}, **({"said": doc["said"]} if doc.get("said") else {}),
             "expected": {k: v for k, v in (doc.get("expected") or {}).items() if k != "missing"}

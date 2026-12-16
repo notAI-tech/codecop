@@ -43,6 +43,7 @@ QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT}){{0,2}}"
 COMPARE_OPS = r"(?:=|==|<>|!=|<=|>=|<|>|\bNOT\s+LIKE\b|\bNOT\s+ILIKE\b|\bLIKE\b|\bILIKE\b|\bIS\s+DISTINCT\s+FROM\b)"
 # `col <op> PH` ; `f(col) <op> PH` ; `col IN (PH` ; `col IN PH` ; `col BETWEEN PH` / `... AND PH` (handled apart)
 LEFT_COMPARE = re.compile(rf"(?P<col>{QUALIFIED})\s*(?:\)\s*)*{COMPARE_OPS}\s*(?:\(\s*)*$", re.I)
+SQLITE_IS = re.compile(rf"(?P<col>{QUALIFIED})\s+IS\s*$", re.I)
 LEFT_FUNC_COMPARE = re.compile(rf"(?P<fn>\w+)\s*\(\s*(?P<col>{QUALIFIED})\s*(?:,[^()]*)?\)\s*{COMPARE_OPS}\s*$", re.I)
 LEFT_IN = re.compile(rf"(?P<col>{QUALIFIED})\s*(?:\)\s*)?(?:NOT\s+)?(?:GLOBAL\s+)?IN\s*\(?(?:\s*[^()]*,)?\s*$", re.I)
 # a list bound whole: `col IN ?`, `col IN :ids` (JPA / Hibernate), `col IN %s` (a tuple), `col IN $1`; and a named value
@@ -141,13 +142,15 @@ def _spans_outside_quotes(sql: str) -> list[tuple[int, int]]:
     return out
 
 
-def placeholders(sql: str) -> list[re.Match]:
+def placeholders(sql: str, engine: str = "") -> list[re.Match]:
     """Every placeholder outside strings and comments, in order. `?` is left out when the statement also uses `$n` or
     named binds (it is then PostgreSQL's jsonb operator); `:name` when it follows `::`."""
     found: list[re.Match] = []
     for a, b in _spans_outside_quotes(sql):
         for m in PLACEHOLDER.finditer(sql, a, b):
             found.append(m)
+    if engine == "sqlite":
+        return found  # SQLite allows named, numbered and anonymous parameters in one statement.
     styles = {_kind(m) for m in found}
     # (`?` beside ClickHouse's own `{name:Type}` is a placeholder too: ClickHouse has no `?` operator)
     if styles & {"num", "pyname", "atb", "colon"} and "q" in styles:
@@ -291,7 +294,7 @@ def _op_word(text: str) -> str:
 def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None, prefix: str = "p") -> Bound:
     """The statement with every placeholder typed (see the module text). `columns`: table -> {column: type}, bare lower-case
     names. `values(table, column, type) -> value | None`: a value the rows hold (optional)."""
-    found = placeholders(sql)
+    found = placeholders(sql, engine)
     aliases = tables_of(sql)
     insert = INSERT_COLUMNS.search(sql)
     insert_cols = [_bare(c) for c in insert.group("cols").split(",")] if insert else []
@@ -302,6 +305,7 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
     last = 0
     named: dict[str, str] = {}          # the code's own name -> our name: one value per name
     positional = 0
+    sqlite_slots = {}
     for i, m in enumerate(found):
         kind = _kind(m)
         own = m.group(kind) if kind not in ("q", "pys") else None
@@ -348,6 +352,14 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
                     got = _column_type(u.group("col") or u.group("col2"), aliases, columns)
                     if got:
                         typ, basis, col_ref = got[2], f"column {got[0]}.{got[1]}", (got[0], got[1])
+        # SQLite uses IS with a bind for nullable equality. Keep the
+        # original operator in SQL while sampling from the matching column.
+        if engine == "sqlite" and (mm := SQLITE_IS.search(before)):
+            if got := _column_type(mm.group("col"), aliases, columns):
+                t, c, ct = got
+                if not typ:
+                    typ, basis = ct, f"column {t}.{c}"
+                col_ref, op = (t, c), "="
         if not typ and (mm := LEFT_LIMIT.search(before)):
             typ, basis = _count_type(engine), "limit"
             op = "offset" if mm.group("kw").upper() == "OFFSET" else "limit"
@@ -455,7 +467,18 @@ def bind(sql: str, engine: str, columns: dict[str, dict[str, str]], values=None,
         if not op:
             op = "stand_in" if basis == "untyped" else "value"
         # the name: the code's own name keeps one value for every use of it; positional ones get their index
-        if kind in ("num",):
+        if engine == "sqlite" and kind in ("q", "num", "colon", "at"):
+            # SQLite assigns ? to the next slot after the highest in use. ?N can
+            # refer back to a slot introduced by a named or anonymous bind.
+            if kind == "num" and m[0].startswith("?") and len(own) <= 9:
+                slot = int(own)
+            elif kind == "q":
+                slot = positional + 1
+            else:
+                slot = sqlite_slots.setdefault(m[0], positional + 1)
+            positional = max(positional, slot)
+            key = f"#{slot}"
+        elif kind in ("num",):
             key = f"${own}"
         elif kind in ("q", "pys"):
             positional += 1

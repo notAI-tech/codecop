@@ -16,8 +16,8 @@ from collections import defaultdict
 
 from tree_sitter import Node
 
-from .base import receiver_engine
-from .go import FUNC_DECL, GoFile, _strip_parens, _txt, call_args, callee_name, param_names
+from .base import path_engine, receiver_engine
+from .go import FUNC_DECL, GoFile, _strip_parens, _txt, call_args, callee_name, param_names, param_type, recv_type
 
 # database/sql driver names, as `sql.Open` takes them
 DRIVER_NAMES = {"sqlite3": "sqlite", "sqlite": "sqlite", "libsql": "sqlite", "postgres": "postgres", "pgx": "postgres",
@@ -59,6 +59,7 @@ class Handles:
         self._package_sets: dict[str, set[str]] = {}
         self._app_drivers: dict[str, set[str]] = {}
         self._rebinds: dict[str, bool] = {}
+        self._shared: dict[str, tuple[str, str] | None] = {}
         self._callers: dict[str, list[tuple[GoFile, Node]]] | None = None
         self._busy: set = set()
         self._memo: dict = {}
@@ -122,9 +123,86 @@ class Handles:
         if path not in ("database/sql", "github.com/jmoiron/sqlx"):
             return ""
         args = call_args(call)
+        if name == "ConnectContext":
+            args = args[1:]  # context precedes the SQL driver name
         if not args or args[0].type not in ("interpreted_string_literal", "raw_string_literal"):
             return ""
         return DRIVER_NAMES.get(_txt(args[0]).strip("\"`").lower(), "")
+
+    @staticmethod
+    def _shared_store(gf: GoFile) -> tuple[str, str] | None:
+        """A single store field initialized with a caller-selected database/sql driver."""
+        opened = []
+        for call in gf.calls:
+            name, recv, _ = callee_name(call.child_by_field_name("function"))
+            if name in OPENERS and recv is not None and gf.imports.get(_txt(recv)) == "database/sql":
+                opened.append((name, call))
+        if len(opened) != 1 or opened[0][0] != "Open":
+            return None
+        call = opened[0][1]
+        args = call_args(call)
+        func = gf._top_func(call)
+        if not args or func is None or param_type(func, _txt(args[0])) != "string":
+            return None
+        assign = call.parent.parent if call.parent is not None else None
+        left = assign.child_by_field_name("left") if assign is not None else None
+        if left is None or not left.named_children:
+            return None
+        target = left.named_children[0]
+        if target.type != "selector_expression":
+            return None
+        owner = gf._expr_type(target.child_by_field_name("operand"), call)
+        return (owner, _txt(target.child_by_field_name("field"))) if owner else None
+
+    def shared_store_call(self, gf: GoFile, call: Node) -> bool:
+        """Match a store method using its shared field or a transaction parameter."""
+        if gf.rel not in self._shared:
+            self._shared[gf.rel] = self._shared_store(gf)
+        store = self._shared[gf.rel]
+        func = gf._top_func(call)
+        if not store or func is None or recv_type(func) != store[0]:
+            return False
+        _, recv, _ = callee_name(call.child_by_field_name("function"))
+        if recv is None:
+            return False
+        if recv.type == "identifier":
+            local = gf._local(_txt(recv), call)
+            if local is None or local[2]:
+                return False
+            decl = local[1]
+            if decl.kind == "param":
+                return param_type(func, _txt(recv)) == "*sql.Tx" and gf.imports.get("sql") == "database/sql"
+            if decl.value is None or decl.value.type != "call_expression" or decl.index > 0:
+                return False
+            name, recv, _ = callee_name(decl.value.child_by_field_name("function"))
+            if name not in ("Begin", "BeginTx") or recv is None:
+                return False
+        receiver = func.child_by_field_name("receiver")
+        if receiver is None or not receiver.named_children:
+            return False
+        names = receiver.named_children[0].children_by_field_name("name")
+        return bool(names and _txt(recv) == f"{_txt(names[0])}.{store[1]}")
+
+    def receiver_driver(self, gf: GoFile, func: Node | None) -> str:
+        """An explicit repository receiver, corroborated by a driver or engine-specific path.
+
+        A method on a MySQLDatabase is tied to that implementation even if
+        it builds the statement using a portable query builder.
+        """
+        if func is None or func.type != "method_declaration":
+            return ""
+        name = recv_type(func)
+        match = re.fullmatch(r"(mysql|mariadb|postgres|postgresql|pg|pgx|sqlite3?|clickhouse|mssql)"
+                             r"_?(?:db|database|store|repository|repo|connection|conn|pool|client)", name, re.I)
+        if not match:
+            return ""
+        driver = match[1].lower()
+        engine = DRIVER_NAMES.get(driver) or {"pg": "postgres", "mariadb": "mysql"}.get(driver, "")
+        if not engine or gf.engines - {engine}:
+            return ""
+        if engine in self.app_drivers(gf.dir) or path_engine(gf.rel) == engine:
+            return engine
+        return ""
 
     def package(self, dir: str) -> tuple[str, str]:
         """(engine, unsure) for the calls of a package whose handle says nothing.

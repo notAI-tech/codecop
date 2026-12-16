@@ -60,6 +60,12 @@ def build_prompt(rank: dict, facts=None, db_sizes: bool = True, expect: dict | N
         "tables": tables or "(none)",
         "candidates": "\n\n".join(blocks) or "(none)",
     })
+    empty = [c["finding"] for c in rank["candidates"] if c["finding"] in (rank.get("empty_reads") or [])]
+    if empty:
+        prompt += ("\nThe previous sandbox run returned no rows for " + ", ".join(empty[:30]) +
+                   ". Trace those bindings through the application, serializers and fixtures. "
+                   "Check time units, overlapping ranges and join keys. Preserve intentional empty cases. "
+                   "Use plausible data supported by the source, and document uncertainty.")
     block = notes({t["name"].split(".")[-1] for t in rank["table_definitions"]}) if notes else ""
     return prompt + ("\n" + block if block else "")
 
@@ -341,11 +347,23 @@ def rule_fixtures(prof: dict, rank_data: dict) -> list[dict]:
     for t in tables.values():
         by_short.setdefault(_short(t["name"]), []).append(t)
     # the columns and types each table really has: its definition (the profile describes only some columns)
+    fts = {}
     typed: dict[str, dict[str, str]] = {}
     for d in rank_data.get("table_definitions") or []:
+        if rank_data.get("engine") == "sqlite":
+            from .definitions import fts5_columns
+            if columns := fts5_columns(d):
+                fts[d["name"]] = columns
         got = _columns(d.get("create_sql") or "", d["name"])
         if got:
-            typed[d["name"]] = {k.replace('"', "").lower(): str(v or "").lower() for k, v in got[1].items()}
+            # _columns returns the full declaration. Neither the name nor ON UPDATE CASCADE
+            # makes a text column a date, and a referenced table can contain "int" in its name.
+            typed[d["name"]] = {}
+            for name, declaration in got[1].items():
+                rest = re.sub(r'^\s*(?:"[^"]+"|[^\s]+)\s*', "", str(declaration or ""), count=1)
+                typ = re.split(r"\b(?:not|null|references|constraint|default|primary|unique|check|collate|generated)\b",
+                               rest.lower(), maxsplit=1)[0]
+                typed[d["name"]][name.replace('"', "").lower()] = typ
     added = []
     for c in rank_data.get("candidates") or []:
         fid, sql, params = c.get("finding") or "", c.get("baseline_sql") or "", c.get("params") or {}
@@ -363,6 +381,7 @@ def rule_fixtures(prof: dict, rank_data: dict) -> list[dict]:
         pairs = [(m.group(1), m.group(2), m.group(3)) for m in PARAM_EQ.finditer(sql)]
         pairs += [(m.group(2), m.group(3), m.group(1)) for m in PARAM_EQ_REV.finditer(sql)]
         want: dict[str, dict[str, str]] = {}
+        single_row = set()
         for qual, col, pname in pairs:
             value = _first_value(params.get(pname))
             if value is None:
@@ -381,25 +400,49 @@ def rule_fixtures(prof: dict, rank_data: dict) -> list[dict]:
             for t in owners:
                 spec = next((x for x in t.get("columns") or [] if x["name"].lower() == col_l), {})
                 kind, sqltype = spec.get("kind") or "", typed.get(t["name"], {}).get(col_l, "")
-                if kind in ("timestamp", "constant", "expr", "unique") or re.search(r"time|date", sqltype) or \
+                if kind == "unique":
+                    # A reconstructed lookup by a natural key must meet one row, not a repeated
+                    # slice of identical primary keys that SQLite would silently discard.
+                    if not (c.get("reconstruction") and rank_data.get("engine") == "sqlite"
+                            and t.get("basis") == "schema only, no agent" and re.search(r"\b(text|varchar|char|clob)\b", sqltype)):
+                        continue
+                    single_row.add(t["name"])
+                if kind in ("timestamp", "constant", "expr") or re.search(r"time|date", sqltype) or \
                         ("uuid" in sqltype and not UUID_TEXT.match(value)) or \
                         ((kind in ("int", "float") or re.search(r"int|numeric|float|double|real|serial", sqltype))
                          and not re.fullmatch(r"-?\d+(\.\d+)?", value)):
-                    continue        # a time gets its range; a constant, an expression or a unique column keeps its own values
+                    continue        # a time gets its range; a constant or an expression keeps its own values
                 want.setdefault(t["name"], {}).setdefault(spec.get("name") or col, value)
+        # FTS5 table MATCH searches every indexed column. Put a simple search term on the
+        # same fixture row as any equality filters. Leave structured search expressions alone.
+        for t in mine:
+            indexed = fts.get(t["name"])
+            if not indexed:
+                continue
+            for m in re.finditer(r'(?i)\b(\w+)["`\]]?\s+MATCH\s+\{(\w+):[^{}]+\}', sql):
+                term = str(params.get(m[2]) or "")
+                if not re.fullmatch(r"\w{1,80}", term):
+                    continue
+                col = next((k for k, active in indexed.items() if active and m[1].lower() in (_short(t["name"]), k.lower())), "")
+                if col:
+                    want.setdefault(t["name"], {}).setdefault(col, term)
         for name, values in want.items():
             t = tables[name]
             have = t.setdefault("fixtures", [])
             if any(fid in str(f.get("id") or "").split("+") for f in have):
                 continue            # the agent placed this candidate's rows itself
-            held = {(v.get("column", "").lower(), str(v.get("value"))) for f in have for v in f.get("values") or []}
-            held |= {(c["name"].lower(), str(p.get("value"))) for c in t.get("columns") or [] for p in c.get("pinned") or []}
-            values = {k: v for k, v in values.items() if (k.lower(), str(v)) not in held}
-            if not values:
-                continue            # the generated rows hold these values already (a pinned value, another fixture's)
+            # A compound lookup needs every value on the same row. Individually pinned values and
+            # two different fixtures cannot establish that the combination exists.
+            wanted = {(k.lower(), str(v)) for k, v in values.items()}
+            if any(wanted <= {(v.get("column", "").lower(), str(v.get("value"))) for v in f.get("values") or []}
+                   for f in have):
+                continue
+            if len(wanted) == 1 and wanted <= {(col["name"].lower(), str(p.get("value"))) for col in t.get("columns") or []
+                                               for p in col.get("pinned") or []}:
+                continue
             shares = sorted(float(f.get("share") or 0) for f in have if f.get("share"))
             share = shares[len(shares) // 2] if shares else RULE_FIXTURE_SHARE
-            have.append({"id": fid, "share": share, "min_rows": RULE_FIXTURE_MIN_ROWS,
+            have.append({"id": fid, "share": 0 if name in single_row else share, "min_rows": 1 if name in single_row else RULE_FIXTURE_MIN_ROWS,
                          "values": [{"column": k, "value": v} for k, v in values.items()],
                          "basis": "rule: the candidate's own parameter values (the table was described before it)"})
             added.append({"table": name, "finding": fid, "columns": sorted(values)})
@@ -445,6 +488,7 @@ def propose(rank: dict, root: Path, runner: AgentRunner, *, model: str | None = 
             "relations": [{"column": r["column"], "parent_table": r["parent_table"], "parent_column": r["parent_column"],
                            "same_as_parent": [{"column": s["column"], "parent_column": s["parent_column"]}
                                               for s in r.get("same_as_parent") or [] if s.get("column") and s.get("parent_column")],
+                           **({"absent_value": r["absent_value"]} if rank["engine"] == "sqlite" and r.get("absent_value") is not None else {}),
                            "basis": r.get("basis") or ""}
                           for r in t.get("relations") or [] if r.get("column") and r.get("parent_table") in known and r.get("parent_column")],
             **({"duplicate_share": float(t["duplicate_share"]), "duplicate_basis": t.get("duplicate_basis") or ""}

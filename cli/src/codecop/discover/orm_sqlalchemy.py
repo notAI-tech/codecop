@@ -20,11 +20,13 @@ from pathlib import Path
 from .orm_django_models import OrmTable
 from .orm_django_sql import CONF, HIGH, LOW, MEDIUM, Op
 from .orm_sa_bound import Bound
+from .orm_sa_columns import column_factory, expand_columns
+from .orm_sa_callbacks import predicates
 from .orm_py import SETTINGS, Cls, Emitter, Mod, Project, Stats, const, dotted, kwarg, marker, sql_literal, src, str_const, unmark
 
 COLUMN_CALLS = {"Column", "mapped_column", "Field", "column_property", "deferred"}
 REL_CALLS = {"relationship", "Relationship", "relation"}
-EXEC = {"execute", "scalars", "scalar", "exec", "stream", "stream_scalars", "run_sync"}
+EXEC = {"execute", "exec_driver_sql", "scalars", "scalar", "exec", "stream", "stream_scalars", "run_sync"}
 RESULT = {"all", "first", "one", "one_or_none", "scalar", "scalars", "scalar_one", "scalar_one_or_none", "fetchall", "fetchone",
           "fetchmany", "unique", "mappings", "partitions", "tuples", "yield_per"}
 SEL_METHODS = {"where", "filter", "filter_by", "join", "outerjoin", "join_from", "outerjoin_from", "select_from", "order_by", "group_by",
@@ -167,6 +169,7 @@ class SATable:
         self.indexes: list[dict] = []
         self.synonyms: dict[str, str] = {}
         self.source = "model"
+        self.complete_core = False
 
     def col(self, attr: str) -> SACol | None:
         c = self.cols.get(self.synonyms.get(attr, attr))
@@ -186,6 +189,13 @@ class SATable:
         return self is other
 
 
+def _model_priority(table: SATable) -> tuple:
+    """A migration-local mapping may intentionally expose only the columns it backfills."""
+    from .schema import _source_rank
+    return (_source_rank(table.where), not _MIGRATION_PATH.search(table.where),
+            table.cls is not None, len(table.cols))
+
+
 class SAIndex:
     def __init__(self, project: Project):
         self.project = project
@@ -193,7 +203,9 @@ class SAIndex:
         self.by_name: dict[str, SATable] = {}
         self.by_clsname: dict[str, list[SATable]] = {}
         self.table_vars: dict[tuple[str, str], SATable] = {}      # (module, variable) -> Table(...)
+        self.core: dict[int, SATable] = {}     # declaration AST identity, including function-local tables
         self.alembic: dict[str, SATable] = {}
+        self._column_refs = []
         self._build()
 
     # -- columns ----------------------------------------------------------------------------------------------
@@ -316,6 +328,11 @@ class SAIndex:
             hint = (str_const(el) or dotted(el) or "").strip("[]").split(",")[0].split(".")[-1].strip()
         ok, ul = const(kwarg(call, "uselist"))
         lazy = str_const(kwarg(call, "lazy")) or "select"
+        if ann is not None and re.search(r"\bWriteOnlyMapped\s*\[", ast.unparse(ann)):
+            lazy = "write_only"
+        if lazy == "write_only" and any(kwarg(call, k) is not None for k in ("primaryjoin", "order_by", "secondaryjoin")):
+            # Such a collection needs more than the inferred foreign-key predicate.
+            lazy = "write_only_custom"
         sk = kwarg(call, "sa_relationship_kwargs")
         if isinstance(sk, ast.Dict):
             for k, v in zip(sk.keys, sk.values):
@@ -409,6 +426,10 @@ class SAIndex:
             if target is None or target.startswith("__"):
                 continue
             nm = self._call_name(value) if value is not None else ""
+            if isinstance(value, ast.Call) and nm not in REL_CALLS and nm not in COLUMN_CALLS:
+                factory = column_factory(self.project, c.mod, value)
+                if factory is not None:
+                    value, nm = factory, self._call_name(factory)
             if nm in REL_CALLS:
                 t.rels[target] = self._relationship(target, value, t, c, ann)
             elif nm in COLUMN_CALLS:
@@ -416,6 +437,9 @@ class SAIndex:
                     continue
                 col = self._column(target, value, ann)
                 t.cols[target] = self._annotated_column(c.mod, target, ann, col) if ann is not None else col
+                for arg in value.args:
+                    if self._call_name(arg) == "ForeignKey" and arg.args and isinstance(arg.args[0], ast.Attribute):
+                        self._column_refs.append((t.cols[target], c.mod, arg.args[0]))
             elif nm == "synonym" and value.args and str_const(value.args[0]):
                 t.synonyms[target] = str_const(value.args[0])
             elif nm in ("association_proxy", "hybrid_property", "query_expression", "composite"):
@@ -489,20 +513,35 @@ class SAIndex:
 
     def _build(self) -> None:
         p = self.project
-        # Table("name", metadata, Column(...), ...) bound to a module variable
+        # A local Table belongs to its lexical scope. Index the declaration itself so a
+        # returned table retains its columns without leaking a local binding to other functions.
         for mod in p.mods.values():
-            if "Table(" not in mod.text:
+            if "Table" not in mod.text:
                 continue
+            for value in ast.walk(mod.tree):
+                if not isinstance(value, ast.Call) or not value.args or not str_const(value.args[0]):
+                    continue
+                name = dotted(value.func) or ""
+                ext = p.external(mod, name) or ""
+                if not (ext.startswith(("sqlalchemy.", "sqlmodel.", "flask_sqlalchemy.")) and ext.endswith(".Table")
+                        or (not ext and name in ("sa.Table", "db.Table", "sqlalchemy.Table"))):
+                    continue
+                t = SATable(str_const(value.args[0]), f"{mod.rel}:{value.lineno}")
+                t.source = "table"
+                declarations = expand_columns(p, mod, value.args[1:])
+                self._table_args(t, declarations, mod)
+                # Only fully explicit Core columns fix the arity of a compiled INSERT.
+                t.complete_core = (bool(t.cols) and not value.keywords and bool(declarations)
+                                   and not isinstance(declarations[0], ast.Starred)
+                                   and len(t.cols) == len(declarations) - 1
+                                   and all(self._call_name(a) == "Column" for a in declarations[1:]))
+                self.core[id(value)] = t
             for var, value in mod.assigns.items():
-                if isinstance(value, ast.Call) and self._call_name(value) == "Table" and value.args and str_const(value.args[0]):
-                    ext = p.external(mod, dotted(value.func)) or ""
-                    if not ext.startswith(("sqlalchemy", "sqlmodel", "flask_sqlalchemy")) and not (dotted(value.func) or "").startswith(("sa.", "db.", "sqlalchemy.")):
-                        continue
-                    t = SATable(str_const(value.args[0]), f"{mod.rel}:{value.lineno}")
-                    t.source = "table"
-                    self._table_args(t, value.args[1:], mod)
+                t = self.core.get(id(value))
+                if t:
                     self.table_vars[(mod.rel, var)] = t
-                    self.by_name.setdefault(t.name, t)
+                    if t.name not in self.by_name or _model_priority(t) > _model_priority(self.by_name[t.name]):
+                        self.by_name[t.name] = t
         for mod in p.mods.values():
             if "__tablename__" not in mod.text and "table=True" not in mod.text and "db.Model" not in mod.text and "__table__" not in mod.text:
                 continue
@@ -525,7 +564,7 @@ class SAIndex:
                 if t not in self.by_clsname[cls.name]:
                     self.by_clsname[cls.name].append(t)
                 cur = self.by_name.get(t.name)
-                if cur is None or (cur.cls is not None and cur.cls.mod.is_test and not cls.mod.is_test) or cur.source == "table":
+                if cur is None or _model_priority(t) > _model_priority(cur):
                     self.by_name[t.name] = t
         # classes that inherit a mapped class without a table of their own: same table
         for mod in p.mods.values():
@@ -539,10 +578,25 @@ class SAIndex:
                             self.by_cls[id(cls)] = self.by_cls[id(base)]
                             self.by_clsname.setdefault(cls.name, []).append(self.by_cls[id(base)])
                         break
-        for t in list(self.by_cls.values()):
-            for c in t.cols.values():
-                if c.pk and not any(i.get("primary") for i in t.indexes):
-                    pass
+        # ForeignKey(Model.attr) refers to Python names, unlike ForeignKey("table.column").
+        for col, mod, ref in self._column_refs:
+            owner = dotted(ref.value)
+            target = self.entity(mod, owner) if owner else None
+            key = target.col(ref.attr) if target else None
+            if key:
+                col.fk = f"{target.name}.{key.name}"
+        # SQLAlchemy inherits an omitted type from the referenced column. Require
+        # agreement across declarations rather than picking an arbitrary schema.
+        types = {}
+        tables = set(self.by_cls.values()) | set(self.core.values())
+        for table in tables:
+            for col in table.cols.values():
+                if col.type:
+                    types.setdefault(f"{table.name}.{col.name}", set()).add(col.type)
+        for table in tables:
+            for col in table.cols.values():
+                if not col.type and col.fk and len(types.get(col.fk, ())) == 1:
+                    col.type = next(iter(types[col.fk]))
         self._alembic()
 
     def entity(self, mod: Mod, name: str) -> SATable | None:
@@ -551,8 +605,8 @@ class SAIndex:
             return self.by_cls.get(id(cls))
         got = self.project.resolve(mod, name)
         if got is not None and got[0] == "value":
-            head = name.split(".")[-1]
-            return self.table_vars.get((got[1].rel, head))
+            # Resolve by the declaration, not a potentially renamed import.
+            return self.core.get(id(got[2]))
         return None
 
     def rel_target(self, rel: SARel) -> SATable | None:
@@ -714,12 +768,25 @@ class SAIndex:
         out = []
         seen: set[str] = set()
         models = {}
-        for t in list(self.by_cls.values()) + list(self.table_vars.values()):
-            if t.name not in models or (t.cls is not None and models[t.name].cls is None):
+        for t in list(self.by_cls.values()) + list(self.table_vars.values()) + list(self.core.values()):
+            if t.name not in models or _model_priority(t) > _model_priority(models[t.name]):
                 models[t.name] = t
+        core_indexes = {}
+        for other in self.core.values():
+            if other.indexes:
+                key = (other.name, tuple((c.name, c.type) for c in other.cols.values()))
+                group = core_indexes.setdefault(key, [])
+                group.extend(i for i in other.indexes if i not in group)
         for name, t in models.items():
             mig = self.alembic.get(name)
+            if mig and mig.source == "alembic" and mig.cols and _MIGRATION_PATH.search(t.where):
+                # The upgrade chain is the only complete definition when the only
+                # model in the repository is a helper inside a migration.
+                continue
             idx = list(t.indexes)
+            if t.source == "table":
+                key = (name, tuple((c.name, c.type) for c in t.cols.values()))
+                idx = list(core_indexes.get(key, []))
             for c in t.cols.values():
                 if c.pk and not any(i.get("primary") for i in idx):
                     idx.insert(0, {"name": "", "columns": [x.name for x in t.pks()], "unique": True, "primary": True})
@@ -731,7 +798,9 @@ class SAIndex:
             if mig is not None:
                 have = {(i["name"], tuple(i["columns"])) for i in idx}
                 names = {i["name"] for i in idx if i["name"]}
-                idx += [i for i in mig.indexes if (i["name"], tuple(i["columns"])) not in have and i["name"] not in names]
+                columns = {c.name for c in t.cols.values()}
+                idx += [i for i in mig.indexes if (i["name"], tuple(i["columns"])) not in have and i["name"] not in names
+                        and set(i["columns"]) <= columns]
             o = OrmTable(name=name, defined_at=[t.where] + ([mig.where] if mig is not None else []), name_basis="orm")
             o.columns = [{"name": c.name, "type": c.type} for c in t.cols.values()]
             o.indexes = idx
@@ -801,6 +870,13 @@ class Sel:
     def add(self, op: Op, conf: int | None = None, note: str = "", roots: frozenset = frozenset()) -> "Sel":
         return Sel(self.ops + (op,), self.roots | roots, max(self.conf, conf if conf is not None else HIGH),
                    self.notes + ((note,) if note and note not in self.notes else ()), self.query, self.kind, self.table)
+
+
+class Compiled:
+    """An SQL string, whose statement has been compiled but has not run."""
+
+    def __init__(self, statement: Sel):
+        self.statement = statement
 
 
 class AltV:
@@ -917,8 +993,10 @@ class Ctx:
     def run(self) -> None:
         for mod in self.project.mods.values():
             t = mod.text
-            if not ("sqlalchemy" in t or "sqlmodel" in t or ".query(" in t or ".query." in t or "session" in t or "Session" in t):
+            if not ("sqlalchemy" in t or "sqlmodel" in t or ".query(" in t or ".query." in t or "session" in t or "Session" in t
+                    or (self.index.core and (".execute(" in t or ".exec_driver_sql(" in t))):
                 continue
+            self.callbacks = predicates(mod)
             self._scope(mod, None, mod.tree.body, "", None)
         self.per_call_pass()
         for nid, where in self.seen_roots.items():
@@ -948,12 +1026,13 @@ class Ctx:
                     raise
 
     def _scope(self, mod: Mod, cls: Cls | None, body: list, symbol: str, func, outer_env: dict | None = None,
-               bound: dict | None = None) -> None:
+               bound: dict | None = None, preset: dict | None = None) -> None:
         if bound is None:
             for b in self.bound.sets(cls if func is not None else None):
-                self._scope(mod, cls, body, symbol, func, outer_env, b)
+                for variant in self.callbacks.get(id(func), [{}]):
+                    self._scope(mod, cls, body, symbol, func, outer_env, b, variant)
             return
-        w = SAWalker(self, mod, cls, symbol, func=func, env=dict(outer_env or {}), bound=bound)
+        w = SAWalker(self, mod, cls, symbol, func=func, env=dict(outer_env or {}), bound=bound, preset=preset)
         try:
             w.run(body)
         except RecursionError:
@@ -1227,7 +1306,7 @@ class SAWalker:
 
     def bind(self, target: ast.AST, v, value_node) -> None:
         if isinstance(target, ast.Name):
-            if isinstance(v, (Sel, Ent, Ex, RelV, Sub, InstV, ResV, NS, TupV, CondL)):
+            if isinstance(v, (Sel, Ent, Ex, RelV, Sub, InstV, ResV, NS, TupV, CondL, Compiled)):
                 if isinstance(v, InstV) and not v.name:
                     v.name = target.id
                 self.env[target.id] = v
@@ -1354,7 +1433,7 @@ class SAWalker:
             return None
         if t is ast.Tuple:
             vals = [self.ev(e) for e in node.elts]
-            if any(isinstance(v, (Sel, Sub)) for v in vals):
+            if any(isinstance(v, (Sel, Sub, Ent)) for v in vals):
                 return TupV(vals)
             for e, v in zip(node.elts, vals):
                 self.consume(e, v)
@@ -1449,7 +1528,7 @@ class SAWalker:
             return None
         if isinstance(base, Ex) and attr in ("c",):
             return base
-        if base is None and attr[:1].isupper():
+        if base is None and (attr[:1].isupper() or isinstance(node.value, ast.Name) and node.value.id in self.mod.imports):
             full = dotted(node)
             if full and full.split(".")[0] not in self.env:
                 t = self.cx.index.entity(self.mod, full)
@@ -1602,6 +1681,19 @@ class SAWalker:
             return self.sa_call(call, name)
         if isinstance(fn, ast.Attribute):
             method = fn.attr
+            # A write-only collection builds a scoped SELECT without fetching any rows yet.
+            if (method == "select" and not call.args and not call.keywords and isinstance(fn.value, ast.Attribute)
+                    and isinstance(fn.value.value, ast.Name)):
+                owner = fn.value.value.id
+                obj = self.env.get(owner)
+                rel = obj.table.rels.get(fn.value.attr) if isinstance(obj, InstV) else None
+                if rel and rel.lazy == "write_only":
+                    join = cx.index.rel_join(rel)
+                    if not join or join[2] != "o2m" or len(join[1]) != 1:
+                        return None
+                    target, ((key, fk),), _ = join
+                    condition = Ex(f"{target.name}.{fk} = {marker(f'{owner}.{key}')}")
+                    return Sel((Op("cols", self.cols_of(Ent(target))), Op("where", [condition])), self.root(call), MEDIUM)
             recv = self.ev(fn.value)
             if isinstance(recv, CondL) and isinstance(fn.value, ast.Name):
                 return self.cond_list_call(call, fn.value.id, recv, method)
@@ -1609,6 +1701,11 @@ class SAWalker:
                 self.args_use(call)             # `self.model(**data)`: a new row of the bound model
                 t = self.bound[method]
                 return InstV(t, per_iter=self.loop) if t.cls is not None else None
+            if recv is None and method[:1].isupper() and isinstance(fn.value, ast.Name) and fn.value.id not in self.env:
+                table = cx.index.entity(self.mod, dotted(fn))
+                if table is not None and table.cls is not None:
+                    self.args_use(call)
+                    return InstV(table, per_iter=self.loop)
             if recv is None and isinstance(fn.value, ast.Name) and fn.value.id in ("self", "cls") and self.cls is not None:
                 # a method of this class that is handed a statement and returns it refined (`stmt = self._filters(stmt, ...)`):
                 # read like a module-level helper, so the filters it adds under conditions stay as optional filters
@@ -1669,6 +1766,15 @@ class SAWalker:
         if isinstance(fn, ast.Name):
             nm = fn.id
             v = self.env.get(nm)
+            if isinstance(v, ast.Lambda):
+                return self.predicate(call, v)
+            if nm == "str" and len(call.args) == 1 and not call.keywords and isinstance(call.args[0], ast.Call):
+                compiled = call.args[0].func
+                if isinstance(compiled, ast.Attribute) and compiled.attr == "compile":
+                    stmt = self.ev(compiled.value)
+                    if isinstance(stmt, Sel) and not stmt.query and all(k.arg in ("dialect", "bind") for k in call.args[0].keywords):
+                        return Compiled(stmt)
+                    return None
             if isinstance(v, Ent) or (v is None and nm not in self.env and cx.index.entity(self.mod, nm) is not None):
                 ent = v if isinstance(v, Ent) else Ent(cx.index.entity(self.mod, nm))
                 self.args_use(call)
@@ -1697,9 +1803,33 @@ class SAWalker:
                         return self.run_by_helper(call, got[2], method=False)
                     return self.call_function(call, got[1], got[2])
             return self.args_use(call, f"passed to {nm}()")
+        if isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr == "op" and len(fn.args) == len(call.args) == 1:
+            operator = str_const(fn.args[0])
+            if operator in {"||", "+", "-", "*", "/", "%", "&", "|", "=", "<>", "<", ">", "<=", ">="}:
+                left = self.sxv(fn.func.value)
+                right, sources, agg = self.arg_sql(call.args[0])
+                if left is not None:
+                    return Ex(f"({left.sql} {operator} {right})", left.froms + sources, left.agg or agg)
+                return None
         self.use(fn)
         self.args_use(call)
         return None
+
+    def predicate(self, call: ast.Call, fn: ast.Lambda):
+        """Read a callback in a fresh scope. Only SQL expressions flow back to the query."""
+        names = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+        params = set(names) | {a.arg for a in fn.args.kwonlyargs}
+        if len(call.args) > len(names) or any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        env = {k: self.ev(v) for k, v in zip(names, call.args)}
+        for kw in call.keywords:
+            if kw.arg not in params or kw.arg in env:
+                return None
+            env[kw.arg] = self.ev(kw.value)
+        if env.keys() != params or not any(isinstance(x, (Ent, Ex)) for x in env.values()):
+            return None
+        reader = SAWalker(self.cx, self.mod, None, "", env=env, emit=False, depth=self.depth + 1)
+        return reader.sxv(fn.body)
 
     def cond_list_call(self, call: ast.Call, name: str, lst: "CondL", method: str):
         """`conds.append(M.a == x)` / `conds.extend([...])`: the list with the condition added (rebound to its name).
@@ -1787,7 +1917,7 @@ class SAWalker:
                         pass
                     vals = [v for v in w.returns if v is not None]
                     got = vals[0] if len(vals) == 1 and len(w.returns) == 1 else None
-                    if got is None and vals and all(isinstance(v, TupV) for v in vals):
+                    if got is None and vals and all(isinstance(v, TupV) and not any(isinstance(x, Ent) for x in v.items) for v in vals):
                         got = vals[0]
                     if got is None and vals and all(isinstance(v, Sel) for v in vals):
                         first = vals[0]
@@ -1894,6 +2024,9 @@ class SAWalker:
             sel = Sel((Op("cols", [Ex("1", ())]),), self.root(call), HIGH, ())
             sel.kind = "exists"
             return sel
+        if name == "between" and len(args) == 3 and not call.keywords:
+            (x, xf, xa), (low, lf, la), (high, hf, ha) = [self.arg_sql(a) for a in args]
+            return Ex(f"{x} BETWEEN {low} AND {high}", xf + lf + hf, xa or la or ha)
         if name == "cast" and len(args) >= 2:
             s, f, a = self.arg_sql(args[0])
             tn = TYPES.get(((dotted(args[1].func) if isinstance(args[1], ast.Call) else dotted(args[1])) or "").split(".")[-1])
@@ -1944,6 +2077,18 @@ class SAWalker:
             if isinstance(v, Sel):
                 return v.add(Op("setop", name), MEDIUM, f"{name}(): only the first statement is shown", roots=self._take())
             return None
+        if name == "Index" and len(args) > 1 and all(isinstance(a, ast.Attribute) for a in args[1:]):
+            # A standalone Core Index is associated with the table through its column expressions.
+            owners = [self.ev(a.value) for a in args[1:]]
+            table = owners[0].table if isinstance(owners[0], Ent) else None
+            if table and table.source == "table" and all(
+                isinstance(owner, Ent) and owner.table is table and table.col(a.attr)
+                for owner, a in zip(owners, args[1:])
+            ):
+                self.cx.index._table_args(table, [call], self.mod)
+            return None
+        if name == "Table" and id(call) in self.cx.index.core:
+            return Ent(self.cx.index.core[id(call)])
         if name in ("table", "Table") and args and str_const(args[0]):
             # a lightweight table written in place (migrations: `sa.table("task_instance", sa.column("id"), ...)`)
             t = SATable(str_const(args[0]), f"{self.mod.rel}:{call.lineno}")
@@ -1966,6 +2111,8 @@ class SAWalker:
         return got
 
     def func_call(self, call: ast.Call, name: str) -> Ex:
+        if name.lower() == "cast" and len(call.args) == 2:
+            return self.sa_call(call, "cast")
         parts = [self.arg_sql(a) for a in call.args]
         froms = sum((p[1] for p in parts), ())
         agg = name.lower() in ("count", "sum", "avg", "min", "max", "array_agg", "string_agg", "group_concat", "json_agg", "jsonb_agg",
@@ -2005,9 +2152,17 @@ class SAWalker:
             return Ex(f"LOWER({e.sql}) {'NOT ' if m != 'ilike' else ''}LIKE LOWER({one()[0]})", e.froms, e.agg)
         if m in ("contains", "startswith", "endswith", "icontains", "istartswith", "iendswith") and args:
             v = one()[0]
+            auto = const(kwarg(call, "autoescape")) == (True, True)
+            escape = str_const(kwarg(call, "escape")) or ("/" if auto else "")
+            if escape and len(escape) != 1:
+                return None
+            if auto and (literal := str_const(args[0])) is not None:
+                v = sql_literal("".join(escape + ch if ch in ("%", "_", escape) else ch for ch in literal))
+            suffix = f" ESCAPE {sql_literal(escape)}" if escape else ""
             base = m.lstrip("i") if m[0] == "i" else m
             pat = {"contains": f"'%' || {v} || '%'", "startswith": f"{v} || '%'", "endswith": f"'%' || {v}"}[base]
-            return Ex(f"LOWER({e.sql}) LIKE LOWER({pat})" if m[0] == "i" else f"{e.sql} LIKE {pat}", e.froms, e.agg)
+            sql = f"LOWER({e.sql}) LIKE LOWER({pat})" if m[0] == "i" else f"{e.sql} LIKE {pat}"
+            return Ex(sql + suffix, e.froms, e.agg)
         if m == "between" and len(args) >= 2:
             return Ex(f"{e.sql} BETWEEN {self.arg_sql(args[0])[0]} AND {self.arg_sql(args[1])[0]}", e.froms, e.agg)
         if m in ("is_distinct_from", "isnot_distinct_from", "is_not_distinct_from") and args:
@@ -2341,6 +2496,15 @@ class SAWalker:
             self.use(a)
         for k in call.keywords:
             self.use(k.value)
+        if isinstance(v, Compiled):
+            v = v.statement
+            if v.kind == "insert" and not v.ops:
+                if not v.table or not v.table.complete_core:
+                    return None
+                # A bare Core insert compiled to text before the driver sees parameters
+                # has a bind per declared column. A normal execute() may use a subset.
+                values = [(c.name, marker(c.name)) for c in v.table.cols.values()]
+                v = v.add(Op("values", values))
         if isinstance(v, Sub):
             v = v.sel
         if isinstance(v, AltV):
@@ -2509,7 +2673,7 @@ class SAWalker:
 
     # -- lazy loads -----------------------------------------------------------------------------------------------
     def _covered(self, inst: InstV, rel: SARel) -> bool:
-        if rel.lazy in ("joined", "selectin", "subquery", "immediate", "raise", "raise_on_sql", "noload", "dynamic", "write_only") \
+        if rel.lazy in ("joined", "selectin", "subquery", "immediate", "raise", "raise_on_sql", "noload", "dynamic", "write_only", "write_only_custom") \
                 or rel.lazy is False:
             return True
         o = inst.origin
@@ -2967,8 +3131,6 @@ def _has_session(call: ast.Call) -> bool:
 def run(root: Path, project: Project):
     _RUNS.clear()
     cx = Ctx(root, project)
-    tables = cx.index.tables()
-    if not cx.index.by_cls and not cx.index.table_vars:
-        return [], cx.stats, tables
-    cx.run()
-    return cx.out.sites, cx.stats, tables
+    if cx.index.by_cls or cx.index.core:
+        cx.run()
+    return cx.out.sites, cx.stats, cx.index.tables()

@@ -97,3 +97,33 @@ def test_a_candidate_with_an_unbound_placeholder_is_classed_before_it_runs():
 # ---- a free scan with nothing to plan: bench stopped on "No rank.json" ----------------------------------------------
 
 
+
+
+def test_larger_proof_uses_the_engine_of_the_initial_measurement(tmp_path, monkeypatch):
+    """Without rank.json, a narrowed write proof must not reselect a different engine."""
+    from typer.testing import CliRunner
+    from codecop import cli, provelarge
+
+    repo, out = tmp_path / "project", tmp_path / "out"
+    repo.mkdir()
+    (repo / "schema.sql").write_text("CREATE TABLE notes (id INTEGER PRIMARY KEY, topic TEXT);")
+    (repo / "app.py").write_text('''import sqlite3
+def clear(db, name):
+    db.execute("DELETE FROM notes WHERE topic = ?", (name,))
+''')
+    calls = []
+    original = cli.bench
+
+    def record(**kwargs):
+        calls.append((kwargs.get("engine"), kwargs.get("only")))
+        return original(**kwargs)
+
+    monkeypatch.setattr(cli, "bench", record)
+    monkeypatch.setattr(provelarge, "showed_something", lambda first: {"W-001": "won at the small scale"})
+    result = CliRunner().invoke(cli.app, [
+        "scan", str(repo), "--out", str(out), "--engine", "sqlite", "--parts", "database",
+        "--no-agent", "--no-upload", "--yes", "--max-rows", "1000",
+    ], env={"CODECOP_CONFIG_DIR": str(tmp_path / "config"), "CODECOP_STATE_DIR": str(tmp_path / "state")})
+    assert result.exit_code == 0, result.output
+    assert calls == [("sqlite", None), ("sqlite", "W-001")], result.output
+    assert json.loads((out / "writes.json").read_text())["engine"] == "sqlite"

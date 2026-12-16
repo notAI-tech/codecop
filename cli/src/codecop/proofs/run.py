@@ -692,18 +692,40 @@ def _render(root: Path, it: dict, e: dict, prof: dict, config: dict) -> dict:
     except (OSError, ValueError):
         return {"cannot": "the render wrote no result"}
     asked = next((a for a in doc.get("asked") or [] if a.get("id") == it["id"]), None) or {}
-    shot = next((v.get("page_shot") for v in doc.get("variants") or [] if v.get("page_shot")), None) or {}
-    ev = {}
-    p = Path(out_dir) / str(shot.get("path") or "") if shot.get("path") else None
-    if p and p.is_file():
-        ev = {"file": store.attach(root, p, 1 << 40, [".png"])}
     if asked.get("state") == "fine":
+        shot = next((v["page_shot"] for v in doc.get("variants") or [] if v.get("loaded") and v.get("page_shot")), {})
+        ev = _screen_evidence(root, out_dir, [shot], (config.get("kinds") or {}).get("ui"))
         return {"basis": "shown", "result": f"rendered at {', '.join(str(w) for w in doc.get('widths') or [])} px; the generic checks found nothing", "evidence": ev}
     if asked.get("state") == "problem":
         el = next((x for x in doc.get("elements") or [] if x.get("key") == asked.get("key")), {})
-        checks = sorted({q.get("check") for q in el.get("problems") or [] if q.get("check")})
-        return {"basis": "shown", "outcome": "does_not_hold", "result": "rendered; a generic check failed: " + ", ".join(checks), "evidence": ev}
+        problems = el.get("problems") or []
+        checks = sorted({p["check"] for p in problems})
+        for problem in problems:
+            # A page screenshot can show a different viewport or a state before the click.
+            ev = _screen_evidence(root, out_dir, problem.get("artifacts") or [], (config.get("kinds") or {}).get("ui"))
+            if ev:
+                where = f"{problem['width']} px, {problem.get('theme_seen') or problem['theme']}"
+                return {"basis": "shown", "outcome": "does_not_hold",
+                        "result": f"generic checks failed: {', '.join(checks)}; screenshot: {problem['check']} at {where}", "evidence": ev}
+        return {"cannot": "the generic check failed but no usable screenshot of the failure was captured"}
     return {"cannot": f"the element was not rendered ({str(asked.get('reason') or doc.get('reason') or 'not found on the page').replace('_', ' ')})"}
+
+
+def _screen_evidence(root, out_dir, artifacts, settings):
+    from ..uirender import blank
+    settings = settings or {}
+    for art in artifacts:
+        if art.get("kind") != "screenshot" or not art.get("path"):
+            continue
+        path = (out_dir / art["path"]).resolve()
+        if not path.is_relative_to(out_dir.resolve()) or path.suffix != ".png" or not path.is_file():
+            continue
+        stats = blank.stats(path)
+        if not stats or (stats["top_share"] >= settings.get("blank_share", blank.SHARE)
+                         and stats["colours"] < settings.get("blank_colours", blank.COLOURS)):
+            continue
+        return {"file": store.attach(root, path, 1 << 40, [".png"])}
+    return {}
 
 
 def _code(root, ch, it, states, found, st, config) -> list[dict]:

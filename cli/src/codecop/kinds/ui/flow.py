@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import tarfile
 import subprocess
 import tempfile
 from collections import Counter
@@ -37,7 +38,7 @@ SETTINGS = {
     "profile_focus": 40,                # elements named to the render-profile step (per build or extension)
     "profile_extend_min": 1,            # a stored agent-built profile is extended when this many listed elements have no
                                         # target (once per element and profile version; 0 or a large number: never)
-    "compare_base": False,              # PR check: run a shown probe on the base commit too (ui.shown_on_base)
+    "compare_base": True,              # PR check: run a shown probe on the base commit too (ui.shown_on_base)
     "generic_findings": True,           # a generic check's problem on a listed element is a finding (shown)
     "merge_by_cause": True,             # predictions with one cause (the review's `where`) on several elements: one finding
     "cause_lines": 2,                   # two `where`s in the same file within this many lines are one cause
@@ -648,25 +649,23 @@ class ProveStopped(Exception):
 def compare_base(ctx, preds: list[dict], proved: dict, profile: dict, product: dict | None, log) -> None:
     """The shown probes run again on the base commit's files (git archive into a temporary folder: nothing checks out
     or runs a hook): a probe that fails there too marks its prediction `on_base`."""
-    from ... import changed as changed_mod
+    from ... import basereplay, changed as changed_mod
     scope = changed_mod.ACTIVE
-    ref = (scope or {}).get("base") or (scope or {}).get("ref") if isinstance(scope, dict) else ""
+    ref = scope.get("base") if isinstance(scope, dict) else None
     shown = [p for p in preds if proved.get(p["ref"], {}).get("state") == "shown"]
     if not ref or not shown:
         return
     tmp = Path(tempfile.mkdtemp(prefix="codecop-ui-base-"))
     try:
-        arch = subprocess.run(["git", "-C", str(ctx.root), "archive", "--format=tar", ref], capture_output=True, timeout=300)
-        if arch.returncode != 0:
-            log(f"ui: the base commit could not be read ({arch.stderr.decode('utf-8', 'replace')[:200]}); not compared")
+        if not basereplay.snapshot(ctx.root, ref, tmp):
+            log("ui: the base snapshot is unavailable or too large to compare")
             return
-        subprocess.run(["tar", "-x", "-C", str(tmp)], input=arch.stdout, capture_output=True, timeout=300, check=True)
         probes = {p["ref"]: proved[p["ref"]]["probe"] for p in shown}
         prof, job = _probe_job(shown, probes, profile)
         ran = run_probes(ctx, tmp, Path(ctx.out_dir) / "ui" / "base", prof, job, product)
         for p in shown:
             proved[p["ref"]]["on_base"] = probe_state(ran.get(p["ref"]))
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:
         log(f"ui: base comparison stopped ({type(e).__name__}: {e})")
     finally:
         _drop_volume(tmp)
@@ -782,7 +781,7 @@ def _probe_problem(out_dir: Path, fid: str, pred: dict, got: dict, no_probe: str
             out["not_proven"] = ("" if got.get("state") == "blank" else out["not_proven"] + "; ") \
                 + BLANK_WHY.format(colours=bl["colours"], pct=round(100 * bl["top_share"], 1))
     if got.get("on_base") is not None:
-        out["on_base"] = got["on_base"] == "shown"
+        out["on_base"] = {"shown": True, "fine": False}.get(got["on_base"])
     return out
 
 
@@ -826,10 +825,13 @@ def build_findings(ctx, elements: list[dict], mapping: dict, preds: list[dict], 
         fid = e["id"]
         shown = [p for p in probs if p["shown"]]
         if shown:
-            base = all(p.get("on_base") for p in shown if p["source"] == "probe") and any(p["source"] == "probe" for p in shown) \
-                and all(p["source"] == "probe" for p in shown)
+            observations = {p.get("on_base") for p in shown}
+            base = observations == {True}
+            origin = "pre_existing" if base else "unknown"
+            if False in observations:
+                origin = "worse" if True in observations else "new"
             o = K.outcome("ui", "blocked", "ui.shown_on_base" if base else "ui.shown", source="sandbox",
-                          evidence={"problems": len(shown), "rendered_at": sorted({p.get("width") for p in shown if p.get("width")})})
+                          evidence={"change_origin": origin, "problems": len(shown), "rendered_at": sorted({p.get("width") for p in shown if p.get("width")})})
         else:
             o = K.outcome("ui", "not_judged", "ui.not_proven", source="claimed",
                           evidence={"why": "; ".join(sorted({p.get("not_proven") or "" for p in probs}))[:300]})

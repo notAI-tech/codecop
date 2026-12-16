@@ -2,7 +2,9 @@
 # so long or non-Latin text renders at its real width) and playwright-core. /opt/codecop holds the component harness's
 # own Vite and React plugin, used when the repository has none (a Next.js app). No repository code is in the image.
 #   podman build -t codecop-ui-render:1 -f Dockerfile.ui-render .
+FROM docker.io/oven/bun:1.3.5 AS bun
 FROM docker.io/library/node:24-slim
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-core fonts-noto-cjk ca-certificates \
  && rm -rf /var/lib/apt/lists/* && corepack enable && npm i -g playwright-core@1 \
  && mkdir -p /opt/codecop && cd /opt/codecop && npm init -y >/dev/null \

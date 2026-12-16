@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import re
 
-from . import sizes
+from . import sizes, sqlite_keys, sqlite_state
 from .datagen import FIXTURE_SLOTS, REALISM, ProfileError, constrained
 
 
@@ -147,12 +147,13 @@ def required_expr(declared: str, info: dict, clock: int) -> str:
     return default_expr(declared, clock)
 
 
-def column_expr(col: dict, declared: str, seeds: _Seeds, clock: int, realism: tuple = REALISM, scale: str = "") -> str:
+def column_expr(col: dict, declared: str, seeds: _Seeds, clock: int, realism: tuple = REALISM,
+                scale: str = "", index: str = "number") -> str:
     col = constrained(col, declared)
     kind = col.get("kind", "")
     name = col.get("name", "?")
     if kind == "unique":
-        expr = _from_index("number", declared, col.get("prefix") or f"{name}_")
+        expr = _from_index(index, declared, col.get("prefix") or f"{name}_")
     elif kind == "key":
         if not col.get("distinct"):
             raise ProfileError(f"{name}: kind 'key' needs 'distinct'")
@@ -202,6 +203,8 @@ def column_expr(col: dict, declared: str, seeds: _Seeds, clock: int, realism: tu
         if not col.get("sql"):
             raise ProfileError(f"{name}: kind 'expr' needs 'sql'")
         expr = f"({col['sql']})"
+        if index != "number":  # remap only accepts a simple number +/- integer expression
+            expr = re.sub(r"\bnumber\b", index, expr, flags=re.I)
     else:
         raise ProfileError(f"{name}: unknown generator kind '{kind}'")
 
@@ -265,18 +268,68 @@ def _with_fixtures(expr: str, name: str, declared: str, conditions: list[tuple[s
 UNIQUE_AS_IS = ("unique", "expr", "text", "timestamp", "float")
 
 
+def series_columns(columns: list[dict], rows: int, existing: set[str], notes: list[str]) -> list[dict]:
+    """Expose the whole load size even when the recursive series runs in batches."""
+    from .engines.base import outside_quotes
+
+    # Older profiles sometimes invented a name for the row series. Only
+    # translate unfiltered extrema of its synthetic counter on missing sources.
+    extent = re.compile(r"\(\s*SELECT\s+(MAX|MIN|COUNT)\s*\(\s*number\s*\)\s*"
+                        r"([+-]\s*\d+)?\s+FROM\s+([a-z_]\w*)\s*\)", re.I)
+    existing = {t.lower() for t in existing}
+    result = []
+    for col in columns:
+        sql = col.get("sql")
+        if col.get("kind") != "expr" or not sql:
+            result.append(col)
+            continue
+
+        def replace(m):
+            if m[3].lower() in existing:
+                return m[0]
+            value = {"max": rows - 1, "min": 0, "count": rows}[m[1].lower()]
+            notes.append(f"{col['name']}: used the full {rows} generated rows for {m[1]}(number) "
+                         f"in place of missing series {m[3]}")
+            return f"({value}{m[2] or ''})"
+
+        def expand(text):
+            return re.sub(r"\bcodecop_total_rows\b", str(rows), extent.sub(replace, text), flags=re.I)
+
+        result.append(dict(col, sql=outside_quotes(sql, expand)))
+    return result
+
+
 def insert_statements(table: str, rows: int, columns: list[dict], types: dict[str, str], *, clock: int, batches: int = 4,
                       max_batch: int = 500_000, fixtures: list[dict] | None = None, placed: dict[str, dict] | None = None,
-                      meta: dict[str, dict] | None = None, realism: tuple = REALISM, notes: list[str] | None = None) -> list[str]:
+                      meta: dict[str, dict] | None = None, relations: list[dict] | None = None,
+                      realism: tuple = REALISM, notes: list[str] | None = None) -> list[str]:
     """INSERT statements that load `rows` rows in batches.
 
     `types`: column -> declared type, as PRAGMA table_xinfo reports it. `meta`: column -> {notnull, has_default, default,
     rowid, generated, unique_alone}. `clock`: the epoch second time columns count back from."""
     meta = meta or {}
     notes = notes if notes is not None else []
+    fixtures, placed, assignments = sqlite_keys.plan(rows, columns, meta, fixtures or [], placed or {}, notes)
     profiled = {c["name"] for c in columns}
+    for rel in relations or []:
+        for name, _ in rel["pairs"]:
+            if name not in profiled:
+                columns = [*columns, {"name": name, "kind": "unique"}]
+                profiled.add(name)
+    # An omitted rowid is normally assigned by SQLite. Give it the same sequence explicitly
+    # if a lookup needs a particular id. A repeated neutral default also violates UNIQUE.
+    columns = list(columns)
+    for name, info in meta.items():
+        if name in profiled or not info.get("unique_alone") or info.get("generated"):
+            continue
+        if info.get("rowid") and name in assignments:
+            columns.append({"name": name, "kind": "expr", "sql": "number + 1"})
+            profiled.add(name)
+        elif info.get("notnull") and not info.get("rowid") and not info.get("has_default"):
+            columns.append({"name": name, "kind": "unique"})
+            profiled.add(name)
     writable = {n for n in types if not meta.get(n, {}).get("generated") and (not meta.get(n, {}).get("rowid") or n in profiled)}
-    known = []
+    known, indexes = [], {}
     for c in columns:
         if c["name"] not in writable:
             continue
@@ -284,6 +337,14 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
         if info.get("unique_alone") and c.get("kind") not in UNIQUE_AS_IS:
             notes.append(f"{c['name']}: unique on its own, so every row gets its own value (the profile said {c.get('kind')})")
             c = {k: v for k, v in c.items() if k not in ("distinct", "distribution", "values", "value", "min", "max")} | {"kind": "unique"}
+        if info.get("unique_alone"):
+            # Non-null pins are point fixtures now. SQLite permits many NULLs in a unique index.
+            c = {**c, "pinned": [p for p in c.get("pinned") or [] if literal(p.get("value"), types[c["name"]]) == "NULL"]}
+            if info.get("notnull") or info.get("rowid"):
+                c.update(null_fraction=0, pinned=[])
+            name = c["name"]
+            numeric = affinity(types[name]) in ("INTEGER", "REAL", "NUMERIC") and not is_time(types[name])
+            indexes[name] = sqlite_keys.remap(c, numeric, assignments.get(name, {}), rows)
         known.append(c)
     if not known:
         raise ProfileError(f"{table}: none of the profiled columns exist in the table")
@@ -308,7 +369,8 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
         for c in known:
             t = types[c["name"]]
             scale = _size_scale(c["name"], fixtures or [], placed or {})
-            value = _with_fixtures(column_expr(c, t, seeds, clock, realism, scale), c["name"], t, conditions)
+            base = column_expr(c, t, seeds, clock, realism, scale, indexes.get(c["name"]) or "number")
+            value = _with_fixtures(base, c["name"], t, conditions)
             exprs.append(f"{finish(value, c['name'])} AS {ident(c['name'])}")
         for name in extra:
             info = meta.get(name, {})
@@ -319,6 +381,7 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
         cols = ", ".join(ident(x) for x in names)
         series = (f"WITH RECURSIVE codecop_n(number) AS (SELECT {offset} UNION ALL SELECT number + 1 FROM codecop_n "
                   f"WHERE number < {offset + n - 1})")
-        out.append(f"INSERT OR IGNORE INTO {ident(table)} ({cols}) {series} SELECT {', '.join(exprs)} FROM codecop_n")
+        source = sqlite_state.project(exprs, names, relations, {c["name"]: c for c in known}) if relations else f"SELECT {', '.join(exprs)} FROM codecop_n"
+        out.append(f"INSERT OR IGNORE INTO {ident(table)} ({cols}) {series} {source}")
         offset += n
     return out

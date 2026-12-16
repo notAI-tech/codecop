@@ -19,7 +19,7 @@ READ_TOOL = {
                    "note says where to look, never what to conclude. Add or correct one with `learn`.",
     "inputSchema": {"type": "object", "properties": {
         "about": {"type": "string", "description": "table:<name>, file:<path>, statement:<hash>, finding:<id>, entry:<route>, engine:<name>, or a table name."},
-        "kind": {"type": "string", "enum": ["", "where", "caveat", "decision", "expect", "gap", "ruled_out"]},
+        "kind": {"type": "string", "enum": ["", "where", "caveat", "decision", "expect", "gap", "ruled_out", "exception"]},
         "scope": {"type": "string", "enum": ["", "data", "code"]},
         "q": {"type": "string", "description": "Plain text over title, text and about."},
         "id": {"type": "string", "description": "L- and 8 hex characters: the note in full, with its history."},
@@ -44,7 +44,18 @@ WRITE_TOOL = {
         "text": {"type": "string"},
         "title": {"type": "string", "description": "One line, at most 80 characters."},
         "about": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 3}]},
-        "kind": {"type": "string", "enum": ["where", "caveat", "decision", "expect", "gap", "ruled_out"]},
+        "kind": {"type": "string", "enum": ["where", "caveat", "decision", "expect", "gap", "ruled_out", "logic", "exception"],
+                 "description": "logic (optional, once a change is done): an entry point's logic change in your words, `about` "
+                                "the entry point (a route, a job, a command), `text` what it does now that it did not before; "
+                                "CodeCop compares it with the logic change it computes. Kept for this change only. "
+                                "exception: something left insecure on purpose (sign-in skipped, a verification off, a default "
+                                "credential, an open origin): `what`, `path`, `line`, `why`, `until`, `topic`; never the secret itself."},
+        "what": {"type": "string", "description": "kind exception: one plain sentence, e.g. `POST /internal/reindex has no sign-in check`."},
+        "line": {"type": "integer", "minimum": 1, "description": "kind exception: the line in `path` where the check is off."},
+        "until": {"type": "string", "description": "kind exception: until when (a date YYYY-MM-DD, or what ends it)."},
+        "topic": {"type": "string", "enum": ["auth", "verification", "secret", "origin", "tenant", "other"],
+                  "description": "kind exception: what is off: auth (sign-in), verification (TLS, signature, token), secret "
+                                 "(a default credential), origin, tenant (rows of every tenant), other."},
         "scope": {"type": "string", "enum": ["data", "code"]},
         "commit": {"type": "string", "description": "The commit you are on (hex)."},
         "supersedes": {"type": "string", "description": "Replace this note with the new one."},
@@ -63,13 +74,16 @@ WRITE_TOOL = {
                                     "`item_kind`, `path`, `source`."},
         "item": {"type": "string", "description": "The item the expected values are about: a table, an API, a job, a query, a list."},
         "item_kind": {"type": "string", "enum": ["table", "api", "job", "query", "list", "input", "queue", "model_call", "outbound", "cache", "other"]},
-        "path": {"type": "string", "description": "Where the item is: a file, or file#symbol."},
+        "scope": {"type": "string", "description": "kind expect, item_kind table: which column limits the rows of the table `item` to one "
+                  "tenant or user (`tenant_id`), \"<column> -> <parent table>.<column>\" for rows owned through a parent, or \"shared\" for "
+                  "rows every tenant reads. With `source`."},
+        "path": {"type": "string", "description": "Where the item is: a file, or file#symbol. Kind exception: the file where the check is off."},
         "source": {"type": "string", "enum": ["user", "developer"], "description": "user: your user gave these numbers in this session; "
                    "developer (default): your own estimate, kept as a guess until a person confirms it."},
         "id": {"type": "string", "description": "Edit this note (a revision)."},
         "replaces": {"type": "string", "description": "Supersede this note with the new text."},
         "retire": {"type": "string"}, "restore": {"type": "string"}, "keep": {"type": "string"},
-        "why": {"type": "string"}}, "additionalProperties": False},
+        "why": {"type": "string", "description": "Why you change or retire a note; kind exception: why it is on purpose."}}, "additionalProperties": False},
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 }
 
@@ -235,8 +249,13 @@ def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
                 raise L.Refused("say why the note is no longer true: `why`")
             e = getattr(st, action)(eid, by=by, why=why)
             return f"{e['id']}: {e['status']}.", L.to_doc(e)
+    if args.get("scope") and not args.get("id"):      # a table's scope fact (proofs/scope.py): which column limits its rows
+        from .proofs import scope as SC
+        return SC.write_note(st, args, by, why)
     if args.get("expected") and not args.get("id"):
         return write_expected(st, args, by, why)
+    if args.get("kind") == "exception" and not args.get("id"):
+        return write_exception(st, args, by)
     value = {"rows": int(args["rows"])} if args.get("rows") is not None else None
     if isinstance(args.get("value"), dict):
         value = L.clean_value(args["value"])
@@ -276,6 +295,49 @@ def write(stage, args: dict, client: str) -> tuple[str, dict | None]:
                   "instead of keeping two):\n" + "\n".join(L.index_line(x, st.settings, st.state()) for x in near))
     reply += _areas_line(st.entries())
     return reply, {**L.to_doc(e), "similar": [x["id"] for x in near], "areas": L.areas(st.entries())}
+
+
+EXCEPTION_SAVED = ("A person confirms it on the console's Knowledge page; until then reviewers see it on the pull request, and "
+                   "`context` shows it to the next agent here.")
+
+
+def write_exception(st: L.Store, args: dict, by: str) -> tuple[str, dict]:
+    """A security exception (exceptions.py): checked (a credential's value anywhere is refused, never stored), the cited
+    line's hash kept so the note reads Stale when that line changes. The same what at the same path revises the one there."""
+    from . import exceptions as X
+    from .proofs import rules
+    try:
+        ex = rules.exception_fields({k: args.get(k) for k in ("what", "path", "line", "why", "until", "topic")})
+    except ValueError as e:
+        raise L.Refused(str(e) if str(e).startswith("not saved") else f"not saved: {e}") from e
+    for k in ("text", "title"):
+        if rules.secret_in(args.get(k)):
+            raise L.Refused(f"not saved: `{k}` holds what looks like {rules.secret_in(args.get(k))}. Never write the secret itself: "
+                            "name the setting or variable that holds it, and nothing was stored")
+    if st.root is not None:
+        lines = X._lines(st.root, ex["path"])
+        if lines is None:
+            raise L.Refused(f"not saved: there is no file {ex['path']} in this checkout (`path` is relative to the repository)")
+        if ex["line"] > len(lines):
+            raise L.Refused(f"not saved: {ex['path']} has {len(lines)} lines, not {ex['line']}")
+        ex["line_sha"] = X.line_sha(lines[ex["line"] - 1])
+        args["line_sha"] = ex["line_sha"]       # sent on to the console with the note (mcptools._note_to_console)
+    value = {"exception": ex}
+    cur = next((e for e in st.entries() if e["kind"] == "exception" and e["status"] != "retired" and rules.clean_exception(e.get("value"))
+                and X._key(rules.clean_exception(e["value"])["exception"]) == X._key(ex)), None)
+    if cur is not None:
+        if cur["basis"] == "user":
+            raise L.Refused(f"{cur['id']} records the same exception and a person confirmed it: add a new note with other words, "
+                            "or leave that one as it is")
+        e = st.revise(cur["id"], by=by, why="the agent wrote it again", text=rules.exception_text(ex), value=value,
+                      title=rules.exception_title(ex), status="active")
+        head = f"Updated {e['id']}"
+    else:
+        e, _notes = st.add(kind="exception", about=[f"file:{ex['path']}"], text=rules.exception_text(ex), value=value, basis="claimed",
+                           by=by, title=rules.exception_title(ex))
+        head = f"Saved {e['id']}"
+    return (f"{head}: security exception at {ex['path']}:{ex['line']} ({rules.EXCEPTION_TOPIC_WORDS[ex['topic']]}), "
+            f"{rules.RECORDED_BY_AGENT}. {EXCEPTION_SAVED}"), L.to_doc(e)
 
 
 def similar(st: L.Store, e: dict) -> list[dict]:

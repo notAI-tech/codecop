@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import ast
 
+from ... import pywalk
+
 
 def _annotation(a, al, known, canon) -> str:
     """The known client type an annotation names ('' for none)."""
@@ -40,7 +42,7 @@ class Typed:
         self.al, self.known, self.canon = al, known, canon
         self._params: dict = {}
         self._attrs: dict = {}
-        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        for cls in (n for n in pywalk.statements(tree) if isinstance(n, ast.ClassDef)):
             got = {}
             for st in cls.body:
                 if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):

@@ -28,7 +28,9 @@ def settings_of(config: dict | None) -> dict:
 
 def project_name(root: Path, config: dict | None = None) -> str:
     """--project (CODECOP_PROJECT) > [project] name > the directory name."""
-    return (os.environ.get("CODECOP_PROJECT") or "").strip() or settings_of(config)["name"] or Path(root).name
+    from .onboarding import state
+    return ((os.environ.get("CODECOP_PROJECT") or "").strip() or settings_of(config)["name"]
+            or state(Path(root)).get("project") or Path(root).name)
 
 
 def _own_names(inventory: dict) -> set[str]:
@@ -109,6 +111,8 @@ def paths_of(root: Path, config: dict | None) -> list[Path]:
     if os.environ.get("CODECOP_HOSTED") == "1":
         return []        # a checkout's codecop.toml never points a hosted scan at paths
     out = [(Path(root) / p).resolve() for p in settings_of(config)["repos"]]
+    from .onboarding import state
+    out += [Path(p) for p in state(Path(root)).get("siblings", [])]
     out += [Path(p).resolve() for p in (os.environ.get("CODECOP_SIBLINGS") or "").split(os.pathsep) if p.strip()]
     return [p for p in dict.fromkeys(out) if p.is_dir() and p != Path(root).resolve()]
 
@@ -135,7 +139,9 @@ def load(root: Path, out_dir: Path | None, config: dict | None, extra_paths=()) 
             sib.notes.append(f"sibling {p.name}: {e}"[:200])
             continue
         sib.repos.append({"name": p.name, "source": "path", "commit": commit, "tables": add(tables, p.name)})
-    if settings_of(config)["server"]:
+    from .onboarding import state
+    setup = state(Path(root))
+    if settings_of(config)["server"] and (not setup or setup.get("team")):
         try:
             from . import client as api
             url = api.server_url(None)

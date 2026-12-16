@@ -226,6 +226,13 @@ def of_finding(f: dict, questions: dict[str, dict]) -> list[dict]:
                               f"no: these tables are not split by {p.get('column')}"],
                      after=_cut(ev.get("fix") or "", 400))
             out.append(c)
+    elif reason in ("transaction.intent_not_stated", "transaction.test_pins_it") and ev.get("check"):
+        c = _base(f, "intended", "flag")
+        c.update(question=_cut(ev["check"], 290), measured=_cut(ev["check"], 290),
+                 unknown="Whether the observed behavior is intended.",
+                 accepts=["intended, with a reason", "not intended, with a reason"],
+                 after="If the contract is unclear, leave this open. An intended result saves the reason as a decision.")
+        out.append(c)
     elif reason in FLAGS and FLAGS[reason][0] == "ask":
         if ev.get("check"):
             c = _base(f, "ask", "flag")
@@ -486,7 +493,7 @@ def answer_line(c: dict, how: str) -> list[str]:
                 "reason": 'reason="..."'}
     if c.get("qkind") == "size":
         tail = sep.join(["", args["size"], args["evidence"]])
-    elif c.get("source") in ("noticed", "no_fix_yet"):
+    elif c.get("qkind") == "intended" or c.get("source") in ("noticed", "no_fix_yet"):
         tail = sep.join(["", args["intended"], args["reason"]])
     else:
         tail = sep.join(["", args["yes"], args["evidence"]])

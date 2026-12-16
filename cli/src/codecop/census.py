@@ -152,7 +152,26 @@ def _chunks(pieces: list[tuple[str, int, int, str]], size: int) -> list[list[tup
         n += len(p[3])
     if cur:
         out.append(cur)
-    return out
+    # Fill gaps between whole files without increasing context size or splitting
+    # additional files. Keep the original ordering whenever it costs no extra calls.
+    if len(out) <= 1 or (len(out) - 1) * size < sum(len(p[3]) for p in pieces):
+        return out
+    from bisect import bisect_left, insort
+    bins, free = [], []
+    for index, piece in sorted(enumerate(pieces), key=lambda pair: -len(pair[1][3])):
+        length = len(piece[3])
+        slot = bisect_left(free, (length,))
+        if slot == len(free):
+            remaining, bucket = size, len(bins)
+            bins.append([])
+        else:
+            remaining, bucket = free.pop(slot)
+        bins[bucket].append((index, piece))
+        if remaining > length:
+            insort(free, (remaining - length, bucket))
+    if len(bins) >= len(out):
+        return out
+    return [[p for _, p in chunk] for chunk in sorted(sorted(bucket) for bucket in bins)]
 
 
 def _prompt(chunk) -> str:

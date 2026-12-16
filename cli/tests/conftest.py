@@ -10,6 +10,17 @@ sees no longer depends on the terminal, the shell's COLUMNS or the OS.
 
 from __future__ import annotations
 
+# The tests never use the developer's own CodeCop login: no keychain, no ~/.config/codecop, no token or server from the
+# shell. Set before anything of the CLI is imported, and inherited by every subprocess a test starts. A test that
+# signs in sets its own CODECOP_CONFIG_DIR / CODECOP_TOKEN / CODECOP_SERVER.
+import os as _os
+import tempfile as _tempfile
+
+_os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+_os.environ["CODECOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="codecop-test-config-")
+_os.environ.pop("CODECOP_TOKEN", None)
+_os.environ.pop("CODECOP_SERVER", None)
+
 import sys
 
 import pytest

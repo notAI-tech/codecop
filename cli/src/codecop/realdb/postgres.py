@@ -1,4 +1,4 @@
-"""A real PostgreSQL, read-only, through pg8000 (pure Python; install with `pip install 'codecop[postgres]'`).
+"""A real PostgreSQL, read-only, through pg8000 (pure Python; install with `pip install 'pg8000>=1.30'`).
 
 On connect the session is made read-only (`default_transaction_read_only = on`, checked by reading
 `transaction_read_only` back) and given a statement timeout, a short lock timeout and an idle timeout.
@@ -297,7 +297,7 @@ class PostgresReader:
         try:
             import pg8000.native
         except ImportError:
-            raise DbError("PostgreSQL needs the pg8000 driver: pip install 'codecop[postgres]'") from None
+            raise DbError("PostgreSQL needs the pg8000 driver: pip install 'pg8000>=1.30'") from None
         c = self.connection
         args = dict(user=c.user, host=c.host, port=c.port, database=c.database or c.user, password=c.password.reveal(),
                     timeout=self.timeout, application_name="codecop-db")

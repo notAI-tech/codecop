@@ -18,6 +18,7 @@ import ast
 import re
 from pathlib import Path
 
+from ... import pywalk
 from ...discover.base import read_text
 from ... import expected
 from ..calls.extract import STARTUP_NAMES, _Aliases, _canon, _literal
@@ -121,14 +122,14 @@ def _helper_family(fn2, work: str) -> str:
 
 
 def _file(rel: str, src: str, tree, hx=None) -> list[dict]:
+    functions = [n for n in pywalk.statements(tree) if isinstance(n, ast.AsyncFunctionDef)]
+    if not functions:
+        return []
     al = _Aliases(tree)
     lines = src.splitlines()
     consts = expected.module_constants(tree)
     limits = expected.file_limits(rel, tree, consts)
-    parents: dict = {}
-    for p in ast.walk(tree):
-        for c in ast.iter_child_nodes(p):
-            parents[c] = p
+    parents = pywalk.parents(tree)
     imports_pydantic = "pydantic" in src
     # module-level objects whose methods are codecs: a passlib context with bcrypt, a pydantic TypeAdapter
     passlib_ctx, adapters, ctx_rounds = set(), set(), {}
@@ -155,7 +156,7 @@ def _file(rel: str, src: str, tree, hx=None) -> list[dict]:
         return {**info, "arg": n.args[0]} if info else None
 
     out: list[dict] = []
-    for fn in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)):
+    for fn in functions:
         out.extend(_function(rel, fn, al, lines, parents, consts, limits, passlib_ctx, adapters, ctx_rounds, imports_pydantic,
                              helper_of if hx is not None else None, (lambda name: filecache.probe("loop.constant", hx.constant, rel, name)) if hx is not None else None))
     return out
