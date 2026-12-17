@@ -7,7 +7,7 @@ import webbrowser
 
 import typer
 
-from . import elementview, history, learnings, onboarding, siblings, statedir, worklog
+from . import elementview, history, learnings, onboarding, siblings, statedir, teamsync, worklog
 from .archmap import view
 from .onboard_discovery import discover
 from .proofs import store
@@ -50,17 +50,16 @@ def build(root, base=None):
     folder = statedir.repo_dir(root) / "viewer"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     notes = learnings.Store(root, out)
-    arch = out / "archmap.json"
-    # init writes a combined map only under the checkout where it ran.
-    if not arch.is_file():
-        for sibling in paths:
-            info = onboarding.state(sibling)
-            shared = statedir.out_dir(sibling, migrate=False) / "archmap.json"
-            if str(root) in info.get("mapped", []) and shared.is_file():
-                arch = shared
-                break
+    # A membership change invalidates a combined map even when the file still exists.
+    expected = {str(p) for p in [root, *paths]}
+    arch = None
+    for checkout in [root, *paths]:
+        saved = statedir.out_dir(checkout, migrate=False) / "archmap.json"
+        if saved.is_file() and set(onboarding.state(checkout).get("mapped", [])) == expected:
+            arch = saved
+            break
     links = '<p>Run <code>codecop init</code> to build the architecture map.</p>'
-    if arch.is_file():
+    if arch:
         typer.echo("Preparing the saved architecture map…")
         try:
             model, built = view.load(arch)
@@ -99,6 +98,7 @@ def build(root, base=None):
 <header><strong>◩ CodeCop</strong> Local snapshot · {stamp}</header>
 <main><h1>{esc(name)}</h1><p>{esc(project['summary'])}</p>
 <p>Current checkout · <b>{esc(root.name)}</b> {esc(''.join(' / ' + p.name for p in paths))}</p>
+<p>{esc(teamsync.status_text(root))}</p>
 {elementview.build(root, folder, cfg, base)}
 <nav><h2>Architecture</h2>{links}</nav>
 <input type="search" aria-label="Filter records" placeholder="Search notes, questions, work and evidence" spellcheck="false">

@@ -49,7 +49,7 @@ def remote(checkout, monkeypatch):
 
 def test_create_refresh(remote):
     root, gh = remote
-    run = CliRunner().invoke(cli.app, ["pr", "create", "--title", "Retry", "--summary", "Handle retries.", "--draft", "--json"])
+    run = CliRunner().invoke(cli.app, ["pr", "create", "--title", "Retry", "--summary", "Handle retries.", "--draft", "--recordings", "--json"])
     assert run.exit_code == 0, (run.output, run.exception)
     assert json.loads(run.stdout)["url"] == "https://github.com/acme/shop/pull/7"
     assert gh.pr["draft"] and gh.pr["base"] == "main" and gh.pr["head"] == "feature"
@@ -57,7 +57,7 @@ def test_create_refresh(remote):
     assert "private-filename" not in gh.body and "private note" not in gh.body
     gh.body = "My checklist\r\n" + gh.body.replace("2 unverified claims", "outdated") + "\r\nAfter.  "
     for _ in range(2):
-        result = prcli.publish(root, number=7, summary="New note.")
+        result = prcli.publish(root, number=7, summary="New note.", recordings=True)
         assert not result["created"] and not result["warnings"]
     assert gh.body.startswith("My checklist\r\n") and gh.body.endswith("\r\nAfter.  ")
     assert gh.body.count(prcli.START) == gh.body.count("New note.") == 1
@@ -122,7 +122,7 @@ def test_post_create_failure_points_to_update(remote):
     root, gh = remote
     gh.previous = "d" * 40
     with pytest.raises(ValueError, match="codecop pr update 7"):
-        prcli.publish(root, title="Retry", summary="Use retry.")
+        prcli.publish(root, title="Retry", summary="Use retry.", recordings=True)
     assert "Use retry." in gh.body and "/blob/" not in gh.body
 
 
@@ -160,9 +160,10 @@ def test_agent_managed_pr_round_trip(remote):
         assert not result["isError"], result
         return result["content"][0]["text"]
 
-    call("note", manage_prs=True)
     assert "always use create_pr" in call("context")
     assert "pull/7" in call("create_pr", title="Retry", summary="Handle retries.")
+    assert "![Screen" not in gh.body and not any(path.startswith("git/") for _, path, _ in gh.calls)
+    call("update_pr", number=7, recordings=True)
     assert "Claimed" in gh.body and "![Screen" in gh.body
     gh.body += "\nKeep this checklist"
     call("update_pr", number=7)
@@ -451,3 +452,111 @@ def test_query_mismatch_and_repaired_findings_are_distinguished():
     body = github._body("acme/shop", doc, {}, {}, {}, None)
     assert body.count("Needs attention") == 1 and "Returned rows 4 → 2" in body
     assert "Returned rows" not in prcli._team_review(doc, {}, "https://example.org")
+
+
+def test_fresh_pr_verifies_loop_and_retries_missing_query(remote, monkeypatch):
+    from codecop.proofs import run, store
+    root, gh = remote
+    (store.folder(root) / "records.jsonl").unlink()
+    (root / "schema.sql").write_text("CREATE TABLE orders(id int primary key, user_id int, total int);")
+    (root / "job.py").write_text(
+        'def run(cur):\n    for uid in range(500):\n'
+        '        cur.execute("SELECT total FROM orders WHERE user_id = %s", (uid,))\n')
+    change.git(root, "add", ".")
+    change.git(root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "orders")
+    gh.head = change.sha_of(root, "HEAD")
+    attempted = []
+    original = run.run_states
+
+    def check(root, ch, it, states, found, st, config):
+        assert st["sizes_where"] == "local"
+        attempted.append(it["kind"])
+        if it["kind"] == "query":
+            return [], [{"state": state, "why": "sandbox unavailable at private-path"} for state in states]
+        return original(root, ch, it, states, found, st, config)
+
+    monkeypatch.setattr(run, "run_states", check)
+    prcli.publish(root, title="Orders", summary="Load totals.")
+    assert "loop" in attempted and "query" in attempted, attempted
+    assert any(r["kind"] == "loop" and r["basis"] == "read" for r in store.load(root))
+    assert "Database sandbox" in gh.body and "private-path" not in gh.body
+    assert "No matching screen render profile" in gh.body
+    attempted.clear()
+    prcli.publish(root, number=7)
+    assert "loop" not in attempted and "query" in attempted
+    assert gh.body.count(prcli.START) == 1
+
+
+def test_worktree_reuses_only_matching_clean_codecop_proof(remote, monkeypatch):
+    from codecop.proofs import localreview, store
+    root, gh = remote
+    peer = root.parent / "peer"
+    change.git(root, "worktree", "add", "-q", "--detach", str(peer), gh.head)
+    item = {"id": "l_123", "kind": "loop", "fingerprint": "abc", "must_show": ["bounded"]}
+    ch = {"commit": gh.head, "base": gh.base, "dirty": False}
+    proof = store.proof(peer, ch, item, "bounded", basis="read", by="codecop")
+    store.proof(peer, ch, item, "bounded", basis="claimed", by="agent")
+    store.proof(peer, {**ch, "dirty": True}, item, "bounded", basis="read", by="codecop")
+    store.proof(peer, {**ch, "base": gh.head}, item, "bounded", basis="read", by="codecop")
+    doc = {"items": store.apply([item], [], root)}
+    found = {"change": ch, "items": [item]}
+    settings = {"only_codecop_proof": False, "ci_run_max": 0, "ci_sizes_max": 0}
+    localreview.verify_missing(root, doc, found, settings, {})
+    assert doc["items"][0]["proof"][0]["record"] == proof["id"]
+    assert not doc["local_gaps"]
+    changed = dict(item, fingerprint="changed")
+    doc = {"items": store.apply([changed], [], root)}
+    localreview.verify_missing(root, doc, dict(found, items=[changed]), settings, {})
+    assert doc["items"][0]["proof"][0]["status"] == "missing"
+    assert doc["local_gaps"] == ["Verification limit reached (1)"]
+
+
+def test_review_preserves_existing_outcomes_and_continues_after_error(remote, monkeypatch):
+    from codecop.proofs import localreview, run, store
+    root, gh = remote
+    ch = {"base": gh.base, "commit": gh.head}
+    rows = [{"id": f"q_{n}", "kind": "query", "fingerprint": str(n), "must_show": ["same rows", "figures"]}
+            for n in range(3)]
+    store.proof(root, ch, rows[0], "same rows", by="codecop", basis="shown", outcome="does_not_hold")
+    calls = []
+
+    def check(root, ch, item, states, found, settings, cfg):
+        calls.append((item["id"], states))
+        if len(calls) == 1:
+            raise RuntimeError("private detail")
+        return [], []
+
+    monkeypatch.setattr(run, "run_states", check)
+    doc = {"items": store.apply(rows, store.load(root), root)}
+    localreview.verify_missing(root, doc, {"change": ch, "items": rows},
+                               {"ci_run_max": 2, "ci_sizes_max": 1, "only_codecop_proof": False}, {})
+    assert calls == [("q_0", ["figures"]), ("q_1", ["same rows"])]
+    assert "private detail" not in str(doc["local_gaps"])
+    assert len(doc["local_gaps"]) == 3
+    assert doc["items"][0]["proof"][0]["status"] == "not_shown"
+
+
+def test_local_pr_compares_sqlite_query_without_login(tmp_path, monkeypatch):
+    from codecop.proofs import github
+    monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CODECOP_CONFIG_DIR", str(tmp_path / "config"))
+    root = tmp_path / "app"
+    root.mkdir()
+
+    def git(*args):
+        change.git(root, "-c", "user.name=t", "-c", "user.email=t@example.com", *args)
+
+    git("init", "-qb", "main")
+    (root / "codecop.toml").write_text('[discover]\ndefault_engine="sqlite"\n[prove]\nci_sizes_max=0\n')
+    (root / "schema.sql").write_text("CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);")
+    source = root / "db.py"
+    source.write_text('import sqlite3\ndef report(conn):\n    return conn.execute("SELECT total FROM orders WHERE user_id = 1").fetchall()\n')
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    git("checkout", "-qb", "topic")
+    source.write_text(source.read_text().replace("user_id = 1", "user_id = 1 ORDER BY total"))
+    git("commit", "-qam", "sort")
+    doc, _, files, _ = github.collect(root, "main", False, attachments=False, verify=True)
+    query, = [it for it in doc["items"] if it["kind"] == "query"]
+    assert {p["state"] for p in query["proof"] if p["status"] == "shown"} == {"same rows", "reads no more"}
+    assert not files and doc["local_gaps"] == ["Query sizing limit reached (1)"]

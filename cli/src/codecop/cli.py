@@ -2183,6 +2183,7 @@ def mcp(
     settings = mcpremote.settings_of(load_config(root))
     if remote is not None:
         settings["remote"] = remote
+    settings["allow_team_sync"] = settings["remote"]
     if repo_name:
         settings["repo"] = repo_name
     # a scan's out dir; one that holds only notes (`note` with no scan writes them there) is not a scan
@@ -2198,7 +2199,7 @@ def mcp(
     if settings["remote"] and repo and remote is None and not (project or repo_name):
         from .onboarding import state, destination, update
         current = state(repo)
-        team = {} if current.get("local") else destination(repo, client.server_url(server), org)
+        team = {} if current.get("local") or current.get("sharing") else destination(repo, client.server_url(server), org)
         settings["remote"] = bool(team or (settings.get("repo") and not current.get("local")))
         if team != (current.get("team") or {}) and (team or client.load_token(client.server_url(server))):
             update(repo, team=team)
@@ -6837,6 +6838,10 @@ def show(
 from . import consolecli, doctorcli  # noqa: E402
 
 app.command()(doctorcli.doctor)
+from . import teamsync  # noqa: E402
+
+app.command()(teamsync.sync)
+app.command()(teamsync.status)
 app.command()(consolecli.login)
 app.command()(consolecli.logout)
 app.command()(consolecli.push)

@@ -39,11 +39,19 @@ def _check(data: bytes, ext: str):
         raise ValueError("An attachment does not match its media format. Attach a new recording.")
 
 
-def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True):
+def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True, verify: bool = False):
     """Re-apply normal freshness and supersession rules. Never resolve user paths from the record."""
-    doc, found, _, _ = _list(root, base, None, all_rows=True, refine_agent=False)
+    doc, found, st, config = _list(root, base, None, all_rows=True, refine_agent=False)
     if doc["change"]["dirty"]:
         raise ValueError("Commit your changes and run from a clean checkout of the pull request head.")
+    if verify:
+        from . import coverage, hints
+        from .localreview import verify_missing
+        verify_missing(root, doc, found, st, config)
+        doc["coverage"] = coverage(found, doc["items"], st)
+        doc["hints"] = hints(found, doc["items"], st)
+        strip = doc["coverage"]["strip"]
+        doc["strip"] = {**strip, "line": store.strip_line(strip), "sentence": store.strip_sentence(strip)}
     files, labels = {}, {}
     counts = Counter()
     directory = store.folder(root) / "files"
@@ -53,10 +61,10 @@ def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = Tru
             status = proof["status"]
             counts[brief.local_verdict(proof)] += 1
             f = (proof.get("evidence") or {}).get("file") or {}
-            if not attachments or not f or status not in ("claimed", "shown", "not_shown", "trade_off"):
+            if not f or status not in ("claimed", "shown", "not_shown", "trade_off"):
                 continue
             ext = Path(str(f.get("stored") or "")).suffix.lower()
-            if ext not in MEDIA and not (logs and ext in LOGS):
+            if not ((attachments and ext in MEDIA) or (logs and ext in LOGS)):
                 continue
             sha = str(f.get("sha256"))
             if not re.fullmatch("[0-9a-f]{64}", sha):

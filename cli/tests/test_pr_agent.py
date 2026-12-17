@@ -28,11 +28,13 @@ def call(server, name, **args):
 def test_machine_preference_is_local_and_context_reflects_checkout(repo):
     server = mcpserver.Server(None, root=repo)
     setup = call(server, "context", setup=True)["content"][0]["text"]
-    assert "PR routing unset" in setup and "repository readers" in setup
+    assert "Managed GitHub PRs on (default)" in setup and "repository readers" in setup
+    from codecop import localprojects
+    assert localprojects.name(repo) == repo.name
     assert setup.splitlines()[-1].startswith("Inbox:")
     for args in [{"manage_prs": "false"}, {"manage_prs": True, "where": "hosted"}, {"manage_prs": True, "text": "note"}]:
         assert call(server, "note", **args)["isError"]
-    assert prprefs.effective(repo)[0] is None
+    assert prprefs.effective(repo) == (True, "default")
     assert not call(server, "note", manage_prs=True)["isError"]
     assert "Managed GitHub PRs on (machine)" in call(server, "context")["content"][0]["text"]
     prprefs.set_preference(repo, False)
@@ -93,8 +95,12 @@ def test_plugin_guard_real_cli(repo, tmp_path):
         assert not got.stderr
         return got.stdout
 
+    assert not guard("gh pr create")  # no usable GitHub origin
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/acme/shop.git"], check=True)
+    prprefs.set_preference(repo, False)
     assert not guard("gh pr create")
-    prprefs.set_preference(repo, True)
+    prprefs.set_preference(repo, None)
     output = json.loads(guard("gh pr create --body 'No sensitive text in the decision'"))["hookSpecificOutput"]
     assert output["permissionDecision"] == "deny" and "create_pr" in output["permissionDecisionReason"]
     assert "sensitive" not in str(output)
@@ -107,7 +113,8 @@ def test_plugin_guard_real_cli(repo, tmp_path):
 @pytest.mark.parametrize("command,blocked", [
     ("git push -u origin feature && gh pr create --fill", True),
     ("GH_HOST=github.com gh pr create --draft", True),
-    ("/usr/local/bin/gh -R org/repo pr create", True),
+    ("/usr/local/bin/gh -R org/repo pr create", False),
+    ("gh pr create --repo elsewhere/project", False), ("gh pr create --head other:feature", False),
     ("cd . && gh pr create --title 'Fix'", True),
     ("gh pr view", False), ("gh pr create --dry-run", False), ("gh pr create-test", False),
     ("cat <<EOF\ngh pr create\nEOF", False), ("printf '%s' 'gh pr create'", False),
@@ -138,3 +145,14 @@ def test_saved_team_pr_refused_when_console_disabled(repo, flag):
         assert result["isError"]
         text = result["content"][0]["text"]
         assert "console access is disabled" in text and "init --local" in text
+
+
+def test_skipped_setup_still_creates_local_project(repo):
+    from codecop import localprojects, onboarding
+    onboarding.update(repo, offered=True)
+    assert not onboarding.context(repo)
+    assert localprojects.name(repo) == repo.name
+    localprojects.group([repo], "Orders")
+    assert not onboarding.context(repo)
+    assert localprojects.name(repo) == "Orders"
+    assert not onboarding.state(repo).get("sharing")

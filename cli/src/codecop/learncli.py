@@ -429,7 +429,7 @@ def sync_cmd(path: Path = PATH_OPT, resolve: bool = typer.Option(False, "--resol
     """Retry pending team writes and refresh saved knowledge, including offline edits."""
     from . import onboard_sync
     root = path.resolve()
-    team = onboard_sync.connected(root)
+    team = onboard_sync.knowledge_team(root)
     if not team:
         _say("No connected team for this checkout. Run codecop init to connect.")
         return

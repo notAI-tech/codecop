@@ -3,19 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
-from contextlib import closing, contextmanager
 
 from . import statedir
-
-
-@contextmanager
-def database():
-    base = statedir.base()
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(base / "codecop.db", timeout=10)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS setup (root TEXT PRIMARY KEY, data TEXT NOT NULL)")
-        yield db
+from .localprojects import database
 
 
 def state(root):
@@ -34,13 +24,6 @@ def update(root, **fields):
         doc = json.loads(row[0]) if row else {}
         doc.update(fields)
         db.execute("INSERT OR REPLACE INTO setup VALUES (?,?)", (key, json.dumps(doc)))
-
-
-def group(roots, project):
-    if len({root.name for root in roots}) < len(roots):
-        raise ValueError("Architecture maps need distinct checkout folder names.")
-    for root in roots:
-        update(root, project=project, siblings=[str(p) for p in roots if p != root])
 
 
 def destination(root, url, org=None):
@@ -137,13 +120,20 @@ def save(root, q, answer):
 
 
 def context(root, explicit=False):
-    from . import siblings
+    from . import localprojects, siblings
     from .onboard_discovery import discover
     info = state(root)
-    if not explicit and (info.get("offered") or info.get("ready")):
+    quiet = not explicit and (info.get("offered") or info.get("ready"))
+    new_checkout = not os.getenv("CODECOP_HOSTED") and (root / ".git").exists() and not localprojects.name(root)
+    if quiet and not new_checkout:
         return ""
     from .cli import load_config
     config = load_config(root)
+    # Configured groups still go through init's merge checks.
+    if new_checkout and not siblings.settings_of(config)["repos"]:
+        localprojects.ensure(root, siblings.project_name(localprojects.identity(root), config))
+    if quiet:
+        return ""
     paths = siblings.paths_of(root, config)
     result = discover(root, paths)
     if not explicit:

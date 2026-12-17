@@ -50,7 +50,7 @@ def effective(repo: Path):
     if isinstance(info.get("manage_prs"), bool):
         return info["manage_prs"], "checkout"
     value = _machine()
-    return value, "machine" if value is not None else "unset"
+    return (value, "machine") if value is not None else (True, "default")
 
 
 def enabled(repo: Path) -> bool:
@@ -59,14 +59,11 @@ def enabled(repo: Path) -> bool:
 
 def guidance(repo: Path) -> str:
     value, source = effective(repo)
-    if value is None:
-        return ("PR routing unset. During setup ask once if CodeCop should manage agent-created GitHub PRs "
-                "on this machine. Explain that repository readers can see local evidence uploaded to GitHub, "
-                "including recordings. Save their choice with note {manage_prs: true or false}.")
     if not value:
         return f"Automatic PR routing off ({source})."
     return (f"Managed GitHub PRs on ({source}). When the developer requests a PR, always use create_pr "
-            "or codecop pr create. Refresh the description with update_pr after pushing new commits. "
+            "or codecop pr create. Ask before sharing recordings or logs with repository readers. "
+            "Refresh the description with update_pr after pushing new commits. "
             "If publishing fails, report the problem instead of bypassing CodeCop.")
 
 

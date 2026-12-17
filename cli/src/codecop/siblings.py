@@ -27,10 +27,10 @@ def settings_of(config: dict | None) -> dict:
 
 
 def project_name(root: Path, config: dict | None = None) -> str:
-    """--project (CODECOP_PROJECT) > [project] name > the directory name."""
-    from .onboarding import state
-    return ((os.environ.get("CODECOP_PROJECT") or "").strip() or settings_of(config)["name"]
-            or state(Path(root)).get("project") or Path(root).name)
+    """--project (CODECOP_PROJECT) > local membership > [project] name > the directory name."""
+    from . import localprojects
+    return ((os.environ.get("CODECOP_PROJECT") or "").strip() or localprojects.name(Path(root))
+            or settings_of(config)["name"] or Path(root).name)
 
 
 def _own_names(inventory: dict) -> set[str]:
@@ -110,9 +110,9 @@ def _from_path(path: Path, out_dir: Path | None = None) -> tuple[list[dict], str
 def paths_of(root: Path, config: dict | None) -> list[Path]:
     if os.environ.get("CODECOP_HOSTED") == "1":
         return []        # a checkout's codecop.toml never points a hosted scan at paths
-    out = [(Path(root) / p).resolve() for p in settings_of(config)["repos"]]
-    from .onboarding import state
-    out += [Path(p) for p in state(Path(root)).get("siblings", [])]
+    from . import localprojects
+    out = localprojects.members(Path(root))[1:] if localprojects.name(Path(root)) else [
+        (Path(root) / p).resolve() for p in settings_of(config)["repos"]]
     out += [Path(p).resolve() for p in (os.environ.get("CODECOP_SIBLINGS") or "").split(os.pathsep) if p.strip()]
     return [p for p in dict.fromkeys(out) if p.is_dir() and p != Path(root).resolve()]
 

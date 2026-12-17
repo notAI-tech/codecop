@@ -55,9 +55,9 @@ When the developer asks to browse visually, offer `codecop view` for the offline
 
 ## GitHub pull requests
 
-Read `context` before publishing. If PR routing is unset, ask once during setup whether CodeCop should manage
-agent-created GitHub PRs on this machine. Explain who can see uploaded recordings. Save only an explicit choice with `note {manage_prs: true}` or
-`note {manage_prs: false}`. A routing preference never authorizes publication.
+Read `context` before publishing. Agent-created GitHub PRs use CodeCop by default, including without
+setup or CodeCop login. Respect opt-outs. Save a machine-wide choice with `note {manage_prs: true}` or
+`note {manage_prs: false}` only on explicit request. Routing never authorizes publication.
 
 Before creating or updating any PR, call `what_to_prove {}`. For a custom target branch, also run
 `codecop prove list --base BRANCH` with the actual base. Review suggestions even if there are no checks.
@@ -105,7 +105,9 @@ After pushing changes to an existing PR, refresh the evidence with `update_pr {n
 Omit `summary` on refresh unless adding a new paragraph. Report the URL and any warnings. If publication partially
 succeeded, retry the update on that PR. Never bypass enabled routing or post a duplicate comment.
 
-Use redacted test data. Local recordings go to a separate GitHub branch visible to repository readers.
+Creation and updates attempt missing local checks. Report any gaps and avoid counting unverified claims as passes.
+Local recordings stay private unless the developer approves publication. Review and redact them first, then use
+`recordings: true` or `--recordings` to share them on a GitHub branch visible to repository readers.
 Exclude logs unless specifically requested and reviewed. Connected projects send proof to the console.
 When routing is off, follow the developer's PR workflow. For an explicitly requested standalone evidence comment
 use `codecop ci comment --evidence --pr N --base origin/main` with the actual PR number and base.

@@ -30,6 +30,14 @@ def connected(root: Path, remote=None) -> dict:
     return team if client.load_token(team["server"]) else {}
 
 
+def knowledge_team(root, remote=None):
+    from . import teamsync
+    if onboarding.state(root).get("sharing"):
+        prefs = teamsync.active(root, "learnings", remote)
+        return teamsync.notes_team(prefs) if prefs else {}
+    return connected(root, remote) if remote is not None else connected(root)
+
+
 def _facts(note: dict):
     """Semantic keys for conflict detection. The console assigns authenticated authors."""
     value = note.get("value") or {}
@@ -66,6 +74,25 @@ def _keyed(entries):
     return keyed
 
 
+def _history(root, notes):
+    previous, revisions = LocalNotes(root, personal=True).snapshot()
+    return [n for k, n in previous.items() if k not in notes and revisions.get(k) != "local"
+            and n["status"] == "active" and _shareable(n)]
+
+
+def _body(note, before):
+    by = note["by"].split(":", 1)[-1].split("@", 1)[0]
+    body = {"entry": learnings.to_doc(note, 1), "base_hash": before, "client": by}
+    body["entry"].pop("history")
+    return body
+
+
+def preview_history(root, team):
+    local = LocalNotes(root)
+    existing = local.load() if team and local.team == team else {}
+    return [_body(note, "") for note in _history(root, existing)]
+
+
 def _reconcile(root, team, confirm, upload, resolve):
     from .assist import config_of
     config = config_of(root)
@@ -78,8 +105,7 @@ def _reconcile(root, team, confirm, upload, resolve):
         return ""
     notes, bases = local.snapshot()
     if confirm:
-        previous = LocalNotes(root, personal=True).load()
-        candidates = [n for k, n in previous.items() if k not in notes and n["status"] == "active" and _shareable(n)]
+        candidates = _history(root, notes)
         if candidates and confirm(f"Share {len(candidates)} existing local notes and answers with "
                                   f"{team['org']}/{team['project']} on {team['server']}?"):
             for note in candidates:
@@ -142,14 +168,13 @@ def _reconcile(root, team, confirm, upload, resolve):
                 continue
             conflicts.append(eid)
             continue
-        if connected(root) != team:
+        if knowledge_team(root) != team:
             return "Team changed. Pending notes kept locally."
-        by = note["by"].split(":", 1)[-1].split("@", 1)[0]
-        body = {"entry": learnings.to_doc(note, 1), "base_hash": before, "client": by}
-        # Prior revisions may include withdrawn text and are recorded independently by the server.
-        body["entry"].pop("history")
+        endpoint = path + "/sync"
+        if "checkout" in team:
+            endpoint += "?project_id=" + str(team["project_id"])
         try:
-            raw = api.request("POST", path + "/sync", body, timeout=5)
+            raw = api.request("POST", endpoint, _body(note, before), timeout=5)
         except client.ApiError as exc:
             if exc.status == 409:
                 conflicts.append(eid)
@@ -178,9 +203,9 @@ def _reconcile(root, team, confirm, upload, resolve):
 
 
 def sync(root, team, confirm=None, *, upload=True, resolve=None):
-    """Only init may offer to copy pre-existing personal notes into this team's namespace."""
+    """Personal notes require explicit confirmation before entering the team namespace."""
     try:
-        if not team or connected(root) != team:
+        if not team or knowledge_team(root) != team:
             return ""
         return _reconcile(root, team, confirm, upload, resolve)
     except (client.ApiError, KeyError, ValueError, TypeError, AttributeError, OSError, sqlite3.Error):

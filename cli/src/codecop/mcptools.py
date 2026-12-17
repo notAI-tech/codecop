@@ -88,11 +88,17 @@ def _why_not_hosted(server, name: str) -> str:
 
 def _note_to_console(server, args: dict) -> str:
     """A note written here also goes to the console at once when connected: "" when not connected, else one line."""
+    if server.root and server.settings.get("allow_team_sync", True):
+        from . import onboard_sync, onboarding
+        root = Path(server.root)
+        if onboarding.state(root).get("sharing"):
+            result = onboard_sync.sync(root, onboard_sync.knowledge_team(root, server.remote))
+            return "\n" + (result or "Kept locally.")
     if server.remote is not None and server.root:
         from . import onboard_sync, onboarding
         root = Path(server.root)
         if onboarding.state(root).get("team"):
-            result = onboard_sync.sync(root, onboard_sync.connected(root, server.remote))
+            result = onboard_sync.sync(root, onboard_sync.knowledge_team(root, server.remote))
             return "\n" + (result or "Kept locally. Check this project's team before sharing.")
     if server.remote is None or _why_not_hosted(server, "note"):
         return ""
@@ -122,6 +128,34 @@ def call(server, name: str, args: Any) -> dict:
 
 def _dispatch(server, name: str, args: Any) -> dict:
     """Route checkout-only actions before considering the connected server."""
+    if name == "note" and isinstance(args, dict) and "project" in args:
+        from .projectcli import change_local
+        spec = args["project"]
+        if (set(args) != {"project"} or not isinstance(spec, dict) or spec.get("user_confirmed") is not True
+                or set(spec) - {"action", "path", "merge", "user_confirmed"}):
+            return _text(server, "Use project alone with an explicitly confirmed local change.", True)
+        try:
+            return _text(server, change_local(_root(server), spec.get("action"), spec.get("path"),
+                                              merge=spec.get("merge") is True))
+        except (ValueError, OSError, Unavailable) as exc:
+            return _text(server, str(exc), True)
+    if name in ("context", "note") and isinstance(args, dict) and "sync" in args:
+        from . import client, teamsync
+        import sqlite3
+        try:
+            if set(args) != {"sync"}:
+                return _text(server, "Use sync alone on the local MCP server.", True)
+            root = _root(server)
+            if name == "context":
+                text, data = teamsync.inspect_sync(root, args["sync"])
+                return _text(server, text, data=data)
+            if not server.settings.get("allow_team_sync", True):
+                return _text(server, "Team sync is off for this MCP server.", True)
+            return _text(server, teamsync.manage(root, args["sync"]))
+        except (ValueError, Unavailable) as exc:
+            return _text(server, str(exc), True)
+        except (OSError, sqlite3.Error, client.ApiError, KeyError):
+            return _text(server, "Teams sync unavailable. Check your login and project, then retry.", True)
     if name in ("create_pr", "update_pr") or (name == "note" and isinstance(args, dict) and "manage_prs" in args):
         from . import prmcp
         try:
@@ -148,12 +182,12 @@ def _call(server, name: str, args: Any) -> dict:
         from . import onboarding, statedir
         root = Path(server.root)
         try:
-            if server.remote is not None and args.get("where") != "local" and "work" not in args:
+            if (server.remote is not None or (server.settings.get("allow_team_sync", True) and onboarding.state(root).get("sharing"))) and args.get("where") != "local" and "work" not in args:
                 from . import onboard_sync
                 from time import monotonic
                 if monotonic() >= getattr(server, "knowledge_due", 0) or "knowledge" in args:
                     server.knowledge_due = monotonic() + 60
-                    result = onboard_sync.sync(root, onboard_sync.connected(root, server.remote))
+                    result = onboard_sync.sync(root, onboard_sync.knowledge_team(root, server.remote))
                     if result and server.stage:
                         server.stage._learnings = None
             if args.get("setup"):
@@ -199,7 +233,8 @@ def _call(server, name: str, args: Any) -> dict:
         import sqlite3
         try:
             text, data = worklog.handle(_root(server), server.client, name == "note", args["work"],
-                                        remote=server.remote if where != "local" else None)
+                                        remote=server.remote if where != "local" else None,
+                                        allow_sync=where != "local" and server.settings.get("allow_team_sync", True))
             if name == "note":
                 session = data["work"][0]
                 server.work_session = (str(_root(server).resolve()), session["id"]) if session["status"] == "open" else None

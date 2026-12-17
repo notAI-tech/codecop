@@ -30,10 +30,10 @@ def _target(command: str, cwd: Path) -> Path | None:
     if not words or Path(words[0]).name != "gh":
         return None
     args = words[1:]
-    if args[:1] in (["-R"], ["--repo"]):
-        args = args[2:]
-    elif args and args[0].startswith("--repo="):
-        args = args[1:]
+    # An explicit target can differ from this checkout. CodeCop only publishes to its own origin.
+    if any(a in ("--repo", "--head", "--hostname") or a.startswith(("-R", "-H", "--repo=", "--head=", "--hostname="))
+           for a in args):
+        return None
     if args[:2] != ["pr", "create"] or any(a in ("--help", "-h", "--dry-run") for a in args[2:]):
         return None
     cwd = cwd.resolve()
@@ -57,8 +57,10 @@ def guard() -> None:
         root = _target(payload["command"], cwd)
         if root is None:
             return
-        from .prprefs import enabled
-        if enabled(root):
+        from .prprefs import checkout, enabled
+        from .proofs.push import team_remote_name
+        repo = checkout(root)
+        if (repo / ".git").exists() and team_remote_name(repo) and enabled(repo):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": "CodeCop manages pull requests here. Use create_pr or codecop pr create "

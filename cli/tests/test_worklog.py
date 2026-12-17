@@ -2,7 +2,7 @@
 
 import pytest
 
-from codecop import mcpserver, mcptools, worklog
+from codecop import localprojects, mcpserver, mcptools, worklog
 
 
 @pytest.fixture
@@ -106,15 +106,15 @@ def test_project_sessions_and_pull_requests(server, monkeypatch):
     import json
     import subprocess
     from typer.testing import CliRunner
-    from codecop import onboarding, localview
+    from codecop import localview
     from codecop.cli import app
     root = server.root
     other = root.parent / "web"
     other.mkdir()
     isolated = root.parent / "isolated"
     isolated.mkdir()
-    onboarding.group([root, other], "store")
-    onboarding.update(isolated, project="store")
+    localprojects.group([root, other], "store")
+    localprojects.group([isolated], "store")
     for args in (["init", "-q", "-b", "feature/orders"], ["config", "user.name", "Dev"],
                  ["config", "user.email", "dev@example.test"], ["commit", "--allow-empty", "-m", "first"]):
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)

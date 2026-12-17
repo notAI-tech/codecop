@@ -11,7 +11,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from . import siblings
+from . import localprojects, siblings
 
 project_app = typer.Typer(help="Projects that hold several repositories: repositories, sibling tables, tables without a definition.",
                           no_args_is_help=True)
@@ -105,25 +105,58 @@ def repos(path: Path = typer.Argument(Path(".")), project: Optional[str] = typer
     _print(c.project_call("GET", _name(path.resolve(), project), "/repos", org=org), as_json)
 
 
+def change_local(root: Path, action: str, repo: str, *, merge=False, project=None) -> str:
+    root = root.resolve()
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("Specify a local checkout path.")
+    target = (root / Path(repo).expanduser()).resolve()
+    if action == "add":
+        if not target.is_dir() or target == root or root.is_relative_to(target):
+            raise ValueError("Choose another checkout directory.")
+        name = _name(root, project)
+        paths = localprojects.group([root, target], name, merge=merge)
+        return f"Local project {name} · " + ", ".join(p.name for p in paths) + ". Teams sharing unchanged."
+    if action == "remove":
+        localprojects.detach(root, target)
+        return f"{target.name} now has its own local project. Teams sharing unchanged."
+    raise ValueError("Choose add or remove.")
+
+
 @project_app.command("add-repo")
-def add_repo(repo: str = typer.Argument(..., help="A connected repository's name or owner/name, or a local PATH."),
-             path: Path = typer.Option(Path("."), "--path"), project: Optional[str] = typer.Option(None, "--project")) -> None:
-    """Place a repository in the project. A local PATH prints the codecop.toml lines to add instead."""
+def add_repo(repo: str, path: Path = typer.Option(Path("."), "--path"), project: Optional[str] = typer.Option(None, "--project"),
+             merge: bool = typer.Option(False, "--merge", help="Confirm combining both local projects."),
+             hosted: bool = typer.Option(False, "--hosted", help="Add a connected repository by name instead.")) -> None:
+    """Link a local checkout, relative to the selected project directory."""
     root = path.resolve()
-    if Path(repo).is_dir():
-        rel = Path(repo).resolve()
-        console.print(f'Add to codecop.toml of {root.name}:\n[project]\nrepos = ["{rel}"]', markup=False)
+    if hosted:
+        c, org = _login()
+        _print(c.project_call("POST", _name(root, project), "/repos", {"repo": repo}, org=org), False)
         return
-    c, org = _login()
-    _print(c.project_call("POST", _name(root, project), "/repos", {"repo": repo}, org=org), False)
+    while True:
+        try:
+            message = change_local(root, "add", repo, merge=merge, project=project)
+            console.print(message, markup=False)
+            return
+        except localprojects.MergeRequired as exc:
+            merge = typer.confirm(str(exc), default=False)
+            if not merge:
+                raise typer.Exit(1)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
 
 
 @project_app.command("remove-repo")
-def remove_repo(repo: str = typer.Argument(...), path: Path = typer.Option(Path("."), "--path"),
-                project: Optional[str] = typer.Option(None, "--project")) -> None:
-    """Move a repository back to a project of its own (nothing is deleted)."""
-    c, org = _login()
-    _print(c.project_call("DELETE", _name(path.resolve(), project), f"/repos/{repo}", org=org), False)
+def remove_repo(repo: str, path: Path = typer.Option(Path("."), "--path"), project: Optional[str] = typer.Option(None, "--project"),
+                hosted: bool = typer.Option(False, "--hosted", help="Remove a connected repository by name instead.")) -> None:
+    """Give a member its own project without deleting its history."""
+    if hosted:
+        c, org = _login()
+        _print(c.project_call("DELETE", _name(path.resolve(), project), f"/repos/{repo}", org=org), False)
+        return
+    try:
+        console.print(change_local(path, "remove", repo), markup=False)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @project_app.command("schema")

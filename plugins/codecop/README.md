@@ -23,8 +23,8 @@ The plugin provides the following in Claude Code and Codex.
   `request_review` on a draft pull request; answer what waits in the `inbox`; only Fixed and Shown are proof, Claimed is
   not, a trade-off never is a win; never spend without a budget from the user.
 
-- an optional [managed PR hook](../../docs/mcp.md#managed-github-pull-requests). Use `codecop pr preference on` in a
-  checkout to route agent-created GitHub PRs through CodeCop. In Codex, review and trust the plugin hook under
+- a [managed PR hook](../../docs/mcp.md#managed-github-pull-requests). Agent-created GitHub PRs use CodeCop
+  by default. Run `codecop pr preference off` to opt out for the checkout. In Codex, review and trust the plugin hook under
   `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
 
 In Claude Code, enter these commands inside the agent.

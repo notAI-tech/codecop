@@ -45,6 +45,7 @@ def login(server: Optional[str] = typer.Option(None, "--server", help="Server UR
     settings.update(server=url, org=org)
     api.save_settings(settings)
     console.print(f"Signed in as {granted['user']['email']}, organisation {org or '(none)'}. Token stored in {where}.")
+    console.print("Run codecop sync in a local project to choose repositories and data to share with Teams. Run codecop status to check sharing. History stays local unless you import it.")
     for line in granted.get("next") or []:
         console.print(str(line), markup=False, highlight=False)
 

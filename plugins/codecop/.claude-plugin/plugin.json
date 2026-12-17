@@ -2,7 +2,7 @@
   "name": "codecop",
   "description": "Give Claude Code project memory, checks for code changes and structured GitHub pull requests with evidence. Work locally or connect the team console.",
   "license": "MIT",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "privacyPolicyUrl": "https://app.codecop.dev/privacy",

@@ -20,6 +20,10 @@ class LocalNotes:
         from . import onboarding
         info = {} if personal else onboarding.state(root)
         self.team = {} if info.get("local") else info.get("team") or {}
+        if info.get("sharing"):
+            from . import teamsync
+            prefs = teamsync.active(root, "learnings")
+            self.team = teamsync.notes_team(prefs) if prefs else {}
         # Keep team data out of the pool offered when the user connects to a different organisation.
         self.repo = str(root.resolve())
         if self.team:
@@ -64,7 +68,7 @@ class LocalNotes:
                                      (self.repo, eid, doc))
             if not changed.rowcount:
                 return False
-            if self.team and local_only.get():
+            if local_only.get():
                 db.execute("""CREATE TABLE IF NOT EXISTS note_sync_revisions (
                     repo TEXT, id TEXT, revision TEXT, PRIMARY KEY (repo, id))""")
                 base = "local"

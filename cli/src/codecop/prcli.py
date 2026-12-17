@@ -114,7 +114,7 @@ def _check_pr(pr, repo, branch, base, head=None):
 
 
 def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", number: int | None = None,
-            draft: bool = False, push: bool = False, logs: bool = False, token: str = "",
+            draft: bool = False, push: bool = False, logs: bool = False, recordings: bool = False, token: str = "",
             behavior: list[dict] | None = None) -> dict:
     """Publish a same-repository PR. Never infer permission to push a branch."""
     from .archmap.change import pr_details
@@ -164,7 +164,8 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
         merge = change.git(root, "merge-base", base_sha, head, ok=True).strip()
         if not merge or merge == head:
             raise ValueError("Fetch origin and ensure the feature has commits beyond the base.")
-        doc, counts, files, labels = github.collect(root, base_sha, logs, attachments=not team)
+        doc, counts, files, labels = github.collect(
+            root, base_sha, logs and not team, attachments=recordings and not team, verify=True)
         ch = doc["change"]
         if ch["commit"] != head or ch["base"] != merge:
             raise ValueError("Checkout changed. Retry from the latest head.")
@@ -194,8 +195,7 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
             body = _body(f"## Summary\n\n{summary}", initial)
         if not team and files:
             _body(body if created else pr.get("body") or "", local("0" * 40), "" if created else summary)
-        if reviewing:
-            pr_review.ensure_current(root, base_sha, head, branch)
+        pr_review.ensure_current(root, base_sha, head, branch)
         if push:
             _push(root, head, branch)
         if created:
@@ -229,6 +229,7 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
         raise ValueError(str(exc)) from exc
     return dict(number=number, url=f"https://github.com/{repo}/pull/{number}", repo=repo, head=head,
                 created=created, body=body, warnings=warnings, investigation=investigation,
+                local_gaps=doc.get("local_gaps", []),
                 review_suggestions=doc.get("review_suggestions") or [])
 
 
@@ -245,6 +246,8 @@ def _run(as_json, **options):
         from .proofs import advice
         for hint in advice.lines(result):
             typer.echo(hint)
+        for gap in result.get("local_gaps", []):
+            typer.echo(gap)
         for warning in result["warnings"]:
             typer.echo(warning, err=True)
 
@@ -252,16 +255,18 @@ def _run(as_json, **options):
 @app.command()
 def create(title: str = typer.Option(...), summary: str = typer.Option(...), base: str = typer.Option(""),
            draft: bool = typer.Option(False), push: bool = typer.Option(False, "--push", help="Push HEAD to origin first."),
+           recordings: bool = typer.Option(False, "--recordings", help="Include reviewed local recordings and screenshots on GitHub."),
            logs: bool = typer.Option(False, "--logs", help="Include local proof logs on GitHub."),
            as_json: bool = typer.Option(False, "--json")):
-    """Open a GitHub PR. Local recordings are published on a separate evidence branch."""
-    _run(as_json, title=title, summary=summary, base=base, draft=draft, push=push, logs=logs)
+    """Review this change locally and open a GitHub PR. Attachments are opt-in."""
+    _run(as_json, title=title, summary=summary, base=base, draft=draft, push=push, logs=logs, recordings=recordings)
 
 
 @app.command()
 def update(number: int, summary: str = typer.Option("", help="Add a paragraph without replacing the author's text."),
            push: bool = typer.Option(False, "--push", help="Push HEAD to origin first."),
+           recordings: bool = typer.Option(False, "--recordings", help="Include reviewed local recordings and screenshots on GitHub."),
            logs: bool = typer.Option(False, "--logs", help="Include local proof logs on GitHub."),
            as_json: bool = typer.Option(False, "--json")):
     """Refresh the review section of an existing GitHub pull request."""
-    _run(as_json, number=number, summary=summary, push=push, logs=logs)
+    _run(as_json, number=number, summary=summary, push=push, logs=logs, recordings=recordings)

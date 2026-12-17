@@ -16,7 +16,7 @@ from pathlib import Path
 
 import typer
 
-from . import client as api, onboarding, workactivity, workevents
+from . import localprojects, client as api, onboarding, workactivity, workevents
 from .workrollup import DEFAULT_TAGS, rollup
 
 PHASES = ("investigate", "build", "test", "wait", "rework")
@@ -135,7 +135,7 @@ def _measure(db, repo, args, destination, now):
     return snapshot, observed, added
 
 
-def _update(db, repo: str, client: str, args: dict, destination: str, parent: dict | None = None) -> dict:
+def _update(db, repo: str, client: str, args: dict, destination: str, parent: dict | None = None, sharing=None) -> dict:
     args = dict(args)
     if "model" in args and not workactivity.valid_model(args["model"]):
         raise ValueError("Supply a model ID without spaces, credentials or prompts (100 characters maximum).")
@@ -192,6 +192,9 @@ def _update(db, repo: str, client: str, args: dict, destination: str, parent: di
         raise ValueError("Supply up to 20 pull request numbers for this repository.")
     row.update(updated=now, elapsed_seconds=now - row["started"], **git)
     db.execute("INSERT OR REPLACE INTO agent_work VALUES (?, ?, ?, ?)", (repo, row["id"], now, json.dumps(row)))
+    if sharing is not None and "id" not in args:
+        from .teamsync import bind
+        bind(db, repo, row, sharing)
     if destination and "id" not in args:
         db.execute("INSERT INTO work_target VALUES (?,?,?,0)", (repo, row["id"], destination))
     elif "finish" in args:
@@ -319,7 +322,7 @@ def _cache(db, destination, rows):
     db.commit()
 
 
-def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=False) -> tuple[str, dict]:
+def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=False, allow_sync=True) -> tuple[str, dict]:
     if not isinstance(value, dict if write else str):
         raise ValueError("Use note with a work object, or context with a work id or 'recent'.")
     repo = str(root.resolve())
@@ -328,6 +331,9 @@ def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=
         from .onboard_sync import connected
         team = connected(root, remote)
     destination = json.dumps([team[k] for k in ("server", "org", "project", "repo")]) if team else ""
+    from . import teamsync
+    sharing = teamsync.active(root, "work", remote) if not team and not offline and allow_sync else {}
+    shared = teamsync.flush(root, automatic=True, remote=remote) if sharing and not write else ""
     with onboarding.database() as db:
         db.execute("CREATE TABLE IF NOT EXISTS agent_work (repo TEXT, id TEXT, updated INTEGER, data TEXT, PRIMARY KEY(repo,id))")
         db.execute("CREATE TABLE IF NOT EXISTS work_target (repo TEXT, id TEXT, destination TEXT, pending INTEGER, PRIMARY KEY(repo,id))")
@@ -337,7 +343,7 @@ def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=
             key = value["resume"] if write else value.partition(":")[2]
             if not isinstance(key, str) or ((write or value != "project") and not re.fullmatch("[0-9a-f]{16}", key)):
                 raise ValueError("Use a 16-digit hexadecimal item id from context {work: 'project'}.")
-            sync = _sync(db, repo, team, destination, f"item:{key}" if key else "project") if team and not offline else ""
+            sync = _sync(db, repo, team, destination, f"item:{key}" if key else "project") if team and not offline else shared
             items = _items(db, root, team, key)
             if key and not items:
                 raise ValueError("Unknown work item for this project.")
@@ -345,8 +351,10 @@ def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=
                 return _describe(items, bool(key)) + ("\n" + sync if sync else ""), {"items": items}
             parent = items[0]
         if write:
-            rows = [_update(db, repo, client, value, destination, parent)]
-        sync = _sync(db, repo, team, destination, None if write else value) if team and not offline else ""
+            rows = [_update(db, repo, client, value, destination, parent, sharing or ({} if not allow_sync else None))]
+            if sharing and value.get("finish"):
+                shared = teamsync.flush(root, automatic=True, remote=remote)
+        sync = _sync(db, repo, team, destination, None if write else value) if team and not offline else shared
         if not write:
             cached = db.execute("SELECT data FROM work_cache WHERE destination=? AND (?='recent' OR id=?) "
                                 "ORDER BY updated DESC LIMIT 10", (destination, value, value)).fetchall()
@@ -363,19 +371,13 @@ def handle(root: Path, client: str, write: bool, value, remote=None, *, offline=
 
 
 def _items(db, root: Path, team: dict, key: str):
-    """Local projects require reciprocal membership. A console project uses its exact server, org and slug."""
+    """Local projects use the membership registry. A console project uses its exact server, org and slug."""
     args = []
     if team:
         scope = " AND ".join(f"json_extract(t.destination,'$[{i}]')=?" for i in range(3))
         args = [team[k] for k in ("server", "org", "project")]
     else:
-        here = str(root.resolve())
-        setup = onboarding.state(root)
-        args = [here]
-        for sibling in setup.get("siblings", []):
-            other = onboarding.state(Path(sibling))
-            if here in other.get("siblings", []) and other.get("project") == setup.get("project"):
-                args.append(sibling)
+        args = [str(p) for p in localprojects.members(root)]
         scope = "t.destination IS NULL AND a.repo IN (" + ",".join("?" for _ in args) + ")"
     query = ("SELECT a.repo, a.data, t.destination FROM agent_work a LEFT JOIN work_target t ON t.repo=a.repo AND t.id=a.id "
              f"WHERE {scope}")
@@ -435,7 +437,7 @@ def work_cmd(path: Path = typer.Argument(Path(".")), item: str = typer.Option(""
              as_json: bool = typer.Option(False, "--json")):
     """Show recent project work or one item's sessions, repositories, pull requests and reported tests."""
     try:
-        text, data = handle(path.resolve(), "", False, "item:" + item if item else "project", remote=None if local else True)
+        text, data = handle(path.resolve(), "", False, "item:" + item if item else "project", remote=None if local else True, allow_sync=not local)
     except (ValueError, OSError, sqlite3.Error) as exc:
         typer.echo(f"Cannot read work history. {exc}", err=True)
         raise typer.Exit(1)

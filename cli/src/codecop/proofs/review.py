@@ -56,6 +56,7 @@ def render(doc, *, compact=False, repo="", media=""):
         notes = (f"<!-- codecop:rules:{tip}:{ch['commit']} -->\n{notes}\n<!-- codecop:rules:end -->")
     result = outcomes.summarize(doc, compact=compact)
     attention, verification = result["attention"], result["verification"]
+    verification.extend(doc.get("local_gaps", []))
     rows = doc.get("scan_results") or []
     failures = [r for r in rows if not r.get("question")]
     if failures:

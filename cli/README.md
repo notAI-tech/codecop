@@ -9,6 +9,14 @@ codecop init --local --yes         # offline discovery and a static map, no ques
 codecop init --sibling ../worker   # include a related checkout
 ```
 
+Each checkout starts with its own local project. CodeCop asks before adding a repository it discovers.
+To link another checkout later, run `codecop project add-repo ../api` or ask your coding agent to add it.
+If it already belongs to another project, CodeCop asks before combining the two. Run `codecop status`
+from either checkout to see the members. Use `codecop project remove-repo ../api` to separate it again.
+
+For Teams, run `codecop login` and then `codecop sync` in the project. Pick what to share and confirm
+each checkout. New members and past activity stay local until you choose to share them.
+
 Setup asks about missing definitions, the product, table sizes and tenant ownership when relevant.
 Type `?` to defer a question. Rerun setup to pick up unanswered questions. Use `--no-map` to skip the architecture
 map or `--rebuild` to refresh it. The optional model pass shows estimated time and cost.
@@ -37,6 +45,13 @@ configured performance scan remains separate. These caches do not cache test res
 
 The local MCP architecture search can reuse cited paths from clean PR revisions. A coding agent can add
 a source-cited behavior note when analysis leaves a gap. See [the MCP workflow](../docs/mcp.md#pr-architecture-without-a-prior-scan).
+
+### Review a GitHub pull request locally
+
+Ask your agent to open a PR from a feature branch. With GitHub authentication and a GitHub origin,
+CodeCop checks the committed change and reports results and gaps without requiring setup or a CodeCop
+account. Updates reuse valid evidence and retry missing checks. Recordings and logs require separate
+approval. Use `codecop pr preference off` to opt out here or add `--global` for this machine.
 
 ### Investigate an unresolved UI calculation
 

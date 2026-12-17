@@ -1,10 +1,9 @@
 import json
-from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from codecop import agent, client, initcli, learnings, onboarding, siblings, statedir
+from codecop import localprojects, agent, client, initcli, learnings, onboarding, siblings, statedir
 from codecop.cli import app
 from codecop.mcpserver import Server
 from codecop.proofs import scope
@@ -65,7 +64,7 @@ def test_related_checkout(repo):
     (api / "db.sql").write_text("CREATE TABLE members(id int);")
     (repo / "read.py").write_text('query("SELECT * FROM members")')
     assert "members" in context(repo, setup=True)
-    run(repo, "--local", "--no-map", "--project", "shop", answers="../api\n?\n?\n?\ny\n")
+    run(repo, "--local", "--no-map", "--project", "shop", answers="../api\ny\n?\n?\n?\ny\n")
     assert siblings.paths_of(api, {}) == [repo]
     assert siblings.project_name(api) == "shop"
     assert "members" not in context(repo, setup=True)
@@ -145,16 +144,16 @@ def test_pr_preference_lifecycle(repo, monkeypatch):
     monkeypatch.setattr(initcli, "ask", lambda *args: None)
     monkeypatch.chdir(repo)
     run(repo, "--local", "--yes", "--no-map")
-    assert prprefs.effective(repo) == (None, "unset")
-    assert "agent-created PRs" in run(repo, "--local", "--no-map", answers="\n")
-    assert prprefs.effective(repo) == (True, "machine")
+    assert prprefs.effective(repo) == (True, "default")
+    assert prprefs.enabled(repo)
+    prprefs.set_preference(repo, True, machine=True)
     assert "agent-created PRs" not in run(repo, "--local", "--no-map")
     (repo / ".git").mkdir()
     subdir = repo / "src"
     subdir.mkdir()
     monkeypatch.chdir(subdir)
     for args, expected in [(["off"], (False, "checkout")), (["inherit"], (True, "machine")),
-                           (["off", "--global"], (False, "machine")), (["inherit", "--global"], (None, "unset"))]:
+                           (["off", "--global"], (False, "machine")), (["inherit", "--global"], (True, "default"))]:
         result = CliRunner().invoke(app, ["pr", "preference", *args])
         assert result.exit_code == 0, result.output
         assert prprefs.effective(repo) == expected
@@ -179,3 +178,63 @@ def test_team_pr_policy_checked_against_current_connection(repo, monkeypatch):
     row["pr_body"] = False
     assert onboarding.destination(repo, client.server_url(None)) == team
     assert prprefs.effective(repo) == (False, "checkout")
+
+
+def test_discovered_path_requires_positive_consent(repo):
+    api = repo.parent / "api"
+    api.mkdir()
+    (repo / "package.json").write_text(json.dumps({"dependencies": {"api": "file:../api"}}))
+    flags = ("--local", "--no-map")
+    run(repo, *flags, "--yes")
+    assert localprojects.members(repo) == [repo]
+    output = run(repo, *flags, answers="\n?\n?\n?\nn\n")
+    assert "package.json uses ../api. Add it to this project?" in output
+    assert localprojects.members(repo) == [repo]
+    run(repo, *flags, answers="y\n?\n?\n?\n")
+    assert localprojects.members(api) == [api, repo]
+
+
+def test_schema_path_alone_is_not_consent(repo):
+    api = repo.parent / "api"
+    api.mkdir()
+    (repo / "read.py").write_text('query("SELECT * FROM members")')
+    (repo / "package.json").write_text(json.dumps({"dependencies": {"api": "file:../api"}}))
+    output = run(repo, "--local", "--no-map", answers="../api\nn\n?\n?\n?\nn\n")
+    assert "Add api to this project?" in output
+    assert "package.json uses" not in output
+    assert localprojects.members(repo) == [repo]
+
+
+@pytest.mark.parametrize("has_worker", [False, True])
+def test_explicit_link_combines_existing_projects_only_after_confirmation(repo, has_worker, monkeypatch):
+    monkeypatch.setattr(initcli, "ask", lambda *args: None)
+    api, worker = repo.parent / "api", repo.parent / "worker"
+    api.mkdir()
+    worker.mkdir()
+    flags = ("--local", "--no-map")
+    run(api, *flags, "--yes", *(["--sibling", str(worker)] if has_worker else []))
+    original = [api, worker] if has_worker else [api]
+    assert localprojects.members(api) == original
+    add = (*flags, "--sibling", str(api))
+    result = CliRunner().invoke(app, ["init", str(repo), *add, "--yes"])
+    assert result.exit_code != 0 and "without --yes" in result.output
+    assert localprojects.members(repo) == [repo]
+    output = run(repo, *add, answers="\nn\n")
+    assert "Combine" in output and "Projects kept separate" in output
+    assert localprojects.members(repo) == [repo]
+    assert localprojects.members(api) == original
+    run(repo, *add, answers="y\n")
+    assert set(localprojects.members(repo)) == {repo, *original}
+    assert siblings.project_name(api) == repo.name
+
+
+def test_declining_one_merge_keeps_other_additions(repo):
+    api, sdk = repo.parent / "api", repo.parent / "sdk"
+    api.mkdir()
+    sdk.mkdir()
+    localprojects.group([sdk], "Platform")
+    (repo / "package.json").write_text(json.dumps({"dependencies": {"api": "file:../api", "sdk": "file:../sdk"}}))
+    output = run(repo, "--local", "--no-map", answers="y\ny\n?\n?\n?\nn\nn\n")
+    assert "Projects kept separate" in output
+    assert localprojects.members(repo) == [repo, api]
+    assert localprojects.members(sdk) == [sdk]

@@ -14,7 +14,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Column
 from rich.text import Text
 
-from . import agent, client, onboarding as setup, siblings, statedir
+from . import localprojects, agent, client, onboarding as setup, siblings, statedir
 from .workevents import setup_issue
 
 ui = Console(stderr=True, markup=False)
@@ -46,7 +46,8 @@ def progress_line():
 def init_cmd(path: Path = typer.Argument(Path("."), exists=True, file_okay=False),
              local: bool = typer.Option(False, "--local", help="Keep this checkout local even if signed in."),
              yes: bool = typer.Option(False, "--yes", "-y", help="No prompts, login, uploads or model calls."),
-             sibling: Optional[list[Path]] = typer.Option(None, "--sibling", exists=True, file_okay=False),
+             sibling: Optional[list[Path]] = typer.Option(None, "--sibling", exists=True, file_okay=False,
+                                                         help="Add a checkout to this project. Repeat for more repositories."),
              project: Optional[str] = typer.Option(None, "--project", help="Local project name."),
              no_map: bool = typer.Option(False, "--no-map", help="Skip architecture mapping."),
              rebuild: bool = typer.Option(False, "--rebuild", help="Refresh even a previously built map.")):
@@ -247,23 +248,50 @@ def group_areas(out, cfg, cap, seconds, calls):
     return stats["repos"] >= calls and stats["files"] > stats["unplaced"]
 
 
+def link(roots, name, yes):
+    merge = False
+    while True:
+        try:
+            return localprojects.group(roots, name, merge=merge)
+        except localprojects.MergeRequired as exc:
+            if yes:
+                raise typer.BadParameter(f"{exc} Run codecop init without --yes to confirm.") from exc
+            merge = typer.confirm(str(exc), default=False)
+            if not merge:
+                ui.print("Projects kept separate.")
+                roots = roots[:1]
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+
 def ask(root, result, roots):
     pending = setup.questions(root, result)
     if not pending:
         ui.print("No new questions.")
         return
-    ui.print("Enter accepts a suggestion. Type ? to defer any question.")
+    ui.print("Type ? to defer a text question.")
+    considered = set(roots)
     for index, q in enumerate(pending, 1):
+        if q["key"] == "related_repo":
+            path = (root / q["guess"]).resolve()
+            if path in considered or not path.is_dir():
+                continue
+            considered.add(path)
+            if typer.confirm(f"{index}/{len(pending)}  {q['text']}", default=False):
+                roots.append(path)
+            continue
         while True:
             answer = typer.prompt(f"{index}/{len(pending)}  {q['text']}", default=q.get("guess") or "?", show_default=True).strip()
             if answer in ("", "?"):
                 break
             try:
-                if q["key"] == "related_repo" or (q["key"] == "schema_source" and answer.lower() != "external"):
+                if q["key"] == "schema_source" and answer.lower() != "external":
                     path = (root / Path(answer).expanduser()).resolve()
                     if not path.is_dir() or path in roots:
                         raise ValueError("Enter a different checkout, external, or ?.")
-                    roots.append(path)
+                    considered.add(path)
+                    if typer.confirm(f"Add {path.name} to this project?", default=False):
+                        roots.append(path)
                 else:
                     setup.save(root, q, answer)
                 break
@@ -278,8 +306,9 @@ def run(root, local, yes, extras, project, no_map, rebuild):
     ui.print("CodeCop · " + root.name, style="bold cyan")
     cfg = load_config(root)
     team = {}
-    local = local or (yes and bool(setup.state(root).get("local")))
-    if not local:
+    saved = setup.state(root)
+    local = local or (yes and bool(saved.get("local")))
+    if not local and not saved.get("sharing"):
         url = client.server_url(None)
         if not yes and not client.load_token(url) and typer.confirm("Sign in to a CodeCop team?", default=False):
             try:
@@ -287,9 +316,18 @@ def run(root, local, yes, extras, project, no_map, rebuild):
             except typer.Exit:
                 ui.print("Continuing locally.")
         team = setup.destination(root, url)
-    setup.update(root, local=local, team=team)
-    ui.print(f"Team · {team['org']}/{team['project']}" if team else "Local · knowledge stays on this machine")
+    name = project or localprojects.name(root) or team.get("project") or siblings.project_name(root, cfg)
     roots = list(dict.fromkeys([root, *siblings.paths_of(root, cfg), *(p.resolve() for p in extras)]))
+    roots = link(roots, name, yes)
+    if local and saved.get("sharing"):
+        from .teamsync import disable_sharing
+        disable_sharing(root)
+    setup.update(root, local=local, team=team)
+    if setup.state(root).get("sharing"):
+        from .teamsync import status_text
+        ui.print(status_text(root))
+    else:
+        ui.print(f"Team · {team['org']}/{team['project']}" if team else "Local · knowledge stays on this machine")
     with ui.status("Discovering project"):
         result = discover(root, roots[1:])
     ui.print("✓ " + result["summary"], style="green")
@@ -302,12 +340,11 @@ def run(root, local, yes, extras, project, no_map, rebuild):
         from .onboard_sync import refresh
         ui.print(refresh(root, team))
     if not yes:
-        ask(root, result, roots)
-    name = project or team.get("project") or siblings.project_name(root, cfg)
-    try:
-        setup.group(roots, name)
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        selected = roots.copy()
+        ask(root, result, selected)
+        for addition in selected[len(roots):]:
+            if addition not in roots:
+                roots = link([root, addition], name, yes)
     try:
         learn_fixes(root, cfg, yes)
     except Exception as exc:
@@ -327,14 +364,6 @@ def run(root, local, yes, extras, project, no_map, rebuild):
             setup_issue(root, "architecture", "Architecture mapping was interrupted")
             ui.print(f"Architecture mapping interrupted ({str(exc)[:180]}). Your answers are saved. Retry with codecop init --rebuild.")
             raise typer.Exit(1)
-    if not yes:
-        from . import prprefs
-        if prprefs.effective(root)[0] is None:
-            ui.print("CodeCop can write PR descriptions. Local recordings are visible to repository readers. "
-                     "Connected PRs link to the console.")
-            manage = typer.confirm("Use CodeCop for agent-created PRs across this machine?", default=True)
-            prprefs.set_preference(root, manage, machine=True)
-            ui.print("Change this later with codecop pr preference on or off (add --global for all checkouts).")
     setup.update(root, ready=True)
     count = "1 repository" if len(roots) == 1 else f"{len(roots)} repositories"
     ui.print(f"✓ Ready · {name} · {count}", style="bold green")

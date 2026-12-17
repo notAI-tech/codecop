@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codecop"
-version = "0.5.0"
+version = "0.6.0"
 readme = "README.md"
 description = "Project memory, change verification and merge request evidence for coding agents."
 requires-python = ">=3.11"

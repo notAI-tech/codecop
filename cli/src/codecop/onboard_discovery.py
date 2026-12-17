@@ -160,11 +160,11 @@ def discover(root: Path, siblings: Sequence[Path] = ()) -> dict:
         examples = ", ".join(gaps[:3])
         questions.append({"key": "schema_source", "text": f"I found queries for {examples} but no definitions in this pass. "
                           "Which checkout defines them? Enter a path or 'external'.", "guess": ""})
-    if not gaps:
-        related = next(_dependencies(root, siblings), None)
-        if related:
-            filename, relative = related
-            questions.append({"key": "related_repo", "text": f"{filename} uses {relative}. Include this checkout? Enter its path or ? to skip.",
+    seen = set()
+    for filename, relative in _dependencies(root, siblings):
+        if relative not in seen:
+            seen.add(relative)
+            questions.append({"key": "related_repo", "text": f"{filename} uses {relative}. Add it to this project?",
                               "guess": relative})
     questions.append({"key": "product", "text": "What does this product do in one sentence?", "guess": _description(root)})
     facts = scope.mine(list(tables.values()), sites)

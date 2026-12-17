@@ -20,6 +20,7 @@ PAID = ("Spends money: without `confirm` nothing starts and the answer is a prev
 PR_OPTIONS = {
     "summary": _d(S, "Concise description for reviewers, up to 600 characters. On update, omit unless adding to the human summary."),
     "push": _d(B, "Push the current branch without force when authorized. Default false."),
+    "recordings": _d(B, "Upload reviewed local recordings and screenshots to GitHub only with explicit permission. Default false."),
     "logs": _d(B, "Include reviewed, redacted logs only at the developer's explicit request. Default false."),
 }
 
@@ -95,6 +96,7 @@ TOOLS: dict[str, dict] = {
                        "what to work on first, ranked by measured production load. Every figure names its source: "
                        "[production], [sandbox] a ratio on generated data, [claimed] not measured. " + VERDICTS,
         "props": {"files": _d(STRS, "Paths (files or directories) you are about to edit."), "tables": _d(STRS, "Table names."),
+                  "sync": _d({"enum": ["status", "preview"]}, "Use alone for Teams status or a local work history preview. No upload."),
                   "work": _d(S, "Work sessions: recent or session id. Across repositories: project or item:<id>."),
                   "setup": _d(B, "Show local project, discovery and unanswered setup questions."),
                   "architecture": _d(S, "Use 'overview' for areas, or find a route, table or function in the local architecture map."),
@@ -175,6 +177,20 @@ def props(name: str) -> dict:
         from .worklog import WRITE
         from .archmap.behavior import SCHEMA
         return {**WRITE_TOOL["inputSchema"]["properties"], "work": WRITE, "behavior": SCHEMA,
+                "project": _d({"type": "object", "additionalProperties": False,
+                               "required": ["action", "path", "user_confirmed"],
+                               "properties": {"action": {"enum": ["add", "remove"]}, "path": S,
+                                              "user_confirmed": B, "merge": B}},
+                              "Use alone to link or detach a local checkout after the user requests it. "
+                              "Ask before adding discovered repos. Set merge only after the user approves "
+                              "combining all listed members of both projects. Teams sharing stays unchanged."),
+                "sync": _d({"type": "object", "additionalProperties": False, "required": ["action", "user_confirmed"],
+                            "properties": {"action": {"enum": ["configure", "pause", "resume", "disable", "retry", "import"]},
+                                           "server": S, "org": S, "project": S, "user_confirmed": B,
+                                           "categories": {"type": "array", "items": {"enum": ["work", "testing", "learnings"]}},
+                                           "reports": STRS}},
+                           "Use alone only after explicit approval of Teams destination and categories. Check context sync status "
+                           "for server and org. Configure future sharing by project name. Import only approved IDs from context sync preview."),
                 "manage_prs": _d(B, "Use alone to save the developer's explicit machine-wide choice for managed GitHub PRs.")}
     return TOOLS[name]["props"]
 

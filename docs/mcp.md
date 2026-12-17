@@ -463,8 +463,9 @@ in the GitHub PR comment when it opens or updates a pull request. Use redacted t
 
 ## Managed GitHub pull requests
 
-The local `context` response shows how agents should open GitHub PRs. At setup, choose once for this machine
-using `note {"manage_prs":true}` or `note {"manage_prs":false}`, or run `codecop pr preference on --global`.
+CodeCop handles agent-created GitHub pull requests by default. You can start with the plugin, a GitHub
+origin and GitHub authentication. No CodeCop login, initial scan or `codecop init` is required.
+Run `codecop pr preference off --global` to opt out across this machine, or use `note {"manage_prs":false}`.
 Use `codecop pr preference off` to override the default here and `inherit` to remove that override.
 An enabled team policy takes precedence. Run `codecop pr preference` to check the effective choice.
 These choices control routing. The developer still decides when to publish and whether to push.
@@ -477,7 +478,14 @@ On the next push, `update_pr {"number":42}` refreshes the CodeCop section while 
 Set `push:true` only when authorized to push the branch. Never pass credentials to the tool.
 Check the returned URL and warnings. If creation succeeded but attaching evidence failed, retry with `update_pr`.
 
-Local evidence can include recordings on a separate GitHub branch accessible to repository readers.
+Creation and updates check the committed changes against the actual PR base. CodeCop reuses current results,
+checks loops and model call limits, tries eligible queries in a local sandbox and renders normal screen states
+when a render profile is available. It skips unsupported checks and reports gaps. The existing `[prove]`
+limits `ci_run_max` and `ci_sizes_max` bound the number of checks and query sizing runs. The verification
+pass makes no model calls. The separate UI investigation follows the existing agent settings.
+
+Local PRs default to a text report. After reviewing the files and obtaining explicit approval, use
+`recordings:true` or `--recordings` to upload media to a separate GitHub branch accessible to repository readers.
 Use redacted data. Logs require `logs:true` and should be included only after review and explicit consent.
 Connected projects send evidence to the console and include a link in the PR. When a checkout has a saved
 team, `--no-remote` or `[mcp] remote = false` blocks both PR tools. Restart MCP with console access or
@@ -529,9 +537,21 @@ fresh Codex session. If a teammate already added the guidance, you only need the
 
 ### Optional setup and work history
 
-The first local `context` call samples source files and offers setup once. No model or sandbox runs for discovery.
+The first local `context` call starts a local project in an unconfigured Git checkout, samples source files and offers setup once. No model or sandbox runs for discovery.
 `codecop init` offers login and asks a few questions. Type `?` to defer one. Supply a path relative to the repository
 when asked where a missing table is defined, or enter `external`. Add more checkouts with repeated `--sibling PATH`.
+
+Setup creates a local project named after the checkout by default. CodeCop asks before adding a suggested
+repository. Use `codecop project add-repo ../api` to link another checkout at any time. When it already
+belongs to a project, review the members before combining the projects. Noninteractive setup stops at this
+point. Use `project add-repo ../api --merge` only when you intend to combine both groups.
+Use `codecop project remove-repo ../api` to give it a separate project. For connected repositories use
+`--hosted` with the repository name. Local grouping never changes Teams settings.
+
+An agent can inspect the project with `context {setup:true}` and link a requested checkout with
+`note {project:{action:"add",path:"../api",user_confirmed:true}}`. Use `action:"remove"` to detach it.
+Only retry with `merge:true` after the user approves combining the listed projects.
+
 The static map covers the selected checkouts. `--local` keeps the checkout local. `--yes` skips prompts, model
 calls and setup uploads. A single confirmation approves the suggested model pass. Setup estimates the work left after
 cached answers and sets a limit from the high estimate and the minimum cost of starting a call. It honours both
@@ -552,6 +572,57 @@ The local MCP server supports these additional arguments on its existing tools.
 | `context {work:"<id>"}` | One session with phase durations and test outcomes |
 | `context {work:"project"}` | Recent work items across the project's repositories |
 | `context {work:"item:<item_id>"}` | One feature or bug across sessions, repositories and pull requests |
+
+#### Optional Teams sharing
+
+A Git provider connection is optional for work reports and project notes. Run these commands in the
+checkout you want to share. With a plugin-only installation, use `uvx codecop` in place of `codecop`.
+
+```sh
+codecop login
+codecop status
+codecop sync --preview --include work,testing,learnings
+codecop sync --project "Orders" --include work,testing,learnings
+```
+
+The first sync asks you to confirm the organisation, project and categories. It can create a project.
+Anyone with the appropriate team permissions can read shared records. Signing in alone imports nothing.
+Run `codecop sync` from an unconfigured member to choose repositories individually. The default is the
+existing Teams destination when unambiguous, otherwise the local project name. Conflicting destinations
+require an explicit choice. New members stay local until selected. Use `--project` and `--include` for
+one checkout. If this checkout already uses automatic repository sync,
+run `codecop init --local` to leave that mode first. Changing modes does not delete existing team records.
+
+| Selection | Shared data |
+|---|---|
+| `work` | Completed and blocked sessions, titles, agent, model, timing, turn counts, tags, branch, commit and PR numbers |
+| `testing` with `work` | Test counts and requests, scenarios, classified turn counts and event summaries |
+| `learnings` | Project notes and answers, with the existing conflict and privacy rules |
+
+Use `codecop sync --include work` to change the selection. Scan bundles, maps, proofs and recordings
+retain their separate upload controls. This flow excludes transcripts, raw hook events and the local Git user name.
+
+- `codecop sync --preview` shows eligible local history and pending work without uploading.
+- `codecop sync --history` offers existing reports and personal notes separately. Review labels and free text.
+  Use `--since YYYY-MM-DD` and/or `--until YYYY-MM-DD` for work beginning on those inclusive local dates.
+  Date filters skip historical notes. An imported continuation without a shared parent starts its own item.
+- `codecop sync --pause` stops transfers. New sessions started while paused remain local until explicitly imported.
+  Use `--resume` to resume the queue or `--disable` to stop sharing and cancel unsent work reports.
+  These actions leave already shared records on the console. Explicitly local MCP records stay private.
+- Run `codecop sync` again to retry. The local MCP server also retries queued work on subsequent work reads and
+  session completion. `codecop status` and the offline viewer show the destination and work queue.
+  A changed organisation, server or Git origin stops automatic uploads.
+
+For MCP, read `context {sync:"status"}` first. Get explicit developer approval for the destination,
+categories and any historical IDs before using `note`. Never infer approval from login. For example:
+
+```text
+note {sync:{action:"configure", server:"https://app.codecop.dev", org:"example", project:"Orders", categories:["work"], user_confirmed:true}}
+context {sync:"preview"}
+note {sync:{action:"import", server:"https://app.codecop.dev", org:"example", reports:["<approved session id>"], user_confirmed:true}}
+```
+
+The same action field accepts `pause`, `resume`, `retry` or `disable`. Importing historical learnings requires the CLI.
 
 #### Recording work
 
@@ -615,7 +686,7 @@ scenarios per session. Each has an origin (developer, agent or unknown) and resu
 A repeated scenario in a later session counts as another attempt. These are agent reports and carry no proof.
 Use short labels and never submit prompts, transcripts or secrets.
 
-Local history stays on this machine. Group checkouts with `codecop init --sibling PATH`. CodeCop records
+Local history stays on this machine unless explicitly imported. Group checkouts with `codecop init --sibling PATH`. CodeCop records
 the local Git name when available, plus the checkout branch and commit. A connected session is shared on
 completion, with its branch and commit when available. The console records the authenticated uploader.
 Offline uploads retry on the next work call to the same organisation, project and repository.
