@@ -372,6 +372,7 @@ class Raised:
         self.rd = rd
         self.out: list[dict] = []
         self.at: dict[tuple, dict] = {}        # (kind, file, line) -> candidate
+        self.occurrences: dict[tuple, int] = {}
 
     def add(self, check: str, path: str, line: int, fn, *, score: int, ask: str, evidence: str, about: str, tier: int = 2, **more) -> dict | None:
         key = (check, path, line)
@@ -390,11 +391,15 @@ class Raised:
             score += 1
         if fn is not None and rd.is_new(fn):
             score += 1
-        cid = check_id(check, path, name, about)
-        n = sum(1 for c in self.out if c["id"].startswith(cid))
-        c = {"id": cid if not n else f"{cid[:-2]}{n:02x}"[:14], "check": check, "file": path, "line": int(line), "where": f"{path}:{line}",
+        # Preserve the original identity for a single site. Count repeats before ranking
+        # so a different picker cannot move an answer from one call to another.
+        site = (check, path, name, about)
+        ordinal = self.occurrences.get(site, 0)
+        self.occurrences[site] = ordinal + 1
+        identity = (*site, ordinal) if ordinal else site
+        c = {"id": check_id(*identity), "check": check, "file": path, "line": int(line), "where": f"{path}:{line}",
              "symbol": name, "ask": ask, "why": WHY[check], "cost": COST[check], "evidence": evidence[:300], "score": int(score), "tier": tier,
-             "fingerprint": sha("check", check, " ".join(span.split()), about)[:16], "slot": sha("check-slot", check, path, name, about)[:16], **more}
+             "fingerprint": sha("check", check, " ".join(span.split()), about)[:16], "slot": sha("check-slot", *identity)[:16], **more}
         self.out.append(c)
         self.at[key] = c
         return c

@@ -97,7 +97,7 @@ def test_github_evidence_is_separate_and_repeatable(checkout, monkeypatch):
         assert verb in result.output
     assert len(remote.comments) == 2 and remote.comments[0]["body"] == "another comment"
     post = remote.comments[1]["body"]
-    assert github.MARKER in post and cicmd.MARKER in post and "Proof by state" in post
+    assert github.MARKER in post and cicmd.MARKER in post and "Proof by state" not in post and "2 unverified claims" in post
     assert f"/blob/{remote.previous}/{file['sha256']}.gif?raw=true" in post
     assert post.count("![") == 1 and "Claimed" in post
     assert sum(path == "git/commits" for _, path, _ in remote.calls) == 1
@@ -109,7 +109,9 @@ def test_github_evidence_is_separate_and_repeatable(checkout, monkeypatch):
     store.proof(root, doc["change"], item, "empty", basis="claimed", by="agent", evidence={"file": newer}, result="")
     assert invoke().exit_code == 0
     assert any(method == "PATCH" and path.startswith("git/refs/") for method, path, _ in remote.calls)
-    assert ".png?raw=true" in remote.comments[1]["body"]
+    body = remote.comments[1]["body"]
+    assert "More evidence (1)" in body and f"/{newer['sha256']}.png)" in body
+    assert body.count("![") == 1
 
 
 def test_unsafe_targets_and_tampering(checkout, monkeypatch):
@@ -184,7 +186,7 @@ def test_logic_with_no_attachments_on_normal_scan(checkout, monkeypatch):
     assert github.available(root, path.parent)
     result = CliRunner().invoke(cli.app, ["ci", "comment", "--file", str(path), "--pr", "7", "--repo", "acme/shop"])
     assert result.exit_code == 0, (result.output, result.exception)
-    assert "Show cart · touched" in remote.comments[1]["body"]
+    assert "Show cart · touched" not in remote.comments[1]["body"] and "scan summary" in remote.comments[1]["body"]
     assert not any(path.startswith("git/") for _, path, _ in remote.calls)
     results = logic.local_dir(root) / "results"
     results.mkdir(parents=True, exist_ok=True)
@@ -208,6 +210,6 @@ def test_one_comment_holds_review_recording_and_generated_logic(checkout, monkey
     logic.save(report, logic.local_dir(root) / "results" / f"{remote.head}.json")
     assert invoke().exit_code == 0
     post = remote.comments[1]["body"]
-    assert "1 verified problem open" in post and ".gif?raw=true" in post
+    assert "1 failed check" in post and ".gif?raw=true" in post
     assert "Shows all items → Filters removed items" in post and "web/Panel.tsx:3" in post
     assert "private execution details" not in post and len(remote.comments) == 2

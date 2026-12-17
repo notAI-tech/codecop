@@ -41,7 +41,31 @@ OUTCOMES = ("holds", "does_not_hold", "trade_off")
 FOUND = ("nothing", "fixed", "left")
 FOUND_WORDS = {"nothing": "nothing found", "fixed": "fixed", "left": "left"}
 # The evidence keys a proof record may carry besides `file` and `lines` (every surface keeps only these).
-EV_KEYS = ("ask", "verdict", "seconds", "under", "compared", "answer", "figures", "cross", "rerun", "limit", "sent", "run")
+EV_KEYS = ("ask", "verdict", "seconds", "under", "compared", "comparison", "answer", "figures", "cross", "rerun", "limit", "sent", "run")
+
+
+def clean_comparison(value) -> dict:
+    """Base and head SELECT measurements. Do not transfer statement text, data or plans."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key in ("rows_read_before", "rows_read_after", "rows_returned_before", "rows_returned_after"):
+        n = value.get(key)
+        if type(n) is int and 0 <= n < 2**64:
+            result[key] = n
+    if type(value.get("same_rows")) is bool:
+        result["same_rows"] = value["same_rows"]
+    return result
+
+
+def comparison_fields(rec: dict) -> dict:
+    """Only CodeCop's sandbox records can carry a query comparison."""
+    if (rec.get("type") == "proof" and rec.get("kind") == "query" and rec.get("state") in ("same rows", "reads no more")
+            and rec.get("by") == "codecop" and rec.get("basis") == "shown" and isinstance(rec.get("evidence"), dict)):
+        if comparison := clean_comparison(rec["evidence"].get("comparison")):
+            return {"comparison": comparison}
+    return {}
+
 
 # ---- statuses (per state, internal) and the words people read ------------------------------------------------------------
 
@@ -995,6 +1019,35 @@ def counts(items: list, own: list | None = None) -> dict:
             "blocked": sum(1 for it in items if it.get("counted") == "open" and any(p["status"] == "blocked" for p in it.get("proof") or [])),
             "states": len(states), "by_status": {s: sum(1 for p in states if p["status"] == s) for s in STATUSES},
             "agent": agent_counts(items, own), "strip": strip(items, own)}
+
+
+def review_outcomes(raw: dict, *, hosted=False, compared=0, tenant=0):
+    """Render only known counts, never arbitrary strings from a CI artifact."""
+    from collections import Counter
+    counts = Counter({k: n for k, n in raw.items() if type(n) is int and n > 0})
+
+    def _n(n, noun, plural=None):
+        return f"{n:,} {noun if n == 1 else plural or noun + 's'}"
+
+    alerts = []
+    for category, noun in (("failed", "failed check"), ("reported_problem", "reported problem"),
+                           ("blocked", "blocker"), ("trade_off", "trade-off"), ("stale", "stale result"),
+                           ("skipped", "skipped check"), ("approved", "approval without proof")):
+        if counts[category]:
+            alerts.append(_n(counts[category], noun, "approvals without proof" if category == "approved" else None))
+    evidence = []
+    if counts["ran"] > compared:
+        kind = "execution check" if hosted else "local execution check"
+        evidence.append(_n(counts["ran"] - compared, kind) + " passed")
+    if counts["inspected"]:
+        scope = " of tenant isolation" if tenant == counts["inspected"] and not hosted else ""
+        evidence.append(_n(counts["inspected"], "source inspection") + scope)
+    if counts["claimed"]:
+        evidence.append(_n(counts["claimed"], "unverified claim"))
+    absent = counts["missing"] + counts["not_checked"]
+    if absent:
+        evidence.append(_n(absent, "expectation") + " without evidence")
+    return alerts, evidence
 
 
 def count_line(c: dict) -> str:

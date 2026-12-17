@@ -299,6 +299,8 @@ def test_no_scan_local_tools_offer_the_local_next_step(tmp_path, monkeypatch):
         text = res["content"][0]["text"]
         assert "codecop login" not in text and "no-remote" not in text
         assert "codecop scan" in text or "what_to_prove" in text
+        if tool in ("context", "check_query"):
+            assert "Skip check_query" in text and "what_to_prove" in text
 
 
 def test_connected_capabilities_are_merged_once():
@@ -343,3 +345,16 @@ def test_codex_client_default_is_local_to_one_request(monkeypatch, client):
     assert server.handle(call)["result"]["chosen"] == "bedrock"
     monkeypatch.setenv("CODECOP_AGENT", "claude")
     assert server.handle(call)["result"]["chosen"] == "claude"
+
+
+def test_empty_proof_list_warns_about_unavailable_query_checks(tmp_path, monkeypatch):
+    from codecop import mcpserver, mcptools
+    server = mcpserver.Server(None, root=tmp_path)
+    doc = {"checks": [], "questions": {"rows": []}}
+    monkeypatch.setattr(mcptools.prooflist, "what_to_prove", lambda *args, **kwargs: doc)
+    monkeypatch.setattr(mcptools, "_logic_hint", lambda *_: "")
+    text, result = mcptools.what_to_prove(server, {})
+    assert "Skip check_query" in text and result is doc
+    server.remote = _Remote()
+    text, _ = mcptools.what_to_prove(server, {})
+    assert "Skip check_query" not in text

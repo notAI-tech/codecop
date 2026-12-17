@@ -289,6 +289,8 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
     from . import reach
     with reach.graphs_scope():      # one listing run: a call graph of the same files is built once (reach.py)
         found = IT.discover(root, ch, st, config)
+        from . import elements
+        ui = elements.inspect(root, ch)
         found["ctx"]["scratch"] = len(ch.get("scratch") or [])
         expected = _expected(root, ch, found, st, config)
         checks, meta = check_rows(root, ch, found, st, refine_agent, runner)
@@ -339,6 +341,18 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
         doc["review_suggestions"] = suggestions
     if not items:
         doc["said"] = ("No file changed against " + ch["base_ref"] + "." if not ch["files"] else nothing_line(cov))
+    if ui:
+        doc["ui_changes"] = ui
+    if store._HOME is None:
+        from ..archmap import behavior, progressive
+        try:
+            notes = behavior.current(root, ch["base"], ch["head"])
+            if notes:
+                doc["behavior"] = notes
+            if ui or notes:
+                progressive.snapshot(root, doc)
+        except (OSError, CH.ChangeError, ValueError):
+            doc["coverage"]["notes"].append("Could not reuse local PR architecture history.")
     return doc, {**found, "change": ch}, st, config
 
 

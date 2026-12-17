@@ -135,6 +135,17 @@
             "ask_path": {"type": "string"},
             "verdict": {"type": "object", "properties": {"state": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}}},
             "seconds": {"type": "number"},
+            "comparison": {
+              "type": "object", "additionalProperties": false,
+              "description": "Sandbox SELECT comparison from base to head. Equal counts alone do not establish equivalent results.",
+              "properties": {
+                "same_rows": {"type": "boolean"},
+                "rows_read_before": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                "rows_read_after": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                "rows_returned_before": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                "rows_returned_after": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+              }
+            },
             "compared": {"type": "integer", "minimum": 0, "description": "A measurement that found nothing better: how many other forms of the statement were measured against it. 0: none was, so the row reads Shown with the result \"Measured: nothing better found\"."},
             "under": {"type": "string", "description": "A new index: the statement it was measured under (file:line)."},
             "answer": {"type": "object", "additionalProperties": {"type": ["string", "number"]},

@@ -92,11 +92,14 @@ def what_to_prove(repo: Path, out: Path | None = None, *, ref: str = "", pr_numb
     paths = [f["path"] for f in doc.get("change", {}).get("files", []) if f.get("path")]
     places = {f["path"]: f["lines"] for f in doc["change"]["files"] if f.get("lines")}
     cases = history.regression_cases(Path(repo), out, paths, places=places)
+    from .archmap import behavior
+    cue = behavior.guidance(Path(repo), doc)
     cov = doc["coverage"]
     meta = doc.get("check_again") or {}
     checks = [row(it) for it in doc["items"] if it["kind"] != "check"]
     questions = [row(it) for it in doc["items"] if it["kind"] == "check"]
-    return {**({"review_incomplete": True} if meta.get("review_incomplete") else {}),
+    return {**({"behavior_guidance": cue} if cue else {}),
+            **({"review_incomplete": True} if meta.get("review_incomplete") else {}),
             **({"regression_cases": cases} if cases else {}), "how_to_answer": HOW if checks or questions else "", "checks": checks,
             "questions": {"rows": questions, "asked": len(questions), "possible": meta.get("of", 0), "picked": meta.get("words") or "",
                           "required": [rules.REQUIRED_LABELS[k] for k in meta.get("required") or [] if k in rules.REQUIRED_LABELS]},

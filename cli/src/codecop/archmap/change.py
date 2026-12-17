@@ -7,7 +7,7 @@
     write_back(map_path, record)     a merged change's "now" clauses become the map's record of those entry points
 
 What it reads, and what it never needs. Changed lines (`git diff -U0`), the call graph and entry points at base and head
-(discover.origins, the same pass `scan --changed-since` builds for its scope; kept per commit), so a change is read
+(discover.origins, the same pass `scan --changed-since` builds for its scope; kept by selected source blobs), so a change is read
 without the full map (`arch build` can take many minutes on a large repository). Entry points carry the map's ids
 (base.entry_id), so a logic change and `arch entry` speak of the same things. When a map is there (archmap.json) and an
 entry point's stored behaviour is still current at the base (its clauses' code hashes match the base's lines), its
@@ -47,7 +47,6 @@ import os
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
 from collections import deque
@@ -139,11 +138,11 @@ def lines_at(root: Path, sha: str | None, path: str, cache: dict | None = None) 
     return got
 
 
-def diff(root: Path, base: str, head: str | None) -> list[dict]:
+def diff(root: Path, base: str, head: str | None, *, paths=None) -> list[dict]:
     """The hunks of base..head (head None: the working tree): [{file, old_file, old: (a, b), new: (c, d), minus: [text],
     plus: [text]}]. A pure insertion's old range is the two lines around it, a pure deletion's new range likewise (as
     define.hunks), so the function around a deletion is a changed function."""
-    text = git(root, "diff", "-U0", "--no-color", "--no-ext-diff", "-M", base, *([head] if head else []), "--", ".")
+    text = git(root, "--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "-M", base, *([head] if head else []), "--", *(paths or ["."]))
     out: list[dict] = []
     old = new = ""
     cur = None
@@ -275,13 +274,12 @@ def mechanical_why(h: dict) -> str:
 
 # ---- the call graph at a commit ----------------------------------------------------------------------------------------
 
-def _build(dest: Path, repo: str) -> dict:
-    from ..discover import LANG_BY_EXT, list_files
+def _build(dest: Path, repo: str, files: list[str]) -> dict:
+    from ..discover import LANG_BY_EXT
     from ..discover import origins
     from ..discover.base import is_test_path
     from .base import ENTRY_KIND, entry_id
     from .model import Map
-    files = list_files(dest)
     by_lang: dict[str, list[str]] = {}
     for rel in files:
         lang = LANG_BY_EXT.get(os.path.splitext(rel)[1])
@@ -299,41 +297,6 @@ def _build(dest: Path, repo: str) -> dict:
         ents.append({"id": entry_id(m, d), "kind": ENTRY_KIND.get(e.kind, e.kind), "name": str(e.name), "file": e.file, "line": e.line,
                      "method": getattr(e, "method", None), "path": getattr(e, "path", None), "targets": [t.id for t in e.targets]})
     return {"languages": {k: len(v) for k, v in by_lang.items()}, "functions": fns, "entries": ents}
-
-
-def graph_at(root: Path, sha: str | None, cache: Path | None, repo: str = "") -> dict:
-    """The call graph and entry points of the repository at a commit (an archive of it; the checkout is not touched), or
-    of the working tree (sha None, never kept). Kept in `cache` by commit."""
-    repo = repo or Path(root).resolve().name
-    f = cache / "graphs" / f"{sha}.json" if (cache is not None and sha) else None
-    if f is not None and f.exists():
-        try:
-            return json.loads(f.read_text())
-        except ValueError:
-            pass
-    t0 = time.monotonic()
-    if sha is None:
-        doc = _build(Path(root), repo)
-    else:
-        tmp = Path(tempfile.mkdtemp(prefix="codecop-logic-"))
-        try:
-            dest = tmp / repo
-            dest.mkdir()
-            tar = tmp / "src.tar"
-            subprocess.run(["git", "-C", str(root), "archive", "--format=tar", "-o", str(tar), sha], check=True, capture_output=True)
-            with tarfile.open(tar) as t:
-                t.extractall(dest, filter="data")
-            tar.unlink()
-            subprocess.run(["git", "init", "-q", str(dest)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(dest), "add", "-A"], check=True, capture_output=True)
-            doc = _build(dest, repo)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-    doc["seconds"] = round(time.monotonic() - t0, 1)
-    if f is not None:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(doc))
-    return doc
 
 
 def _overlaps(a: int, b: int, ranges) -> bool:
@@ -652,7 +615,7 @@ def model_of(settings: dict) -> str:
 
 def compute(root: Path, base: str, head: str | None = None, *, cache: Path | None = None, config: dict | None = None,
             runner=None, use_model: bool = True, stated: str = "", stated_how: str = "", archmap: Path | None = None,
-            log=lambda s: None) -> dict:
+            log=lambda s: None, scope_files=()) -> dict:
     """The record of a change's logic (the `logic` part of its proof list). `base`, `head`: refs (head None: the working
     tree). `runner`: the model runner (tests); None with `use_model`: the default one when there is one. `stated`: the
     pull request's title and description (and the agent's statement) to compare with. `archmap`: a map file whose stored
@@ -679,20 +642,39 @@ def compute(root: Path, base: str, head: str | None = None, *, cache: Path | Non
     if unread:
         exts = sorted({os.path.splitext(p)[1] or p.rsplit("/", 1)[-1] for p in unread})
         rec["not_read"].append({"files": unread[:50], "count": len(unread), "why": "the call graph does not read " + ", ".join(exts) + " files"})
+    from .pr_signals import differences
+    cache_txt: dict = {}
+    rec["map"]["static_changes"] = differences(root, bsha, hsha, hunks, cache_txt)
     if n_logic < int(st["logic_lines"]):
         rec["why"] = (f"{n_logic} changed line{'s' if n_logic != 1 else ''} with a condition, call, return or raise in non-test code "
                       f"(a logic change needs {int(st['logic_lines'])})")
         rec["not_described"] = _not_described(hunks)
         rec["seconds"] = round(time.monotonic() - t0, 1)
         return rec
-    gb = graph_at(root, bsha, cache, repo)
-    gh = graph_at(root, hsha, cache, repo)
+    from .pr_graph import graph_at
+    from ..proofs import settings_of as proof_settings
+    hints = sorted(set(scope_files or ()))
+    limits = proof_settings(config)
+    gb = graph_at(root, bsha, cache, repo, rk, "old", hints, limits)
+    gh = graph_at(root, hsha, cache, repo, rk, "new", hints, limits)
+    rec["map"]["graph_scope"] = {"base": gb["scope"], "head": gh["scope"], "partial": True,
+                          "hints": _sha(json.dumps(hints))}
+    for side, graph in (("base", gb), ("head", gh)):
+        if omitted := graph["scope"]["omitted"]:
+            rec["not_read"].append({"files": [], "count": omitted, "why": f"{side} caller candidates over [prove] resolver limits"})
     cb, ch = changed_functions(gb, rk, "old"), changed_functions(gh, rk, "new")
     hb: dict = {}
     hh: dict = {}
     rb, rh = reach(gb, cb, int(st["depth"]), hb), reach(gh, ch, int(st["depth"]), hh)
     fnh = {f["id"]: f for f in gh["functions"]}
     fnb = {f["id"]: f for f in gb["functions"]}
+    if hsha and rh and cache == local_dir(root):
+        from . import progressive
+        callers = [(gh["entries"][i], [fnh[f] for f in ids]) for i, (_, ids, _) in rh.items() if ids]
+        try:
+            progressive.snapshot(root, {"change": {"commit": hsha, "base": bsha}}, callers=callers)
+        except OSError:
+            log("Could not save local caller history.")
     # entry points per changed function (head side, base for removed ones): one reaching very many is shared plumbing
     per_fn: dict[tuple, set] = {}
     for g, r, fm in ((gh, rh, fnh), (gb, rb, fnb)):
@@ -715,13 +697,13 @@ def compute(root: Path, base: str, head: str | None = None, *, cache: Path | Non
                                  "changed": mine | (cur or {}).get("changed", set())}
             else:
                 cur["changed"] |= mine
-    reached_ids = set(hh) | set(hb)
     no_entry = []
     for side, cs, g in (("new", ch, gh), ("old", cb, gb)):
         by_file: dict = {}
         for f in g["functions"]:
             by_file.setdefault(f["file"], []).append(f)
         for f in cs:
+            reached_ids = hh if side == "new" else hb
             if f["id"] in reached_ids:
                 continue
             enc = _enclosing(g, f, by_file) if f["inline"] else None
@@ -745,7 +727,6 @@ def compute(root: Path, base: str, head: str | None = None, *, cache: Path | Non
     chosen, rest = groups[:most], groups[most:]
     rec["more"] = len(rest)
     # the blocks of code: every changed function on both sides, each chosen path's functions on the head side
-    cache_txt: dict = {}
     blocks: dict[str, Block] = {}
 
     def add_block(side: str, f: dict) -> str:
@@ -1463,7 +1444,7 @@ def run_local(root: Path, base: str, head: str | None, *, config: dict | None = 
 
 
 def run_job(root: Path, out: Path, base: str, *, config: dict | None = None, runner=None, use_model: bool = True,
-            log=lambda s: None) -> dict:
+            log=lambda s: None, scope_files=()) -> dict:
     """`codecop ci logic`: the pull-request job's logic change, into <out>/logic.json. The title and description come from
     <out>/logic/pr.json (the job writes it); answers and graphs are kept under <out>/logic/ (a repository's state volume
     keeps them between pushes)."""
@@ -1482,7 +1463,7 @@ def run_job(root: Path, out: Path, base: str, *, config: dict | None = None, run
     mb = merge_base(root, base, "HEAD")
     stated, how = stated_text(str(pr.get("title") or ""), str(pr.get("body") or ""))
     rec = compute(root, mb, "HEAD", cache=out / "logic", config=config, runner=runner, use_model=use_model, stated=stated,
-                  stated_how=how, archmap=map_file(root, out), log=log)
+                  stated_how=how, archmap=map_file(root, out), log=log, scope_files=scope_files)
     rec["base_ref"] = base
     save(rec, out / FILE)
     return rec
@@ -1491,7 +1472,7 @@ def run_job(root: Path, out: Path, base: str, *, config: dict | None = None, run
 FILE = "logic.json"
 
 
-def pr_details(root: Path, base: str, head: str, scan_dir: Path | None = None) -> str:
+def pr_details(root: Path, base: str, head: str, scan_dir: Path | None = None, *, scope_files=(), include_touched=True) -> str:
     """Use only a clean analysis of both PR revisions. Missing analysis gets a deterministic reachability pass."""
     from ..assist import config_of
     from ..proofs.ci import logic_of
@@ -1502,14 +1483,17 @@ def pr_details(root: Path, base: str, head: str, scan_dir: Path | None = None) -
     if scan_dir:
         candidates.append(logic_of(scan_dir, head))
     current = [r for r in candidates if r and r.get("head") == head and r.get("base") == base and not r.get("dirty")]
+    hints = sorted(set(scope_files or ()))
+    current = [r for r in current if not (r.get("map") or {}).get("graph_scope") or
+               not hints or r["map"]["graph_scope"].get("hints") == _sha(json.dumps(hints))]
     if current:
         rec = max(current, key=lambda r: bool((r.get("model") or {}).get("read")))
     else:
-        rec = compute(root, base, head, cache=local_dir(root), config=cfg, use_model=False)
-    return _pr_logic(rec)
+        rec = compute(root, base, head, cache=local_dir(root), config=cfg, use_model=False, scope_files=hints)
+    return _pr_logic(rec, include_touched=include_touched)
 
 
-def _pr_logic(rec: dict) -> str:
+def _pr_logic(rec: dict, *, include_touched=True) -> str:
     """Only the grounded, changed clauses go into Markdown. No prompts, raw diffs or PR descriptions."""
     from ..learnings import clean_text, refuse_reason
 
@@ -1518,12 +1502,21 @@ def _pr_logic(rec: dict) -> str:
             return ""
         return clean_text(value, limit)[0]
 
-    if not rec.get("shown"):
+    signals = []
+    for signal in (rec.get("map") or {}).get("static_changes") or []:
+        if not isinstance(signal, dict):
+            continue
+        path = safe(signal.get("file"))
+        old, new = safe(signal.get("before")), safe(signal.get("after"))
+        a, b = signal.get("before_line"), signal.get("after_line")
+        if path and old and new and type(a) is int and type(b) is int:
+            signals.append(f"{old} → {new}  (base {path}:{a} → head {path}:{b})")
+    if not rec.get("shown") and not signals:
         return ""
     groups = list(rec.get("entry_points") or [])
     if rec.get("by_function"):
         groups.append(rec["by_function"])
-    lines = []
+    lines = signals[:3]
     for entry in groups:
         label = safe(entry.get("label"), 100)
         if not label:
@@ -1542,11 +1535,15 @@ def _pr_logic(rec: dict) -> str:
             clauses.append(f"  {words}  ({safe(cites[0], 120)})")
         if clauses:
             lines.extend([label, *clauses[:3]])
-        elif entry.get("status") == "not read":
+        elif include_touched and entry.get("status") == "not read":
             lines.append(f"{label} · touched  {safe(entry.get('at'), 120)}")
         if len(lines) >= 16:
             break
     if not lines:
         return ""
     caption = "Logic changes · generated from code" if (rec.get("model") or {}).get("read") else "Entry points touched · static analysis"
+    if signals:
+        caption = "Changed operations · static analysis" if not groups or not include_touched else "Changed operations and entry points"
+    if (rec.get("map") or {}).get("graph_scope"):
+        caption += " · partial caller graph"
     return f"<details><summary>{caption}</summary>\n\n```text\n" + "\n".join(lines[:16]) + "\n```\n\n</details>"

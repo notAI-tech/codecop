@@ -68,6 +68,8 @@ def _text(server, text: str, error: bool = False, data: Any = None) -> dict:
 
 # --- routing -----------------------------------------------------------------------------------------------------------
 
+QUERY_PREREQUISITE = ("Skip check_query until a local scan is available. Use what_to_prove and prove for changed queries "
+                      "and run focused tests separately. Do not report a query measurement without running it.")
 NO_SCAN = "No scan in this directory: a person runs `codecop scan` first."
 
 
@@ -158,9 +160,15 @@ def _call(server, name: str, args: Any) -> dict:
                 return _text(server, onboarding.context(root, explicit=True))
             if args.get("architecture"):
                 from .archmap.mcp import answers_for
-                answers = answers_for(root, statedir.default_out(root))
+                from .archmap import progressive
                 query = str(args["architecture"])
-                return _text(server, answers.overview() if query == "overview" else answers.find(query))
+                history = progressive.context(root, query)
+                try:
+                    answers = answers_for(root, statedir.default_out(root))
+                except FileNotFoundError:
+                    return _text(server, history or "No matching local architecture yet. Use what_to_prove on a change to learn cited paths.")
+                full = answers.overview() if query == "overview" else answers.find(query)
+                return _text(server, "\n".join(filter(None, [history, full])))
             if "knowledge" in args:
                 from . import learnmcp, agentfacts
                 st = agentfacts.Stage(statedir.default_out(root), root)
@@ -200,6 +208,18 @@ def _call(server, name: str, args: Any) -> dict:
         except (OSError, sqlite3.Error):
             return _text(server, "Work log unavailable. Check the local state directory and retry.", True)
         return _text(server, text, data=data)
+    if name == "note" and "behavior" in args:
+        if where == "hosted" or args.get("kind") != "logic" or set(args) != {"kind", "behavior"}:
+            return _text(server, "Use local note with only kind=logic and behavior.", True)
+        try:
+            from .archmap import behavior, change as logic_change
+            from .proofs import change as CH
+            root = _root(server)
+            base = logic_change.merge_base(root, CH.base_ref(root, None, _prove_base(root)), None)
+            behavior.submit(root, args["behavior"], base=base, by=f"agent:{server.client}")
+        except (ValueError, OSError, CH.ChangeError, logic_change.ChangeError, Unavailable) as exc:
+            return _text(server, str(exc), True)
+        return _text(server, "Saved agent-reported behavior for this change. Locations checked. This does not satisfy proof requirements.")
     if name == "note" and args.get("kind") == "logic":
         # the agent's optional statement of an entry point's logic change: kept beside this repository's state for the
         # change, compared by `codecop arch change`; never a learning, never sent to the console's notes
@@ -231,7 +251,7 @@ def _call(server, name: str, args: Any) -> dict:
             local_only.reset(flag)
     here = server.stage is None and where != "hosted" and not only_hosted
     if here and server.remote is None and name in ("scan", "check_query", "answer"):
-        return _text(server, NO_SCAN, True)
+        return _text(server, NO_SCAN + (" " + QUERY_PREREQUISITE if name == "check_query" else ""), True)
     if here and name == "note":
         # no scan here: the note goes to CodeCop's own store for this repository (its state dir), never the code. Connected
         # or not: what_to_prove and prove read their expected values from there, and the push carries them to the console
@@ -361,7 +381,9 @@ def what_to_prove(server, a: dict):
     if customer:
         smaller = "\n".join(filter(None, [smaller, "Review customer-facing messages before publishing", *customer]))
     from . import history
-    logic = _logic_hint(server)
+    logic = doc.get("behavior_guidance") or _logic_hint(server)
+    if server.stage is None and server.remote is None:
+        logic = "\n".join(filter(None, [logic, QUERY_PREREQUISITE]))
     scenarios = history.regression_prompt(doc.get("regression_cases") or [])
     warning = ("The optional agent review failed. Check the configured agent with `codecop doctor` and review the diff manually."
                if doc.get("review_incomplete") else "")
@@ -576,6 +598,8 @@ def _context_here(server, a: dict, connected: bool = False) -> str:
     root = _root(server)
     files, tables, limit = _list(a, "files"), _list(a, "tables"), int(a.get("limit") or 10)
     out = [NO_SCAN_CONTEXT_CONNECTED if connected else NO_SCAN_CONTEXT]
+    if not connected:
+        out.append(QUERY_PREREQUISITE)
     st = L.Store(root, statedir.out_dir(root, migrate=False))
     live = [e for e in st.entries() if e["status"] != "retired" and (e.get("source") or {}).get("rule") != "history"]
     state = st.state()

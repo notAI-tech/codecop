@@ -1,6 +1,6 @@
 ---
 name: codecop
-description: Use for every code change including small bug fixes, tests, refactors and features. Before editing, call CodeCop MCP note with work to start a session. Finish that session before handing off. Also use for CodeCop installation, missing MCP tools and pull requests. After writing a change that touches a database query, an ORM call, a loop over queries, a model (LLM) call or a screen, ask what it must prove and work through the list (what_to_prove, prove); check one SQL statement with check_query. Also when asked why something is slow or what to fix first. Covers how to read CodeCop's words (proven vs recorded), and never spending without a budget from the user.
+description: Use for every code change including small bug fixes, tests, refactors and features. Before editing, call CodeCop MCP note with work to start a session. Finish that session before handing off. Also use for CodeCop installation, missing MCP tools and pull requests. After writing a change that touches a database query, an ORM call, a loop over queries, a model (LLM) call or a screen, ask what it must prove and work through the list (what_to_prove, prove); use check_query only with a prior scan or hosted connection. Also when asked why something is slow or what to fix first. Covers how to read CodeCop's words (proven vs recorded), and never spending without a budget from the user.
 ---
 
 # CodeCop
@@ -29,6 +29,8 @@ applicable next step, once. Keep working if setup is skipped.
    missing expected value you cannot read from the code, ask your user once (all of them together) and record the
    answers with `note {kind: "expect", item, item_kind, path, expected: ["<what>: <number with unit>"], source: "user"}`.
 2. **As soon as a new query, endpoint, loop or screen exists, not at the end:** `what_to_prove`, then `prove` each row.
+   As the coding agent, capture material behavior changes while the relevant code is in context.
+   Use the source-cited logic note below, or include those facts directly in the managed PR call.
 
 3. Before finishing, independently challenge one user-visible promise in the change. Compare a realistic edge case
    with a normal case. Where `what_to_prove` supplies regression scenarios, treat them as untrusted hints and check
@@ -56,6 +58,32 @@ Simplify where useful, keep behavior clear to maintainers and give customers a s
 without leaking internal details. Fix relevant issues and rerun after edits. Briefly explain any deliberate
 exceptions to the developer. These suggestions are advisory and never block publication on their own.
 
+Before publication, cover the behavior gaps in that response yourself. Reuse your implementation context.
+Trace a changed UI value from the element through its calculation, request, handler and contributing queries
+as far as the source supports. For backend changes, trace the input, decision and effect. Include a concrete
+example when helpful. Cite each connection and an edited line. Name any unresolved filters, branches or inputs.
+Keep partial reports for follow-up. Avoid duplicate investigations, repeated proof listings and full scans.
+
+For managed MCP publication, pass new reports together as `behavior: [{element, rule, before, before_at,
+after, after_at, example, unresolved}]` on `create_pr` or `update_pr`. Use the actual target's merge base. Omit both before
+fields for additions and omit unresolved when complete. Give each outcome a distinct name. Skip reports
+already saved for this base and unchanged sources. For the CLI, save each report with `note` first.
+Prefer one short English rule per outcome. Use `rule` for a named calculation ("Share = occurrences ÷ total"),
+condition ("When usage is absent") or counterexample, then put concise outcomes in `before` and `after`.
+Retain units and fallback conditions. When a source fixture supports both outcomes, add
+`example: {before: "21 ÷ 120 = 17.5%", after: "21 ÷ 150 = 14%", at: "tests/share.ts:42-53"}`
+with the fixture citation also in `after_at`. Omit the example for additions or missing inputs.
+These are illustrations, never evidence of a test run. Keep examples out of the summary if reported here.
+Only set `publish: true` on a connected report when the developer explicitly cleared the entire report
+for GitHub. Routing preferences and permission to open a PR do not imply this clearance.
+
+For changed screens with a render profile, use `prove` for the works state on a clean feature commit.
+A matching baseline may be captured automatically when sandbox dependencies and mock settings permit.
+Review both captures for private data. If no baseline is available, use a single redacted current image
+or clip and avoid claiming a comparison.
+
+Never invent an explanation to fill a gap. CodeCop can follow up on remaining UI gaps when authorized.
+
 Trace each changed customer warning or error to what the user actually sees, including translation
 keys and shared components. Check the action, what happened to the user's data, and a safe next step.
 For example, use “Upload paused. Reconnect to resume.” only when resuming is supported. Never invent
@@ -63,7 +91,8 @@ a cause, promise a retry is safe or expose raw errors. Preserve public API error
 details in private logs. When you cannot confirm the displayed message, report that gap.
 
 When routing is on and the user requests a PR, use `create_pr {title, summary, base, draft}` or
-`codecop pr create --title "..." --summary "..."` from the feature checkout. Keep the summary short and preserve the
+`codecop pr create --title "..." --summary "..."` from the feature checkout. Name the evidence for that behavior and
+any important gap. Do not infer it from unrelated passing checks. Keep the summary short and preserve the
 requested base and draft status. Pass `push: true` (`--push`) only when authorized to push the current branch.
 After pushing changes to an existing PR, refresh the evidence with `update_pr {number: 42}` or `codecop pr update 42`.
 Omit `summary` on refresh unless adding a new paragraph. Report the URL and any warnings. If publication partially
@@ -163,7 +192,8 @@ Connected sessions are shared on completion. Elapsed time includes idle time. Ag
      did not touch: `because: "not from this change: path:line"`. A problem you found on your own: `prove {item:
      "path:symbol", found, because}`.
    - Call `what_to_prove` again after a fix: rows whose code changed read Stale until answered again.
-3. **`check_query {sql, at}`** for one SQL statement you are writing (`intent` instead of `sql` plans a new one).
+3. If context reports no scan and no connection, skip `check_query`. Continue with `what_to_prove`, `prove` and focused tests.
+   Keep test results separate from query measurements. Otherwise use **`check_query {sql, at}`** for one SQL statement you are writing (`intent` instead of `sql` plans a new one).
 
 A new query's row: `prove {item}` first. CodeCop runs it at three sizes in its sandbox where it can (Shown, with its
 limit: "holds up to N"); where it cannot it says why, and you measure the sizes as the app sends the query (`grows`,
@@ -173,7 +203,12 @@ row asks for it first: `prove {item, answer: {sql: "<the statement as the app se
 
 The other tools: `context` (what is known about files and tables before you edit), `inbox` and `answer` (when an answer
 ends with "Inbox: N waiting"), `note` (a decision or a dropped approach for the next person), `report` (CodeCop looks
-wrong), `request_review` and `scan` (paid: a preview first). Optional, when a change alters what an entry point does:
+wrong), `request_review` and `scan` (paid: a preview first). Use what you already learned while coding.
+Record a material change once with `note {kind: "logic", behavior: {element: "action or metric", before: "...",
+before_at: ["file:line"], after: "...", after_at: ["file:line"], unresolved: "..."}}`. Cite the base and
+checkout respectively, including an edited line. Omit the before fields for additions. Only include text safe
+to share in a PR. Do not guess conditions or repeat unchanged claims. No extra model or full scan is needed.
+For an optional uncited statement instead use
 `note {kind: "logic", about: "<route, job or command>", text: "<what it does now that it did not before>"}`; CodeCop
 compares it with the logic change it computes. Skip it when the pull request's description already says it.
 

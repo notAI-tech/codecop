@@ -655,7 +655,7 @@ def _screen(root, ch, it, states, found, st, config) -> list[dict]:
         why = "this repository has no render profile, so CodeCop cannot render the element itself yet"
         return [{"cannot": {"state": s, "why": why, "can_do": can + ["a render profile is built by a pull request check or the full repo scan's "
                                                                     "frontend part (paid; nothing is started here)"]}} for s in states]
-    got = _render(root, it, e, prof, config)
+    got = _render(root, it, e, prof, config, ch=ch if "works" in states else None)
     out = []
     for s in states:
         if s != "works" or "cannot" in got:
@@ -666,7 +666,7 @@ def _screen(root, ch, it, states, found, st, config) -> list[dict]:
     return out
 
 
-def _render(root: Path, it: dict, e: dict, prof: dict, config: dict) -> dict:
+def _render(root: Path, it: dict, e: dict, prof: dict, config: dict, *, ch=None) -> dict:
     """The element rendered in the render sandbox with the generic checks (uirender.run): {basis, outcome, result, evidence}
     or {cannot: why}. The target is the profile's that renders the element's file, or names the element."""
     import json
@@ -681,8 +681,9 @@ def _render(root: Path, it: dict, e: dict, prof: dict, config: dict) -> dict:
     out_dir = store._ready(root) / "render"
     tid = targets[0]["id"]
     try:
-        res = render(root, out_dir, prof, targets=[tid], elements=[{"id": it["id"], "target": tid, "tag": e.get("tag") or "", "label": e.get("label") or ""}],
-                     settings=flow.render_settings((config.get("kinds") or {}).get("ui")))
+        options = dict(targets=[tid], elements=[{"id": it["id"], "target": tid, "tag": e.get("tag") or "", "label": e.get("label") or ""}],
+                       settings=flow.render_settings((config.get("kinds") or {}).get("ui")))
+        res = render(root, out_dir, prof, **options)
     except Exception as ex:     # noqa: BLE001
         return {"cannot": f"the render sandbox did not run ({type(ex).__name__}: {str(ex)[:200]})"}
     if not res.get("ok"):
@@ -693,8 +694,12 @@ def _render(root: Path, it: dict, e: dict, prof: dict, config: dict) -> dict:
         return {"cannot": "the render wrote no result"}
     asked = next((a for a in doc.get("asked") or [] if a.get("id") == it["id"]), None) or {}
     if asked.get("state") == "fine":
-        shot = next((v["page_shot"] for v in doc.get("variants") or [] if v.get("loaded") and v.get("page_shot")), {})
-        ev = _screen_evidence(root, out_dir, [shot], (config.get("kinds") or {}).get("ui"))
+        from . import visuals
+        ui = (config.get("kinds") or {}).get("ui")
+        view = next((v for v in doc.get("variants") or [] if v.get("loaded") and v.get("page_shot")
+                     and (v.get("visible_keys") is None or asked.get("key") in v["visible_keys"])), {})
+        ev = _screen_evidence(root, out_dir, [view.get("page_shot") or {}], ui)
+        visuals.capture(root, ch, prof, options, res.get("setup") or {}, view, asked.get("key"), ev, ui)
         return {"basis": "shown", "result": f"rendered at {', '.join(str(w) for w in doc.get('widths') or [])} px; the generic checks found nothing", "evidence": ev}
     if asked.get("state") == "problem":
         el = next((x for x in doc.get("elements") or [] if x.get("key") == asked.get("key")), {})

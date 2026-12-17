@@ -118,6 +118,33 @@ def test_a_request_two_calls_down_in_a_loop(tmp_path):
     assert [(c["check"], c["where"]) for c in got] == [("per_item", "app/job.py:6")]
 
 
+def test_repeated_calls_have_distinct_stable_check_ids_and_slots(tmp_path):
+    path = "app/ping.py"
+    header = "import requests\n\ndef ping(url):\n"
+    call = "    requests.get(url)\n"
+
+    def identities(name, source):
+        root = repo(tmp_path / name, {path: "X = 1\n"}, {path: source})
+        calls = [c for c in checks(proofs.what_to_prove(root)) if c["check"] == "timeout"]
+        return [(c["id"], c["slot"]) for c in calls]
+
+    original = identities("repeated", header + call * 4)
+    assert len(original) == len({i for i, _ in original}) == len({s for _, s in original}) == 4
+    assert identities("shifted", "\n\n" + header + call * 4) == original
+    assert identities("single", header + call) == original[:1]
+
+
+def test_legacy_candidate_cache_is_invalidated_for_repeat_checks(tmp_path, monkeypatch):
+    root = repo(tmp_path, {"app/ping.py": "X = 1\n"}, {"app/ping.py": "X = 2\n"})
+    change = {"base": "HEAD"}
+    with monkeypatch.context() as old:
+        old.setattr(RF, "RAISE_VERSION", 9)
+        key = RF.change_key(root, change)
+        RF.cands_save(root, key, {"candidates": [{"id": "k_old"}] * 2})
+        assert RF.cands_cached(root, key)
+    assert RF.cands_cached(root, RF.change_key(root, change)) is None
+
+
 def test_an_outbound_call_without_a_limit_and_per_call_limits_without_a_deadline(tmp_path):
     root = repo(tmp_path, {"app/w.py": "async def step(c):\n    return 1\n", "app/ping.py": "X = 1\n"},
                 {"app/w.py": "async def step(c):\n    a = await c.post('/a', timeout=10)\n    b = await c.post('/b', timeout=10)\n    return a, b\n",

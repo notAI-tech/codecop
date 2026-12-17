@@ -167,7 +167,7 @@ def write_target(out_dir: Path, tmp: Path, tr: dict, wanted: list[dict], meta: d
             asked.append({"id": w["id"], "key": k, "state": e["state"], "reason": e["reason"]})
     variants = []
     for v in tr.get("variants") or []:
-        variants.append({**{k: v.get(k) for k in ("width", "theme", "theme_seen", "loaded", "elements", "status", "error", "steps")},
+        variants.append({**{k: v.get(k) for k in ("width", "theme", "theme_seen", "loaded", "visible_keys", "elements", "status", "error", "steps")},
                          "console_errors": (v.get("console_errors") or [])[:20], "network_failures": len(v.get("network_failures") or []),
                          "unmatched_requests": (v.get("unmatched_requests") or [])[:20],
                          "page_shot": art(v.get("page_shot") or "", "screenshot")})
@@ -197,7 +197,7 @@ def _audit(out_dir: Path, rec: dict) -> None:
 
 def render(root: Path, out_dir: Path, profile: dict, *, targets: list[str] | None = None, widths: list[int] | None = None,
            themes: list[str] | None = None, elements: list[dict] | None = None, probes: list[dict] | None = None,
-           settings: dict | None = None) -> dict:
+           settings: dict | None = None, _prepared: dict | None = None) -> dict:
     """Render the profile's targets (all, or the ids given) and run the generic checks at the widths and themes given
     (the product profile's; the settings' defaults when none). elements: [{id, target, tag?, role?, label?}] the caller
     wants a state for (the inventory); probes: [{id, target, code, width?, theme?}] the agent's scripts.
@@ -217,7 +217,7 @@ def render(root: Path, out_dir: Path, profile: dict, *, targets: list[str] | Non
         p.write_text(json.dumps(summary, indent=1))
         return summary
     with _LOCK:
-        prep = stage.prepare(Path(root), st, profile.get("app_dir") or "", audit=lambda r: _audit(out_dir, r))
+        prep = _prepared or stage.prepare(Path(root), st, profile.get("app_dir") or "", audit=lambda r: _audit(out_dir, r))
         summary = {"ok": prep.get("ok", False), "reason": prep.get("reason", ""), "detail": (prep.get("detail") or "")[-3000:],
                    "setup": {k: prep.get(k) for k in ("volume", "key", "manager", "installed", "files", "bytes", "left_out", "seconds",
                                                     "local_packages", "local_not_used", "missing_packages", "npmrc", "package_sources")},

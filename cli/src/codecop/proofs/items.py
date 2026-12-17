@@ -416,26 +416,32 @@ def _block_end(root: Path, file: str, line: int) -> int:
 _INVENTORIES: dict[tuple, dict] = {}      # the readers' inventory per tree state, in this process (an MCP server's many calls)
 
 
-def _inventory(root: Path, files: list[str], config: dict, build) -> dict:
-    """discover's inventory of `files`, built once per state of those files in this process: the key is each file's path,
-    size and modification time, and the settings; a copy is returned (the list's readers add to what they get)."""
+def _inventory(root: Path, files: list[str], config: dict, build, revision: str = "") -> dict:
+    """Reuse an unchanged file set in memory. Only clean revisions may also reuse the private disk cache.
+    Return a copy because readers annotate the inventory."""
     import copy
-    import json
+    from .. import filecache
+    from . import inventory_cache
+    if filecache.disabled() or (revision and not inventory_cache.clean(root, revision)):
+        return build()
     stats = []
-    for f in sorted(set(files)):
+    for f in dict.fromkeys(files):
         try:
             s = os.stat(Path(root) / f)
-            stats.append((f, s.st_size, s.st_mtime_ns))
+            stats.append((f, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
             stats.append((f, -1, 0))
     try:
-        key = (str(Path(root).resolve()), tuple(stats), json.dumps(config, sort_keys=True, default=str))
+        key = (str(Path(root).resolve()), revision, tuple(stats), filecache.digest(config))
     except (TypeError, ValueError):
         return build()
     if key not in _INVENTORIES:
         if len(_INVENTORIES) >= 4:
             _INVENTORIES.pop(next(iter(_INVENTORIES)))
-        _INVENTORIES[key] = build()
+        inv = inventory_cache.reuse(root, revision, key, build) if revision else build()
+        if inv.get("skipped_files") or (revision and not inventory_cache.clean(root, revision)):
+            return inv
+        _INVENTORIES[key] = inv
     return copy.deepcopy(_INVENTORIES[key])
 
 
@@ -475,7 +481,8 @@ def discover(root: Path, change: dict, st: dict, config: dict) -> dict:
             inv = _inventory(root, src + sqls + extra, config, lambda: run(
                 root, include=src + sqls + extra, exclude=cfg.get("exclude"), wrappers=cfg.get("wrappers"),
                 max_file_bytes=cfg.get("max_file_bytes"), default_engine=cfg.get("default_engine") or (config.get("scan") or {}).get("default_engine"),
-                settings=cfg, kinds=["llm"], kind_settings=config.get("kinds")))
+                settings=cfg, kinds=["llm"], kind_settings=config.get("kinds")),
+                revision=change.get("commit", "") if change.get("dirty") is False else "")
         except Exception as e:      # noqa: BLE001 -- said in coverage; the other readers still run
             inv = None
             notes.append(f"statements, loops and model calls not read: discovery stopped ({type(e).__name__}: {str(e)[:120]})")

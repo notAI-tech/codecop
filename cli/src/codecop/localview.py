@@ -7,7 +7,7 @@ import webbrowser
 
 import typer
 
-from . import history, learnings, onboarding, siblings, statedir, worklog
+from . import elementview, history, learnings, onboarding, siblings, statedir, worklog
 from .archmap import view
 from .onboard_discovery import discover
 from .proofs import store
@@ -40,7 +40,7 @@ def entry(title, meta, body="", link=""):
             + (f'<div>{esc(body)}</div>' if body else "") + link + '</article>')
 
 
-def build(root):
+def build(root, base=None):
     from .cli import load_config
     cfg = load_config(root)
     paths = siblings.paths_of(root, cfg)
@@ -99,6 +99,7 @@ def build(root):
 <header><strong>◩ CodeCop</strong> Local snapshot · {stamp}</header>
 <main><h1>{esc(name)}</h1><p>{esc(project['summary'])}</p>
 <p>Current checkout · <b>{esc(root.name)}</b> {esc(''.join(' / ' + p.name for p in paths))}</p>
+{elementview.build(root, folder, cfg, base)}
 <nav><h2>Architecture</h2>{links}</nav>
 <input type="search" aria-label="Filter records" placeholder="Search notes, questions, work and evidence" spellcheck="false">
 <p id="matches" role="status"></p>
@@ -131,9 +132,14 @@ search.oninput = () => {{
 
 
 def view_cmd(path: Path = typer.Argument(Path("."), exists=True, file_okay=False),
+             base: str | None = typer.Option(None, "--base", help="Compare UI changes against this ref."),
              no_open: bool = typer.Option(False, "--no-open", help="Print the file location without opening a browser.")):
     """Browse saved architecture, knowledge, questions, recent work and evidence offline."""
-    index = build(path.resolve())
+    from .proofs.change import ChangeError
+    try:
+        index = build(path.resolve(), base)
+    except ChangeError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--base") from exc
     typer.echo(index)
     if not no_open:
         webbrowser.open(index.as_uri())

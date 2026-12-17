@@ -63,6 +63,9 @@ def _record(rec: dict) -> dict:
     if rec.get("type") == "proof":
         ev = dict(rec.get("evidence") or {})
         ev.pop("ask_path", None)
+        ev.pop("comparison", None)
+        ev.pop("visual_comparison", None)  # validated pairs travel with the list
+        ev.update(store.rules.comparison_fields(rec))
         if isinstance(ev.get("file"), dict):
             f = ev["file"]
             ev["file"] = {"path": Path(str(f.get("path") or "")).name, "sha256": f.get("sha256"), "bytes": f.get("bytes")}
@@ -125,6 +128,8 @@ def payload(doc: dict, records: list[dict], *, repo: str, branch: str, pr_number
                      **({"expected": doc["expected"]} if (doc.get("expected") or {}).get("recorded") or (doc.get("expected") or {}).get("missing") else {}),
                      "check_again": {k: v for k, v in (doc.get("check_again") or {}).items()
                                      if k in ("picked_by", "words", "cost_usd", "seconds", "of", "fallback")},
+                     **({"behavior": doc["behavior"]} if doc.get("behavior") else {}),
+                     **({"ui_changes": doc["ui_changes"]} if doc.get("ui_changes") else {}),
                      # the change's logic (`codecop arch change`, archmap/change.py) when it was computed for this head
                      **({"logic": doc["logic"]} if isinstance(doc.get("logic"), dict) else {})},
             "records": [_record(r) for r in mine], **({"agent": agent} if agent else {}),
@@ -148,7 +153,16 @@ def push(client, org: str, root: Path, doc: dict, *, repo: str, branch: str, pr_
                 doc = {**doc, "logic": got}
         except Exception:   # noqa: BLE001 -- the list goes without it
             pass
+    if doc.get("ui_changes"):
+        from .element_images import locate
+        locate(root, doc["ui_changes"], doc["items"])
     body, local = payload(doc, store.load(root), repo=repo, branch=branch, pr_number=pr_number, agent=agent, expected=notes)
+    from . import visuals
+    pairs = [row for row in visuals.pairs(root, doc) if row["after"] in local]
+    if pairs:
+        body["list"]["visual_pairs"] = pairs
+        for row in pairs:
+            local[row["before"]] = store.folder(root) / "files" / (row["before"] + ".png")
     out = {"sent": {"items": len(body["list"]["items"]), "records": len(body["records"]), "expected_notes": len(notes)}, "files": [], "table": None}
     if dry_run:
         out["body"] = body

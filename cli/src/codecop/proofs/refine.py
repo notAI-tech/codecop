@@ -184,7 +184,7 @@ FILTER_PASS_USD = 0.50  # the first pass's cap on an ordinary change (it stops t
 FILTER_LARGE_USD = 1.50 # ... on a large one
 
 
-RAISE_VERSION = 9       # a change to how candidates are raised: cached candidate lists are not reused
+RAISE_VERSION = 10      # repeated calls now have independent check IDs and slots
 
 
 def change_key(root: Path, ch: dict) -> str:

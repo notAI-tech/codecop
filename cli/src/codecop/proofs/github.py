@@ -80,6 +80,9 @@ def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = Tru
             label = f"{item['kind'].title()} · {state} · {brief.local_verdict(proof)}"
             labels.setdefault(name, []).append(label)
     doc["scan_results"] = reproduced.collect(root, found["change"], files if attachments else None, labels)
+    if attachments:
+        from . import visuals
+        visuals.collect(root, doc, files, labels)
     return doc, counts, files, labels
 
 
@@ -101,34 +104,15 @@ def review_stats(doc, counts):
     return " · ".join(stats)
 
 
+def review_lead(doc, counts, *, compact=False):
+    from . import review
+    return review.render(doc, compact=compact).splitlines()
+
+
 def _body(repo, doc, counts, files, labels, commit):
-    head = doc["change"]["commit"]
-    lines = [MARKER, f"### CodeCop · local evidence for `{head[:12]}`", "",
-             review_stats(doc, counts)]
-    lines += reproduced.lines(doc.get("scan_results") or [])
-    from . import advice
-    suggestions = advice.lines(doc)
-    if suggestions:
-        lines += ["", "**Review suggestions**", "", "- " + suggestions[0]]
-        if len(suggestions) > 1:
-            lines += ["", f"<details><summary>Show {len(suggestions) - 1} more</summary>", "",
-                      *("- " + hint for hint in suggestions[1:]), "", "</details>"]
-    detail = brief.local_details(doc["items"], doc.get("own"))
-    if detail:
-        lines += ["", detail]
-    if files:
-        lines += ["", f"<details><summary>Recordings and attachments ({len(files)})</summary>", "",
-                  "Attachments marked Claimed were supplied by the author or agent."]
-    for name, data in files.items():
-        unique = list(dict.fromkeys(labels[name]))
-        label = " / ".join(unique[:3]) + (f" and {len(unique)-3} more" if len(unique) > 3 else "")
-        path = f"https://github.com/{repo}/blob/{commit}/{name}"
-        lines += ["", f"[{label}]({path}) · {Path(name).suffix[1:].upper()} · {len(data):,} bytes"]
-        if Path(name).suffix in IMAGES:
-            lines += ["", f"![{label}]({path}?raw=true)"]
-    if files:
-        lines += ["", "</details>"]
-    return "\n".join(lines)
+    from . import review, visuals
+    media = "\n".join(visuals.lines(repo, doc, files, labels, commit)).strip() if files and commit else ""
+    return MARKER + "\n### CodeCop review\n\n" + review.render(doc, repo=repo, media=media)
 
 
 def _upload(call, branch, files):
@@ -208,7 +192,8 @@ def section(root: Path, repo: str, number: int, token: str, base: str | None, lo
     merge = change.git(root, "merge-base", pr["base"]["sha"], ch["commit"], ok=True).strip()
     if not merge or merge != ch["base"]:
         raise ValueError("Fetch the pull request base and pass --base with the correct reference.")
-    logic = pr_details(root, ch["base"], ch["commit"], scan_dir)
+    from ..archmap.progressive import scope_files
+    logic = pr_details(root, ch["base"], ch["commit"], scan_dir, scope_files=scope_files(doc), include_touched=False)
     commit = _upload(call, branch, files) if files else None
     body = _body(repo, doc, counts, files, labels, commit)
     return body + ("\n\n" + logic if logic else "")

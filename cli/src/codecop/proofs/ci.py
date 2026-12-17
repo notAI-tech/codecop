@@ -117,7 +117,8 @@ def clean(rec, own: bool = False) -> dict | None:
     if (basis == "claimed") == (rec["by"] == "codecop"):
         return None                 # what CodeCop ran is never claimed; a recording someone made is never CodeCop's
     ev_in = rec.get("evidence") if isinstance(rec.get("evidence"), dict) else {}
-    ev = {k: ev_in[k] for k in EV_KEYS if isinstance(ev_in.get(k), (str, int, float, dict))}
+    ev = {k: ev_in[k] for k in EV_KEYS if k != "comparison" and isinstance(ev_in.get(k), (str, int, float, dict))}
+    ev.update(store.rules.comparison_fields(rec))
     f = ev_in.get("file") if isinstance(ev_in.get("file"), dict) else None
     if f and isinstance(f.get("sha256"), str):
         ev["file"] = {"path": Path(str(f.get("path") or "recording")).name[:200], "sha256": f["sha256"][:64], "bytes": int(f.get("bytes") or 0)}
@@ -154,6 +155,8 @@ def _public(rec: dict) -> dict:
     """A record as the artifact carries it: no path of this machine."""
     ev = dict(rec.get("evidence") or {})
     ev.pop("ask_path", None)
+    ev.pop("comparison", None)
+    ev.update(store.rules.comparison_fields(rec))
     if isinstance(ev.get("file"), dict):
         f = ev["file"]
         ev["file"] = {"path": Path(str(f.get("path") or "")).name, "sha256": f.get("sha256"), "bytes": f.get("bytes")}
@@ -207,6 +210,7 @@ def judge(items: list[dict], require: bool = False, *, came: set | None = None, 
     problem (fixed or left), for the comment. `came`: the ids of the records that arrived with the change (a done row is
     the agent's when every record it stands on arrived). `why`: {item id: reason} from this run."""
     came, why = came or set(), why or {}
+    from . import outcomes
     c = store.counts(items, own)
     done_rows = [it for it in items if it.get("counted") == "done"]
     from_change = sum(1 for it in done_rows if {p.get("record") for p in it.get("proof") or []} <= came and it.get("proof"))
@@ -218,6 +222,7 @@ def judge(items: list[dict], require: bool = False, *, came: set | None = None, 
     failed = bool(require and failing)
     from .brief import recorded_of      # the comment's count lines: screens recorded, query limits, approved rows
     return {**{k: c[k] for k in ("items", "of", "done", "approved", "open", "optional", "confirmed", "skipped")}, "agent": c["agent"], "strip": c["strip"],
+            "outcomes": outcomes.summarize({"items": items}, compact=True)["counts"],
             "recorded": recorded_of(items),
             "by": {"change": from_change, "codecop": len(done_rows) - from_change}, "rows": rows, "problems": problems, "trade_offs": trade,
             "coverage": coverage, "require": bool(require), "failed": failed,
@@ -362,6 +367,12 @@ def run(root: Path, out: Path, base: str | None = None, head: str | None = None,
         from . import coverage
         doc["items"], doc["coverage"] = items, coverage(found, items, st)
         summary = judge(items, False, came=came_ids, why=why, coverage=doc["coverage"]["line"].split(". ")[0] + ".", own=found["own"])
+        if widgets := (doc.get("ui_changes") or {}).get("elements"):
+            from collections import Counter
+            from .source_trace import sql_counts
+            summary["ui_sql"], summary["ui_partial"] = sql_counts(widgets)
+            summary["ui_linked"] = sum(bool(w.get("routes")) for w in widgets)
+            summary["ui_counts"] = dict(Counter(widget["kind"] for widget in widgets))
         summary["only_codecop_proof"] = strict
         summary["came"] = {"records": len(came_ids), "refused": got["refused"], "other_items": other, "file": got["file"]}
         # CodeCop's own records of an earlier push that still stand here: rows it did not have to run again

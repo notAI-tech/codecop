@@ -8,8 +8,8 @@ The local server also offers `create_pr` and `update_pr` for publishing from the
 | `what_to_prove` | `ref` or `pr_number`; default the working tree | One list per change in two parts. **Checks**: each changed screen, query, loop, model call or other code, with the states it must show and its `words`. **Questions** (the console's subtitle "Check again"): at most 5 pointed questions on the changed lines (`check`: Event loop, Pattern, Time limit, In a loop, Filters, Case, Long run, Security exception), each with `why`, `cost`, `answer_form`, `answer_with` (the `prove` call to fill in) and `source` ("From CodeCop's rules" or "Reworded by your agent"); the header says "2 asked of 9 possible · Picked by your agent · $0.26". A row tagged Optional cannot fail the pull-request check. One count line, in rows: "N of M done · A approved · K open", and "X problems fixed · Y left". No rows is a normal result: "Nothing to check in this change, which is fine", with one line of what was looked at. A write asks "touches only the rows it should" (an update, a delete) or "writes once, not per item" (an insert); a changed line that writes a value from the request into SQL text (`format!`, an f-string, a template string; the value traced to a request accessor, a handler's parameter or a local read from one; never a constant, a number parsed first, a name in a table position or a tagged `sql` template) is one row "value pasted into SQL: bind it", state "value bound, not pasted", which CodeCop reads again when run (Problem found while the value is still pasted); a new or changed query is always a normal row and "A new query's timings" applies to it whether or not CodeCop can read the statement: one it could not read whole (a builder or a template it could not follow) asks for the statement as the app sends it first (below), and when that cannot be had the agent measures the sizes and names what grows; a skipped one reads "Not measured: <reason>" (open under Required until a person approves it) and the pull-request comment names every new query not measured. Only a string that merely looks like SQL, not known to reach a database, may be Optional. A new or edited read carries its limit ask ("Holds up to", below); a row with a recorded load and a limit the code has carries `load`, the pair in one line. `expected`: the expected values recorded for the change's files, and at most 3 missing ones (below). |
 | `prove` | `item`; `state`; `answer` + `found` + `because`; `skip`; `approved` + `user_confirmed`; `file` (your own recording) | One of three things with a row. Answer it: `prove {item}` and CodeCop runs it (Shown, or Problem found; a new read at three sizes in its sandbox, below); a query row's statement as the app sends it, `answer: {sql}` (or `{sql: "", why}` when it cannot be had); a question's `answer` in its form (an unknown field is refused with the list, a missing one named), or a new query's sizes `{grows, statement: prepared\|literal, command, sizes: [{size, rows: {table: n}, data: generated\|fixture\|copy, runs, p50_ms, p95_ms, rows_returned, result_bytes, temp_bytes, plan}]}` from which CodeCop computes the limit: Claimed, or Problem found when the limit is below the expected value (CodeCop runs a pattern again on your two texts where it can: Shown or Problem found). On a check row you read instead of running: `answer: {ran: "no", at: "path:line"}` with `found` and `because`, recorded as "Read, not run: path:line" (a skip: done, never proven). Skip it: `skip` with the reason (it does not apply, or you could not run it): the row reads Skipped and counts as done, never as proven; a skipped Required answer reads Blocker recorded and stays open until a person approves it. Or your user's approval (only after asking): Approved, never proven. `found` (nothing, fixed, left) + `because` alone: what checking it led to, never proof; `item` may be `path:symbol` for a problem you found on your own. Answers the row's new words. |
 | `check_query` | `sql` and/or `at`, `candidates`; or `intent` / `spec` for a new query; `id` to read an ask again, `cancel`; `effort`, `wait_s` | Measures one SQL statement and your alternatives with a same-rows check; with `intent` and no `sql`, what you need to write a new query well (the earlier `plan_query`). See "check_query" below. |
-| `create_pr` | `title`, `summary`, optional `base`, `draft`, `push`, `logs` | Open a [managed GitHub pull request](#managed-github-pull-requests) from this checkout. |
-| `update_pr` | `number`, optional `summary`, `push`, `logs` | Refresh the managed PR description. Supplying a summary adds a paragraph. |
+| `create_pr` | `title`, `summary`, optional `base`, `draft`, `push`, `logs`, `behavior` | Open a [managed GitHub pull request](#managed-github-pull-requests) from this checkout. |
+| `update_pr` | `number`, optional `summary`, `push`, `logs`, `behavior` | Refresh the managed PR description. Supplying a summary adds a paragraph. |
 | `request_review` | `pr_number` (a draft is enough) or `ref` (a branch with no pull request); `id` to read it; `budget_usd`, `confirm` | A review of a change's lines on the server (a pull request's, or a branch's against the default branch): problems it can prove, questions in place of doubtful findings. Reading it gives the proof counts and each row without proof with its reason. Paid: a preview with the estimate first, started only with `confirm` and a budget. |
 | `context` | `files`, `tables` | Before editing: the notes about them, what went wrong there before (from the repository's fix history, with the fixes), the security exceptions recorded there (at most 3, confirmed first: "Known here: ..."), the expected values recorded for them and what the change adds with none (below), what earlier reviews said, the open problems there and the known table sizes, in one compact answer that says what it looked at. |
 | `inbox` | `files`, `pr_number`, `limit` | What waits for this caller: CodeCop's open checks and questions, the results of reviews it asked for, replies to its reports. Also says who the caller is. |
@@ -472,6 +472,7 @@ These choices control routing. The developer still decides when to publish and w
 From a clean feature branch with a GitHub origin, authenticate with `gh auth login` or configure GitHub
 credentials in the environment. Both tools publish immediately. For example, after pushing the branch, call
 `create_pr {"title":"Reject empty orders","summary":"Return 422 before writing an empty order.","draft":true}`.
+Both tools accept a `behavior` array of [source-cited reports](#pr-architecture-without-a-prior-scan).
 On the next push, `update_pr {"number":42}` refreshes the CodeCop section while preserving human text.
 Set `push:true` only when authorized to push the branch. Never pass credentials to the tool.
 Check the returned URL and warnings. If creation succeeded but attaching evidence failed, retry with `update_pr`.
@@ -946,3 +947,66 @@ sizes, CodeCop's agent at check time), no diff input, no writes in `check_query`
 The server speaks the MCP stdio transport with the `initialize` handshake (revisions 2024-11-05 to 2025-11-25); a client
 that probes `server/discover` first falls back to it. It is written without the `mcp` package to keep the CLI's
 dependencies small; `cli/tests/test_mcp.py` runs a stdio round trip and, where the official SDK is installed, its client.
+
+### PR architecture without a prior scan
+
+The active coding agent explains material changes first, using what it learned while implementing them.
+Before a PR creation or update, the local `what_to_prove` response groups missing source locations.
+Trace changed UI values to their inputs and queries, or a backend decision to its effects. Record each
+material outcome with a local `note` while coding or send the reports together when publishing.
+
+```json
+{
+  "kind": "logic",
+  "behavior": {
+    "element": "Events chart",
+    "rule": "Share = occurrences ÷ total",
+    "before": "Total counted only returned occurrences.",
+    "before_at": ["src/chart.ts:12"],
+    "after": "Use the full count unless absent or smaller than the returned sum.",
+    "after_at": ["src/chart.ts:15", "src/query.ts:29", "tests/share.ts:42-53"],
+    "example": {
+      "before": "21 ÷ 120 = 17.5%",
+      "after": "21 ÷ 150 = 14%",
+      "at": "tests/share.ts:42-53"
+    },
+    "unresolved": "The database variants were not exercised."
+  }
+}
+```
+
+For `create_pr` or `update_pr`, put just the inner object above in the `behavior` array. Give every
+report in the batch a distinct element or action name. CodeCop checks the batch against the target
+merge base and checkout before saving any of its notes. Leave out reports already current for that
+base. A partial report with `unresolved` stays eligible for follow-up without prompting the coding agent
+to repeat it. Omit that field for complete reports. Cite the widget line so repeated labels stay distinct.
+
+Use repository-relative references such as `src/chart.ts:12` or `src/chart.ts:12-18` in the merge base
+and checkout. Both endpoints must identify nonblank lines. Test sources can support a report, but at
+least one head citation must cover edited application code. Keep before and after text within 500
+characters each. Omit both before fields for an addition.
+Use `rule` (up to 120 characters) for the calculation, condition or triggering input. Without a worked
+example the table compares the two English outcomes directly. When a fixture supports both outcomes,
+supply `example` with values up to 80 characters each and `at` equal to one of the `after_at` references.
+Worked examples require both before and after behavior. Changes to the cited fixture invalidate the report.
+They describe expected results and do not establish that a test ran.
+
+A standalone PR shows selected reports and references to repository readers. A connected PR keeps reports
+in the console by default. Set `publish: true` only for reports the developer has explicitly cleared for
+GitHub. That permits the rule, example and limitations to appear in the connected PR, while source links
+remain private. Hosted CI refreshes the evidence summary and retains already published rules only when
+the GitHub base and head commits still match. After either changes, use `update_pr` to check the source
+references again. A hosted refresh never republishes agent prose from console records.
+Source checks validate locations and freshness.
+Agent statements cannot satisfy a proof. The uncited `kind: logic` text form is still available.
+
+The note is scoped to the repository, branch and merge base (detached checkouts use the head SHA).
+A different base or a change to a cited file requires a fresh note. Use the intended proof base before
+submitting. Recording reports and listing gaps use the active coding session without starting a model.
+CodeCop can investigate remaining UI gaps separately during managed PR publication when authorized.
+
+On a clean checkout, `context {"architecture":"overview"}` or a query such as
+`context {"architecture":"events"}` can read previously observed paths without an initial map build.
+The local history includes reachable ancestor commits whose cited files remain unchanged. It can
+therefore follow a normal merge or fast-forward. A squash, rebase, different clone or fresh hosted
+worker may need another analysis. Historical paths are navigation hints with partial coverage.

@@ -53,9 +53,9 @@ def test_create_refresh(remote):
     assert run.exit_code == 0, (run.output, run.exception)
     assert json.loads(run.stdout)["url"] == "https://github.com/acme/shop/pull/7"
     assert gh.pr["draft"] and gh.pr["base"] == "main" and gh.pr["head"] == "feature"
-    assert "Handle retries." in gh.body and "Proof by state" in gh.body and "/blob/" in gh.body
+    assert "Handle retries." in gh.body and "Proof by state" not in gh.body and "2 unverified claims" in gh.body and "/blob/" in gh.body
     assert "private-filename" not in gh.body and "private note" not in gh.body
-    gh.body = "My checklist\r\n" + gh.body.replace("Proof by state", "outdated") + "\r\nAfter.  "
+    gh.body = "My checklist\r\n" + gh.body.replace("2 unverified claims", "outdated") + "\r\nAfter.  "
     for _ in range(2):
         result = prcli.publish(root, number=7, summary="New note.")
         assert not result["created"] and not result["warnings"]
@@ -87,6 +87,7 @@ def test_connected(remote, monkeypatch):
     monkeypatch.setattr(prcli.proofs, "push", unavailable)
     assert prcli.publish(root, number=7)["warnings"]
     assert "/pulls?project=sales" in gh.body
+    assert "Evidence sync failed" in gh.body and "Review evidence in CodeCop" not in gh.body
 
 
 def test_protect_human_content_and_origin(remote):
@@ -195,7 +196,7 @@ def test_advice_from_diff_through_mcp_work_and_publication(remote):
     assert "Keep diagnostics" in before["content"][0]["text"]
     result = call(server, "create_pr", title="Alerts", summary="Show alerts")
     assert not result.get("isError"), result
-    assert "Review suggestions" in gh.body and "alerts.ts:2" in gh.body and "err.message" not in gh.body
+    assert "Customer impact" in gh.body and "alerts.ts:2" in gh.body and "err.message" not in gh.body
     review = result["structuredContent"]["review_suggestions"]
     assert [h["kind"] for h in review if h["category"] == "customer_message"] == ["internal_detail", "generic_message"]
     doc = github.collect(root, gh.base, False)[0]
@@ -231,14 +232,14 @@ def test_advice_is_visible_without_proofs_but_team_body_stays_compact():
     ]}
     local = github._body("a/b", doc, {}, {}, {}, None)
     team = prcli._team_review(doc, {}, "https://example.com/review")
-    assert "No proof recorded · 1 review suggestion" in local and "No proof recorded · 1 review suggestion" in team
-    assert "page.ts:11" in local and "<details>" not in local
+    assert "No checks recorded for this revision." in local and "No checks recorded for this revision." in team
+    assert "page.ts:11" in local and "<details><summary>Customer impact" in local
     assert "page.ts" not in team and "https://example.com/review" in team
     doc["review_suggestions"].append({"category": "simplify", "kind": "same", "file": "store.ts", "line": 17})
     local = github._body("a/b", doc, {"Shown": 1}, {}, {}, None)
-    assert "1 shown · 2 review suggestions" in local
+    assert "store.ts" not in local and "1 shown" not in local
     assert local.count("page.ts:11") == 1
-    assert local.index("page.ts:11") < local.index("<details>") < local.index("store.ts:17")
+    assert local.index("<details>") < local.index("page.ts:11")
 
 
 def test_nested_path_keeps_the_filename_and_validates_the_entire_path():
@@ -251,3 +252,202 @@ def test_nested_path_keeps_the_filename_and_validates_the_entire_path():
         hint["file"] = prefix + path
         output, = advice.lines({"review_suggestions": [hint]})
         assert "changed file:81" in output
+
+
+def test_source_reads_do_not_imply_behavior_was_exercised():
+    from codecop.proofs import github, rules
+    proof = dict(state=rules.TENANT_STATE, by="codecop", basis="read", status="shown")
+    doc = {"change": {"commit": "a" * 40}, "items": [dict(kind="query", proof=[proof])]}
+    counts = {"Shown": 1}
+    for body in (github._body("a/b", doc, counts, {}, {}, None), prcli._team_review(doc, counts, "https://example.org")):
+        assert "1 source inspection" in body and "execution check" not in body
+        assert "0 verified problems open" not in body
+    doc["items"][0]["proof"].append(dict(by="codecop", basis="shown", status="shown"))
+    doc["items"][0]["proof"].append(dict(status="not_checked"))
+    mixed = prcli._team_review(doc, {"Shown": 2, "Not checked": 1}, "https://example.org")
+    assert "1 local execution check passed" in mixed and "1 expectation without evidence" in mixed
+    proof["state"] = "private-state"
+    team = prcli._team_review(doc, counts, "https://example.org")
+    assert "private-state" not in team and "tenant isolation" not in team
+
+
+def test_late_blocker_is_visible_without_a_proof_dump():
+    from codecop.proofs import github
+    proof = [dict(status="not_checked", state="works") for _ in range(60)]
+    proof.append(dict(status="blocked", state="required"))
+    doc = {"change": {"commit": "a" * 40}, "items": [dict(kind="code", proof=proof)]}
+    body = github._body("a/b", doc, {"Not checked": 60, "Blocker recorded": 1}, {}, {}, None)
+    assert "1 blocker" in body.split("<details>")[0]
+    assert "60 expectations without evidence" in body and len(body) < 300
+
+
+@pytest.fixture
+def widgets(remote, monkeypatch):
+    """A committed change with two UI sites and one shared source."""
+    from codecop.archmap import change as logic
+    root, gh = remote
+    monkeypatch.delenv("CODECOP_LOGIC", raising=False)
+    monkeypatch.delenv("CODECOP_HOSTED", raising=False)
+    monkeypatch.setattr(logic, "get_runner", lambda _: pytest.fail("unexpected model setup"))
+    (root / "web/stats.tsx").write_text("""import { counts } from './counts';
+export function Stats({data}) {
+  const value = counts(data);
+  return <>
+    <Metric label="People" value={value.people}/>
+    <Metric label="Visits" value={value.visits}/>
+  </>;
+}""")
+    (root / "web/counts.ts").write_text("export const counts = data => ({people:data.users.length, visits:data.events.length});")
+    change.git(root, "add", "web")
+    change.git(root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "metrics")
+    gh.head = change.sha_of(root, "HEAD")
+    return root, gh
+
+
+PEOPLE = dict(element="People", after="Counts every returned user.", after_at=["web/stats.tsx:5", "web/counts.ts:1"])
+VISITS = dict(element="Visits", after="Counts all returned events.", after_at=["web/stats.tsx:6", "web/counts.ts:1"])
+
+
+def test_inline_coding_agent_reports_and_refresh_without_runner(widgets, tmp_path):
+    from codecop import prmcp, mcpserver, mcpschema, elementview
+    root, gh = widgets
+    server = mcpserver.Server(None, root=root)
+    for name in ("create_pr", "update_pr"):
+        assert mcpschema.props(name)["behavior"]["items"]["required"] == ["after", "after_at"]
+    (root / "selfcheck.txt").write_text("local scratch evidence")
+    args = dict(title="Report", summary="Add metrics.", behavior=[PEOPLE, VISITS])
+    _, data = prmcp.run(server, "create_pr", args)
+    assert data["investigation"]["covered_by_notes"] == 2
+    assert data["investigation"]["calls"] == 0
+    assert PEOPLE["after"] in gh.body and VISITS["after"] in gh.body
+    _, data = prmcp.run(server, "update_pr", dict(number=7))
+    assert data["investigation"]["calls"] == 0 and gh.body.count(PEOPLE["after"]) == 1
+    elementview.build(root, tmp_path, {}, gh.base)
+    assert PEOPLE["after"] in (tmp_path / "ui.html").read_text()
+
+
+def test_unanswered_widget_only_checked_once_and_reused(widgets, monkeypatch):
+    from codecop import agent
+    from codecop.archmap import change as logic
+    root, gh = widgets
+    phases = []
+
+    class Runner:
+        def billing_mode(self):
+            return "plan"
+
+        def run(self, prompt, schema, cwd, **kwargs):
+            phases.append(next(iter(schema["properties"])))
+            if "approved" in schema["properties"]:
+                return agent.AgentResult({"approved": [0]}, cost_usd=0.01)
+            row, = json.loads(prompt.splitlines()[-1])["elements"]
+            assert row["line"] == 6
+            proposal = dict(element=row["id"], claim="Event rows include repeats.", at=VISITS["after_at"],
+                            unresolved="Runtime filters")
+            return agent.AgentResult({"proposals": [proposal]}, cost_usd=0.01)
+
+    monkeypatch.setattr(logic, "get_runner", lambda _: (Runner(), ""))
+    data = prcli.publish(root, title="Report", summary="Add metrics.", behavior=[PEOPLE])
+    assert data["investigation"]["calls"] == 2, data
+    assert phases == ["proposals", "approved"]
+    for text in (gh.pr["body"], gh.body):
+        assert text.count("Event rows include repeats.") == 1
+        assert PEOPLE["after"] in text and "Runtime filters" in text
+    monkeypatch.setattr(logic, "get_runner", lambda _: pytest.fail("cache hit must not resolve a runner"))
+    data = prcli.publish(root, number=7)
+    assert data["investigation"]["cached"] == 2 and "Event rows include repeats." in gh.body
+
+
+def test_no_publish_on_invalid_inline_citations(widgets):
+    root, gh = widgets
+    with pytest.raises(ValueError):
+        prcli.publish(root, title="Report", summary="Add metrics.", behavior=[dict(PEOPLE, after_at=["web/stats.tsx:999"])])
+    assert gh.pr is None
+
+
+def test_review_checkout_change_aborts_before_writes(widgets, monkeypatch):
+    from codecop.archmap import investigation_cli
+    root, gh = widgets
+
+    def moved(*args):
+        (root / "web/stats.tsx").write_text("changed during review")
+        return dict(gaps=[], proposals=[])
+
+    monkeypatch.setattr(investigation_cli, "automatic", moved)
+    with pytest.raises(ValueError, match="Checkout changed"):
+        prcli.publish(root, title="Report", summary="Add metrics.")
+    assert gh.pr is None
+
+
+def test_disabled_fallback_preserves_agent_note(widgets, monkeypatch):
+    root, gh = widgets
+    monkeypatch.setenv("CODECOP_LOGIC", "off")
+    data = prcli.publish(root, title="Report", summary="Add metrics.", behavior=[PEOPLE])
+    assert PEOPLE["after"] in gh.body and "disabled" in " ".join(data["warnings"])
+    assert data["investigation"]["calls"] == 0
+
+
+def test_connected_review_keeps_claims_in_console(widgets, monkeypatch):
+    root, gh = widgets
+    onboarding.update(root, local=False, team=dict(repo="acme/shop", org="acme", project="sales", server="https://example.org"))
+    monkeypatch.setattr(client, "load_token", lambda server: "org-token")
+    monkeypatch.setenv("CODECOP_SERVER", "https://example.org")
+    monkeypatch.setattr(client, "load_settings", lambda: {"org": "acme"})
+    received = []
+
+    def push(c, org, path, doc, **kwargs):
+        received.extend(doc["behavior"])
+        return {"files": [], "table": {"id": 99}}
+
+    monkeypatch.setattr(prcli.proofs, "push", push)
+    prcli.publish(root, title="Report", summary="Add metrics.", behavior=[PEOPLE, VISITS])
+    assert received == [PEOPLE, VISITS]
+    assert "Agent-reported behavior (2)" in gh.body
+    assert PEOPLE["after"] not in gh.body and "web/counts.ts" not in gh.body
+    assert "codecop:rules:" not in gh.body
+    prcli.publish(root, number=7, behavior=[dict(PEOPLE, publish=True)])
+    assert f"<!-- codecop:rules:{gh.base}:{gh.head} -->" in gh.body
+    assert PEOPLE["after"] in gh.body and VISITS["after"] not in gh.body
+    assert "web/counts.ts" not in gh.body
+
+
+def test_rule_and_evidence_survive_refresh_with_human_summary(remote):
+    root, gh = remote
+    note = dict(rule="Retry availability", before="Always enabled.", after="Disabled while fetching.",
+                before_at=["web/Panel.tsx:6"], after_at=["web/Panel.tsx:7"],
+                example=dict(before="Fetching → enabled", after="Fetching → disabled", at="web/Panel.tsx:7"))
+    prcli.publish(root, title="Retry", summary="Handle retries.", behavior=[note])
+    first = gh.body
+    assert "| Rule | Before | After |" in first and "Fetching → disabled" in first
+    assert f"/blob/{gh.head}/web/Panel.tsx#L7" in first and f"/blob/{gh.base}/web/Panel.tsx#L6" in first
+    assert "expectations without evidence" in first and "Proof by state" not in first
+    prcli.publish(root, number=7)
+    assert gh.body == first
+
+
+def test_trace_groups_dynamic_routes_and_bounds_verification_gaps():
+    from codecop.proofs import github
+    path = "/api/websites/[websiteId]/event-data"
+    widgets = [dict(label=name, kind="metric", status="changed", routes=[path]) for name in ("People", "Events")]
+    notes = [dict(after=f"Counts {name}", after_at=["src/file.ts:4"], unresolved=f"Check {name}")
+             for name in ("People", "Events")]
+    doc = dict(change=dict(commit="a" * 40), items=[], ui_changes=dict(elements=widgets), behavior=notes)
+    body = github._body("acme/shop", doc, {}, {}, {}, None)
+    assert body.count(path) == 1 and "People, Events →" in body
+    assert "Check People" in body.split("<details>")[0] and "Check Events" in body.split("<details>")[1]
+    team = prcli._team_review(doc, {}, "https://example.org")
+    assert path not in team and "People" not in team
+
+
+def test_query_mismatch_and_repaired_findings_are_distinguished():
+    from codecop.proofs import github
+    doc = dict(change=dict(commit="a" * 40), items=[], scan_results=[
+        dict(where="app.py:4", title="Reversed totals", method="Package test", repair_verified=True)])
+    body = github._body("acme/shop", doc, {}, {}, {}, None)
+    assert "1 repair verified" in body and "Needs attention" not in body
+    failed = dict(by="codecop", basis="shown", status="not_shown", state="same rows",
+                  evidence=dict(comparison=dict(same_rows=False, rows_returned_before=4, rows_returned_after=2)))
+    doc["items"] = [dict(kind="query", proof=[failed])]
+    body = github._body("acme/shop", doc, {}, {}, {}, None)
+    assert body.count("Needs attention") == 1 and "Returned rows 4 → 2" in body
+    assert "Returned rows" not in prcli._team_review(doc, {}, "https://example.org")

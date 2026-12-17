@@ -660,6 +660,7 @@ async function runTarget(t, base) {
       if (rec.name !== undefined && rec.name !== null) e.name = rec.name;
       e.handlers = [...new Set([...e.handlers, ...rec.handlers])].slice(0, 12);
       if (!rec.visible) continue;
+      (v.visible_keys ||= []).push(rec.key);
       const ran = ['overflow', 'no_name', ...(rec.covered_checked ? ['covered'] : []), ...(rec.clickable && !rec.disabled ? ['no_handler'] : []),
         ...(rec.clickable && !rec.disabled && rec.handled ? ['not_focusable'] : [])];
       for (const c of ran) e.checks[c] = e.checks[c] === 'problem' ? 'problem' : 'ok';

@@ -128,6 +128,16 @@ def _ask(out: Path, root: Path, sql: str, candidates: list[dict], rules: bool, t
     return assist.load(out, ask_id)
 
 
+def _comparison(rec: dict, candidate: dict) -> dict:
+    """Only SELECT base vs head measurements. Never store rows, SQL or raw plans here."""
+    baseline = (rec.get("evidence") or {}).get("baseline") or {}
+    return store.rules.clean_comparison({
+        "same_rows": candidate.get("same_rows"),
+        "rows_read_before": baseline.get("rows_read"), "rows_read_after": candidate.get("rows_read"),
+        "rows_returned_before": baseline.get("rows_returned"), "rows_returned_after": candidate.get("rows_returned"),
+    })
+
+
 def _pct(c: dict, rec: dict | None = None) -> str:
     """`rows read -99.2%, 3,000,000 -> 24,600 rows` of one measured candidate against the original."""
     r = c.get("rows_read_ratio")
@@ -218,11 +228,16 @@ def prove_query(root: Path, it: dict, states: list[str], found: dict, st: dict, 
             return _cannot(states, f"the changed statement returned no rows in the sandbox ({rec['id']}): its parameter values match none of the "
                                    "generated rows, so neither its rows nor what it reads is judged",
                            ["the full repo scan or a pull request check measures it with data fitted to the statement", "or record a blocker with the reason"])
+        if comparison := _comparison(rec, c):
+            ev["comparison"] = comparison
         other = c.get("verdict") == "rejected" or same is False
         ic = c.get("insert_cost") or {}
         costly = bool(ic.get("measured")) and (ic.get("within") is not True or bool(ic.get("near_limit")))   # the change's index costs inserts
         for s in states:
             if s == "same rows":
+                if not other and same is not True:
+                    res.extend(_cannot([s], f"the sandbox did not establish that the results match ({rec['id']})"))
+                    continue
                 res.append({"state": s, "basis": "shown", "outcome": "does_not_hold" if other else "holds", "evidence": ev,
                             "result": (f"returns other rows than the base's statement ({c.get('state') or c.get('why') or 'rows differ'})" if other
                                        else "same rows as the base's statement" + (f" ({c['compared']})" if c.get("compared") else ""))})

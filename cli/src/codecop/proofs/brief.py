@@ -235,6 +235,8 @@ def local_review(items: list[dict], own: list[dict] | None = None) -> str:
     if not outcomes and not reviewed:
         return ""
     summary = [f"**CodeCop checked {_n(reviewed, 'item')}** · {_n(verified, 'verified problem')} open"]
+    if not verified:
+        summary = []
     if fixed or left:
         summary.append(f"Agent reports · {fixed} fixed · {left} open")
     return "  \n".join(summary)
@@ -250,13 +252,14 @@ def local_verdict(proof: dict) -> str:
             "not_needed": "Not needed"}.get(status, rules.WORDS.get(status, rules.NO_PROOF))
 
 
-def local_details(items: list[dict], own: list[dict] | None = None) -> str:
+def local_details(items: list[dict], own: list[dict] | None = None, *, stats: str = "") -> str:
     """A bounded replacement for the console drill-down. Never include proof payloads or free-form explanations."""
     def label(value, fallback):
         text = str(value or "")
         return text if re.fullmatch(r"[\w .:/()-]{1,96}", text) and not text.startswith("/") else fallback
 
     rows = []
+    priority = []
     for item in items:
         location = label(item.get("where"), "")
         if ".." in location.split("/") or re.match(r"^[A-Za-z]:", location):
@@ -266,11 +269,13 @@ def local_details(items: list[dict], own: list[dict] | None = None) -> str:
             actor = WHO.get(proof.get("by"), "—")
             check = label(item.get("kind"), "check")
             state = label(proof.get("state"), "—")
-            rows.append(f"| {check} | `{location or '—'}` | `{state}` | {result} | {actor} |")
+            target = priority if proof.get("status") in ("not_shown", "blocked", "trade_off", "stale") else rows
+            target.append(f"| {check} | `{location or '—'}` | `{state}` | {result} | {actor} |")
+    rows = priority + rows
     review = local_review(items, own)
     if not rows:
-        return review
-    lines = [f"<details><summary>Proof by state ({len(rows)})</summary>", "",
+        return "\n\n".join(filter(None, [review, stats]))
+    lines = [f"<details><summary>Proof by state ({len(rows)})</summary>", "", *([stats, ""] if stats else []),
              "| Check | Location | State | Result | By |", "|---|---|---|---|---|", *rows[:50], ""]
     if len(rows) > 50:
         lines.append(f"{len(rows) - 50} more states omitted.\n")

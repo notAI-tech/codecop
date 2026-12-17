@@ -56,7 +56,7 @@ TOOLS: dict[str, dict] = {
         "required": ["item"], "local": True, "hosted": True, "write": True},
     "check_query": {
         "title": "Check one SQL statement, or plan a new one",
-        "description": "Check ONE SQL statement you are writing or changing, before you commit it: `sql` and/or `at` (file:line, "
+        "description": "Requires a local scan or hosted connection. Check ONE SQL statement you are writing or changing, before you commit it: `sql` and/or `at` (file:line, "
                        "finding id or call-site id of a statement the last scan found); optional `candidates` (your alternatives, "
                        "each a string or {sql, setup: [CREATE INDEX ...], note}). Before writing a new query: `intent` (the data "
                        "you need, in words) and/or `spec` with no `sql`. Answer: the verdict first, the statement to use, rows read "
@@ -164,10 +164,17 @@ TOOLS: dict[str, dict] = {
 
 
 def props(name: str) -> dict:
+    if name in ("create_pr", "update_pr"):
+        from .archmap.behavior import SCHEMA
+        return {**TOOLS[name]["props"], "behavior": _d({"type": "array", "items": SCHEMA},
+                "Include your source-cited behavior changes here unless already saved with note. "
+                "Use the PR merge base for before_at. Only include content safe for repository readers. "
+                "CodeCop checks remaining UI gaps with the local agent when available.")}
     if name == "note":
         from .learnmcp import WRITE_TOOL
         from .worklog import WRITE
-        return {**WRITE_TOOL["inputSchema"]["properties"], "work": WRITE,
+        from .archmap.behavior import SCHEMA
+        return {**WRITE_TOOL["inputSchema"]["properties"], "work": WRITE, "behavior": SCHEMA,
                 "manage_prs": _d(B, "Use alone to save the developer's explicit machine-wide choice for managed GitHub PRs.")}
     return TOOLS[name]["props"]
 

@@ -51,9 +51,18 @@ def _body(existing: str, review: str, summary: str = "") -> str:
     return body
 
 
-def _team_review(doc, counts, url):
-    stats = github.review_stats(doc, counts)
-    return f"### CodeCop review\n\n`{doc['change']['commit'][:12]}` · {stats}\n\n[Review evidence in CodeCop]({url})"
+def _team_review(doc, counts, url, *, sync="ready"):
+    lines = ["### CodeCop review", "", *github.review_lead(doc, counts, compact=True)]
+    if sync == "failed":
+        lines += ["", "**Evidence sync failed.** This revision may be missing from the console.", "",
+                  f"[Open project]({url})"]
+    elif sync == "pending":
+        lines += ["", f"Evidence sync pending · [Open project]({url})"]
+    else:
+        if sync == "partial":
+            lines += ["", "**Some recordings did not reach the console.**"]
+        lines += ["", f"[Review evidence in CodeCop]({url})"]
+    return "\n".join(lines)
 
 
 def _connected(root, team, doc, branch, number, counts, warnings):
@@ -61,7 +70,7 @@ def _connected(root, team, doc, branch, number, counts, warnings):
 
     server, org = team["server"].rstrip("/"), team["org"]
     console = f"{server}/o/{quote(org, safe='')}"
-    url = None
+    sync = "ready"
     try:
         token = client.load_token(server)
         if not token:
@@ -70,10 +79,12 @@ def _connected(root, team, doc, branch, number, counts, warnings):
                              branch=branch, pr_number=number)
         url = f"{console}/building/changes/{int(result['table']['id'])}"
         if any(not f["sent"] for f in result["files"]):
+            sync = "partial"
             warnings.append("Some recordings did not reach the console. Run codecop prove push to retry.")
     except (proofs.PushError, client.ApiError, OSError, ValueError, KeyError, TypeError):
         warnings.append("Proof sync failed. Check console access and retry with codecop prove push.")
-    return _team_review(doc, counts, url or _project_url(team))
+        return _team_review(doc, counts, _project_url(team), sync="failed")
+    return _team_review(doc, counts, url, sync=sync)
 
 
 def _project_url(team):
@@ -103,7 +114,8 @@ def _check_pr(pr, repo, branch, base, head=None):
 
 
 def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", number: int | None = None,
-            draft: bool = False, push: bool = False, logs: bool = False, token: str = "") -> dict:
+            draft: bool = False, push: bool = False, logs: bool = False, token: str = "",
+            behavior: list[dict] | None = None) -> dict:
     """Publish a same-repository PR. Never infer permission to push a branch."""
     from .archmap.change import pr_details
 
@@ -156,7 +168,20 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
         ch = doc["change"]
         if ch["commit"] != head or ch["base"] != merge:
             raise ValueError("Checkout changed. Retry from the latest head.")
-        logic = "" if team else pr_details(root, merge, head)
+        from .archmap import pr_review
+        from .archmap.progressive import scope_files
+        reviewing = behavior or doc.get("ui_changes")
+        if reviewing and not push:
+            remote_head = (call("GET", f"/branches/{quote(branch, safe='')}")["commit"]["sha"]
+                           if created else pr["head"]["sha"])
+            if remote_head != head:
+                raise ValueError("Push the latest commit first or use --push.")
+        investigation = pr_review.prepare(root, doc, behavior, warnings)
+        existing = "" if created else pr.get("body") or ""
+        before, _, tail = existing.partition(START)
+        doc["_pr_base_tip"] = base_sha
+        doc["_pr_summary"] = "\n".join((before, tail.partition(END)[2], summary)).strip()
+        logic = "" if team else pr_details(root, merge, head, scope_files=scope_files(doc), include_touched=False)
 
         def local(commit=None):
             section = github._body(repo, doc, counts, files if commit else {}, labels, commit)
@@ -164,11 +189,13 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
 
         # Mark connected PRs on the initial POST so a fast webhook never
         # mistakes this for an unmanaged PR and posts a duplicate comment.
-        initial = _team_review(doc, counts, _project_url(team)) if team else local()
+        initial = _team_review(doc, counts, _project_url(team), sync="pending") if team else local()
         if created:
             body = _body(f"## Summary\n\n{summary}", initial)
         if not team and files:
             _body(body if created else pr.get("body") or "", local("0" * 40), "" if created else summary)
+        if reviewing:
+            pr_review.ensure_current(root, base_sha, head, branch)
         if push:
             _push(root, head, branch)
         if created:
@@ -201,7 +228,8 @@ def publish(root: Path, *, title: str = "", summary: str = "", base: str = "", n
             raise ValueError(f"Opened PR #{opened}. Retry the review with codecop pr update {opened}. {exc}") from exc
         raise ValueError(str(exc)) from exc
     return dict(number=number, url=f"https://github.com/{repo}/pull/{number}", repo=repo, head=head,
-                created=created, body=body, warnings=warnings, review_suggestions=doc.get("review_suggestions") or [])
+                created=created, body=body, warnings=warnings, investigation=investigation,
+                review_suggestions=doc.get("review_suggestions") or [])
 
 
 def _run(as_json, **options):

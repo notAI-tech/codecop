@@ -1,4 +1,4 @@
-"""`codecop arch`: the architecture map of a repository (parsed, no model, no cost).
+"""`codecop arch`: the architecture map of a repository and optional agent-assisted analysis.
 
     codecop arch build [PATH] [--out DIR] [--commit SHA]     archmap.json beside the scan output
     codecop arch export [--depth line|clauses|path] [--format md|json|audit]
@@ -6,6 +6,7 @@
     codecop arch define|definitions|conform|questions|answer|after   definitions of values and the checks (define.py)
     codecop arch view [MAPDIR] [--out DIR]                    the map as a page of plain files (view.py)
     codecop arch digest [MAPDIR] [--out FILE]                 areas, entry lines and values as JSON text (digest.py)
+    codecop arch investigate [--base REF] [--agent]          investigate gaps in UI data paths
     codecop arch change [--base REF] [--head REF]             a change's logic per entry point, before and after (change.py)
 """
 
@@ -16,10 +17,13 @@ from typing import Optional
 
 import typer
 
+from .investigation_cli import investigate_cmd
 from .model import Map, settings_of
 
 arch_app = typer.Typer(add_completion=False, no_args_is_help=True,
                        help="The architecture map: entry points, stores, links, and how each value is worked out.")
+
+arch_app.command("investigate")(investigate_cmd)
 
 
 def build_map(root: Path, *, commit: str = "", config: dict | None = None, progress=None, ladder: dict | None = None,

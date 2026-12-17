@@ -25,7 +25,7 @@ def run(server, name: str, args: dict) -> tuple[str, dict]:
 
     # MCP clients need not validate the schema. Never let a malformed update
     # fall through to creation or treat a string like "false" as push consent.
-    allowed = {"summary": str, "push": bool, "logs": bool}
+    allowed = {"summary": str, "push": bool, "logs": bool, "behavior": list}
     if name == "create_pr":
         allowed.update(title=str, base=str, draft=bool)
         if any(not isinstance(args.get(k), str) or not args[k].strip() for k in ("title", "summary")):
@@ -64,4 +64,4 @@ def run(server, name: str, args: dict) -> tuple[str, dict]:
         text += "\n" + hint
     for warning in result.get("warnings", []):
         text += f"\nWarning: {warning}"
-    return text, {k: result[k] for k in ("number", "url", "repo", "head", "created", "warnings", "review_suggestions") if k in result}
+    return text, {k: result[k] for k in ("number", "url", "repo", "head", "created", "warnings", "investigation", "review_suggestions") if k in result}
