@@ -504,15 +504,16 @@ codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@code
 ```
 
 Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
-`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
+“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
+The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
 No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
 First steps in Claude Code:
 
 1. For a persistent CLI, run `pipx install codecop` or `uv tool install codecop`. With pip, run
    `python -m pip install codecop` in a Python 3.11+ virtual environment. Verify `codecop --help` from the
-   shell that starts your agent. Both plugins can skip this step for MCP alone when uvx or pipx is available.
+   shell that starts your agent. This step is optional for both plugins.
 2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
    `/plugin install codecop@codecop`. Or, without the plugin, run inside the repository
    `claude mcp add codecop -- codecop mcp` and `codecop skill install`.
@@ -634,11 +635,9 @@ or `claude mcp add`, not both: a server added with exactly `claude mcp add codec
 and Claude Code starts it once (the one you added wins); one added another way (`--print-config`, other arguments, the
 hosted URL under the name `codecop`) is a second server with the same tools, so remove it (`claude mcp remove codecop`).
 
-When the `codecop` command is not on Claude Code's PATH, the plugin looks where pipx and uv install it, then runs the
-CLI from PyPI with `uvx` or `pipx run` if either is installed. With none of them, `/mcp` shows the server failed with
-"The command line tool is not installed: install it with pipx (or install uv), then restart Claude Code." Claude Code
-replaces the command's own name in that error, so the full line, with `pipx install codecop`, is in the server's log
-(`claude --debug`).
+Without an installed CLI, both plugins use a cached uvx environment or fall back to pipx.
+If neither is available, the skill can install private uv with consent. See the
+[plugin setup and update controls](../plugins/codecop/README.md#runtime-and-updates).
 
 A scan is optional; it adds what was measured on the whole repository:
 

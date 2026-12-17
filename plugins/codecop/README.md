@@ -7,8 +7,9 @@ codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@code
 ```
 
 Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
-`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
+“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
+The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
 No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
 The plugin provides the following in Claude Code and Codex.
@@ -26,27 +27,34 @@ The plugin provides the following in Claude Code and Codex.
   checkout to route agent-created GitHub PRs through CodeCop. In Codex, review and trust the plugin hook under
   `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
 
-First steps:
-
-```sh
-pipx install codecop                       # 1. the CLI (the plugin runs it)
-```
+In Claude Code, enter these commands inside the agent.
 
 ```
 /plugin marketplace add notAI-tech/codecop
-/plugin install codecop@codecop            # 2. the plugin, typed inside Claude Code
+/plugin install codecop@codecop
 ```
-
-3. Build as usual. 4. Optionally `codecop login`, for the console.
 
 Without the plugin, `claude mcp add codecop -- codecop mcp` and `codecop skill install` provide the server and skill without the shell hook. Use one or the
 other. A server added with exactly that line is the same command, so Claude Code starts it once; one added another way
 (`codecop mcp --print-config`, other arguments) is a second server with the same tools: remove it
 (`claude mcp remove codecop`).
 
-When the `codecop` command is not installed, the plugin runs it with `uvx` or `pipx run` if either is there. With
-neither, `/mcp` shows the server failed with "The command line tool is not installed: install it with pipx (or install
-uv), then restart Claude Code." The sandbox needs Docker or Podman. See `docs/mcp.md`.
+## Runtime and updates
+
+On macOS or glibc Linux (arm64 and x86_64), the skill can install a checksum-verified release of
+Astral uv under `~/.codecop/plugin/bin` with your consent. It needs curl, tar and sha256sum or shasum.
+It leaves your PATH and shell profiles alone. uvx downloads Python if needed and resolves CodeCop
+from PyPI. Use `~/.codecop/plugin/current/bin/codecop` for shell commands after first startup.
+
+The managed runtime checks for updates in the background on startup at most once per day.
+A candidate must pass `codecop mcp --help` before activation. Failed downloads leave the cached
+runtime available offline. Restart to pick up a new version. Set `CODECOP_AUTO_UPDATE=0` in the
+agent environment to disable refreshes or `CODECOP_PLUGIN_VERSION=0.5.0` to use a specific release
+under `~/.codecop/plugin/pins/0.5.0/current`. Existing CLI installations and pipx-only launches
+follow their own package manager's update policy. Plugin skills and hooks update via the marketplace.
+
+To reclaim cached versions, close both agents and remove only `~/.codecop/plugin/cache`.
+The next launch needs network access. The sandbox needs Docker or Podman.
 
 Privacy: https://app.codecop.dev/privacy
 

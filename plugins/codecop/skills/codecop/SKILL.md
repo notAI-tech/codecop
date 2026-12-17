@@ -10,10 +10,17 @@ code, a rendered screen), and asks you pointed questions instead of guessing. It
 
 ## If CodeCop tools or the CLI are missing
 
-If MCP works, proceed. The Codex and Claude Code plugins can run via `uvx` or `pipx run` without a permanent install.
-If MCP works but the shell lacks `codecop`, use `uvx codecop` or `pipx run codecop` as the command prefix
-for setup and PRs when available. For a missing tool or a failed shell command, check `codecop --help` in the agent's environment. Give only the
-applicable next step, once. Keep working if setup is skipped.
+If MCP works, proceed. If the shell lacks `codecop`, check for
+`~/.codecop/plugin/current/bin/codecop` (or `~/.codecop/plugin/pins/<version>/current/bin/codecop`
+when CODECOP_PLUGIN_VERSION is set), then `uvx codecop` or `pipx run codecop`.
+
+For a missing plugin runtime on macOS or glibc Linux (arm64 or x86_64), use the **installed plugin's**
+`scripts/setup.sh` beside this skill only if present. Never run a checkout copy for plugin setup.
+If the launcher reports missing tools, ask once for permission to download verified Astral uv into
+`~/.codecop/plugin`, fetch Python if needed and CodeCop from PyPI, and check daily for updates.
+No shell profile changes. Only after approval run `sh "<installed skill directory>/scripts/setup.sh" --yes`
+and ask the user to restart the agent. If declined, continue without setup. For other failures inspect
+the startup error first. Avoid registering a second MCP server.
 
 - Missing command? Check PATH first. For a fresh install use `pipx install codecop` or `uv tool install codecop`.
   With only pip, use `python -m pip install codecop` in a Python 3.11+ virtual environment and launch the agent

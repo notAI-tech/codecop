@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -32,22 +34,6 @@ def test_the_plugin_declares_the_local_server_and_exactly_one_server_named_codec
     assert [p["source"] for p in market["plugins"] if p["name"] == m["name"]] == ["./plugins/codecop"]
 
 
-def test_the_stand_in_says_what_to_install_when_nothing_can_run_the_cli(tmp_path):
-    stub = PLUGIN / "bin" / "codecop"
-    assert os.access(stub, os.X_OK)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-    if any(Path(d, t).exists() for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin") for t in ("codecop", "uvx", "pipx")):
-        pytest.skip("this machine has codecop, uvx or pipx where the stand-in looks")
-    init = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}) + "\n"
-    got = subprocess.run([str(stub), "mcp"], input=init, capture_output=True, text=True, env=env, timeout=20)
-    assert got.returncode == 127
-    answer = json.loads(got.stdout)
-    assert answer["id"] == 0 and "install it with pipx" in answer["error"]["message"]
-    # Claude Code replaces the command's name in the error it shows: the line it shows does not use it
-    assert "codecop" not in answer["error"]["message"].lower()
-    assert "pipx install codecop" in got.stderr
-
-
 def test_codex_marketplace_ships_the_shared_skill_and_server():
     market = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text())
     entry, = market["plugins"]
@@ -63,24 +49,103 @@ def test_codex_marketplace_ships_the_shared_skill_and_server():
     assert list(servers) == ["codecop"]
 
 
-@pytest.mark.parametrize("available,expected", [
-    (["codecop", "uvx", "pipx"], "codecop mcp"),
-    (["uvx", "pipx"], "uvx codecop mcp"),
-    (["pipx"], "pipx run codecop mcp"),
-    ([], "pipx install codecop"),
-])
-def test_codex_launcher(tmp_path, available, expected):
+def _tool(path, source):
+    path.write_text("#!/bin/sh\n" + source)
+    path.chmod(0o755)
+
+
+@pytest.fixture(params=["claude", "codex"])
+def launch(tmp_path, request):
     config = json.loads((PLUGIN / "codex.mcp.json").read_text())["mcpServers"]["codecop"]
-    # Exclude machine-wide tools so the test never downloads anything.
-    script = config["args"][1].replace(":/opt/homebrew/bin:/usr/local/bin", "")
-    for name in available:
-        tool = tmp_path / name
-        tool.write_text('#!/bin/sh\necho "${0##*/} $*"\npwd\n')
-        tool.chmod(0o755)
-    result = subprocess.run([config["command"], config["args"][0], script], cwd=tmp_path,
-                            env={"PATH": str(tmp_path), "HOME": str(tmp_path)}, capture_output=True, text=True)
-    if available:
-        assert result.returncode == 0
-        assert result.stdout.splitlines() == [expected, str(tmp_path.resolve())]
-    else:
-        assert result.returncode == 127 and expected in result.stderr
+    script = (PLUGIN / "bin/codecop").read_text()
+    assert config["args"] == ["-c", script, "codecop-codex", "mcp"]
+    assert os.access(PLUGIN / "bin/codecop", os.X_OK)
+    # Exclude machine-wide tools so tests never download packages.
+    script = script.replace(":/opt/homebrew/bin:/usr/local/bin", "").replace(" /opt/homebrew/bin /usr/local/bin", "")
+    stub = tmp_path / "launcher"
+    stub.write_text(script)
+    cmd = ["/bin/sh", str(stub), "mcp"]
+    if request.param == "codex":
+        cmd = [config["command"], "-c", script, *config["args"][2:]]
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}/.local/bin:{tmp_path}:/usr/bin:/bin"}
+    return lambda **extra: subprocess.run(cmd, cwd=tmp_path, env={**env, **extra}, timeout=10,
+                                          input='{"jsonrpc":"2.0","id":7,"method":"initialize"}\n',
+                                          capture_output=True, text=True)
+
+
+def test_setup_requires_consent(tmp_path, launch):
+    got = launch()
+    assert got.returncode == 127
+    answer = json.loads(got.stdout)
+    assert answer["id"] == 7 and "set up" in answer["error"]["message"]
+    setup = PLUGIN / "skills/codecop/scripts/setup.sh"
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin"}
+    _tool(tmp_path / "curl", "touch uv.tar.gz")
+    assert subprocess.run(["sh", setup], env=env).returncode == 2
+    assert not (tmp_path / ".codecop").exists()
+    result = subprocess.run(["sh", setup, "--yes"], env=env, capture_output=True)
+    assert result.returncode != 0
+    assert not list((tmp_path / ".codecop/plugin/bin").iterdir())
+
+
+def test_existing_cli_and_pipx(tmp_path, launch):
+    _tool(tmp_path / "pipx", 'echo "$*"')
+    assert launch().stdout == "run codecop mcp\n"
+    commands = tmp_path / ".local/bin"
+    commands.mkdir(parents=True)
+    _tool(commands / "codecop", 'echo "local $*"')
+    _tool(tmp_path / "uvx", "exit 1")
+    assert launch().stdout == "local mcp\n"
+
+
+def _fake_uvx(home):
+    # Execute the real activation code with a stand-in for uv's resolved environment.
+    _tool(home / "uvx", f"""
+echo "$3" >> "$HOME/resolutions"
+mkdir -p "$PWD/$BUILD/bin"
+printf '#!/bin/sh\nif [ "$2" = --help ]; then exit ${{BROKEN:-0}}; fi\necho %s "$@"\npwd\ncat\n' "$BUILD" > "$PWD/$BUILD/bin/codecop"
+chmod +x "$PWD/$BUILD/bin/codecop"
+exec "{sys.executable}" -I -c "import sys, os; sys.prefix=os.getcwd()+'/$BUILD'; $7"
+""")
+
+
+def test_cache_offline_updates_and_pin(tmp_path, launch):
+    _fake_uvx(tmp_path)
+    root = tmp_path / ".codecop/plugin"
+    initial = launch(BUILD="one")
+    assert initial.returncode == 0, initial.stderr
+    assert initial.stdout.splitlines()[:2] == ["one mcp", str(tmp_path.resolve())]
+    assert json.loads(initial.stdout.splitlines()[2])["id"] == 7
+    assert launch(BUILD="two").stdout == initial.stdout
+    os.utime(root / "checked", (1, 1))
+    assert launch(BUILD="two", CODECOP_AUTO_UPDATE="0").stdout == initial.stdout
+    assert (tmp_path / "resolutions").read_text().splitlines() == ["codecop@latest"]
+    for broken in ("1", "0"):
+        os.utime(root / "checked", (1, 1))
+        assert launch(BUILD="two", BROKEN=broken).stdout == initial.stdout
+        for _ in range(200):
+            if (root / "checked").stat().st_mtime > 1 and not (root / "updating").exists():
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("background refresh did not finish")
+        assert (root / "current").resolve().name == ("one" if broken == "1" else "two")
+    assert launch(BUILD="pin", CODECOP_PLUGIN_VERSION="0.5.0").stdout.startswith("pin mcp")
+    assert (tmp_path / "resolutions").read_text().splitlines()[-1] == "codecop@0.5.0"
+    (tmp_path / "uvx").unlink()
+    assert launch().stdout.startswith("two mcp")
+
+
+@pytest.mark.parametrize("hook,tool", [("activity", "codecop-activity"), ("guard", "codecop")])
+def test_hooks_use_private_runtime_without_network(tmp_path, hook, tool):
+    commands = tmp_path / ".codecop/plugin/current/bin"
+    commands.mkdir(parents=True)
+    _tool(commands / tool, 'cat > "$HOME/received"')
+    _tool(tmp_path / "uvx", 'touch "$HOME/unexpected"')
+    script = (PLUGIN / f"hooks/{hook}.sh").read_text().replace(":/opt/homebrew/bin:/usr/local/bin", "")
+    event = '{"command":"gh pr create"}'
+    got = subprocess.run(["sh", "-c", script], input=event, text=True, capture_output=True, check=True,
+                         env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin"})
+    assert got.stdout == got.stderr == ""
+    assert (tmp_path / "received").read_text() == event
+    assert not (tmp_path / "unexpected").exists()

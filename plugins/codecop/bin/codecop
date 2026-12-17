@@ -1,21 +1,78 @@
 #!/bin/sh
-# The plugin's stand-in for the `codecop` command. The plugin starts `codecop mcp` with this folder last on PATH, so this
-# runs only when the CLI is not on Claude Code's PATH. It runs the CLI from where pipx and uv install it, else from PyPI
-# with uvx or pipx; with none of them it ends the MCP start-up with one line saying what to install.
-# Claude Code replaces the command's own name in the error it shows, so that line does not use the name.
+# Claude appends this directory to PATH. Codex embeds this file (see render-mcp.py).
+# Preserve the checkout and MCP streams. Only the resolver runs in a neutral directory.
+set -eu
+root="${HOME:?}/.codecop/plugin"
+PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+if [ "$0" = codecop-codex ] && command -v codecop >/dev/null; then
+  exec codecop "$@"
+fi
 for dir in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
-  [ -x "$dir/codecop" ] && exec "$dir/codecop" "$@"
+  if [ -x "$dir/codecop" ]; then exec "$dir/codecop" "$@"; fi
 done
-for tool in uvx pipx; do
-  for path in "$(command -v $tool)" "$HOME/.local/bin/$tool" "$HOME/.cargo/bin/$tool" "/opt/homebrew/bin/$tool" "/usr/local/bin/$tool"; do
-    if [ -n "$path" ] && [ -x "$path" ]; then
-      if [ "$tool" = uvx ]; then exec "$path" codecop "$@"; else exec "$path" run codecop "$@"; fi
-    fi
+
+resolve() (
+  umask 077
+  mkdir -p "$root"
+  cd "$root"
+  # Concurrent cold launches wait for the first installation. Recover abandoned locks.
+  if [ -d updating ] && [ -n "$(find updating -maxdepth 0 -mmin +10)" ]; then
+    rm -f updating/next
+    rmdir updating 2>/dev/null || :
+  fi
+  tries=0
+  until mkdir updating 2>/dev/null; do
+    [ -d updating ] || exit 1
+    if [ -x current/bin/codecop ]; then exit 0; fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 90 ] || exit 1
+    sleep 1
   done
-done
-echo "CodeCop's command line tool is not installed: pipx install codecop (or install uv), then restart Claude Code." >&2
-msg="The command line tool is not installed: install it with pipx (or install uv, https://docs.astral.sh/uv), then restart Claude Code."
-IFS= read -r line
-id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
-printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "${id:-0}" "$msg"
+  trap 'rm -f updating/next; rmdir updating' EXIT
+  touch checked
+  export UV_CACHE_DIR="$root/cache" UV_PYTHON_INSTALL_DIR="$root/python"
+  unset VIRTUAL_ENV PYTHONPATH PYTHONHOME UV_NO_CACHE
+  # Use the resolved interpreter to validate and atomically select its environment.
+  # Keep previous environments intact for MCP sessions already in progress.
+  "$uvx" --no-config --from "codecop@${CODECOP_PLUGIN_VERSION:-latest}" python -I -c '
+import os, pathlib, subprocess, sys
+prefix = pathlib.Path(sys.prefix)
+cli = prefix / "bin/codecop"
+subprocess.run([cli, "mcp", "--help"], check=True, timeout=30, stdout=subprocess.DEVNULL)
+link = pathlib.Path("updating/next")
+link.symlink_to(prefix)
+os.replace(link, "current")
+'
+)
+
+uvx="$root/bin/uvx"
+if [ ! -x "$uvx" ]; then uvx=$(command -v uvx || :); fi
+case "${CODECOP_PLUGIN_VERSION:-}" in
+  "") ;;
+  *[!0-9.]*|.*) echo "Expected a numeric CodeCop release version." >&2; exit 2 ;;
+  *) root="$root/pins/$CODECOP_PLUGIN_VERSION" ;;
+esac
+cli="$root/current/bin/codecop"
+if [ -x "$cli" ]; then
+  if [ -z "${CODECOP_PLUGIN_VERSION:-}" ] && [ -n "$uvx" ] && [ "${CODECOP_AUTO_UPDATE:-1}" != 0 ] &&
+     { [ ! -f "$root/checked" ] || [ -n "$(find "$root/checked" -mmin +1439)" ]; }; then
+    resolve </dev/null >/dev/null 2>&1 &
+  fi
+  exec "$cli" "$@"
+fi
+if [ -n "$uvx" ]; then
+  echo "Preparing CodeCop. If setup fails, check network access and restart the agent." >&2
+  resolve </dev/null >&2
+  exec "$cli" "$@"
+fi
+if command -v pipx >/dev/null; then exec pipx run codecop "$@"; fi
+
+msg="Ask your agent to set up the plugin runtime, or install uv and restart the agent."
+echo "$msg" >&2
+# MCP stdin belongs to JSON-RPC. Consent is collected by the skill, never here.
+if [ "${1:-}" = mcp ] && IFS= read -r line; then
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "${id:-0}" "$msg"
+fi
 exit 127

@@ -41,13 +41,14 @@ codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@code
 ```
 
 Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-The plugin provides the skill and starts the local MCP server using an installed CLI, then tries
-`uvx codecop` or `pipx run codecop` if needed. The first download needs network access.
+You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
+“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
+The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
 No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
 In Claude Code, while the agent builds:
 
-1. Install the CLI: `pipx install codecop`.
+1. Open Claude Code in your repository.
 2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
    `/plugin install codecop@codecop` (or `claude mcp add codecop -- codecop mcp` and `codecop skill install`).
 3. Build as usual: the agent asks CodeCop what the change must prove and proves it on your working tree.
