@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codecop"
-version = "0.6.2"
+version = "0.6.3"
 readme = "README.md"
 description = "Project memory, change verification and merge request evidence for coding agents."
 requires-python = ">=3.11"
@@ -47,4 +47,4 @@ include = ["src/codecop", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["sandbox: starts a real ClickHouse, PostgreSQL or MongoDB container"]
+markers = ["sandbox: requires a local container runtime to start real containers"]

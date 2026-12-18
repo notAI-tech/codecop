@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import re
 
-from . import sizes, sqlite_keys, sqlite_state
+from . import sizes, sqlite_lookups, sqlite_state
 from .datagen import FIXTURE_SLOTS, REALISM, ProfileError, constrained
 
 
@@ -309,7 +309,7 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
     rowid, generated, unique_alone}. `clock`: the epoch second time columns count back from."""
     meta = meta or {}
     notes = notes if notes is not None else []
-    fixtures, placed, assignments = sqlite_keys.plan(rows, columns, meta, fixtures or [], placed or {}, notes)
+    fixtures, placed, assignments = sqlite_lookups.plan(rows, columns, meta, fixtures or [], placed or {}, notes)
     profiled = {c["name"] for c in columns}
     for rel in relations or []:
         for name, _ in rel["pairs"]:
@@ -344,7 +344,7 @@ def insert_statements(table: str, rows: int, columns: list[dict], types: dict[st
                 c.update(null_fraction=0, pinned=[])
             name = c["name"]
             numeric = affinity(types[name]) in ("INTEGER", "REAL", "NUMERIC") and not is_time(types[name])
-            indexes[name] = sqlite_keys.remap(c, numeric, assignments.get(name, {}), rows)
+            indexes[name] = sqlite_lookups.remap(c, numeric, assignments.get(name, {}), rows)
         known.append(c)
     if not known:
         raise ProfileError(f"{table}: none of the profiled columns exist in the table")

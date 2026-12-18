@@ -158,3 +158,136 @@ def test_malformed_cache_does_not_produce_a_claim(checkout):
     cache.write_text(json.dumps(doc))
     result = checkout(None, 0)
     assert not result["proposals"] and result["gaps"] and not result["calls"]
+
+
+@pytest.fixture
+def setup_case(checkout):
+    root = checkout.path
+    (root / "test_orders.py").write_text('from shop import total\ndef test_order():\n    assert total("orders.json")\n')
+    (root / "fixtures").mkdir()
+    (root / "fixtures/orders.json").write_text('{"value":"not for the agent"}')
+    (root / "fixtures/password.json").write_text("{}")
+    (root / "src").mkdir()
+    (root / "src/shop.py").write_text("def total(path): return 1")
+    subprocess.run(["git", "-C", str(root), "add", "test_orders.py", "fixtures", "src"], check=True)
+    target = dict(id="orders", file="test_orders.py", line=3, setup="collection_failed", language="python")
+    plan = dict(files=["fixtures/orders.json"], import_roots=["src"])
+    claim = dict(element="orders", claim="Supply the order fixture and the package root.",
+                 at=["test_orders.py:3", "test_orders.py:1"], unresolved="", setup=plan)
+
+    def run(runner=None, limit=None, **changes):
+        return investigate.run(root, {"targets": [dict(target, **changes)]}, review=True,
+                               runner=runner, max_usd=limit, cache=root / "store")
+    return run, claim
+
+
+def test_setup_plan_private_evidence_and_cache_revalidation(checkout, setup_case):
+    run, claim = setup_case
+    fake = Runner({"proposals": [claim]}, CHECK)
+    assert run(limit=0)["calls"] == 0
+    result = run(fake)
+    assert result["proposals"] == [claim] and result["calls"] == 2
+    for prompt, _, files in fake.calls:
+        assert "fixtures/orders.json" in prompt and "src/shop.py" in prompt
+        assert "not for the agent" not in prompt and "password.json" not in prompt
+        assert set(files) == {"test_orders.py"}
+    cached = run(limit=0)
+    assert cached["cached"] == 2 and cached["proposals"] == [claim]
+    (checkout.path / "fixtures/orders.json").write_text('{"password":"hidden"}')
+    revoked = run(limit=0)
+    assert revoked["cached"] == 1 and revoked["calls"] == 0 and not revoked["proposals"] and revoked["gaps"]
+
+
+@pytest.mark.parametrize("plan", [
+    {"files": ["../orders.json"], "import_roots": []},
+    {"files": ["fixtures/orders.json"], "import_roots": [], "command": "anything"},
+    {"files": ["fixtures/password.json"], "import_roots": []},
+    {"files": ["src/shop.py"], "import_roots": []},
+    {"files": "fixtures/orders.json", "import_roots": []},
+])
+def test_setup_plan_rejects_unsafe_before_verification(setup_case, plan):
+    run, claim = setup_case
+    result = run(Runner({"proposals": [dict(claim, setup=plan)]}))
+    assert result["calls"] == 1 and not result["proposals"] and result["gaps"]
+
+
+def test_setup_is_target_specific_and_requires_independent_verification(setup_case):
+    run, claim = setup_case
+    assert not run(Runner({"proposals": [claim]}), setup=None)["proposals"]
+    assert not run(Runner({"proposals": [claim]}), language="typescript")["proposals"]
+    files_only = dict(claim, setup=dict(files=["fixtures/orders.json"], import_roots=[]))
+    assert run(Runner({"proposals": [files_only]}, CHECK), language="typescript")["proposals"] == [files_only]
+    assert not run(Runner({"proposals": [claim]}, {"approved": []}))["proposals"]
+    assert not run(limit=0)["proposals"]
+
+
+def test_setup_legacy_reply_and_topup(setup_case):
+    run, claim = setup_case
+    legacy = {k: v for k, v in claim.items() if k != "setup"}
+    failed = agent.AgentError("error_max_budget_usd")
+    fake = Runner(failed, {"proposals": [legacy]}, failed, CHECK)
+    result = run(fake)
+    assert result["proposals"] == [legacy] and result["calls"] == 4
+    assert fake.calls[1][1] == pytest.approx(2 * fake.calls[0][1])
+    assert fake.calls[3][1] == pytest.approx(2 * fake.calls[2][1])
+
+
+def test_setup_and_product_decisions_remain_separate(checkout, setup_case):
+    _, claim = setup_case
+    setup = dict(id="orders", file="test_orders.py", line=3, setup="collection_failed", language="python")
+    decision = dict(id="users", file="users.tsx", line=1, before_at=["users.tsx:1"])
+    root = checkout.path
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                    "commit", "-qm", "Add fixture"], check=True)
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    report = dict(CLAIM, area="Users", rule="Count", before="All users", after="Active users",
+                  setup={"files": [], "import_roots": []})
+
+    class Mixed:
+        def run(self, prompt, schema, cwd, **kwargs):
+            if "proposals" in schema["properties"]:
+                fields = schema["properties"]["proposals"]["items"]["properties"]
+                assert {"area", "rule", "before", "after", "setup"} <= fields.keys()
+                result = {"proposals": [dict(report, setup=claim["setup"]), report,
+                                        dict(claim, after="Unsupported product claim")]}
+            else:
+                assert "Unsupported product claim" not in prompt
+                result = {"approved": [0, 1]}
+            return agent.AgentResult(result, cost_usd=0.01)
+
+    result = investigate.run(root, {"targets": [setup, decision], "base": checkout.sha}, head=head,
+                             review=True, candidate_files=["api.py"], cache=root / "store", runner=Mixed(), max_usd=None)
+    product, proposal = result["proposals"]
+    assert product["behavior"]["rule"] == "Count" and "setup" not in product
+    assert proposal == claim and "invalid" in result["gaps"][0]
+
+
+def test_setup_scales_and_respects_explicit_limits(setup_case, monkeypatch):
+    run, claim = setup_case
+    small = run(limit=None, runner=Runner({"proposals": []}))
+    monkeypatch.setattr(investigate, "_repository_names", lambda *args: ["fixtures/orders.json"] * 4000)
+    large = run(limit=None, runner=Runner({"proposals": [claim]}, CHECK))
+    assert large["budget_usd"] > small["budget_usd"]
+    capped = run(limit=0.01, runner=Runner(), setup="setup_failed")
+    assert capped["budget_usd"] == 0.01 and not capped["proposals"] and capped["gaps"]
+
+
+def test_native_tool_requires_test_source_and_independent_approval(checkout):
+    root = checkout.path
+    (root / "cost.test.ts").write_text('test("cost", () => {\n  execFileSync("jq", ["-n", "2+3"]);\n});')
+    subprocess.run(["git", "-C", str(root), "add", "cost.test.ts"], check=True)
+    target = dict(id="cost", file="cost.test.ts", line=1, setup="missing_tool", language="node")
+    plan = dict(files=[], import_roots=[], tools=["jq"])
+    claim = dict(element="cost", at=["cost.test.ts:1", "cost.test.ts:2"], claim="The cost test invokes jq.",
+                 unresolved="", setup=plan)
+
+    def run(runner=None, limit=None):
+        return investigate.run(root, {"targets": [target]}, review=True,
+                               runner=runner, max_usd=limit, cache=root / "store")
+    assert not run(Runner({"proposals": [dict(claim, setup=dict(plan, tools=["zip"]))]}))["proposals"]
+    fake = Runner({"proposals": [claim]}, CHECK)
+    result = run(fake)
+    assert result["proposals"] == [claim] and result["calls"] == 2
+    assert run(limit=0)["cached"] == 2
+    (root / "cost.test.ts").write_text('test("cost", () => {\n  // execFileSync("jq");\n});')
+    assert not run(limit=0)["proposals"]

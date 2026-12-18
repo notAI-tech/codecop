@@ -88,3 +88,26 @@ def test_ambiguous_double_quote_is_not_a_template():
     with pytest.raises(ValueError, match="ambiguous"):
         _shape('select "possible literal"', ())
     assert _shape('select "id" from "items"', (), {'id', 'items'}) == ('select "id" from "items"', [])
+
+
+@pytest.mark.parametrize("branch, direct", [("return 3", [0]), ("assert False", [])])
+def test_review_observes_only_the_case_and_assertion_that_failed(tmp_path, monkeypatch, branch, direct):
+    from codecop._test_sqlite import review_test
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    old_trace = sys.gettrace()
+    name = "order_observer_" + str(len(direct))
+    test = f"test_{name}.py"
+    (tmp_path / f"{name}.py").write_text(f"def cost(n):\n    if n == 3:\n        {branch}\n    return n * 2\n")
+    (tmp_path / test).write_text(f"from {name} import cost\nimport pytest\n"
+                                 "@pytest.mark.parametrize('n', [0,3])\ndef test_order(n):\n    assert cost(n) == 0\n")
+    watch = [dict(file=f"{name}.py", line=i) for i in (3, 4)]
+    try:
+        result = review_test(tmp_path, test + "::test_order", "pytest",
+                             dict(file=test, line=5, watch=watch, assertions=[5]))
+    finally:
+        sys.settrace(old_trace)
+        sys.modules.pop(name, None)
+        sys.modules.pop(f"test_{name}", None)
+    assert result["assertion_failed"] and result["hits"] == [0, 1] and result["direct"] == direct

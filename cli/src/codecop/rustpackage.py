@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 
 from .depinstall import install
+from .depvolume import package_name
 
 IMAGE = "rust:1-bookworm"
 SNIPPET = "scenario.rs"
@@ -130,11 +131,12 @@ def base(root: Path, target: Path) -> Path | None:
     return crate
 
 
-def _tree(base: Path, limit: int, manifests: bool) -> dict[str, str]:
+def _tree(base: Path, limit: int, manifests: bool, *, native=False) -> dict[str, str]:
     from .generalpackage import _regular, _safe, _SKIP
+    skip = _SKIP - {"test", "tests", "examples"} if native else _SKIP
     result = {}
     for d, dirs, names in os.walk(base):
-        dirs[:] = sorted(n for n in dirs if _safe(n) and n not in _SKIP and not (Path(d) / n).is_symlink())
+        dirs[:] = sorted(n for n in dirs if _safe(n) and n not in skip and not (Path(d) / n).is_symlink())
         for name in sorted(names):
             path = Path(d) / name
             rel = path.relative_to(base).as_posix()
@@ -211,7 +213,7 @@ def prepare(ex, base: Path, *, dev=False):
         return "", ""
     image = ex.st["rust_image"]
     key = hashlib.sha256((CARGO_SCRIPT + image + payload).encode()).hexdigest()[:32]
-    volume = f"{ex.st['cache_volume']}-cargo-{key}"
+    volume = package_name(f"{ex.st['cache_volume']}-cargo-{key}")
     rc, _, _ = install(ex, volume, image, ["sh", "-c", CARGO_SCRIPT, "cargo", payload], {}, "cargo")
     if rc:
         raise ValueError("Cargo fetch failed, check the lockfile and crates.io dependencies")

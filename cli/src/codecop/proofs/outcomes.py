@@ -116,7 +116,11 @@ def summarize(doc, *, compact=False):
                 compared += sum(_category(p) == "ran" and p.get("state") in ("same rows", "reads no more")
                                 for p in item["proof"])
 
-    alerts, evidence = rules.review_outcomes(counts, compared=compared, tenant=0 if compact else tenant)
+    # Keep CI counts intact. Missing expectations are coverage context, not a verification result.
+    pending = Counter({k: counts[k] for k in ("missing", "not_checked", "claimed")})
+    alerts, evidence = rules.review_outcomes(counts - pending, compared=compared, tenant=0 if compact else tenant)
+    _, coverage = rules.review_outcomes(pending)
+    details.extend(coverage)
     if alerts:
         attention.append(" · ".join(alerts))
     if comparisons:

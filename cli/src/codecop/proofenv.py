@@ -36,14 +36,15 @@ def _load(path: Path, key: str) -> str:
     return ""
 
 
-def _save(path: Path, key: str, profile: str) -> None:
+def _save(path: Path, key: str, profile: str) -> bool:
     tmp = path.with_suffix("." + uuid.uuid4().hex)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps({"identity": key, "profile": profile}), encoding="utf8")
         tmp.replace(path)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def setup_context(root: Path, target: str) -> str:
@@ -73,12 +74,16 @@ def setup_context(root: Path, target: str) -> str:
 def baseline(ex, built, attempt):
     """Reuse a successful development retry for this target, including for its repair."""
     lang = built["lang"]
-    if X._hosted() or not ex.st["install"] or not X.allows(ex.level, "function"):
+    review = built.get("review")
+    if X._hosted() or (not ex.st["install"] and not review) or not X.allows(ex.level, "function"):
         return _attempt(ex, built, attempt, False)
     try:
         prefix = built["base"]
-        path = _path(ex.root, (Path(prefix) / built["target"]).as_posix())
+        target = (Path(prefix) / built["target"]).as_posix()
+        path = _path(ex.root, "review:" + target if review else target)
         key = _identity(ex.root / prefix, prefix, lang, ex.st)
+        if review:
+            key = hashlib.sha256((key + review).encode()).hexdigest()
         previous = _load(path, key)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return _attempt(ex, built, attempt, False)
@@ -87,8 +92,15 @@ def baseline(ex, built, attempt):
     profile = "development" if built.get("dev") else "runtime"
     examples = ((result.get("result") or {}).get("data") or {}).get("examples")
     confirmed = result.get("ok") and examples and not (result.get("ran") or {}).get("dependency_problem")
+    if review:
+        from .reviewprofile import _clean
+        confirmed = result.get("state") == "test_passed" and (previous or built.get("dev")) and _clean(ex.root)
+        if built.get("dev") and previous == profile:
+            result = dict(result, setup_used="reused")
     if confirmed and previous != profile:
-        _save(path, key, profile)
+        saved = _save(path, key, profile)
+        if review and saved and built.get("dev"):
+            result = dict(result, setup_used="learned")
     return result
 
 
@@ -99,7 +111,7 @@ def _attempt(ex, built, attempt, prefer_dev):
             built["log"]("Reusing the development dependencies that worked for this target")
     result = attempt()
     lang = built["lang"]
-    if lang not in ("python", "node") or not ex.st["install"] or result.get("ok"):
+    if lang not in ("python", "node") or (not ex.st["install"] and not built.get("review")) or result.get("ok"):
         return result
     if prefer_dev:
         # A stale preference must never prevent a runtime-only scenario from running.
@@ -111,7 +123,7 @@ def _attempt(ex, built, attempt, prefer_dev):
         base = ex.root / built["base"]
         try:
             more = (pythondeps.resolve(base, dev=False) != pythondeps.resolve(base)
-                    if lang == "python" else nodedeps.needs_dev_retry(base))
+                    if lang == "python" else nodedeps.needs_dev_retry(base, native=bool(built.get("review"))))
         except (ValueError, OSError):
             return result
         if more:

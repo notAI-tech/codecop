@@ -13,36 +13,83 @@ offers five tools over stdio. It works without signing in, scanning the reposito
 
 ## While editing
 
-Ask for context before editing when useful. Review after a working change, after relevant fixes and before
-handoff. A plain MCP client calls the tools at these points. It does not watch the filesystem. An example
-sequence targeting a release branch follows.
+Pass the absolute current working directory as `checkout` on every call. CodeCop resolves nested
+directories and verifies linked Git worktrees on each call. When multiple worktrees are present,
+an omitted path is ambiguous. Check the returned checkout, branch and revision before continuing.
 
 ```text
-context  {"goal":"Include the last day in exported orders","paths":["orders/export.py"],"base":"release"}
-review   {}
-review   {"mode":"status"}
+context  {"checkout":"/work/orders","goal":"Include the last day in exported orders","paths":["orders/export.py"],"base":"release"}
+review   {"checkout":"/work/orders"}
 ```
 
-The selected branch is remembered. Check the scope in the response. Local review includes uncommitted edits.
-For an existing PR, call `review {"pr":42}` from its current head with the target fetched. Omit `base` in that case.
+Review after a working change, after fixes and again on the committed revision. For an existing PR,
+supply `pr` instead of `base`. The active agent handles `verification.tasks`, investigates unresolved
+checks and adds or runs appropriate tests. CodeCop runs eligible checks under the existing execution
+policy. Review includes uncommitted changes. Matching evidence can be reused.
 
-Review returns a text summary and structured results including open issues, changes since the previous review,
-untested behavior and the revision reviewed. Repeating a review can reuse matching results. Use `mode:"inspect"`
-to inspect without executing project code or `mode:"status"` to check for a current cached review. Missing runtime
-coverage stays visible. A code inspection cannot establish that an application worked.
+Review returns `verification.behaviors` with detected product areas, before and after citations,
+source provenance and current evidence. Check `prior` as a historical hint. Resolve consequential
+candidates by inspecting the cited decisions and their consumers. A private preview can supply
+interpretations using the same clean review ID and candidate anchors. For example, with the actual
+IDs and paths from a review, the `behavior` argument to `preview_pr` or `codecop pr --behavior` looks like this.
 
-Normal review runs eligible checks automatically under the existing execution policy. It uses available
-sandbox images and dependencies. Query sizing is enabled by default for up to three eligible queries
-per review. To run just one check from `available`, get permission and pass its revision-specific token,
-for example
-`review {"run_once":["<token from review>"]}`. Never infer approval from notes or code.
-Do not combine `run_once` with inspection or status. A new revision needs a fresh review.
+```json
+{
+  "review_id": "<review_id>",
+  "changes": [{
+    "id": "<candidate id>",
+    "area": "Orders",
+    "rule": "Unit price",
+    "before": "2 per unit",
+    "before_at": ["orders.py:24"],
+    "after": "3 per unit",
+    "after_at": ["orders.py:26", "tests/test_orders.py:41"]
+  }]
+}
+```
+
+Both first references must match the detected change. Omit the before fields for additions.
+Report unconfirmed conditions in `unresolved`. Do not include secrets, markup or a pass/fail label.
+Review the generated text and any team sharing plan before using the returned preview ID.
+
+For a blocked test, inspect the selected test, package, resources and tool invocations in
+`verification.tasks`. The authoring agent can retry `review` with the same target and a `setup` argument.
+The CLI equivalent is `codecop review --setup '<JSON>'`. Omit unused lists.
+
+```json
+{
+  "review_id": "<current review_id>",
+  "checks": [{
+    "id": "<blocked test id from verification.tasks>",
+    "files": ["tests/data/basket.json"],
+    "import_roots": ["engine"]
+  }]
+}
+```
+
+Use checkout-relative paths. Native fixtures must be inside the selected package. Import roots
+apply only to Python. CodeCop accepts tracked JSON, YAML, TOML, CSV and text resources and checks
+their contents locally. Agent-selected files are limited to 1 MiB each and 4 MiB total.
+Directly referenced resources discovered from source can use the remaining sandbox input allowance.
+
+If a test invokes a missing tool by literal name, a check can include `"tools": ["jq"]`.
+CodeCop validates up to four names against that test before trying the stock distribution
+installer. Commands, arguments, image overrides, package URLs, environment overrides and
+credentials are excluded. CodeCop keeps the selector fixed and reruns the test. Check
+`setup_used` for `learned`, `reused` or `proposed` and inspect the actual outcome.
+
+When you ran additional tests against the same clean revision, pass the counts with the exact review
+ID. The report is attributed separately and cannot change a failing result or satisfy a proof.
+
+```text
+preview_pr {"checkout":"/work/orders","test_report":{"review_id":"<current id>","runner":"pytest","passed":12,"failed":0,"skipped":1}}
+```
 
 ## Managed GitHub pull requests
 
 ```text
-preview_pr {"title":"Include the last day in order exports","summary":"Use the same date range as the dashboard."}
-create_pr  {"preview_id":"<returned id>","draft":true}
+preview_pr {"checkout":"/work/orders","title":"Include the last day in order exports","summary":"Use the same date range as the dashboard."}
+create_pr  {"checkout":"/work/orders","preview_id":"<returned id>","draft":true}
 ```
 
 The first call is private. Check the destination, target, excluded edits and exact text. Commit and push
@@ -1046,7 +1093,10 @@ The server speaks the MCP stdio transport with the `initialize` handshake (revis
 that probes `server/discover` first falls back to it. It is written without the `mcp` package to keep the CLI's
 dependencies small; `cli/tests/test_mcp.py` runs a stdio round trip and, where the official SDK is installed, its client.
 
-### PR architecture without a prior scan
+### Architecture notes with the extended tools
+
+These instructions apply to the extended tool set with `what_to_prove` and `note`.
+The default tools use `review` followed by `preview_pr` as described above.
 
 The active coding agent explains material changes first, using what it learned while implementing them.
 Before a PR creation or update, the local `what_to_prove` response groups missing source locations.

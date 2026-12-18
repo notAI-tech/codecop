@@ -102,7 +102,7 @@ def test_preview_deduplicates_gaps_and_never_publishes_private_detail():
     scope = dict(head="abc", base="main", base_sha="123")
     body = prpreview._review(dict(scope=scope, checks=checks), "acme/shop", [])
     assert body.count("Runtime behavior untested") == 1
-    assert body.count("#L3") == 3 and "and 3 more" in body
+    assert "Runtime behavior untested (6)" in body.split("<details>")[1] and "#L3" not in body
     assert "PRIVATE" not in body
 
 
@@ -129,8 +129,8 @@ def test_large_change_reports_omissions_and_keeps_problems():
     checks.append(dict(path="a.py", line=1, title="Risk", state="issue"))
     scope = dict(head="abc", base="main", base_sha="123")
     body = prpreview._review(dict(scope=scope, checks=checks), "acme/shop", [])
-    assert "Risk" in body and body.count("Compare function") == 7
-    assert "204 additional topics omitted" in body
+    assert "Risk" in body.split("<details>")[0] and body.count("Compare function") == 4
+    assert "207 additional topics omitted" in body
 
 
 def test_no_commits_to_preview(remote):
@@ -323,3 +323,34 @@ def test_local_default_renders_original_claims_without_upload(remote):
     result = prpreview.preview(root)
     assert "2 unverified claims" in result["body"]
     assert "private-filename" not in result["body"] and not gh.pr
+
+
+def test_preview_groups_eligible_checks_and_prioritizes_real_results():
+    checks = [dict(title=f"Compare fn{i}", state="untested", runnable=True,
+                   gap="Required dependencies were not available locally.", detail="PRIVATE") for i in range(15)]
+    checks.extend([dict(title="Check behavior", state="untested", runnable=True, detail="PRIVATE"),
+                   dict(title="Test regression", state="failed", evidence="An assertion failed."),
+                   dict(title="Compare total", state="passed", evidence="Outputs matched on 15 inputs.")])
+    scope = dict(head="abc", base="main", base_sha="123")
+    body = prpreview._review(dict(scope=scope, checks=checks), "acme/shop", [])
+    assert "16 eligible checks incomplete" in body
+    assert "Required dependencies were not available locally (15)" in body
+    assert "no run recorded (1)" in body
+    assert "PRIVATE" not in body and "Compare fn" not in body
+    assert body.index("An assertion failed") < body.index("Outputs matched") < body.index("eligible checks")
+
+    checks.extend([dict(title="Test setup", state="untested", runnable=True,
+                        gap="Test setup requires Git.") for _ in range(25)])
+    body = prpreview._review(dict(scope=scope, checks=checks), "acme/shop", [])
+    assert "41 eligible checks incomplete** · Test setup requires Git (25)" in body
+    assert body.index("<details>") < body.index("no run recorded (1)")
+
+
+def test_preview_groups_passed_tests_without_claiming_all_tests_ran():
+    checks = [dict(title=f"Test case{i}", selector=f"case{i}", state="passed",
+                   path="test_total.py", line=i + 1) for i in range(5)]
+    scope = dict(head="abc", base="main", base_sha="123")
+    body = prpreview._review(dict(scope=scope, checks=checks), "acme/shop", [])
+    assert "5 tests passed in isolation" in body
+    assert body.count("#L") == 3 and "and 2 more" in body
+    assert "Test case" not in body

@@ -33,7 +33,7 @@ def _error(exc, as_json):
 
 def status(as_json):
     try:
-        _show(changes.review(Path.cwd(), mode="status"), as_json)
+        _show(changes._review(changes.checkout(Path.cwd()), "", "status"), as_json)
     except (ChangeError, ValueError, OSError) as exc:
         _error(exc, as_json)
 
@@ -57,7 +57,7 @@ def _watch(root, base, as_json):
         ident, _ = changes.snapshot(root, base)
         if ident != last and (last is None or pending == ident):
             try:
-                result = changes.review(root, base=base, mode="inspect")
+                result = changes._review(root, base, "inspect")
             except changes.ChangedDuringReview:
                 pending = None
                 time.sleep(1)
@@ -65,9 +65,6 @@ def _watch(root, base, as_json):
             scope = result["scope"]
             signature = (scope["head"], scope["base_sha"], [
                 (r["state"], r["path"], r["title"], r["detail"]) for r in result["checks"]])
-            if not as_json and result["run_once"]:
-                result["text"] = result["text"].partition("\nRun once in isolation")[0]
-                result["text"] += "\nRun codecop review to run eligible checks."
             if as_json or signature != shown:
                 _show(result, as_json)
                 shown = signature
@@ -78,9 +75,8 @@ def _watch(root, base, as_json):
 
 def review(base: str = typer.Option("", help="Target branch to remember for this change."),
            pr: Optional[int] = typer.Option(None, min=1, help="Review a GitHub PR checked out here."),
+           setup: str = typer.Option("", help="Retry blocked tests with cited fixture paths or import roots as JSON."),
            watch: bool = typer.Option(False, "--watch", help="Inspect as files change. Never runs project code."),
-           no_run: bool = typer.Option(False, "--no-run", help="Inspect without running project code."),
-           run_once: Optional[list[str]] = typer.Option(None, "--run-once", help="Approve one isolated check from this review."),
            as_json: bool = typer.Option(False, "--json")):
     """Run eligible local checks and show results and gaps.
 
@@ -89,11 +85,11 @@ def review(base: str = typer.Option("", help="Target branch to remember for this
     try:
         root = changes.checkout(Path.cwd())
         if watch:
-            if pr or run_once:
-                raise ValueError("Watch inspects local edits only. Omit --pr and --run-once.")
+            if pr or setup:
+                raise ValueError("Watch inspects local edits only. Omit --pr and --setup.")
             _watch(root, base, as_json)
             return
-        result = changes.review(root, base=base, pr=pr, mode="inspect" if no_run else "auto", run_once=run_once)
+        result = changes.review(root, base=base, pr=pr, setup=json.loads(setup) if setup else None)
         _show(result, as_json)
     except KeyboardInterrupt:
         raise typer.Exit(130)

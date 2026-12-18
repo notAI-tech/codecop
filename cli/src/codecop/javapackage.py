@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .depinstall import install
+from .depvolume import package_name
 
 IMAGE = "maven:3.9-eclipse-temurin-21"
 SNIPPET = "CodeCopScenario.java"
@@ -202,7 +203,7 @@ def _expand(text, props):
     return text
 
 
-def _maven(poms):
+def _maven(poms, *, dev=False):
     docs, local, versions, imports, parents = {}, set(), {}, [], []
     for path, raw in poms.items():
         if "<!DOCTYPE" in raw or "<!ENTITY" in raw:
@@ -241,7 +242,8 @@ def _maven(poms):
     jars = []
     for doc, props in docs.values():
         for dep in doc.findall("dependencies/dependency"):
-            if dep.findtext("scope", "").strip() in ("test", "system", "import") or dep.findtext("type", "jar") != "jar":
+            scope = dep.findtext("scope", "").strip()
+            if scope in ("system", "import") or (scope == "test" and not dev) or dep.findtext("type", "jar") != "jar":
                 continue
             ga, version = coords(dep, props)
             if ga in local:
@@ -251,7 +253,7 @@ def _maven(poms):
     return jars, imports + parents
 
 
-def _gradle(meta):
+def _gradle(meta, *, dev=False):
     versions, aliases, props, jars, imports = {}, {}, {}, [], []
     for path, raw in meta.items():
         if path.endswith("gradle.lockfile"):
@@ -273,12 +275,15 @@ def _gradle(meta):
                     spec = module + (f":{ver}" if ver else "")
                 aliases[re.sub(r"[-_]", ".", key)] = spec
     for path, raw in meta.items():
-        if Path(path).name not in _BUILD[1:]:
+        if Path(path).name not in _BUILD[1:] or (dev and "buildSrc" in Path(path).parts):
             continue
         raw = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw, flags=re.S)
         props.update(re.findall(r"""\b(\w+)\s*=\s*['"]([\w.+-]+)['"]""", raw))
-        pattern = r"""\b(?:api|implementation|compileOnly|compile|runtimeOnly)\b[ (\t]*((?:enforcedPlatform|platform)\s*\()?\s*(?:['"]([^'"\n]+)['"]|libs\.([\w.]+))"""
-        for platform, spec, name in re.findall(pattern, raw):
+        pattern = (r"\b(api|implementation|compileOnly|compile|runtimeOnly|testImplementation|testRuntimeOnly|testCompileOnly|testCompile)"
+                   r"""\b[ (\t]*((?:enforcedPlatform|platform)\s*\()?\s*(?:['"]([^'"\n]+)['"]|libs\.([\w.]+))""")
+        for scope, platform, spec, name in re.findall(pattern, raw):
+            if scope.startswith("test") and not dev:
+                continue
             parts = _expand(spec or aliases.get(name, ""), props).split(":")
             ga = ":".join(parts[:2])
             if ga in versions:
@@ -287,11 +292,11 @@ def _gradle(meta):
     return jars, imports
 
 
-def coordinates(base: Path):
+def coordinates(base: Path, *, dev=False):
     meta = _manifests(base)
     poms = {Path(n).parent: s for n, s in meta.items() if Path(n).name == "pom.xml"}
     try:
-        jars, parents = _maven(poms) if poms else _gradle(meta)
+        jars, parents = _maven(poms, dev=dev) if poms else _gradle(meta, dev=dev)
     except (TypeError, AttributeError, KeyError, RecursionError, tomllib.TOMLDecodeError):
         raise ValueError("Cannot read Java build declarations") from None
     records = []
@@ -302,7 +307,13 @@ def coordinates(base: Path):
 
 
 def prepare(ex, base: Path, *, dev=False):
-    deps = coordinates(base)
+    deps = coordinates(base, dev=dev)
+    if dev:
+        # The standalone distribution includes Jupiter, Vintage and the console.
+        deps = [d for d in deps if d != "jar:org.junit.platform:junit-platform-launcher"]
+        version = next((d.rsplit(":", 1)[-1] for d in deps if re.fullmatch(
+            r"jar:org\.junit\.jupiter:junit-jupiter(?:-api)?:6\.\d+\.\d+", d)), "1.11.4")
+        deps.insert(0, f"jar:org.junit.platform:junit-platform-console-standalone:{version}")
     if not deps:
         return "", ""
     payload = base64.b64encode("\n".join(deps).encode()).decode()
@@ -310,7 +321,7 @@ def prepare(ex, base: Path, *, dev=False):
         raise ValueError("Java dependencies exceed the installer input limit")
     image = ex.st["java_image"]
     key = hashlib.sha256((image + identity(base) + payload).encode()).hexdigest()[:32]
-    volume = f"{ex.st['cache_volume']}-java-{key}"
+    volume = package_name(f"{ex.st['cache_volume']}-java-{key}")
     cmd = ["sh", "-c", JAVA_SCRIPT, "deps", payload]
     rc, _, _ = install(ex, volume, image, cmd, {}, "maven", requirements=len(deps))
     if rc:

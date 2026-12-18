@@ -75,6 +75,9 @@ class Server:
         self.notify = notify            # writes one notification to the client (tools/list_changed)
         self.client = "unknown"
         if not extended:
+            # A long-lived server must not silently follow a checkout replaced at the same path.
+            self.root = Path(root or (stage.repo if stage else None) or Path.cwd()).resolve()
+            self.launch_git = reviewmcp.git_identity(self.root)
             return
         from . import assist_mcp
         self.assist = assist_mcp.Session(stage.out, stage.repo) if stage else None
@@ -120,8 +123,8 @@ class Server:
                 from .agent import mcp_client
                 token = mcp_client.set(self.client)
                 try:
-                    root = self.root or (self.stage.repo if self.stage else None) or Path.cwd()
-                    return _result(mid, reviewmcp.call(Path(root), name, params.get("arguments", {}), remote=self.review_remote))
+                    return _result(mid, reviewmcp.call(self.root, name, params.get("arguments", {}),
+                                                        remote=self.review_remote, launch_git=self.launch_git))
                 finally:
                     mcp_client.reset(token)
             from . import assist_mcp

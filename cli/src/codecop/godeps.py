@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from . import exec as X
 from . import workspaces
 from .depinstall import install
+from .depvolume import package_name
 
 GO_SCRIPT = r"""
 set -eu
@@ -111,7 +112,7 @@ def prepare(ex, base: Path):
         return "", ""
     st = ex.st
     key = hashlib.sha256((identity(base) + st["go_image"]).encode()).hexdigest()[:32]
-    volume = f"{st['cache_volume']}-mod-{key}"
+    volume = package_name(f"{st['cache_volume']}-mod-{key}")
     env = _settings()
     encoded = [base64.b64encode(gzip.compress(data, mtime=0)).decode() for data in (mod, sums)]
     if any(len(value) > 120000 for value in encoded):

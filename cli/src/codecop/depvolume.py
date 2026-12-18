@@ -43,6 +43,18 @@ def receipt(volume: str) -> Path:
     return statedir.base() / "package-volumes" / hashlib.sha256(volume.encode()).hexdigest()
 
 
+def package_name(volume: str) -> str:
+    """Leave legacy volumes untouched. Only a labelled generation can earn an install receipt."""
+    if X._hosted() or not (rt := X.runtime()):
+        return volume
+    replacement = volume + "-managed"
+    if receipt(replacement).is_file():
+        # The installer still checks the actual generation and policy, including after pruning.
+        return replacement
+    exists, generation = inspect(rt, volume, X._sh)
+    return replacement if exists and not generation else volume
+
+
 def ready(volume: str, generation: str) -> bool:
     try:
         return bool(generation) and receipt(volume).read_text() == generation

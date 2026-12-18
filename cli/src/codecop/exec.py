@@ -485,6 +485,9 @@ class Exec:
         self.summary: dict = {"level": self.level, "by": self.pol["by"], "runs": 0, "by_code": {}, "by_level": {}, "installs": 0}
         self._pins = None
         self._packages = {}
+        self._fixture_mount = ""
+        self._review_cleanup = None
+        self._review_sources = {}
         self._package_lock = threading.Lock()
         self._lock2 = threading.Lock()
         self._write_summary()       # the level of this scan, even when nothing runs (replay)
@@ -613,8 +616,14 @@ class Exec:
         import hashlib
         if plan.get("package") or any(k.startswith("repo/") for k in extra_files or {}):
             proof_level = "function"
-        compiled_package = lang in compiled.IMAGES
-        if compiled_package:
+        native = op == "review_native"
+        compiled_package = not native and lang in compiled.IMAGES
+        if native:
+            from . import reviewnative
+            if _hosted() or lang not in reviewnative.SUFFIXES or not plan.get("package") or package_base is None:
+                return {"ok": False, "reason": "exec_level", "code": "level", "ran": {}}
+            L = {"image": lang + "_image", "harness": (), "snippet": "native.sh", "start": reviewnative.START}
+        elif compiled_package:
             if not plan.get("package") or package_base is None or op != "diff_pair":
                 return {"ok": False, "reason": "exec_level", "code": "level", "ran": {}}
             L = {"image": lang + "_image", "harness": (), "snippet": compiled.adapter(lang).SNIPPET,
@@ -622,10 +631,13 @@ class Exec:
         else:
             L = LANGS[lang]
         image = str(self.st[L["image"]])
-        digest = hashlib.sha256(snippet.encode())
+        digest = hashlib.sha256(b"" if native else snippet.encode())
         if plan.get("package"):
             for filename, source in sorted((extra_files or {}).items()):
                 digest.update(filename.encode() + b"\0" + hashlib.sha256(source.encode() if isinstance(source, str) else source).digest())
+        source_sha = digest.hexdigest()
+        if native:
+            digest.update(snippet.encode())
         sha = digest.hexdigest()
         ran = {"what": proof_level, "sha256": sha, "image": image, "lines": len(snippet.splitlines()),
                "runtime": str(self.st.get("runtime") or "default")}
@@ -643,7 +655,11 @@ class Exec:
         volume, subdir = "", ""
         if plan.get("package") and package_base is not None:
             from .depinstall import prepare
-            volume, subdir = prepare(self, lang, package_base, dev, ran, log)
+            review_runner = plan.get("runner") if native or (op == "review_test" and lang == "python") else None
+            volume, subdir = prepare(self, lang, package_base, dev, ran, log, review_runner=review_runner)
+            if review_runner and ran.get("dependency_problem"):
+                return self._done({"ok": False, "reason": "exec_could_not_run", "code": "dependency_missing",
+                                   "ran": ran}, finding, proof_level)
             dirs = ["/deps/" + subdir] if subdir and lang == "python" else []
             libs, missing = {}, []
             if subdir and lang == "node":
@@ -665,18 +681,23 @@ class Exec:
         files.update(extra_files or {})
         if compiled_package:
             files.update(compiled.inputs(plan))
+        # Identical reviewed sources can share a read-only staging volume within
+        # one session. Each run still packs a fresh nonce, harness and plan.
+        shared = self._review_cleanup if native or op == "review_test" else None
+        source_key = (rt, image, source_sha)
+        cached = self._review_sources.get(source_key) if shared else None
         try:
             from .families.isolate import IsolationError, pack
-            blob = pack(files)
+            blob = pack({k: v for k, v in files.items() if not k.startswith("repo/")} if cached else files)
         except IsolationError:
             return self._done({"ok": False, "reason": "exec_refused", "code": "audit", "ran": ran}, finding, proof_level)
         # Keep the nonce and harness off the read-only source volume. Only large
         # packages need staging in batches to stay below runtime argv limits.
-        total_bytes = len(blob)
+        total_bytes = len(blob) + (cached[1] if cached else 0)
         if total_bytes > int(self.st["max_input_mb"]) << 20:
             return self._done({"ok": False, "reason": "exec_could_not_run", "code": "input_too_large", "ran": ran}, finding, proof_level)
         staged = None
-        if plan.get("package") and total_bytes > 550_000:
+        if not cached and plan.get("package") and total_bytes > 550_000:
             staged = pack({k: v for k, v in files.items() if k.startswith("repo/")})
             blob = pack({k: v for k, v in files.items() if not k.startswith("repo/")})
             if len(blob) > 550_000:
@@ -686,14 +707,18 @@ class Exec:
         chunks = [b64[i:i + n] for i in range(0, len(b64), n)] or [""]
         script = ("set -e; mkdir -p /work/in; printf '%s' " + " ".join(f'"$CODECOP_IN_{i}"' for i in range(len(chunks)))
                   + " | base64 -d | tar -xz -C /work/in; " + " ".join(f"unset CODECOP_IN_{i};" for i in range(len(chunks)))
-                  + (" base64 -d /input/source | tar -xz -C /work/in; " if staged else " ") + L["start"])
+                  + (" base64 -d /input/source | tar -xz -C /work/in; " if staged or cached else " ") + L["start"])
         st = self.st
         name = f"codecop-exec-{uuid.uuid4().hex[:10]}"
         args = isolation_args(st, purpose)
+        if (op == "review_test" or native) and self._fixture_mount:
+            args += ["-v", f"{self._fixture_mount}:/fixture:ro" + (",z" if rt == "podman" else "")]
         if volume or dirs:
             args += ["-v", f"{volume or st['cache_volume']}:/deps:ro" + (",z" if rt == "podman" else "")]
         if volume and lang == "go":
             args += ["-e", f"CODECOP_GOMODCACHE=/deps/{subdir}"]
+        if native and volume and lang == "node":
+            args += ["-e", f"CODECOP_NODE_DEPS=/deps/{subdir}"]
         if gocache:
             args += ["-v", f"{st['go_cache_volume']}:/gocache:ro" + (",z" if rt == "podman" else ""), "-e", f"CODECOP_GOCACHE={gocache}"]
         if st.get("runtime"):
@@ -701,26 +726,36 @@ class Exec:
         for i, c in enumerate(chunks):
             args += ["-e", f"CODECOP_IN_{i}={c}"]
         t = time.monotonic()
-        with _source_volume(rt, image, staged) as source:
+        stage = _source_volume(rt, image, staged)
+        if cached:
+            stage = contextlib.nullcontext(cached[0])
+        elif staged and shared:
+            mounted = shared.enter_context(stage)
+            if mounted:
+                self._review_sources[source_key] = (mounted, len(staged))
+            stage = contextlib.nullcontext(mounted)
+        with stage as source:
             if staged and not source:
                 return self._done({"ok": False, "reason": "exec_could_not_run", "code": "other", "ran": ran,
                                    "detail": "Could not stage the workspace source volume"}, finding, proof_level)
             if source:
                 args += ["-v", f"{source}:/input:ro" + (",z" if rt == "podman" else "")]
-            args += [image, "sh", "-c", script]
-            rc, out, oom = _detached(rt, args, name, float(st["timeout_s"]) + 120)
+            args += (["--entrypoint", "sh", image] if native else [image, "sh"]) + ["-c", script]
+            rc, out, oom = _detached(rt, args, name, float(st["timeout_s"]) + (0 if native else 120))
         secs = round(time.monotonic() - t, 1)
         with self._lock2:
             self.seconds += secs
         limit = int(st["max_result_kb"]) << 10
-        if compiled_package:
+        if native:
+            res = None if oom or rc else reviewnative.read(out, nonce, limit)
+        elif compiled_package:
             res = None if oom or rc in (124, 125) else compiled.read(
                 out, nonce, plan, rc, limit, target=files.get("java-target", ""))
         else:
             res = read_result(out.decode("utf-8", "replace"), nonce, limit)
         rec = {"purpose": purpose, "ref": ref, "finding": finding, "level": proof_level, "sha256": sha, "image": image,
                **{k: ran[k] for k in ("dependencies", "dependency_problem", "dependency_profile") if k in ran},
-               "container": name, "network": "none", "repository_mounted": False, "mounts": (["source:/input:ro"] if staged else []) + (["cache:/deps:ro"] if volume or dirs else []) + (["go-cache:/gocache:ro"] if gocache else []),
+               "container": name, "network": "none", "repository_mounted": False, "mounts": (["tools:/fixture:ro"] if self._fixture_mount else []) + (["source:/input:ro"] if source else []) + (["cache:/deps:ro"] if volume or dirs else []) + (["go-cache:/gocache:ro"] if gocache else []),
                "user": "65534", "read_only_root": True, "input_files": sorted(files), "input_bytes": total_bytes, "exit": rc,
                "seconds": secs, "oom": oom}
         if res is None:

@@ -71,22 +71,25 @@ def test_cli_to_mcp_then_committed_preview(repo):
     assert initial["review_id"] != flow.review(root)["review_id"]
 
 
-def test_prevent_replay_after_edit_and_on_other_branch(repo, monkeypatch):
+def test_no_caller_strategy_or_approval_tokens(repo, monkeypatch):
     root, git = repo
     src = root / "cost.py"
     src.write_text("def cost(n: int):\n    return n * 3\n")
-    token, = flow.review(root, mode="inspect")["run_once"]
-    monkeypatch.setattr(reviewchecks, "run", lambda *a, **kw: pytest.fail("stale approval"))
-    with pytest.raises(ValueError):
-        flow.review(root, mode="inspect", run_once=[token])
+    calls = []
+    def run(root, *, base, check):
+        calls.append(check["id"])
+        return dict(check, state="passed", detail="Passed")
+    monkeypatch.setattr(reviewchecks, "run", run)
+    first = flow.review(root)
+    assert not ({"run_once", "available", "requested"} & first.keys())
+    for flag in ("--no-run", "--run-once"):
+        assert CliRunner().invoke(cli.app, ["review", flag]).exit_code != 0
     git("switch", "-qc", "another")
-    flow.review(root, mode="inspect")
-    with pytest.raises(ValueError, match="stale"):
-        flow.review(root, run_once=[token])
+    assert flow.review(root)["review_id"] != first["review_id"]
     git("switch", "-q", "feature")
     src.write_text("def cost(n: int):\n    return n * 4\n")
-    with pytest.raises(ValueError, match="stale"):
-        flow.review(root, run_once=[token])
+    assert flow.review(root)["review_id"] != first["review_id"]
+    assert len(calls) == 3
 
 
 def test_retry_only_once_and_publish_evidence_on_matching_revision(repo, monkeypatch):
@@ -102,18 +105,13 @@ def test_retry_only_once_and_publish_evidence_on_matching_revision(repo, monkeyp
         return dict(check, state="passed", detail="Private", evidence="Public result")
 
     monkeypatch.setattr(reviewchecks, "run", execute)
-    one, = flow.review(root, mode="inspect")["run_once"]
-    failed = flow.review(root, run_once=[one])
+    failed = flow.review(root)
     assert "Missing runtime" in failed["text"] and failed["untested"]
-    two, = failed["run_once"]
-    assert one != two
-    with pytest.raises(ValueError):
-        flow.review(root, run_once=[one])
-    passed = json.loads(invoke("review", "--run-once", two, "--json"))
-    assert not passed["run_once"] and not passed["untested"]
+    passed = json.loads(invoke("review", "--json"))
+    assert not passed["untested"]
     assert "Public result" in json.loads(invoke("pr", "--json"))["body"]
     (root / "cost.py").write_text("def cost(n): return 0")
-    assert "Public result" not in invoke("review", "--no-run", "--json")
+    assert "Public result" not in invoke("--json")
     assert "Public result" in json.loads(invoke("pr", "--json"))["body"]
     assert len(calls) == 2
 
@@ -153,7 +151,7 @@ def test_late_result_is_discarded_and_watch_recovers(repo, monkeypatch, capsys):
         changecli._watch(root, "", False)
     text = capsys.readouterr().out
     assert "Compare cost" in text and "--run-once" not in text
-    assert flow.review(root, mode="inspect")["cached"]
+    assert flow._review(root, "", "inspect")["cached"]
 
 
 def test_commit_history_without_project_setup(repo):
@@ -163,7 +161,7 @@ def test_commit_history_without_project_setup(repo):
     assert result["recent"][0] in result["text"]
 
 
-def test_json_watch_sends_new_permissions_for_same_named_test(repo, monkeypatch, capsys):
+def test_json_watch_sends_new_snapshot_for_same_named_test(repo, monkeypatch, capsys):
     root, _ = repo
     test = root / "test_cost.py"
     test.write_text("def test_cost(): assert 1 == 2")
@@ -180,7 +178,7 @@ def test_json_watch_sends_new_permissions_for_same_named_test(repo, monkeypatch,
     with pytest.raises(KeyboardInterrupt):
         changecli._watch(root, "", True)
     first, second = map(json.loads, capsys.readouterr().out.splitlines())
-    assert first["review_id"] != second["review_id"] and first["run_once"] != second["run_once"]
+    assert first["review_id"] != second["review_id"] and "run_once" not in second
 
 
 def test_committed_inspection_racing_a_save_is_never_cached(repo, monkeypatch):
@@ -205,7 +203,7 @@ def test_moving_target_invalidates_current_result(repo):
     git("commit", "-qam", "Change cost")
     initial = flow.review(root, base="release")
     git("branch", "-f", "release", "HEAD")
-    assert flow.review(root, mode="status")["stale"]
+    assert flow._review(root, "", "status")["stale"]
     assert flow.review(root)["review_id"] != initial["review_id"]
 
 
@@ -224,12 +222,12 @@ def test_typescript_query_uses_existing_sqlite_proof_through_to_pr(repo):
                       "export function getOrders() { return db.prepare('SELECT total FROM orders WHERE user_id = ?').all(1); }\n")
     git("add", "db.ts")
     git("commit", "-qm", "Read orders")
-    first = json.loads(invoke("review", "--no-run", "--json"))
-    assert any(a["title"] == "Database query" for a in first["available"])
+    first = flow._review(root, "", "inspect")
+    assert any(a["title"] == "Database query" for a in first["checks"])
     assert not store.load(root)
     result = reviewmcp.call(root, "review", {})["structuredContent"]
     assert "Partly checked" in result["text"] and "Load testing disabled" in result["text"]
-    assert not result["available"]
+    assert "available" not in result
     records = store.load(root)
     assert any(r.get("state") == "reads no more" and r["basis"] == "shown" for r in records)
     assert "Partly checked" in invoke("review")
@@ -254,12 +252,13 @@ def test_default_review_runs_eligible_checks_once_across_cli_and_mcp(repo, monke
         return dict(check, state="passed", detail="Passed", evidence="Test result")
 
     monkeypatch.setattr(reviewchecks, "run", execute)
-    invoke("review", "--no-run")
-    invoke("pr")
+    flow._review(root, "", "inspect")
     assert not calls
+    invoke("pr")
+    assert sorted(calls) == ["cost.py", "test_cost.py"]
     result = json.loads(invoke("review", "--json"))
     assert sorted(calls) == ["cost.py", "test_cost.py"]
-    assert not result["available"]
+    assert "available" not in result
     assert reviewmcp.call(root, "review", {})["structuredContent"]["cached"]
     assert len(calls) == 2
 
@@ -281,7 +280,7 @@ def test_postgres_sizing_is_on_by_default(repo, monkeypatch):
 
     monkeypatch.setattr(base, "image_ready", lambda image, *, pull: (not pull, "local"))
     monkeypatch.setattr(run, "run_states", measured)
-    invoke("review", "--no-run")
+    flow._review(root, "", "inspect")
     assert not calls
     invoke("review")
     assert any(items.FIGURES in states for states in calls)

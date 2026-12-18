@@ -1472,6 +1472,14 @@ def run_job(root: Path, out: Path, base: str, *, config: dict | None = None, run
 FILE = "logic.json"
 
 
+def matches(record, base, head, scope_files):
+    if not record or record.get("head") != head or record.get("base") != base or record.get("dirty"):
+        return False
+    hints = sorted(set(scope_files or ()))
+    scope = (record.get("map") or {}).get("graph_scope")
+    return not scope or not hints or scope.get("hints") == _sha(json.dumps(hints))
+
+
 def pr_details(root: Path, base: str, head: str, scan_dir: Path | None = None, *, scope_files=(), include_touched=True) -> str:
     """Use only a clean analysis of both PR revisions. Missing analysis gets a deterministic reachability pass."""
     from ..assist import config_of
@@ -1482,10 +1490,8 @@ def pr_details(root: Path, base: str, head: str, scan_dir: Path | None = None, *
     candidates = [stored_for(root, head)]
     if scan_dir:
         candidates.append(logic_of(scan_dir, head))
-    current = [r for r in candidates if r and r.get("head") == head and r.get("base") == base and not r.get("dirty")]
     hints = sorted(set(scope_files or ()))
-    current = [r for r in current if not (r.get("map") or {}).get("graph_scope") or
-               not hints or r["map"]["graph_scope"].get("hints") == _sha(json.dumps(hints))]
+    current = [r for r in candidates if matches(r, base, head, hints)]
     if current:
         rec = max(current, key=lambda r: bool((r.get("model") or {}).get("read")))
     else:

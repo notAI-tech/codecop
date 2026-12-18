@@ -16,6 +16,7 @@ import tempfile
 from .. import statedir
 from ..proofs import change
 from .model import Map
+from . import knowledge
 
 
 def scope_files(doc):
@@ -37,7 +38,7 @@ def snapshot(root, doc, *, callers=()):
     """Persist cited routes as ordered alternatives. A UI element can read several queries."""
     ch = doc["change"]
     head = ch.get("commit")
-    if ch.get("dirty") or not head or not re.fullmatch("[a-f0-9]{40,64}", head):
+    if ch.get("dirty") or not knowledge._SHA.fullmatch(head or "") or not knowledge._SHA.fullmatch(ch.get("base") or ""):
         return
     m = Map(repo=root.name, commit=head)
     m.product["partial"] = True
@@ -69,16 +70,23 @@ def snapshot(root, doc, *, callers=()):
                 m.link({"type": "trace", "from": ids[-1], "to": target, "at": at})
                 ids.append(target)
             m.records.append(dict(ids=ids, gap=path["stop"], route=path["route"]))
+    # Parsed routes can follow their commit across worktrees. Agent notes may
+    # contain private author context, so they never leave this checkout's state.
+    if m.records:
+        _save(m, knowledge.shared_dir(root) / "slices", ch["base"], "callers" if callers else "evidence")
+    m = Map(repo=root.name, commit=head)
+    m.product["partial"] = True
     for row in doc.get("behavior", []):
         ids = [node("behavior", row.get("element", "") + " · " + row["after"], loc, "agent")
                for loc in row["after_at"]]
         m.records.append(dict(ids=ids, gap=row.get("unresolved", ""), route=""))
-    if not m.records:
-        return
-    folder = _folder(root)
+    if m.records:
+        _save(m, _folder(root), ch["base"], "notes")
+
+
+def _save(m, folder, base, part):
     folder.mkdir(parents=True, exist_ok=True)
-    part = "callers" if callers else "evidence"
-    path = folder / f"{head}-{ch['base']}-{part}.json"
+    path = folder / f"{m.commit}-{base}-{part}.json"
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
         tmp = Path(f.name)
     try:
@@ -90,14 +98,13 @@ def snapshot(root, doc, *, callers=()):
 
 def context(root: Path, query: str) -> str:
     """Give compact navigational hints, never treat a previous trace as proof."""
-    folder = _folder(root)
-    if not folder.is_dir():
-        return ""
     terms = set(re.findall(r"\w+", query.casefold())) if query != "overview" else set()
     seen, rows = set(), []
     try:
-        snapshots = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-    except OSError:
+        folders = (_folder(root), knowledge.shared_dir(root) / "slices")
+        snapshots = sorted((p for folder in folders for p in folder.glob("*.json")),
+                           key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    except (OSError, change.ChangeError):
         return ""
     for path in snapshots:
         try:

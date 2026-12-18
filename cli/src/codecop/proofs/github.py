@@ -39,14 +39,14 @@ def _check(data: bytes, ext: str):
         raise ValueError("An attachment does not match its media format. Attach a new recording.")
 
 
-def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True, verify: bool = False, inspection: bool = False):
+def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True, verify: bool = False, inspection: bool = False, managed: bool = False):
     """Re-apply normal freshness and supersession rules. Never resolve user paths from the record."""
     from . import localreview
     if inspection:
         if verify:
             raise ValueError("Inspection cannot run project checks.")
         logs = attachments = False
-        doc, found, _, _ = localreview.collect(root, base)
+        doc, found, _, _ = localreview.collect(root, base, auto=managed)
         if doc["change"]["dirty"]:
             raise ValueError("Commit your changes and run from a clean checkout of the pull request head.")
     else:
@@ -86,6 +86,8 @@ def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = Tru
             state = re.sub("[^a-zA-Z0-9 _-]", "", proof["state"])[:40]
             label = f"{item['kind'].title()} · {state} · {brief.local_verdict(proof)}"
             labels.setdefault(name, []).append(label)
+    from ..archmap import controls
+    controls.collect(root, doc)
     doc["scan_results"] = reproduced.collect(root, found["change"], files if attachments else None, labels)
     if attachments:
         from . import visuals

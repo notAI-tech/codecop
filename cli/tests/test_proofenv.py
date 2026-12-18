@@ -144,3 +144,33 @@ def test_node_index_cannot_outlive_volume(project, monkeypatch):
     for labels in volumes.values():
         labels["codecop.generation"] = "a" * 32
     assert [scan(), scan()] == [1, 0]
+
+
+def test_unlabelled_package_volume_is_replaced_without_trusting_or_overwriting_it(project, monkeypatch):
+    volumes = _volume(monkeypatch)
+    volumes["legacy"] = {"codecop": "1"}
+    calls = []
+    monkeypatch.setattr(X, "_detached", lambda *a, **kw: (calls.append(a) or 0, b"", False))
+    ex = X.Exec(project, None)
+
+    def install():
+        volume = depvolume.package_name("legacy")
+        assert volume == "legacy-managed"
+        depinstall.install(ex, volume, "image", ["setup"], {}, "cargo")
+
+    ex.st["install"] = False
+    with pytest.raises(ValueError, match="disabled"):
+        install()
+    assert not calls and list(volumes) == ["legacy"]
+    ex.st["install"] = True
+    install()
+    assert volumes["legacy"] == {"codecop": "1"} and len(calls) == 1
+    ex.st["install"] = False
+    del volumes["legacy"]
+    install()
+    assert len(calls) == 1
+    volumes["legacy-managed"]["codecop.generation"] = "a" * 32
+    with pytest.raises(ValueError, match="disabled"):
+        install()
+    monkeypatch.setenv("CODECOP_SANDBOX_NETWORK", "job")
+    assert depvolume.package_name("legacy") == "legacy"

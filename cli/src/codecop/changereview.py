@@ -111,7 +111,7 @@ def snapshot(root: Path, base="", *, committed_only=False, remember=True):
         edits = {p: (v, _local_file(root, p)) for p, v in local.items()}
     scope = dict(base=name, base_sha=target, merge_base=merge, head=head, branch=branch,
                  files=sorted(files))
-    ident = "r_" + _digest([3, __version__, str(root), scope, edits])
+    ident = "r_" + _digest([6, __version__, str(root), scope, edits])
     scope.update(local_edits=len(local), local_files=sorted(local), committed=committed_only)
     return ident, scope
 
@@ -131,12 +131,7 @@ def context(root: Path, *, goal="", paths=None, base="", remote=True):
     return changecontext.context(root, goal=goal, paths=paths, base=base, remote=remote)
 
 
-def _approval(ident, row):
-    # Short enough to paste. Bind the permission to the exact revision and attempt.
-    return _digest([ident, row["id"], row.get("fingerprint"), row.get("states"), row.get("attempt", 0)])
-
-
-def _result(ident, scope, rows, previous, *, cached=False, status=False, automatic=False):
+def _result(ident, scope, rows, previous, *, cached=False, status=False):
     problems = [r for r in rows if r["state"] in ("failed", "issue")]
     gaps = [r["title"] for r in rows if r["state"] == "untested"]
     prior = {r["id"]: r for r in previous}
@@ -144,9 +139,6 @@ def _result(ident, scope, rows, previous, *, cached=False, status=False, automat
     runnable = [r for r in rows if r.get("runnable") and r["state"] == "untested"]
     if scope["committed"] and scope["local_edits"]:
         runnable = []
-    approvals = [_approval(ident, r) for r in runnable]
-    choices = [dict(token=t, check=r["id"], title=r["title"], path=r["path"])
-               for t, r in zip(approvals, runnable)]
     lines = [("Last review · " if status else "Cached review · " if cached else "") + _header(scope)]
     groups = {}
     collapse_tests = sum(bool(r.get("selector")) for r in runnable) > 3
@@ -167,23 +159,10 @@ def _result(ident, scope, rows, previous, *, cached=False, status=False, automat
     if not rows:
         lines.append("No changes to review." if not scope["files"] else "No applicable checks. No tests ran.")
     action = {}
-    if approvals and automatic:
-        lines.append("Some checks could not finish. Run codecop review again after resolving the gaps.")
-    elif approvals:
-        first = runnable[0]
-        if problems:
-            action = {"tool": "review", "after": "Check the flagged change"}
-        else:
-            action = {"tool": "review", "arguments": {"run_once": approvals[:1]}, "requires_approval": True,
-                      "check": first["id"]}
-        if status:
-            lines.append("Run codecop review to choose an isolated check.")
-        else:
-            lines.append("Run once in isolation")
-            for choice in choices[:3]:
-                lines.append(f"  {choice['title']} ({choice['path']})\n  codecop review --run-once {choice['token']}")
-            if len(choices) > 3:
-                lines.append(f"  See --json for all {len(choices)} choices.")
+    if status:
+        pass
+    elif runnable:
+        lines.append("Some checks could not finish. Resolve the reported gaps before retrying.")
     elif problems:
         lines.append("Review the flagged change, then run codecop review again.")
         action = {"tool": "review", "after": "Check the flagged change"}
@@ -195,7 +174,7 @@ def _result(ident, scope, rows, previous, *, cached=False, status=False, automat
         lines.append("Preview the committed change with codecop pr.")
         action = {"tool": "preview_pr", "arguments": {}}
     return dict(review_id=ident, scope=scope, checks=rows, open=problems, changed=changed,
-                untested=gaps, run_once=approvals, available=choices, next=action, cached=cached, text="\n".join(lines))
+                untested=gaps, next=action, cached=cached, text="\n".join(lines))
 
 
 @contextmanager
@@ -224,42 +203,33 @@ def _source_tree(root, scope):
 
 
 def committed(root: Path, *, base="", include_proofs=False):
-    return _review(checkout(root), base, "inspect", [], committed_only=True, include_proofs=include_proofs)
+    return _review(checkout(root), base, "inspect", committed_only=True, include_proofs=include_proofs)
+
+
+def prepare(root, base, *, expected, interpretations=None):
+    """Ensure a managed review exists before producing the private committed preview."""
+    return _review(checkout(root), base, "prepare", committed_only=True, include_proofs=True, expected=expected, interpretations=interpretations)
 
 
 def local_details(root, doc, repo):
     """Use the same evidence and deterministic architecture renderers as managed PRs."""
-    from .archmap.change import pr_details
-    from .archmap.progressive import scope_files
     from .proofs import review
-    proof = doc["_proof_doc"]
-    scope = doc["scope"]
-    section = review.render(proof, repo=repo)
-    if section == "No checks recorded for this revision.":
-        section = ""
-    logic = pr_details(root, scope["merge_base"], scope["head"],
-                       scope_files=scope_files(proof), include_touched=False)
-    return "\n\n".join(filter(None, [section, logic]))
+    section = review.render(doc["_proof_doc"], repo=repo)
+    return "" if section == "No checks recorded for this revision." else section
 
 
-def review(root: Path, *, base="", pr=None, mode="auto", run_once=None):
+def review(root: Path, *, base="", pr=None, setup=None):
     root = checkout(root)
-    if mode not in ("auto", "inspect", "status"):
-        raise ValueError("Use auto, inspect or status.")
-    if mode != "auto" and run_once:
-        raise ValueError("Use run_once separately from inspection and status.")
     if pr is not None:
-        if base or mode == "status":
-            raise ValueError("PR review uses the target on GitHub. Omit base and status.")
+        if base:
+            raise ValueError("PR review uses the target on GitHub. Omit base.")
         from . import prpreview
         info = prpreview.get_pr(root, pr)
         base = info["base"]["ref"]
         _, scope = snapshot(root, base, committed_only=True)
         if scope["base_sha"] != info["base"]["sha"] or scope["head"] != info["head"]["sha"]:
             raise ValueError("Fetch the PR target and check out its current head before reviewing.")
-        if run_once and scope["local_edits"]:
-            raise ValueError("Run the PR check from a clean checkout of the PR head.")
-    data = _review(root, base, mode, run_once or [], committed_only=pr is not None,
+    data = _review(root, base, "auto", committed_only=pr is not None, setup=setup,
                    expected=scope if pr is not None else None)
     if pr is not None:
         data["scope"]["pr"] = pr
@@ -283,7 +253,8 @@ def _lock(folder):
         yield
 
 
-def _review(root, base, mode, run_once, *, committed_only, expected=None, include_proofs=False):
+def _review(root, base, mode, *, committed_only=False, expected=None, include_proofs=False,
+            interpretations=None, setup=None):
     ident, scope = snapshot(root, base, committed_only=committed_only, remember=mode != "status")
     if expected and scope != expected:
         raise ValueError("The checkout changed while reading the PR. Review it again.")
@@ -295,7 +266,7 @@ def _review(root, base, mode, run_once, *, committed_only, expected=None, includ
         with _lock(folder):
             token = LOCAL_IMAGES_ONLY.set(True)
             try:
-                return _check(root, base, ident, scope, path, latest, run_once, include_proofs, mode)
+                return _check(root, base, ident, scope, path, latest, include_proofs, mode, interpretations, setup)
             finally:
                 LOCAL_IMAGES_ONLY.reset(token)
     saved = _read(path)
@@ -303,22 +274,41 @@ def _review(root, base, mode, run_once, *, committed_only, expected=None, includ
         stale = latest.exists()
         message = "The last review is out of date." if stale else "Ready for your first review."
         return dict(scope=scope, stale=stale, text=_header(scope) + "\n" + message + " Run codecop review.")
-    return _result(ident, scope, saved["checks"], saved["checks"], cached=True, status=True)
+    result = _result(ident, scope, saved["checks"], saved["checks"], cached=True, status=True)
+    result["behaviors"] = saved.get("behaviors", [])
+    return result
 
 
-def _check(root, base, ident, scope, path, latest, run_once, include_proofs, mode):
-    from . import reviewchecks
+def _check(root, base, ident, scope, path, latest, include_proofs, mode, interpretations, setup):
+    from . import behaviorchecks, productreview, reviewchecks, reviewplan
+    from .archmap import change
     from .proofs import github, localreview
     previous = _read(latest)
     saved = _read(path)
     merge = scope["merge_base"]
     counts = None
-    automatic = mode == "auto" and not run_once and not include_proofs and not (scope["committed"] and scope["local_edits"])
+    # An inspection (watch or publish) must never count as a managed review.
+    # Reuse a completed attempt on preview, including explicit coverage gaps.
+    isolated_copy = scope["committed"] and scope["local_edits"]
+    automatic = (mode == "auto" or (mode == "prepare" and not saved.get("attempted"))) and not isolated_copy
+    retries = {}
+    if setup is not None:
+        if not automatic or not saved.get("attempted"):
+            raise ValueError("Review the current checkout before proposing a test setup.")
+        retries = reviewplan.retry_plans(root, ident, saved["extra"], setup)
+    if snapshot(root, base, committed_only=scope["committed"], remember=False) != (ident, scope):
+        raise ChangedDuringReview("The checkout changed while waiting to review. Retry.")
+    investigation = saved.get("investigation", {})
+    behaviors = saved.get("behaviors", [])
+    product_gaps = saved.get("product_gaps", [])
+    discovery = ((automatic and not saved.get("attempted"))
+                 or (include_proofs and mode == "prepare" and "behaviors" not in saved))
+    analyzed = False
     with _source_tree(root, scope) as tree:
         # Always refresh stored evidence. A developer can record a proof without
         # changing any source file. Only supplemental isolated runs are cached here.
         if include_proofs:
-            doc, counts, _, _ = github.collect(tree, merge, False, attachments=False, inspection=True)
+            doc, counts, _, _ = github.collect(tree, merge, False, attachments=False, inspection=True, managed=automatic)
         else:
             doc, _, _, _ = localreview.collect(tree, merge, auto=automatic)
         if doc["change"]["commit"] != scope["head"] or doc["change"]["base"] != merge:
@@ -326,60 +316,93 @@ def _check(root, base, ident, scope, path, latest, run_once, include_proofs, mod
         extra = saved.get("extra")
         if extra is None:
             extra = reviewchecks.inspect(tree, base=merge, files=scope["files"]) if scope["files"] else []
-        if automatic:
+        if discovery:
+            try:
+                behaviors, product_gaps = productreview.discover(tree, scope, doc)
+                analyzed = True
+            except (OSError, ChangeError, change.ChangeError, ValueError, RecursionError):
+                behaviors, product_gaps = [], ["Product analysis incomplete. Review the changed decisions directly."]
+        if interpretations is not None:
+            if isolated_copy or not saved.get("attempted"):
+                raise ValueError("Review this clean commit before interpreting behavior.")
+            behaviors = productreview.interpret(tree, scope, behaviors, interpretations)
+            # A fresh citation can identify an unchanged regression test outside the
+            # matching module. Run only newly discovered selectors on this preview.
+            known = {r["id"] for r in extra}
+            behaviorchecks.select(tree, behaviors, extra)
             with reviewchecks.session():
                 for check in extra:
-                    if check.get("runnable") and check["state"] == "untested":
+                    if check["id"] not in known:
                         check.update(reviewchecks.run(root, base=merge, check=check))
-        rows = reviewchecks.combine(doc, extra)
-    for row in rows:
-        if row.get("runnable"):
-            while (path.parent / ("used-" + _approval(ident, row))).exists():
-                row["attempt"] = row.get("attempt", 0) + 1
-
-    requested = []
-    if run_once:
-        allowed = {_approval(ident, r): r for r in rows if r.get("runnable") and r["state"] == "untested"}
-        offered = {_approval(ident, r) for r in saved.get("checks", []) if r.get("runnable")}
-        if set(run_once) - (allowed.keys() & offered) or len(set(run_once)) != len(run_once):
-            raise ValueError("This approval is unavailable or stale. Review again and approve the current check.")
-        shared = []
-        with reviewchecks.session():
-            for token in run_once:
-                if snapshot(root, base, remember=False)[0] != ident:
-                    raise ChangedDuringReview("The checkout changed. Review again before running this check.")
-                try:
-                    (path.parent / ("used-" + token)).touch(exist_ok=False)
-                except FileExistsError:
-                    raise ValueError("This one-time approval was already used.") from None
-                row = allowed[token]
-                requested.append(row["id"])
-                if row.get("shared"):
-                    shared.append(row["id"])
+                behaviorchecks.compare(tree, merge, behaviors, extra)
+        if automatic:
+            with reviewchecks.session():
+                if behaviors:
+                    behaviorchecks.select(tree, behaviors, extra)
+                for check in extra:
+                    if retries:
+                        if check["id"] in retries:
+                            reviewplan.retry(root, merge, check, retries[check["id"]])
+                    elif check.get("runnable") and check["state"] == "untested":
+                        check.update(reviewchecks.run(root, base=merge, check=check))
+                # Investigate after eligible runs, so the same ledger covers product
+                # decisions, outstanding setup failures and independent verification.
+                pending = reviewchecks.combine(doc, extra)
+                if not retries:
+                    investigation = reviewplan.investigate(tree, scope, pending, saved.get("investigation"), behaviors)
+                    reviewplan.apply_setups(root, merge, extra, investigation)
                 else:
-                    result = reviewchecks.run(root, base=merge, check=row)
-                    row.update(result, attempt=row.get("attempt", 0) + 1)
-        if shared:
-            if snapshot(root, base, remember=False)[0] != ident:
-                raise ChangedDuringReview("The checkout changed. Review again before running this check.")
-            doc, _, _, _ = localreview.collect(root, merge, selected=shared)
-            refreshed = reviewchecks.combine(doc, extra)
-            for row in refreshed:
-                if row.get("shared") and row["id"] in shared:
-                    row["attempt"] = next(r.get("attempt", 0) + 1 for r in rows if r["id"] == row["id"])
-            rows = refreshed
+                    investigation = dict(investigation)
+                investigation["setup"] = reviewplan.remaining_setups(extra)
+                if not scope["local_edits"] and investigation.get("proposals") and investigation != saved.get("investigation"):
+                    behaviors = productreview.from_investigation(tree, scope, behaviors, investigation)
+                known = {r["id"] for r in extra}
+                related = [dict(r) for r in investigation.get("related", []) if r["id"] not in known]
+                if related:
+                    extra.extend(related)
+                    if behaviors:
+                        behaviorchecks.select(tree, behaviors, extra)
+                    for check in related:
+                        check.update(reviewchecks.run(root, base=merge, check=check))
+                if behaviors:
+                    behaviorchecks.compare(tree, merge, behaviors, extra)
+                for check in extra:
+                    check.pop("_setup", None)
+        if behaviors:
+            behaviors = behaviorchecks.evidence(behaviors, extra)
+        rows = reviewchecks.combine(doc, extra)
     if snapshot(root, base, committed_only=scope["committed"], remember=False) != (ident, scope):
         raise ChangedDuringReview("The checkout changed during review. Run codecop review again.")
-    current = {"checks": rows, "extra": extra}
+    gaps = doc.get("local_gaps", []) if automatic else saved.get("gaps", [])
+    if isolated_copy and not saved.get("attempted"):
+        gaps = ["Local edits excluded. Isolated checks for the committed revision have not run."]
+    if not scope["local_edits"] and (analyzed or interpretations is not None or (automatic and behaviors)):
+        try:
+            productreview.remember(root, scope, behaviors)
+        except (OSError, ChangeError, change.ChangeError, ValueError, RecursionError):
+            product_gaps = list(dict.fromkeys([*product_gaps, "Could not save product history."]))
+    doc["local_gaps"] = gaps
+    current = {"checks": rows, "extra": extra, "attempted": automatic or saved.get("attempted", False),
+               "investigation": investigation, "gaps": gaps if not isolated_copy else saved.get("gaps", [])}
+    if discovery or "behaviors" in saved or automatic:
+        current.update(behaviors=behaviors, product_gaps=product_gaps)
     if saved != current:
         _save(path, current)
     if previous.get("id") != ident or previous.get("checks") != rows:
         _save(latest, {"id": ident, "checks": rows})
-    result = _result(ident, scope, rows, previous.get("checks", []), cached=saved == current and not run_once, automatic=automatic)
-    result.update(requested=requested, coverage=doc["coverage"], gaps=doc.get("local_gaps", []),
+    result = _result(ident, scope, rows, previous.get("checks", []), cached=saved == current)
+    result.update(coverage=doc["coverage"], gaps=doc.get("local_gaps", []),
                   suggestions=doc.get("review_suggestions", []))
     if result["gaps"]:
         result["text"] += "\n" + "\n".join(result["gaps"])
+    if mode in ("auto", "prepare") or include_proofs:
+        result["behaviors"] = behaviors
+        reviewplan.describe(result, investigation)
+        result["verification"]["behaviors"] = behaviors
+        result["verification"].setdefault("gaps", []).extend(product_gaps)
+        brief = productreview.summary(behaviors)
+        if product_gaps or brief:
+            result["text"] += "\n" + "\n".join(product_gaps + brief[:8])
     if include_proofs:
         result.update(_proof_doc=doc, _proof_counts=counts)
     return result

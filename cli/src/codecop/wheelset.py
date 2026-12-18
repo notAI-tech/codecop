@@ -4,11 +4,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import zlib
 from pathlib import Path
 
 from . import exec as X, pythondeps
 from .depinstall import install
+from .depvolume import package_name
 
 # Matched literally by the hosted Docker filter. No checkout, requirements files, build
 # backends or pip options from the project. Re-parse even on a compromised CLI.
@@ -72,7 +74,7 @@ def _install(ex, specs, digest, *, dev_base=None):
     if not index.startswith("https://"):
         raise ValueError("Configure an HTTPS Python index in your CodeCop settings")
     key = "wheels-" + hashlib.sha256(json.dumps([specs, digest, st["image"], index]).encode()).hexdigest()[:32]
-    volume = f"{st['cache_volume']}-{key}"
+    volume = package_name(f"{st['cache_volume']}-{key}")
     cmd = command(key, specs)
     if X._hosted():
         cmd[-2] = index
@@ -95,8 +97,10 @@ def _install(ex, specs, digest, *, dev_base=None):
     return volume, key
 
 
-def prepare(ex, base: Path, *, dev=False):
+def prepare(ex, base: Path, *, dev=False, with_pytest=False):
     specs = pythondeps.resolve(base, dev=dev)
+    if with_pytest and not any(re.match(r"pytest(?![\w.-])", spec, re.I) for spec in specs):
+        specs = sorted([*specs, "pytest"])
     if not specs:
         return "", ""
     return _install(ex, specs, identity(base), dev_base=base if dev else None)

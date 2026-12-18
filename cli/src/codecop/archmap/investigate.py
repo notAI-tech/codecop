@@ -1,4 +1,4 @@
-"""Opt-in local investigation of unresolved UI data paths. Proposals never constitute proof.
+"""Local investigation of unresolved UI paths and verification scenarios. Proposals never constitute proof.
 
 Discovery and tracing share one read of the supplied slice. A separate call
 checks the claims against a fresh copy. Both answers are reusable independently.
@@ -46,12 +46,83 @@ _PROPOSALS = _schema("proposals", {
     "type": "object", "additionalProperties": False, "required": ["element", "claim", "at", "unresolved"],
     "properties": {"element": _TEXT, "claim": _TEXT, "unresolved": _TEXT,
                    "at": {"type": "array", "items": _TEXT, "minItems": 2, "maxItems": 12}}})
+_INTERPRETATION = ("area", "rule", "before", "after")
+_SCENARIO = _PROPOSALS["properties"]["proposals"]["items"]
+_PRODUCT = _schema("proposals", {
+    **_SCENARIO, "required": [*_SCENARIO["required"], *_INTERPRETATION],
+    "properties": {**_SCENARIO["properties"], **dict.fromkeys(_INTERPRETATION, _TEXT)},
+})
 _APPROVED = _schema("approved", {"type": "integer"})
 
 
-def _source(root, head, path, masked=None):
+_SETUP = """Only for elements marked setup, propose a minimal declarative sandbox plan when supported by the
+cited source and the supplied repository names. Put exact repository-relative fixture or package resource paths
+in setup.files. Only Python tests may need setup.import_roots, the repository-relative directories above imported
+packages. For a missing tool, setup.tools may select only bare program names invoked literally by this test file.
+Never propose arguments, shell text, environment overrides, URLs, images or package versions. Use empty arrays
+for unrelated elements or unsupported plans. Do not infer file contents from names. Leave product fields empty for setup."""
+_CHECK_SETUP = """Independently verify each setup plan against its own test and cited code. Require a direct reason
+for every requested file, tool and import root. Reject unrelated or excessive inputs and any assumption of success."""
+
+
+def _with_setup(schema):
+    item = schema["properties"]["proposals"]["items"]
+    names = {"type": "array", "items": {"type": "string", "maxLength": 400}}
+    plan = {"type": "object", "additionalProperties": False, "required": ["files", "import_roots", "tools"],
+            "properties": {"files": {**names, "maxItems": 32}, "import_roots": {**names, "maxItems": 8},
+                           "tools": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 4}}}
+    return _schema("proposals", {**item, "required": [*item["required"], "setup"],
+                                 "properties": {**item["properties"], "setup": plan}})
+
+
+def _repository_names(root, head, files):
+    """Supply tracked fixture names and possible import layouts. Never copy resource bytes."""
+    from .. import reviewprofile
+    listing = git.git(root, "ls-tree", "-r", "-z", "--name-only", head) if head else git.git(root, "ls-files", "-z")
+    mentions = set()
+    imports = set()
+    for lines in files.values():
+        for line in lines:
+            mentions.update(re.findall(r"[\w.-]+\.(?:json|csv|toml|ya?ml|txt)\b", line))
+            imports.update(re.findall(r"\b(?:from|import)\s+([A-Za-z_]\w*)", line))
+    names = set()
+    for path in listing.split("\0"):
+        if not path or refuse_reason(path):
+            continue
+        file = Path(path)
+        if file.suffix == ".py":
+            if not re.fullmatch(r"[\w/-]+\.py", path) or re.search(r"secret|credential|password", path, re.I):
+                continue
+            # A package can span thousands of modules. Give the package location once.
+            package = next((i for i, part in enumerate(file.parts[:-1]) if part in imports), None)
+            if package is not None:
+                names.add("/".join(file.parts[:package + 1]) + "/")
+            elif file.stem in imports:
+                names.add(path)
+        elif file.name in mentions or {"fixtures", "resources", "testdata", "data"}.intersection(file.parts):
+            if reviewprofile.data_name(path):
+                names.add(path)
+    return sorted(names)
+
+
+def _plan(root, plan, language, source):
+    if (not isinstance(plan, dict) or plan.keys() - {"files", "import_roots", "tools"}
+            or not {"files", "import_roots"} <= plan.keys()
+            or any(not isinstance(v, list) or not all(isinstance(p, str) for p in v) for v in plan.values())):
+        raise ValueError("Invalid setup format.")
+    if not any(plan.values()):
+        return None
+    if not language or (plan["import_roots"] and language != "python"):
+        raise ValueError("Setup does not apply to this target.")
+    from .. import reviewprofile
+    if plan.get("tools") and not set(plan["tools"]) <= reviewprofile.literal_tools(source, language):
+        raise ValueError("No matching tool invocation in this test.")
+    return reviewprofile.validate(root, plan)
+
+
+def _source(root, head, path, masked=None, *, tests=False):
     try:
-        behavior._cite(f"{path}:1")
+        (behavior._span if tests else behavior._cite)(f"{path}:1")
         if head:
             info = git.git(root, "--literal-pathspecs", "ls-tree", head, "--", path)
             if not info.startswith(("100644 blob ", "100755 blob ")):
@@ -74,13 +145,18 @@ def _source(root, head, path, masked=None):
         return []
 
 
-def _exists(ref, files):
-    path, line = behavior._cite(ref)
+def _exists(ref, files, *, tests=False):
+    if tests:
+        path, line, last = behavior._span(ref)
+        if last != line:
+            return False
+    else:
+        path, line = behavior._cite(ref)
     lines = files.get(path, [])
     return line <= len(lines) and bool(lines[line - 1].strip())
 
 
-def _proposals(rows, anchors, files):
+def _proposals(rows, anchors, files, *, tests=False, decisions=None, root=None, setups=None):
     valid = []
     seen = set()
     for row in rows:
@@ -90,15 +166,38 @@ def _proposals(rows, anchors, files):
             note = behavior._payload({"after": row.get("claim"), "after_at": row.get("at"),
                                       "unresolved": row.get("unresolved")})
             refs = note["after_at"]
-            if len(refs) < 2 or refs[0] != anchors.get(row["element"]) or not all(_exists(r, files) for r in refs):
+            if len(refs) < 2 or refs[0] != anchors.get(row["element"]) or not all(_exists(r, files, tests=tests) for r in refs):
                 continue
         except ValueError:
             continue
         if row["element"] in seen:
             continue
+        proposal = dict(element=row["element"], claim=note["after"], at=refs,
+                        unresolved=note.get("unresolved", ""))
+        if "setup" in row:
+            try:
+                source = "\n".join(files[refs[0].rpartition(":")[0]])
+                plan = _plan(root, row["setup"], (setups or {}).get(row["element"]), source)
+            except ValueError:
+                continue
+            if plan:
+                proposal["setup"] = plan
+        if decisions and row["element"] in decisions:
+            # Normalized cached proposals and fresh replies go through the same checks.
+            text = row.get("behavior", row)
+            before_at = decisions[row["element"]]
+            if isinstance(text, dict) and text.get("after"):
+                try:
+                    parsed = behavior._payload(dict(element=text.get("area"), rule=text.get("rule"),
+                                                    before=text.get("before"), before_at=before_at,
+                                                    after=text["after"], after_at=refs, unresolved=proposal["unresolved"]))
+                    if parsed.get("element") and parsed.get("rule"):
+                        area = parsed.pop("element")
+                        proposal["behavior"] = dict(parsed, id=row["element"], area=area)
+                except ValueError:
+                    continue
         seen.add(row["element"])
-        valid.append(dict(element=row["element"], claim=note["after"], at=refs,
-                          unresolved=note.get("unresolved", "")))
+        valid.append(proposal)
     return valid
 
 
@@ -134,7 +233,7 @@ def _scope(ui_changes, candidate_files):
     return rows, paths
 
 
-def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="", cache=None, candidate_files=(), head=None):
+def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="", cache=None, candidate_files=(), head=None, review=False):
     """Pass a billing-authorized local runner and an optional cache directory.
     authorize() returns (runner, safe reason) on a cache miss only.
     max_usd=None opts into automatic sizing, 0 reads cache only.
@@ -150,18 +249,21 @@ def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="",
     result = dict(proposals=[], gaps=gaps, calls=0, cached=0, cost_usd=0.0, budget_usd=0.0, elements=0, billing="cache only")
     if head is not None and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head):
         raise ValueError("Supply a full commit SHA for the investigation.")
-    rows, paths = _scope(ui_changes, candidate_files)
+    if review:
+        # One investigation and verification ledger for the whole review.
+        rows = ui_changes["targets"]
+        paths = {row["file"] for row in rows} | set(candidate_files)
+    else:
+        rows, paths = _scope(ui_changes, candidate_files)
     result["elements"] = len(rows)
     if not rows:
         return result
     masked = []
-    files = {p: lines for p in sorted(paths) if (lines := _source(root, head, p, masked))}
-    if masked:
-        gaps.append(f"Withheld {len(masked)} potentially sensitive source lines.")
+    files = {p: lines for p in sorted(paths) if (lines := _source(root, head, p, masked, tests=review))}
     if len(files) < len(paths):
         gaps.append(f"{len(paths) - len(files)} candidate files unavailable or excluded.")
     anchors = {r["id"]: f"{r['file']}:{r['line']}" for r in rows if r["file"] in files}
-    rows = [r for r in rows if r["id"] in anchors and _exists(anchors[r["id"]], files)]
+    rows = [r for r in rows if r["id"] in anchors and _exists(anchors[r["id"]], files, tests=review)]
     if len(rows) < result["elements"]:
         gaps.append(f"{result['elements'] - len(rows)} elements missing a current source line.")
         anchors = {r["id"]: anchors[r["id"]] for r in rows}
@@ -169,15 +271,69 @@ def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="",
         return result
 
     source = {p: "\n".join(lines) for p, lines in files.items()}
+    setups = {r["id"]: r.get("language") or ("python" if r["file"].endswith(".py") else "other")
+              for r in rows if review and r.get("setup")}
+    decisions = {}
+    if review and head and (base := ui_changes.get("base")) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base):
+        old = {}
+        for row in rows:
+            if "before_at" not in row or row["id"] in setups:
+                continue
+            refs = row["before_at"]
+            for ref in refs:
+                path, _ = behavior._cite(ref)
+                if path not in old:
+                    old[path] = _source(root, base, path, masked)
+            if all(_exists(ref, old) for ref in refs):
+                decisions[row["id"]] = refs
+            else:
+                gaps.append("Previous decision unavailable. Check the base revision.")
+        # Reserve a separate directory so an untrusted filename cannot overwrite a base file.
+        if any(path.split("/")[0] == ".codecop-before" for path in source):
+            decisions.clear()
+            gaps.append("Cannot stage prior sources in this checkout.")
+        else:
+            source.update({".codecop-before/" + p: "\n".join(lines) for p, lines in old.items() if lines})
+    if masked:
+        gaps.append(f"Withheld {len(masked)} potentially sensitive source lines.")
     chars = sum(map(len, source.values()))
-    context = json.dumps({"file_chars": {p: len(text) for p, text in source.items()}, "elements": _hints(rows)}, sort_keys=True)
+    evidence = {"file_chars": {p: len(text) for p, text in source.items()}, "elements": _hints(rows)}
+    if setups:
+        evidence["repository_names"] = _repository_names(root, head, files)
+    context = json.dumps(evidence, sort_keys=True)
     fingerprint = sha256(json.dumps([source, masked], sort_keys=True).encode()).hexdigest()
     answers = verdicts.Answers(folder)
-    prompt = "\n".join((_COMMON, _TRACE, context))
+    trace = _TRACE
+    if review:
+        trace = """Plan focused verification of changed code. Treat each target id as element.
+For each target, give a concrete input, observable expected outcome and important edge case.
+Start at its exact file:line. Cite a supporting decision or related test body at file:line.
+When an existing Python test exercises this path, include its exact supplied body reference
+in at to select it for isolated execution. Never claim execution. State remaining gaps.
+For targets marked setup, trace the missing requirement through fixtures or imports. Cite the test and setup
+source and propose a bounded diagnosis, not a command. Do not assume a setup error is a product failure.
+Return only grounded proposals. Never suggest shell commands."""
+    compare = ""
+    if decisions:
+        compare = """For targets with before_at, inspect the cited base in .codecop-before/ and the current source.
+Explain the product area, one named rule, the previous outcome and the new one in short plain language.
+Use the same area name for the same purpose. Preserve conditions and scope. Omit secrets and implementation detail.
+Use empty strings for unsupported fields. Leave before empty for additions. Only cite head files in at.
+Independently check any interpretation against both revisions. Reject unsupported changes, including exaggerated scope."""
+    prompt = "\n".join((_COMMON, trace, compare, context)) if compare else "\n".join((_COMMON, trace, context))
     verify = "\n".join((_COMMON, _VERIFY, context))
+    if compare:
+        verify += "\n" + compare
+    schema = _PRODUCT if decisions else _PROPOSALS
+    if setups:
+        schema = _with_setup(schema)
+        prompt += "\n" + _SETUP
+        verify += "\n" + _CHECK_SETUP
     first = _cap(prompt, len(rows), chars)
     # Allow for one claim, uncertainty and up to 12 source references per element.
-    second = _cap(verify, len(rows), chars + 6000 * len(rows))
+    # Account for each proposed resource list, bounded by the validated plan schema.
+    plan_chars = (min((32 + 8) * 404, len(json.dumps(evidence.get("repository_names")))) + 4 * 44) * len(setups)
+    second = _cap(verify, len(rows), chars + 6000 * len(rows) + 1600 * len(decisions) + plan_chars)
     settings = budget.agent_settings({"limit_retries": 0, "usage_limit_wait_max_s": 0, "bump_usd": 0})
 
     # Reserve both attempts plus the provider's overrun turn for each phase.
@@ -226,20 +382,21 @@ def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="",
             return key, None
         return key, got["output"]
 
-    key, answer = ask(_READ, prompt, _PROPOSALS, first)
+    key, answer = ask(_READ, prompt, schema, first)
     if ledger is not None:
         ledger.keep(_CHECK, 0)
     if answer is None:
         return result
     raw = answer.get("proposals")
-    proposals = _proposals(raw, anchors, files) if isinstance(raw, list) else []
+    proposals = (_proposals(raw, anchors, files, tests=review, decisions=decisions, root=root, setups=setups)
+                 if isinstance(raw, list) else [])
     rejected = not isinstance(raw, list) or len(raw) != len(proposals) or bool(answer.get("rejected"))
     if rejected:
         gaps.append("Discarded invalid claims or citations.")
     if key and (proposals or not rejected):
         answers.put(key, {"answer": {"proposals": proposals, "rejected": rejected}})
     if not proposals:
-        gaps.append("No supported extension to the existing paths.")
+        gaps.append("No supported verification scenario." if review else "No supported extension to the existing paths.")
         return result
     verify += "\n" + json.dumps(proposals, sort_keys=True)
     key, answer = ask(_CHECK, verify, _APPROVED, second)
@@ -252,7 +409,7 @@ def run(root, ui_changes, *, runner=None, authorize=None, max_usd=0.0, model="",
     if key:
         answers.put(key, {"answer": {"approved": approved}})
     current_masked = []
-    if not head and (any(_source(root, None, p, current_masked) != files.get(p, []) for p in sorted(paths))
+    if not head and (any(_source(root, None, p, current_masked, tests=review) != files.get(p, []) for p in sorted(paths))
                      or current_masked != masked):
         gaps.append("Source changed during investigation. Run again.")
         return result

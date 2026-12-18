@@ -61,7 +61,8 @@ def test_outcomes_separate_inspection_execution_and_claims():
     result = outcomes.summarize({"items": [{"kind": "query", "proof": proof}]})
     assert result["counts"] == {"inspected": 1, "ran": 1, "claimed": 1}
     assert result["verification"] == [
-        "1 local execution check passed · 1 source inspection of tenant isolation · 1 unverified claim"]
+        "1 local execution check passed · 1 source inspection of tenant isolation"]
+    assert result["details"] == ["1 unverified claim"]
     assert "private" not in str(result)
 
 
@@ -73,10 +74,11 @@ def test_outcomes_group_expectations_and_keep_late_alerts():
                                          {"status": "approved"}, {"status": "approved"}]}
     doc = {"items": [model] * 4 + [extra]}
     result = outcomes.summarize(doc)
-    assert result["details"] == ["Unverified across 4 model calls · timeouts, retry limits, output limits"]
-    assert result["verification"] == ["12 expectations without evidence"]
+    assert result["details"] == ["12 expectations without evidence",
+                                 "Unverified across 4 model calls · timeouts, retry limits, output limits"]
+    assert not result["verification"]
     assert result["attention"] == ["1 blocker · 1 skipped check · 2 approvals without proof"]
-    assert outcomes.summarize(doc, compact=True)["details"] == []
+    assert outcomes.summarize(doc, compact=True)["details"] == ["12 expectations without evidence"]
 
 
 def test_do_not_infer_equivalence_from_counts_or_untrusted_data():
@@ -107,3 +109,19 @@ def test_transport_filters_comparison_and_rejects_agent_metrics():
     claimed = {**rec, "basis": "claimed", "by": "agent"}
     for cleaned in (ci.clean(claimed), ci._public(claimed), push._record(claimed)):
         assert cleaned["evidence"] == {}
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_agent_test_reports_remain_separate_from_execution(compact):
+    from codecop.proofs import review
+
+    report = dict(runner="pytest", passed=20, failed=1, skipped=2)
+    doc = dict(change={"commit": "a" * 40}, items=[], _reported_tests=report)
+    text = review.render(doc, compact=compact)
+    assert text.count("Agent reported · pytest · 20 passed · 1 failed · 2 skipped") == 1
+    assert "Needs attention" in text and "execution check" not in text
+    report.update(failed=0, skipped=0)
+    text = review.render(doc, compact=compact)
+    assert "Agent reported · pytest · 20 passed" in text
+    assert "Needs attention" not in text and "0 failed" not in text
+    assert "No checks recorded" not in text

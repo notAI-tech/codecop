@@ -49,6 +49,13 @@ def run_child(plan, timeout_s, max_bytes):
     r, w = os.pipe()
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/work/home", "TMPDIR": "/work/tmp", "LANG": "C.UTF-8",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
+    if plan.get("op") == "review_test" and os.path.isdir("/fixture"):
+        import glob
+        env["PATH"] += ":/fixture/usr/bin:/fixture/bin"
+        libs = ["/fixture/lib", "/fixture/usr/lib"]
+        env["LD_LIBRARY_PATH"] = ":".join(libs + [d for lib in libs for d in glob.glob(lib + "/*-linux-gnu")])
+        if os.path.isfile("/fixture/usr/bin/git"):
+            env.update(GIT_EXEC_PATH="/fixture/usr/lib/git-core", GIT_TEMPLATE_DIR="/fixture/usr/share/git-core/templates")
     p = subprocess.Popen([sys.executable, "-s", os.path.join(HERE, "child.py"), str(w)], stdin=subprocess.PIPE,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=[w], start_new_session=True,
                          env=env, cwd="/work/run")
@@ -222,6 +229,15 @@ def main():
         keys = ("passed", "assertion_failed", "reached")
         if all(type(ans.get(k)) is bool for k in keys) and not (ans["passed"] and ans["assertion_failed"]):
             result.update(ok=True, data={k: ans[k] for k in keys})
+            count = min(511, len(plan.get("site", {}).get("watch", [])))
+            for key in ("hits", "direct"):
+                indices = ans.get(key)
+                if (count and isinstance(indices, list) and len(indices) <= count
+                        and all(type(i) is int and 0 <= i < count for i in indices)):
+                    result["data"][key] = sorted(set(indices))
+            for key in ("missing_git", "missing_tool", "collection_failed", "setup_failed", "skipped"):
+                if ans.get(key) is True:
+                    result["data"][key] = True
         else:
             result.update(code="other")
     elif plan.get("op") == "sqlite_test":

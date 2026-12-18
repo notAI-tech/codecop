@@ -29,6 +29,15 @@ from rich.console import Console
 WIDTH = "400"
 
 
+@pytest.fixture(autouse=True)
+def sandbox_runtime(request):
+    """Integration tests start sibling containers. A nested offline runner has no daemon."""
+    if request.node.get_closest_marker("sandbox"):
+        from codecop import exec as isolated
+        if not isolated.runtime():
+            pytest.skip("This test requires a local Docker or Podman runtime")
+
+
 def _consoles():
     for name, mod in list(sys.modules.items()):
         if (name == "codecop" or name.startswith("codecop.")) and mod is not None:

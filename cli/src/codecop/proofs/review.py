@@ -3,7 +3,7 @@ from collections import defaultdict
 import re
 
 from .. import reproduction
-from ..archmap import behavior
+from ..archmap import behavior, control_review
 from . import advice, brief, elements, outcomes, reproduced
 from .source_trace import sql_counts
 
@@ -49,14 +49,28 @@ def render(doc, *, compact=False, repo="", media=""):
     ch = doc["change"]
     notes = behavior.render(doc.get("behavior") or [], compact=compact, repo=repo,
                             base=ch.get("base") or "", head=ch["commit"], summary=doc.get("_pr_summary", ""))
+    configuration = control_review.render(doc, repo, compact=compact)
+    notes = "\n\n".join(filter(None, [configuration, notes]))
     # A hosted refresh may keep only text already published for these exact GitHub revisions.
     tip = doc.get("_pr_base_tip", "")
-    if (compact and notes and any(r.get("publish") is True for r in doc.get("behavior", []))
+    if (compact and notes and (configuration or any(r.get("publish") is True for r in doc.get("behavior", [])))
             and all(re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", ref) for ref in (tip, ch["commit"]))):
         notes = (f"<!-- codecop:rules:{tip}:{ch['commit']} -->\n{notes}\n<!-- codecop:rules:end -->")
     result = outcomes.summarize(doc, compact=compact)
     attention, verification = result["attention"], result["verification"]
-    verification.extend(doc.get("local_gaps", []))
+    if report := doc.get("_reported_tests"):
+        from ..reviewplan import RUNNERS
+        runner = report.get("runner")
+        counts = [f"{report[key]:,} {key}" for key in ("passed", "failed", "skipped")
+                  if type(report.get(key)) is int and report[key] > 0]
+        if runner in RUNNERS and counts:
+            target = attention if report.get("failed") else verification
+            target.append("Agent reported · " + runner + " · " + " · ".join(counts))
+    gaps = doc.get("local_gaps") or []
+    if gaps:
+        # Local verification already emits grouped, fixed labels and counts.
+        verification.append("**Incomplete checks** · " + " · ".join(gaps[:2]))
+        result["details"].extend(gaps[2:])
     rows = doc.get("scan_results") or []
     failures = [r for r in rows if not r.get("question")]
     if failures:
@@ -70,9 +84,10 @@ def render(doc, *, compact=False, repo="", media=""):
     if doc.get("own"):
         verification.extend(line for line in brief.local_review(doc["items"], doc["own"]).splitlines()
                             if line.startswith("Agent reports"))
-    if not verification and not result["counts"]:
+    if not verification and not attention and not result["counts"]:
         verification.append("No checks recorded for this revision.")
     hints = [] if compact else advice.lines(doc, "customer_message")[:2]
-    parts = [*alerts, notes, "  \n".join(verification), media, _ui(doc.get("ui_changes") or {}, compact),
-             _fold("Verification details", result["details"]), _fold("Customer impact", hints)]
+    details = "Separate proof requirements" if doc.get("_behavior_table") else "Verification details"
+    parts = [*alerts, "  \n".join(verification), notes, media, _ui(doc.get("ui_changes") or {}, compact),
+             _fold(details, result["details"]), _fold("Customer impact", hints)]
     return "\n\n".join(filter(None, parts))

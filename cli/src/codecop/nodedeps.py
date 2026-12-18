@@ -178,10 +178,22 @@ def _install(ex, base, manager, packages, files):
     return vol, f"w-{key}"
 
 
-def needs_dev_retry(base: Path) -> bool:
+def _runtime_empty(packages):
+    return not any(doc.get(field) for doc in packages.values() for field in _FIELDS if field != "devDependencies")
+
+
+def runtime_empty(base: Path) -> bool:
+    """A native node:test suite can skip a locked development-only toolchain."""
+    _, package, files = _inputs(base)
+    return _runtime_empty(_packages(base, package, files))
+
+
+def needs_dev_retry(base: Path, *, native=False) -> bool:
     try:
         _, package, files = _inputs(base)
-        return not _locked(files) and any(p.get("devDependencies") for p in _packages(base, package, files).values())
+        packages = _packages(base, package, files)
+        skipped_dev = not _locked(files) or (native and _runtime_empty(packages))
+        return skipped_dev and any(p.get("devDependencies") for p in packages.values())
     except (OSError, ValueError):
         return False
 

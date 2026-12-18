@@ -52,7 +52,7 @@ def _differences(root, scope):
         return None
 
 
-def _review(doc, repo, differences):
+def _review(doc, repo, differences, *, product=""):
     scope = doc["scope"]
     lines = ["### CodeCop review"]
 
@@ -60,19 +60,30 @@ def _review(doc, repo, differences):
         label = f"`{quote(path, safe='/._-')}:{line}`"
         return f"[{label}](https://github.com/{repo}/blob/{scope['head']}/{quote(path)}#L{line})" if repo else label
 
+    checks = [c for c in doc["checks"] if not (doc.get("_proof_doc") and c.get("shared"))]
+
+    passed_tests = sum(c["state"] == "passed" and bool(c.get("selector")) and not c.get("lang") for c in checks)
+    suites = sum(c["state"] == "passed" and bool(c.get("lang")) and bool(c.get("selector")) for c in checks)
+
     def group(states, heading, limit):
         groups = {}
-        checks = [c for c in doc["checks"] if c["state"] in states and not (doc.get("_proof_doc") and c.get("shared"))]
-        # Editorial grouping only. Discovery and execution are independent of PR length.
-        collapse_tests = states == ("untested",) and sum(bool(c.get("selector")) for c in checks) > 3
-        for check in sorted(checks, key=lambda c: (states.index(c["state"]), bool(c.get("selector")))):
-            evidence = check.get("evidence", "")
-            if not evidence and check["state"] == "issue":
-                evidence = "Source inspection"
-            title = "Changed tests" if collapse_tests and check.get("selector") else check["title"]
-            locations = groups.setdefault((title, evidence), [])
-            if check.get("path") and check.get("line"):
-                locations.append(source(check["path"], check["line"]))
+        for state in states:
+            for check in checks:
+                if check["state"] != state:
+                    continue
+                evidence = check.get("evidence", "")
+                if not evidence and state == "issue":
+                    evidence = "Source inspection"
+                title = check["title"]
+                if state == "passed" and check.get("selector") and check.get("lang"):
+                    noun = "suite" if suites == 1 else "suites"
+                    title, evidence = f"{suites} test {noun} passed in isolation", ""
+                elif state == "passed" and check.get("selector"):
+                    noun = "test" if passed_tests == 1 else "tests"
+                    title, evidence = f"{passed_tests} {noun} passed in isolation", ""
+                locations = groups.setdefault((title, evidence), [])
+                if check.get("path") and check.get("line"):
+                    locations.append(source(check["path"], check["line"]))
         if groups:
             lines.extend(["", f"**{heading}**"])
         for (title, evidence), locations in list(groups.items())[:limit]:
@@ -80,12 +91,45 @@ def _review(doc, repo, differences):
             if len(locations) > 3:
                 refs += f" and {len(locations) - 3} more"
             lines.append("- " + " · ".join(filter(None, (title, evidence, refs))))
-
         if len(groups) > limit:
             lines.append(f"- {len(groups) - limit} additional topics omitted. See the full local review.")
-        return min(limit, len(groups))
 
-    issues = group(("failed", "issue"), "Review needed", 8)
+    # A meaningful changed output belongs with the observed behavior. The comparison
+    # remains in the evidence, including the exact sample counts. Never hide a failure.
+    explained = {ref for row in doc.get("behaviors", []) if row["status"] == "distinguished"
+                 and (row["source"] in {"parsed", "logic"} or row.get("interpreted"))
+                 for ref in row["after_at"][:1]} if product else set()
+    comparisons = [r for r in checks if r["state"] == "issue" and r.get("function")
+                   and any(f"{r['path']}:{line}" in explained for line in r.get("decisions", []))]
+    checks = [r for r in checks if r not in comparisons]
+    group(("failed", "issue"), "Review needed", 8)
+    if product:
+        lines += ["", product]
+    details_start = len(lines)
+    group(("passed",), "Checked", 3)
+    for comparison in comparisons:
+        lines.append("- " + comparison["evidence"] + " · " + source(comparison["path"], comparison["line"]))
+    # Only fixed labels may cross the publication boundary. Detail can contain local diagnostics.
+    gaps, other = {}, {}
+    for check in checks:
+        if check["state"] != "untested":
+            continue
+        if check.get("runnable"):
+            fallback = "check incomplete" if check.get("evidence") else "no run recorded"
+            reason = check.get("gap") or fallback
+            gaps[reason] = gaps.get(reason, 0) + 1
+        else:
+            title = check["title"]
+            if suites and title == "Runtime behavior untested":
+                title = "Changed files without a test linked to the behavior"
+            other[title] = other.get(title, 0) + 1
+    if gaps:
+        count = sum(gaps.values())
+        label = "eligible check incomplete" if count == 1 else "eligible checks incomplete"
+        ranked = sorted(gaps.items(), key=lambda item: -item[1])
+        reasons = [f"{reason.rstrip('.')} ({n})" for reason, n in ranked]
+        lines += ["", f"**{count} {label}** · " + " · ".join(reasons[:2])]
+        other.update(ranked[2:])
     if differences:
         lines += ["", "**What changed in the code**", "", "| Source | Before | Now |", "|---|---|---|"]
         for row in differences[:4]:
@@ -95,10 +139,17 @@ def _review(doc, repo, differences):
             lines += ["", f"{len(differences) - 4} additional changes omitted. See the diff for details."]
     elif differences is None:
         lines += ["", "Source comparison unavailable."]
-    group(("passed",), "Checked", 3)
-    group(("untested",), "Still untested", 8 - issues)
-    if not doc["checks"]:
+    if other:
+        lines += ["", f"<details><summary>Other coverage gaps · {sum(other.values())}</summary>", ""]
+        lines.extend(f"- {title} ({n})" for title, n in list(other.items())[:4])
+        if len(other) > 4:
+            lines.append(f"- {len(other) - 4} additional topics omitted. See the full local review.")
+        lines += ["", "</details>"]
+    if not doc["checks"] and not (doc.get("_proof_doc") or {}).get("_reported_tests"):
         lines += ["", "No applicable checks for this change."]
+    if product and len(lines) > details_start:
+        details = "\n".join(lines[details_start:]).strip()
+        lines[details_start:] = ["", "<details><summary>Other checks and coverage</summary>", "", details, "", "</details>"]
     lines += ["", f"Snapshot · `{scope['head'][:12]}` targeting `{scope['base']}@{scope['base_sha'][:12]}`"]
     return "\n".join(lines)
 
@@ -150,6 +201,10 @@ def _team_preview(root, team, doc, number):
         attention = other.count("failed") + other.count("issue")
         proofs["_additional_review"] = (f"Additional local checks · {attention} need review · "
                                          f"{other.count('passed')} passed · {other.count('untested')} untested")
+    from . import productreview
+    reports = productreview.team_reports(doc.get("behaviors", []), proofs.get("behavior"))
+    if reports:
+        proofs["behavior"] = reports
     proofs["_pr_base_tip"] = scope["base_sha"]
     plan = push.push(None, team["org"], root, proofs, repo=team["repo"], branch=scope["branch"],
                      pr_number=number, dry_run=True)
@@ -161,8 +216,8 @@ def _team_preview(root, team, doc, number):
             "fingerprint": plan["fingerprint"], "files": files}
 
 
-def _prepare(root, *, base, number, title, summary, remote):
-    from .changereview import committed, local_details
+def _prepare(root, *, base, number, title, summary, remote, controls=None, test_report=None, behavior=None, replay=False):
+    from .changereview import committed, local_details, prepare, snapshot
 
     if len(summary) > 600 or prcli.START in summary or prcli.END in summary:
         raise ValueError("Use up to 600 characters without CodeCop markers for the summary.")
@@ -174,8 +229,8 @@ def _prepare(root, *, base, number, title, summary, remote):
         pr = get_pr(root, number)
         base, title, existing = pr["base"]["ref"], pr.get("title", ""), pr.get("body") or ""
     team = _team(root, remote)
-    doc = committed(root, base=base, include_proofs=True)
-    scope = doc["scope"]
+    # Reject a mismatched PR before sandbox work or a metered investigation.
+    ident, scope = snapshot(root, base, committed_only=True, remember=False)
     branch, head, target = scope["branch"], scope["head"], scope["base"]
     if number is not None and (pr["base"]["sha"] != scope["base_sha"] or base != target
                                or pr["head"]["sha"] != head or pr["head"]["ref"] != branch):
@@ -185,6 +240,30 @@ def _prepare(root, *, base, number, title, summary, remote):
         title = title or subject
     if head == scope["merge_base"] or target == branch or not scope["files"]:
         raise ValueError("No committed changes for this PR. Commit your edits on a feature branch or choose another --base.")
+    if test_report is not None:
+        from .reviewplan import validate_report
+        if scope["local_edits"]:
+            raise ValueError("Only report separate tests from a clean review of this exact commit.")
+        counts_report = validate_report(test_report, ident)
+    interpretations = None
+    if behavior is not None:
+        if (not isinstance(behavior, dict) or set(behavior) != {"review_id", "changes"}
+                or behavior["review_id"] != ident or scope["local_edits"] or not behavior["changes"]):
+            raise ValueError("Use the current clean review_id for behavior changes.")
+        interpretations = behavior["changes"]
+    # Publishing replays evidence only. It must never start a new investigation.
+    doc = (committed(root, base=base, include_proofs=True) if replay
+           else prepare(root, base, expected=scope, interpretations=interpretations))
+    if doc["scope"] != scope:
+        raise ValueError("The checkout changed. Preview again.")
+    proof = doc["_proof_doc"]
+    if test_report is not None:
+        proof["_reported_tests"] = counts_report
+    before, _, tail = existing.partition(prcli.START)
+    proof["_pr_summary"] = "\n".join((before, tail.partition(prcli.END)[2], summary)).strip()
+    if controls is not None:
+        from .archmap.control_review import annotate
+        annotate(root, proof, controls)
     sync = _team_preview(root, team, doc, number) if team else None
     if team:
         if sync.get("blocked"):
@@ -193,7 +272,10 @@ def _prepare(root, *, base, number, title, summary, remote):
             review = prcli._team_review(doc["_proof_doc"], doc["_proof_counts"], sync["destination"], sync="pending")
         section = review
     else:
-        review = _review(doc, repo, _differences(root, scope))
+        from . import productreview
+        product = productreview.render(doc["behaviors"], scope, repo, proof["_pr_summary"])
+        proof["_behavior_table"] = bool(product)
+        review = _review(doc, repo, [] if product else _differences(root, scope), product=product)
         extra = local_details(root, doc, repo)
         if extra:
             review += "\n\n" + extra
@@ -216,11 +298,25 @@ def _prepare(root, *, base, number, title, summary, remote):
                       f"{counts['expected_notes']} expectations with this team before publishing.",
                       "Includes source references, answers and available behavior and logic reports.",
                       "GitHub gets the compact summary. Sync replaces the pending line with a link or a warning."]
+            if proof.get("behavior"):
+                lines.append(f"Behavior reports for the team · {len(proof['behavior'])}")
+                for note in proof["behavior"]:
+                    lines.append("  " + " · ".join(filter(None, (note.get("element"), note.get("rule"),
+                                 note.get("before"), note.get("after"), note.get("unresolved")))))
             if sync["files"]:
                 lines.append("Review these recordings or logs before sharing with the team:")
                 lines.extend(f"  {f['name']} ({f['bytes']} bytes)" for f in sync["files"])
     else:
         lines.append("Only the PR text will be published. No push, attachments or team upload.")
+    verification = doc["verification"]
+    lines.extend(verification.get("gaps", []))
+    if any(b["source"] == "candidate" and b["after_at"] for b in verification.get("behaviors", [])):
+        lines.append("Investigate unresolved product decisions in verification.behaviors before sharing. "
+                     f"Use behavior with this review ID · {ident}")
+    if verification["tasks"]:
+        lines.append(f"{len(verification['tasks'])} review items to investigate or explain before handoff.")
+    if proof.get("_control_gap"):
+        lines.append(proof["_control_gap"])
     lines.append(f"Latest commit · {subject}")
     paths = scope.get("local_files", [])
     if scope["local_edits"]:
@@ -243,14 +339,15 @@ def _prepare(root, *, base, number, title, summary, remote):
     before, _, rest = body.partition(prcli.START)
     after = rest.partition(prcli.END)[2]
     lines += ["", title, "", before + review + after]
-    return dict(repo=repo, number=number, branch=branch, head=head, base=target, base_sha=scope["base_sha"], sync=sync,
+    return dict(configuration=proof.get("_controls", []), verification=verification,
+                repo=repo, number=number, branch=branch, head=head, base=target, base_sha=scope["base_sha"], sync=sync,
                 title=title, body=body, excluded_paths=paths, excluded=scope["local_edits"], text="\n".join(lines),
                 review_id=doc["review_id"], previous=_digest(existing)), (team, doc)
 
 
-def preview(root: Path, *, base="", number=None, title="", summary="", remote=True) -> dict:
+def preview(root: Path, *, base="", number=None, title="", summary="", remote=True, controls=None, test_report=None, behavior=None) -> dict:
     root = prprefs.checkout(root)
-    args = dict(base=base, number=number, title=title.strip(), summary=summary.strip())
+    args = dict(base=base, number=number, title=title.strip(), summary=summary.strip(), controls=controls, test_report=test_report, behavior=behavior)
     result, _ = _prepare(root, remote=remote, **args)
     # Keep only inputs and fingerprints locally, never a copy of the remote description.
     saved = dict(args=args, fingerprint=_digest(result))
@@ -290,7 +387,7 @@ def publish(root: Path, *, preview_id, draft=False, update=False, remote=True) -
         return json.loads(receipt.read_text())
     # Re-resolve the current choice. Replaying an explicit --base from an old
     # preview would silently undo a later change to the branch target.
-    result, (team, doc) = _prepare(root, remote=remote, **{**args, "base": ""})
+    result, (team, doc) = _prepare(root, remote=remote, replay=True, **{**args, "base": ""})
     if _digest(result) != saved["fingerprint"]:
         raise ValueError("The change, review, destination or PR text changed. Inspect a fresh preview before publishing.")
     repo, branch, base = result["repo"], result["branch"], result["base"]

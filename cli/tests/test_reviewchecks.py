@@ -189,3 +189,126 @@ def test_deleted_assertion_selects_only_its_test():
     old = "def test_one():\n    assert True\n    assert False\n\ndef test_two():\n    assert True\n"
     row, = checks._functions("test_cost.py", old, old.replace("    assert False\n", ""))
     assert row["selector"] == "test_one"
+
+
+def test_related_existing_selector_still_requires_exact_source(repo, runtime, monkeypatch):
+    root, base = repo
+    row = _new_test(repo)
+    source = (root / row["path"]).read_text()
+    monkeypatch.setattr(checks, "_before", lambda *_: source)
+    monkeypatch.setattr(checks, "_execute", lambda *_: {"state": "test_passed"})
+    assert checks.run(root, base=base, check=row)["state"] == "untested"
+    row["related"] = True
+    assert checks.run(root, base=base, check=row)["state"] == "passed"
+    (root / row["path"]).write_text(source + "# changed\n")
+    assert "changed" in checks.run(root, base=base, check=row)["gap"]
+
+
+def test_nested_sources_and_test_dependencies_reused(repo, runtime, monkeypatch):
+    import json
+    root, base = repo
+    monkeypatch.setenv("CODECOP_EXEC_INSTALL", "1")
+    (root / "cli/tests").mkdir(parents=True)
+    (root / "cli/src").mkdir()
+    (root / "cli/src/app.py").write_text("value = 1")
+    (root / "cli/pyproject.toml").write_text('[project]\nname="demo"\ndependencies=["idna"]\n')
+    name = "cli/tests/test_app.py"
+    (root / name).write_text("from app import value\ndef test_a(): assert value\ndef test_b(): assert value\n")
+    rows = checks.inspect(root, base=base, files=[name])
+    inputs = []
+
+    def run(self, **kw):
+        assert self.st["install"] and kw["dev"] and kw["package_base"] == "cli"
+        files = kw["extra_files"]
+        assert json.loads(files["repo/codecop-members.json"]) == ["cli"]
+        assert "repo/cli/src/app.py" in files and "repo/cost.py" not in files
+        inputs.append(files)
+        return {"ok": True, "result": {"data": {"passed": True, "reached": True, "assertion_failed": False}}}
+
+    monkeypatch.setattr(isolated.Exec, "run", run)
+    with checks.session():
+        assert [checks.run(root, base=base, check=r)["state"] for r in rows] == ["passed", "passed"]
+        assert inputs[0] is inputs[1]
+        assert not checks._executor(root).st["install"]
+
+
+@pytest.mark.parametrize("install,cached", [(True, False), (False, True), (False, False)])
+def test_review_wheels_follow_policy_and_cache(repo, runtime, monkeypatch, install, cached):
+    from codecop import depinstall, depvolume, wheelset
+    root, _ = repo
+    (root / "requirements.txt").write_text("idna\n-c constraints.txt\n")
+    (root / "constraints.txt").write_text("pytest==8.3.5\n")
+    monkeypatch.setenv("CODECOP_EXEC_INSTALL", str(int(install)))
+    monkeypatch.setattr(depvolume, "inspect", lambda *_: (True, "generation"))
+    monkeypatch.setattr(depvolume, "ready", lambda *_: cached)
+    monkeypatch.setattr(depvolume, "remember", lambda *_: None)
+    calls = []
+
+    def installer(*args, **kwargs):
+        calls.append(args)
+        return 0, b"", False
+
+    monkeypatch.setattr(isolated, "_detached", installer)
+    original = wheelset.command
+    observed = []
+
+    def command(key, specs):
+        observed.append(specs)
+        return original(key, specs)
+
+    monkeypatch.setattr(wheelset, "command", command)
+    ex = isolated.Exec(root, None)
+    ran = {}
+    volume, _ = depinstall.prepare(ex, "python", ".", True, ran, None, review_runner="pytest")
+    assert observed == [["-c pytest==8.3.5", "idna", "pytest"]]
+    assert bool(volume) == (install or cached)
+    assert len(calls) == int(install and not cached)
+    assert ("dependency_problem" in ran) == (not install and not cached)
+
+
+def test_session_reuses_large_readonly_sources_and_cleans_up(repo, runtime, monkeypatch):
+    import os
+    from contextlib import contextmanager
+    root, _ = repo
+    events = []
+
+    @contextmanager
+    def stage(rt, image, blob):
+        assert blob
+        events.append("start")
+        try:
+            yield "review-source"
+        finally:
+            events.append("end")
+
+    def execute(rt, args, *other):
+        assert "review-source:/input:ro" in args and "none" in args
+        events.append("run")
+        return 1, b"", False
+
+    monkeypatch.setattr(isolated, "_source_volume", stage)
+    monkeypatch.setattr(isolated, "_detached", execute)
+    files = {"repo/test_large.py": os.urandom(600_000)}
+    with checks.session():
+        ex = checks._executor(root)
+        for name in ("test_a", "test_b"):
+            ex.run(op="review_test", plan={"package": True, "selector": name}, imports=[],
+                   snippet="", extra_files=files)
+        assert events == ["start", "run", "run"]
+    assert events[-1] == "end"
+
+
+@pytest.mark.parametrize("reason,label", [
+    ("missing_git", "requires Git"), ("collection_failed", "collection failed"),
+    ("setup_failed", "setup failed"), ("skipped", "skipped by the project"),
+])
+def test_review_distinguishes_setup_gaps(repo, runtime, monkeypatch, reason, label):
+    root, base = repo
+    path = "test_cost.py"
+    (root / path).write_text("def test_cost(): assert True\n")
+    row, = checks.inspect(root, base=base, files=[path])
+    data = {"reached": False, reason: True, "message": "private output"}
+    monkeypatch.setattr(isolated.Exec, "run", lambda *a, **kw: {"ok": True, "result": {"data": data}})
+    result = checks.run(root, base=base, check=row)
+    assert result["state"] == "untested" and label in result["gap"]
+    assert "private output" not in str(result)

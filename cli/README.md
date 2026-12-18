@@ -18,13 +18,20 @@ review covers local edits only. Use `codecop review --watch` for ongoing inspect
 Inspection covers the current contents of changed files, including staged, unstaged and new files.
 Ignored untracked files stay out. Review uses the existing PR checks for database queries, loops,
 model calls and screens across supported languages. It distinguishes code inspection from runtime evidence.
-Normal review runs eligible checks automatically under your execution policy, using available sandbox
-images and dependencies. It reuses matching evidence. Use `codecop review --no-run` for inspection
-only or `codecop review --run-once TOKEN` to run just one offered check on this revision.
+Review runs eligible checks automatically under your execution policy. CodeCop locates the owning
+Python package and can install declared development dependencies and pytest as wheels in an isolated
+installer. Tests run offline. When installation is disabled, only available dependencies can be used.
+Unavailable images, missing system tools, test collection failures and skipped tests remain explicit gaps.
+
+In a plugin session the active coding agent handles outstanding verification tasks. Standalone review
+can use an authorized subscription runner to suggest scenarios and select existing Python tests.
+Proposals require independent source verification. Only actual execution counts as a test result.
+Private PR preparation runs missing checks on a clean commit. Publication only replays the preview.
+
 Query sizing runs by default for up to three eligible queries per review (`[prove] ci_sizes_max`).
 For example, CodeCop can measure SQL found in TypeScript on generated data. Query checks support
 PostgreSQL, ClickHouse and SQLite, with different checks available per engine. Screen checks require
-a render profile and cached dependencies. Changed Python tests can run in an offline container using locally available dependencies. For
+a render profile and cached dependencies. For
 eligible Python functions CodeCop compares the old and new outputs on generated inputs. A difference
 is a question about intent. A matching sample covers those inputs only. The review identifies
 unavailable checks. Use `--json` for the full list.

@@ -1,12 +1,13 @@
 """Free local readers and isolated tests and comparisons for change reviews.
 
-No agent, upload or package installation. Only title and evidence
+Test dependencies use isolated package installers. No agent or upload. Only title and evidence
 are suitable for publication. A different output is a question about intent.
 """
 from __future__ import annotations
 
 import ast
-from contextlib import contextmanager
+import json
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 import re
@@ -21,11 +22,12 @@ _SESSIONS = ContextVar("review_executors", default=None)
 @contextmanager
 def session():
     """Share the execution limits across an entire review, including selective reruns."""
-    token = _SESSIONS.set({})
-    try:
-        yield
-    finally:
-        _SESSIONS.reset(token)
+    with ExitStack() as cleanup:
+        token = _SESSIONS.set(({}, cleanup))
+        try:
+            yield
+        finally:
+            _SESSIONS.reset(token)
 
 
 def _source(root, path):
@@ -91,7 +93,7 @@ def _functions(path, before, source):
 
 
 def inspect(root: Path, *, base: str, files: list[str]) -> list[dict]:
-    """Supplement the shared verifier with isolated Python test and function checks."""
+    """Select project tests and Python function comparisons without running repository code."""
     root = root.resolve()
     checks = []
     for path in files:
@@ -107,7 +109,8 @@ def inspect(root: Path, *, base: str, files: list[str]) -> list[dict]:
                 checks.extend(_functions(path, before, source))
         except (OSError, RecursionError):
             checks.append(_row(path, 1, "unavailable", "File not reviewed", "File unavailable. Retry the review."))
-    return checks
+    from . import reviewnative
+    return checks + reviewnative.inspect(root, files)
 
 
 def _shared(item, limits):
@@ -181,7 +184,11 @@ def combine(doc, extra):
         rows.append(_shared(item, doc.get("local_limits", {})))
         if item["kind"] != "check":
             covered.add(item["file"])
-    rows.extend(extra)
+    # Keep probe inventories in the local execution cache. The review exposes
+    # their observations per behavior, without copying every site into every test.
+    internal = {"sites", "hits", "direct", "counterchecks", "assertions", "_setup", "_setup_attempt",
+                "members", "member", "dev", "manifest"}
+    rows.extend({key: value for key, value in r.items() if key not in internal} for r in extra)
     for file in doc["change"]["files"]:
         path, cls = file["path"], file["class"]
         if path in covered or cls not in ("source", "ui", "sql", "tests", "skip", "deleted"):
@@ -194,47 +201,138 @@ def combine(doc, extra):
 
 def _executor(root):
     from .exec import Exec
-    pool = _SESSIONS.get()
+    pool, cleanup = _SESSIONS.get() or (None, None)
     if pool is not None and root in pool:
         return pool[root]
     ex = Exec(root, None)
-    ex.st["install"] = False
+    ex.st = {**ex.st, "install": False}
+    ex._review_files = {}
+    ex._review_profiles = {}
+    ex._review_missing = set()
+    ex._native_images = {}
     if pool is not None:
+        ex._review_cleanup = cleanup
         pool[root] = ex
     return ex
 
 
-def _test(ex, root, check):
-    # The existing targeted test harness accepts exact selectors, checks for skipped
-    # tests, and reports whether the test body was reached. Never surface its raw data.
+def _test_package(root, path):
+    from . import generalpackage, workspaces
+    base = (root / path).parent
+    while base != root:
+        if any(generalpackage._regular(base / marker) for marker in generalpackage._MARKERS["python"]):
+            return workspaces.base(root, base, "python")
+        base = base.parent
+    return root
+
+
+def _sources(ex, root, base):
+    from . import workspaces
     from .generalpackage import _safe
-    path = check["path"]
+    if base in ex._review_files:
+        return ex._review_files[base]
     files = {}
     remaining = int(ex.st["max_input_mb"]) << 20
-    for rel in change.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.py").split("\0"):
-        if not rel or not all(_safe(part) for part in Path(rel).parts) or not _source(root, rel):
+    names = change.git(root, "--literal-pathspecs", "ls-files", "--cached", "--others", "--exclude-standard",
+                       "-z", "--", base.relative_to(root).as_posix())
+    for rel in names.split("\0"):
+        if not rel.endswith(".py") or not all(_safe(part) for part in Path(rel).parts) or not _source(root, rel):
             continue
         file = root / rel
         remaining -= file.stat().st_size
         if remaining < 0:
-            return {"code": "input_too_large"}
+            return None
         files["repo/" + rel] = file.read_bytes()
+    # Only include explicitly referenced tracked resources. A missing packaged
+    # rule can silently change results. Shared schemas can block test collection.
+    members = [base / rel for rel in workspaces.members(base, "python")]
+    resources = set()
+    lookup = re.compile(rb"""resources\.files\(["']([a-zA-Z_]\w*(?:\.\w+)*)["']\)\.joinpath\(["']([\w-]+\.toml)["']\)""")
+    schema = re.compile(rb"""Path\(__file__\)\.resolve\(\)\.parents\[(\d{1,2})\]\s*/\s*["']schemas["']\s*/\s*["']([\w-]+\.schema\.json)["']""")
+    for name, data in files.items():
+        path = Path(name).relative_to("repo")
+        for index, filename in schema.findall(data):
+            if int(index) < len(path.parents):
+                resources.add((path.parents[int(index)] / "schemas" / filename.decode()).as_posix())
+        for module, filename in lookup.findall(data):
+            package = module.decode().replace(".", "/")
+            for folder in [base, *members]:
+                for prefix in (folder, folder / "src"):
+                    resources.add((prefix / package / filename.decode()).relative_to(root).as_posix())
+    if resources:
+        tracked = change.git(root, "ls-files", "--cached", "-z", "--", "*.toml", "*.schema.json")
+        for rel in tracked.split("\0"):
+            if rel not in resources or not all(_safe(part) for part in Path(rel).parts) or not _source(root, rel):
+                continue
+            file = root / rel
+            remaining -= file.stat().st_size
+            if remaining < 0:
+                return None
+            files["repo/" + rel] = file.read_bytes()
+    if base != root:
+        members.append(base)
+    if members:
+        files["repo/codecop-members.json"] = json.dumps([m.relative_to(root).as_posix() for m in members])
+    ex._review_files[base] = files
+    return files
+
+
+def _test(ex, root, check):
+    from . import reviewprofile
+    path = check["path"]
+    base = _test_package(root, path)
+    files = _sources(ex, root, base)
+    if files is None:
+        return {"code": "input_too_large"}
     if "repo/" + path not in files:
         return {"code": "source_missing"}
+    return reviewprofile.run(ex, base, check, files, lambda staged: _attempt(ex, root, check, base, staged))
+
+
+def _attempt(ex, root, check, base, files):
+    from . import pythondeps
+    path = check["path"]
     runner = check["runner"]
     plan = {"package": True, "target": path, "selector": path + "::" + check["selector"],
             "runner": runner, "site": {"file": path, "line": check["line"]}}
-    result = ex.run(op="review_test", plan=plan, snippet=Path(__file__).with_name("_test_sqlite.py").read_text(),
-                    imports=["pytest"] if runner == "pytest" else [], proof_level="function", extra_files=files,
-                    ref=path + ":" + str(check["line"]), purpose="exec")
+    if check.get("sites"):
+        plan["site"].update(watch=check["sites"], assertions=check.get("assertions", []))
+    if replacement := check.get("_substitute"):
+        # One source changed back to its base bytes, with the same test and dependencies.
+        key = "repo/" + replacement[0]
+        if key not in files:
+            return {"code": "source_missing"}
+        files = {**files, key: replacement[1]}
+    package = base.relative_to(root).as_posix() if pythondeps.manifests(base) else None
+    if package and (package, runner) in ex._review_missing:
+        return {"code": "dependency_missing"}
+    # Only test runs use the developer's wheel policy. Comparisons stay offline.
+    previous = ex.st
+    if package or runner == "pytest":
+        ex.st = ex.pol["settings"]
+    try:
+        result = ex.run(op="review_test", plan=plan, snippet=Path(__file__).with_name("_test_sqlite.py").read_text(),
+                        imports=["pytest"] if runner == "pytest" else [], proof_level="function", extra_files=files,
+                        package_base=package, dev=True, ref=path + ":" + str(check["line"]), purpose="exec")
+    finally:
+        ex.st = previous
     if not result["ok"]:
+        if package and result.get("code") == "dependency_missing":
+            ex._review_missing.add((package, runner))
         return {"code": result.get("code") or result.get("reason")}
     data = result["result"]["data"]
+    for reason in ("missing_git", "missing_tool"):
+        if data.get(reason) and not data.get("assertion_failed"):
+            return {"code": reason}
     if not data["reached"]:
+        for reason in ("collection_failed", "setup_failed", "skipped"):
+            if data.get(reason):
+                return {"code": reason}
         return {"code": "target_not_reached"}
+    observations = {key: data[key] for key in ("hits", "direct") if key in data}
     if data["assertion_failed"]:
-        return {"state": "assertion_failed"}
-    return {"state": "test_passed"} if data["passed"] else {"code": "test_incomplete"}
+        return {"state": "assertion_failed", **observations}
+    return {"state": "test_passed", **observations} if data["passed"] else {"code": "test_incomplete"}
 
 
 def _execute(root, check, before, source):
@@ -247,11 +345,14 @@ def _execute(root, check, before, source):
         runtime = isolated.runtime()
         if not runtime:
             return {"code": "runtime_not_available"}
-        ex._review_image = isolated._sh([runtime, "image", "inspect", ex.st["image"]], 60).returncode == 0
+        image = isolated._sh([runtime, "image", "inspect", "--format", "{{.Id}}", ex.st["image"]], 60)
+        ex._review_image = image.returncode == 0
+        ex._review_image_id = (getattr(image, "stdout", None) or b"").decode(errors="replace").strip()
     if not ex._review_image:
         return {"code": "image_missing"}
     if "selector" in check:
-        return _test(ex, root, check)
+        from . import reviewsetup
+        return reviewsetup.run(ex, _test_package(root, path), check, lambda: _test(ex, root, check))
     # Only these two files may be lifted. No implicit imports from the worktree.
     with TemporaryDirectory() as work:
         old, new = Path(work) / "before", Path(work) / "after"
@@ -268,39 +369,71 @@ def run(root: Path, *, base: str, check: dict) -> dict:
         return check
     root, path = root.resolve(), check["path"]
     test = "selector" in check
+    if check.get("gap"):
+        check = {**check, "gap": "", "code": ""}
 
-    def gap(detail):
-        return {**check, "state": "untested", "detail": detail, "evidence": "Test incomplete." if test else "Function comparison incomplete."}
+    def gap(detail, code="unavailable"):
+        return {**check, "code": code, "state": "untested", "gap": detail, "detail": detail,
+                "evidence": "Test incomplete." if test else "Function comparison incomplete."}
 
     try:
-        if not _source(root, path) or not path.endswith(".py") or (root / "codecop.toml").is_symlink():
+        if not _source(root, path) or (root / "codecop.toml").is_symlink():
             return gap("The source or execution policy is unavailable.")
-        source, before = (root / path).read_text(errors="replace"), _before(root, base, path)
-        keys = ("id", "line", "function", "selector", "runner", "fingerprint", "runnable")
-        if not any(all(row.get(k) == check.get(k) for k in keys) for row in _functions(path, before, source)):
-            return gap("Inputs changed. Review this version again.")
-        result = _execute(root, check, before, source)
+        if check.get("lang"):
+            from . import reviewnative
+            result = reviewnative.execute(root, check)
+        elif not path.endswith(".py"):
+            return gap("The source is unavailable.")
+        else:
+            related = check.get("related") is True and test and items.is_test(path)
+            source = (root / path).read_text(errors="replace")
+            before = None if related else _before(root, base, path)
+            keys = ("id", "line", "function", "selector", "runner", "fingerprint", "runnable")
+            if not any(all(row.get(k) == check.get(k) for k in keys) for row in _functions(path, before, source)):
+                return gap("Inputs changed. Review this version again.")
+            result = _execute(root, check, before, source)
     except Exception:  # A runner failure is a coverage gap, never a failed behavior.
         return gap("Local check interrupted. Check the sandbox with codecop doctor.")
+    if result.get("setup_used"):
+        check = {**check, "setup_used": result["setup_used"]}
+    if test and check.get("sites"):
+        check = {**check, "hits": result.get("hits", []), "direct": result.get("direct", [])}
     if result.get("state") == "assertion_failed":
         evidence = f"An assertion failed in the selected {check['runner']} test in a local offline container."
+        if check.get("lang"):
+            evidence = f"The selected {check['runner']} suite reported a test failure in a local offline container."
         return {**check, "state": "failed", "evidence": evidence, "detail": evidence}
     if result.get("state") == "test_passed":
-        evidence = f"The selected {check['runner']} test passed in a local offline container."
+        unit = "suite" if check.get("lang") else "test"
+        evidence = f"The selected {check['runner']} {unit} passed in a local offline container."
         return {**check, "state": "passed", "evidence": evidence, "detail": evidence}
-    n, changed = result.get("inputs", 0), result.get("differed", 0)
-    if result.get("state") not in ("differs", "no_difference_found") or not n:
+    n = result.get("inputs", 0) - result.get("dropped", 0)
+    changed = result.get("differed", 0)
+    if result.get("state") not in ("differs", "no_difference_found") or n <= 0:
         fallback = ("The test was skipped or could not complete. Check it in your test environment." if test
                     else "No inputs could be compared in isolation. Run the project's focused tests.")
-        return gap({"level": "Execution policy prevents running project code.",
+        reason = result.get("code") or "incomplete"
+        return gap({"source_missing": "Package sources unavailable or changed. Review the current checkout.",
+                    "timeout": "The test exceeded the sandbox time limit.",
+                    "out_of_memory": "The test exceeded the sandbox memory limit.",
+                    "level": "Execution policy prevents running project code.",
                     "runtime_not_available": "Start Docker or Podman to run this check.",
                     "image_missing": "Local execution image missing. Check codecop doctor.",
+                    "missing_git": "Test setup requires Git, unavailable in the sandbox image.",
+                    "missing_tool": "A required command-line tool was unavailable in the sandbox.",
+                    "java_access": "The JDK blocked reflective access. Check the project's JDK and test dependencies.",
+                    "fixture_size": "Tracked fixtures exceed the sandbox input limit.",
+                    "collection_failed": "Test collection failed in the sandbox.",
+                    "setup_failed": "Test setup failed in the sandbox.",
+                    "skipped": "Test skipped by the project runner.",
                     "target_not_reached": "Test body not observed. Check for skips or setup errors.",
                     "budget_reached": "Local execution limit reached.",
                     "input_too_large": "Project sources exceed the local execution size limit.",
-                    "dependency_missing": "Required dependencies were not available locally."}.get(result.get("code"), fallback))
+                    "dependency_missing": "Required dependencies were not available locally."}.get(reason, fallback), reason)
     evidence = f"Isolated function comparison. Outputs differed on {changed} of {n} generated inputs."
-    if result.get("dropped"):
-        evidence += f" {result['dropped']} inputs could not be compared."
     detail = evidence + (" Is this change intended?" if changed else " Application behavior was not tested.")
+    # If most guesses were invalid, ask the agent for a realistic example.
+    if changed and result.get("dropped", 0) > n:
+        return {**check, "state": "question", "evidence": evidence,
+                "detail": f"{detail} Most generated inputs were unsuitable. Check with a real example."}
     return {**check, "state": "issue" if changed else "passed", "evidence": evidence, "detail": detail}

@@ -76,24 +76,25 @@ def automatic(root, ch, ui, cfg):
                   limit=(cfg.get("agent") or {}).get("pr_budget_usd"))
 
 
+def authorize(settings, allow_api=False):
+    if os.getenv("CODECOP_HOSTED") or not settings["enabled"] or os.getenv("CODECOP_LOGIC", "").strip().lower() == "off":
+        return None, "Local investigation disabled in this environment."
+    runner, _ = change.get_runner(settings)
+    if runner is None:
+        return None, "No local coding agent available for investigation."
+    if agent.billing(runner)["billing"] != "plan" and not allow_api:
+        return None, "Per-token billing requires codecop arch investigate --agent --allow-api."
+    if hasattr(runner, "credentials") and not runner.credentials()[0]:
+        return None, "Local coding agent is not signed in."
+    return runner, ""
+
+
 def review(root, ch, ui, cfg, *, enabled=False, allow_api=False, limit=None, sources=(), head=None):
     settings = change.settings_of(cfg)
     ceiling = _limit(cfg, limit) if enabled else 0
     pending = _pending(root, ch, ui)
 
-    def authorize():
-        if os.getenv("CODECOP_HOSTED") or not settings["enabled"] or os.getenv("CODECOP_LOGIC", "").strip().lower() == "off":
-            return None, "Local investigation disabled in this environment."
-        runner, _ = change.get_runner(settings)
-        if runner is None:
-            return None, "No local coding agent available for investigation."
-        if agent.billing(runner)["billing"] != "plan" and not allow_api:
-            return None, "Per-token billing requires codecop arch investigate --agent --allow-api."
-        if hasattr(runner, "credentials") and not runner.credentials()[0]:
-            return None, "Local coding agent is not signed in."
-        return runner, ""
-
-    result = investigate.run(root, pending, authorize=authorize, max_usd=ceiling, head=head,
+    result = investigate.run(root, pending, authorize=lambda: authorize(settings, allow_api), max_usd=ceiling, head=head,
                              candidate_files=_sources(root, ch, pending, sources), model=change.model_of(settings))
     result["covered_by_notes"] = pending["covered_by_notes"]
     if result["proposals"] and result["calls"]:

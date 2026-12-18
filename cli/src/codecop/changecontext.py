@@ -2,8 +2,8 @@
 from pathlib import Path
 import sqlite3
 
-from . import checks, exceptions, history, learnings, onboard_sync, statedir
-from .archmap import progressive
+from . import checks, exceptions, history, learnings, onboard_sync, statedir, teamknowledge
+from .archmap import knowledge, progressive
 from .changereview import _header, checkout, snapshot
 from .proofs import expect, keylife
 from .proofs.change import git
@@ -129,6 +129,11 @@ def context(root: Path, *, goal="", paths=None, base="", remote=True):
         except (OSError, ValueError, KeyError, AttributeError, TypeError, sqlite3.Error):
             lines.append(f"{title} unavailable.")
 
+    add("product", "Product knowledge · source observations, recheck before relying on them",
+        lambda: knowledge.context(root, paths, goal))
+    if remote and paths:
+        add("team_product", "Recent team PR reports · check these claims against the source",
+            lambda: teamknowledge.context(root, scope, paths, remote))
     add("architecture", "Saved architecture", lambda: _architecture(root, out, paths, goal))
     if paths:
         add("expected", "Expected values", lambda: expect.note_lines(expect.recorded(expect.entries_of(root, out), paths)))

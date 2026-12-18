@@ -285,6 +285,10 @@ def _preview_cli(*, action="", preview_id="", as_json=False, draft=False, **opti
         else:
             if action == "update" and options.get("number") is None:
                 raise ValueError("Specify the PR number or use --preview ID.")
+            if options.get("controls"):
+                options["controls"] = json.loads(options["controls"])
+            if options.get("behavior"):
+                options["behavior"] = json.loads(options["behavior"])
             result = prpreview.preview(root, **options)
             preview_id = result["preview_id"]
             if (result.get("sync") or {}).get("blocked"):
@@ -328,11 +332,13 @@ def preview(ctx: typer.Context,
             number: int | None = typer.Option(None, min=1, help="Read the current PR from GitHub to preview an update."),
             title: str = typer.Option("", help="Defaults to the latest commit subject."),
             summary: str = typer.Option("", help="Explain why the change matters to reviewers."),
+            behavior: str = typer.Option("", help="Cited product decisions as JSON with review_id and changes."),
+            controls: str = typer.Option("", help="JSON groups of configuration keys, effect and source at file:line."),
             as_json: bool = typer.Option(False, "--json")):
     """Preview the committed change privately. Use --number to read an existing PR from GitHub."""
     if ctx.invoked_subcommand is None:
-        _preview_cli(base=base, number=number, title=title, summary=summary, as_json=as_json)
-    elif base or number is not None or title or summary or as_json:
+        _preview_cli(base=base, number=number, title=title, summary=summary, controls=controls or None, behavior=behavior or None, as_json=as_json)
+    elif base or number is not None or title or summary or controls or behavior or as_json:
         raise typer.BadParameter("Place options after the subcommand.")
 
 

@@ -152,6 +152,17 @@ def _observe(prefix, statements, schema, origins):
     return traced
 
 
+def _missing_tool(error):
+    """Follow explicit exception causes when a fixture wraps a missing executable."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, FileNotFoundError) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", str(error.filename)):
+            return "missing_git" if error.filename == "git" else "missing_tool"
+        seen.add(id(error))
+        error = error.__cause__
+    return False
+
+
 def _run(root, selectors, runner, *, review=None):
     suite = unittest.TestSuite()
     for selector in selectors:
@@ -177,10 +188,22 @@ def _run(root, selectors, runner, *, review=None):
             skipped = 0
 
             def pytest_runtest_makereport(self, item, call):
+                if review is not None and call.when in ("setup", "call") and call.excinfo is not None:
+                    error = call.excinfo.value
+                    if gap := _missing_tool(error):
+                        review[gap] = True
                 if review is not None and call.when == "call" and call.excinfo is not None:
                     self.assertion = call.excinfo.errisinstance(AssertionError)
 
+            def pytest_collectreport(self, report):
+                if review is not None and report.failed:
+                    review["collection_failed"] = True
+
             def pytest_runtest_logreport(self, report):
+                if review is not None and report.when == "setup" and report.failed:
+                    review["setup_failed"] = True
+                if review is not None and report.skipped:
+                    review["skipped"] = True
                 if review is not None and report.when == "call":
                     if report.failed and getattr(self, "assertion", False) and not hasattr(report, "wasxfail"):
                         review["assertion_failed"] = True
@@ -195,7 +218,13 @@ def _run(root, selectors, runner, *, review=None):
         args = ['-q', '-p', 'no:cacheprovider', '-p', 'no:rerunfailures', '-o', 'addopts=', *selectors]
         status = pytest.main(args, plugins=[results])
         return status == 0 and results.passed >= len(selectors) and not results.skipped
-    result = unittest.TestResult()
+    class Results(unittest.TestResult):
+        def addError(self, test, err):
+            if review is not None and (gap := _missing_tool(err[1])):
+                review[gap] = True
+            super().addError(test, err)
+
+    result = Results()
     suite.run(result)
     if review is not None:
         review["assertion_failed"] = bool(result.failures)
@@ -269,10 +298,53 @@ def review_test(root, selector, runner, site):
     os.chdir(root)
     reached = set()
     outcome = {"assertion_failed": False}
-    sys.settrace(_observe_lines(root, [site], reached, {}))
+    # Only attribute a line to an active selected test, never module import,
+    # fixture setup or a previous test. The wire carries inventory indices only.
+    watched = site.get("watch", [])[:511]
+    test_path = str(root / site["file"])
+    test_name = selector.split("::")[-1]
+    positions = {(str(root / v["file"]), v["line"]): i for i, v in enumerate(watched)}
+    watched_files = {p for p, _ in positions}
+    hits, direct, current, failed = set(), set(), {}, set()
+    assertions = set(site.get("assertions", []))
+    observe = _observe_lines(root, [site], reached, {})
+
+    def trace(frame, event, arg):
+        path = frame.f_code.co_filename
+        if path == test_path:
+            observe(frame, event, arg)
+            if frame.f_code.co_name == test_name:
+                if event == "call":
+                    current[id(frame)] = set()
+                elif event == "return":
+                    current.pop(id(frame), None)
+                elif (event == "exception" and frame.f_lineno in assertions
+                      and isinstance(arg[1], AssertionError) and arg[2].tb_next is None):
+                    # A different parameter case or an assertion raised inside
+                    # the application doesn't distinguish this decision.
+                    failed.update(current.get(id(frame), ()))
+            return trace
+        if path not in watched_files:
+            return None
+        if event == "line" and (idx := positions.get((path, frame.f_lineno))) is not None:
+            caller = frame.f_back
+            while caller:
+                if caller.f_code.co_filename == test_path and caller.f_code.co_name == test_name:
+                    hits.add(idx)
+                    if caller is frame.f_back and caller.f_lineno in assertions:
+                        direct.add(idx)
+                        if id(caller) in current:
+                            current[id(caller)].add(idx)
+                    break
+                caller = caller.f_back
+        return trace
+
+    sys.settrace(trace if watched else observe)
     try:
         outcome["passed"] = _run(root, [selector], runner, review=outcome)
     finally:
         sys.settrace(None)
     outcome["reached"] = (site["file"], site["line"]) in reached
+    if watched:
+        outcome.update(hits=sorted(hits), direct=sorted(failed if outcome["assertion_failed"] else direct))
     return outcome
