@@ -1,6 +1,6 @@
 {
   "name": "codecop",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Review changes as you build and prepare GitHub pull requests with evidence.",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
