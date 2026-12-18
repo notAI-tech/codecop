@@ -1990,7 +1990,7 @@ zero), which it shares with the proofs of leads rated worth doing; only past tha
 reviewed". An answer is stored in the out dir's `agent_verdicts.json` under the finding's fix and measured size, the content
 of its file and the prompt, so an unchanged finding is not asked about again. With no agent (`--no-agent`, a free pass)
 or past that allowance, a measured finding is **not** called fixed: it is `not_judged` / `measured_not_reviewed`
-("Couldn't test: measured, but the code behind it was not reviewed yet"). `codecop review` runs the review on a finished
+("Couldn't test: measured, but the code behind it was not reviewed yet"). `codecop scan-review` runs the review on a finished
 out dir (nothing is measured again); `codecop report` applies the stored answers and asks nobody.
 
 Settings, `[review]` of codecop.toml: `enabled` (true; false calls a measured fix proven without the review), `model`
@@ -2285,7 +2285,7 @@ state, is labelled rare (`outcome.evidence.likelihood`) and is not counted as a 
 Money: review calls (step `review`), from the review's reserve, which the plan sizes with the tier's leads (two reviews
 each); at most `[likely] max_items` (60) leads per scan. Settings `[likely]`: `enabled` (true), `model` (balanced),
 `adversarial_model` (best), `max_items` (60), `per_call` (3), `rare_check` (true). Where:
-`codecop likely` (`--budget N` reads the leads not read yet), `codecop review`, the MCP tool `likely`, `likely` on each
+`codecop likely` (`--budget N` reads the leads not read yet), `codecop scan-review`, the MCP tool `likely`, `likely` on each
 lead of `GET /api/v1/orgs/{org}/runs/{run_id}/hunt` (`tier=likely` lists only those), the console's leads table.
 
 ## Flagged, and from what size a saving matters

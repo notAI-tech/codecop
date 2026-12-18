@@ -8,6 +8,8 @@ plain line said once (`told`). The merge with the local notes is expect.with_con
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
 import time
 from pathlib import Path
@@ -120,8 +122,21 @@ def attach(root: Path | None, remote) -> None:
         _ATTACHED[key] = Console(remote)
 
 
+_LOCAL = ContextVar("local_proof_readers", default=False)
+
+
+@contextmanager
+def local_only():
+    """Suppress remote facts for one review without detaching other MCP callers."""
+    token = _LOCAL.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL.reset(token)
+
+
 def of(root: Path | None) -> Console | None:
-    if root is None:
+    if root is None or _LOCAL.get():
         return None
     try:
         return _ATTACHED.get(str(Path(root).resolve()))

@@ -111,9 +111,9 @@ HEAVY = re.compile(r"\bre\.(compile|search|match|fullmatch|sub|subn|findall|find
                    r"\bBM25|\bbm25|\.score\w*\(|\.tokens?\(")
 JSONLY = re.compile(r"\bserde_json::(from_\w+|to_\w+)(?:::<[^>]*>)?\(|\bJSON\.(parse|stringify)\(|\bjson\.(loads|dumps|load|dump)\(|\borjson\.(loads|dumps)\(|"
                     r"\bsorted\(|\.sort\(|\.sort_by\w*\(|\.sort_unstable\w*\(|\bmodel_dump\w*\(|\bmodel_validate\w*\(")
-LOOPL = re.compile(r"^\s*(?:async\s+)?(for|while)\b|\.(map|forEach|flatMap|reduce|for_each|filter_map|flat_map|fold)\(|\bfor\s+[\w(),\s*]+\s+in\b|"
+LOOPL = re.compile(r"^\s*(?:async\s+)?(for|while)\b|\.(map|forEach|flatMap|reduce|for_each|filter_map|flat_map|fold)\(|\bfor\s+[\w(),*]+(?:\s+[\w(),*]+)*\s+in\b|"
                    r"\bloop\s*\{|\.iter\(\)|\.into_iter\(\)|\.chars\(\)|\.lines\(\)")
-COMP = re.compile(r"\bfor\s+[\w(),\s*]+\s+in\b")
+COMP = re.compile(r"\bfor\s+[\w(),*]+(?:\s+[\w(),*]+)*\s+in\b")
 OUTBOUND = re.compile(r"\b(requests|httpx|aiohttp)\.\w+\(|\bfetch\(|\baxios[.(]|\bhttp\.(Get|Post|Head|NewRequest)\(|reqwest::(blocking::)?get\(|\burlopen\(|"
                       r"\.ClientSession\(|\bAsyncClient\(|\b\w*(client|session|http)\w*\.(get|post|put|patch|delete|request|send|stream)\(|"
                       r"\bopener\.open\(|\.Do\(req")
@@ -183,7 +183,7 @@ class Reader:
     def _removed(self) -> set:
         out: set = set()
         try:
-            text = CH.git(self.root, "diff", "--unified=0", "--no-color", "--no-ext-diff", "--relative", self.ch["base"], "--", ".", ok=True)
+            text = CH.git(self.root, "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--relative", self.ch["base"], "--", ".", ok=True)
         except CH.ChangeError:
             return out
         for ln in text.splitlines():
@@ -1059,7 +1059,7 @@ PATTERNS_PER_FILE = 3
 PATTERNS_TIMED = 4      # patterns of one change CodeCop times while raising (the ones whose shape ranks)
 
 
-def _patterns(rd: Reader, R: Raised) -> None:
+def _patterns(rd: Reader, R: Raised, *, timing: bool = True) -> None:
     from ..discover import LANG_BY_EXT
     by_lang: dict[str, list[str]] = {}
     for p in rd.src:
@@ -1092,7 +1092,7 @@ def _patterns(rd: Reader, R: Raised) -> None:
             pat = s["pattern"]
             info = {"text": pat[:2000], "flags": s.get("flags") or "", "engine": s.get("engine") or "", "mode": s.get("mode") or "search"}
             tm = None
-            if rank and timed < PATTERNS_TIMED:
+            if timing and rank and timed < PATTERNS_TIMED:
                 timed += 1
                 try:
                     tm = time_pattern(info, near_miss_families(info, s.get("api") or ""))
@@ -1151,7 +1151,7 @@ def candidates(root: Path, ch: dict, found: dict, st: dict, tracked: list[str] |
                      ("event_loop_lines", lambda: _event_loop_lines(rd, R)), ("event_loop_reverse", lambda: _event_loop_reverse(rd, R)),
                      ("event_loop_through", lambda: _event_loop_through(rd, R) if st.get("event_loop_through", False) else None),
                      ("per_item", lambda: _per_item(rd, R, calls_sites, query_at, loop_rows)),
-                     ("timeout", lambda: _timeouts(rd, R, calls_sites)), ("pattern", lambda: _patterns(rd, R)),
+                     ("timeout", lambda: _timeouts(rd, R, calls_sites)), ("pattern", lambda: _patterns(rd, R, timing=st.get("time_patterns", True))),
                      ("long_run", lambda: _long_runs(rd, R, st)), ("retention", lambda: _retention(rd, R, st)),
                      ("key_life", lambda: _key_life(rd, R, st))):
         try:

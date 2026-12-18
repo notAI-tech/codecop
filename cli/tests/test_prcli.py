@@ -49,7 +49,7 @@ def remote(checkout, monkeypatch):
 
 def test_create_refresh(remote):
     root, gh = remote
-    run = CliRunner().invoke(cli.app, ["pr", "create", "--title", "Retry", "--summary", "Handle retries.", "--draft", "--recordings", "--json"])
+    run = CliRunner().invoke(cli.app, ["pr", "create-with-attachments", "--title", "Retry", "--summary", "Handle retries.", "--draft", "--recordings", "--json"])
     assert run.exit_code == 0, (run.output, run.exception)
     assert json.loads(run.stdout)["url"] == "https://github.com/acme/shop/pull/7"
     assert gh.pr["draft"] and gh.pr["base"] == "main" and gh.pr["head"] == "feature"
@@ -152,7 +152,7 @@ def test_managed_review_skips_old_comment_upload(remote, tmp_path):
 def test_agent_managed_pr_round_trip(remote):
     from codecop import mcpserver
     root, gh = remote
-    server = mcpserver.Server(None, root=root)
+    server = mcpserver.Server(None, root=root, extended=True)
 
     def call(name, **args):
         result = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -189,7 +189,7 @@ def test_advice_from_diff_through_mcp_work_and_publication(remote):
     change.git(root, "add", "alerts.ts")
     change.git(root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "alerts")
     gh.head = change.sha_of(root, "HEAD")
-    server = mcpserver.Server(None, root=root)
+    server = mcpserver.Server(None, root=root, extended=True)
     server.client = "codex"
     start = call(server, "note", work={"kind": "feature", "title": "Alerts"})
     key = start["structuredContent"]["work"][0]["id"]
@@ -312,7 +312,7 @@ VISITS = dict(element="Visits", after="Counts all returned events.", after_at=["
 def test_inline_coding_agent_reports_and_refresh_without_runner(widgets, tmp_path):
     from codecop import prmcp, mcpserver, mcpschema, elementview
     root, gh = widgets
-    server = mcpserver.Server(None, root=root)
+    server = mcpserver.Server(None, root=root, extended=True)
     for name in ("create_pr", "update_pr"):
         assert mcpschema.props(name)["behavior"]["items"]["required"] == ["after", "after_at"]
     (root / "selfcheck.txt").write_text("local scratch evidence")

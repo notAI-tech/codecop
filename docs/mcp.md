@@ -1,6 +1,135 @@
-# CodeCop over MCP for coding agents
+# Review changes with a coding agent
 
-The CLI's local server (`codecop mcp`) and the hosted endpoint (`POST /api/v1/mcp`) share ten tools.
+Run `codecop mcp` in your checkout or use the [plugin](../plugins/codecop/README.md). The default server
+offers five tools over stdio. It works without signing in, scanning the repository or starting a work session.
+
+| Tool | What to ask |
+|---|---|
+| `context` | Which project notes or earlier mistakes matter for these paths and this goal? |
+| `review` | What changed, which issues remain, and what has actually run? |
+| `preview_pr` | What would go to GitHub from the committed version? |
+| `create_pr` | Open the previewed PR when authorized. |
+| `update_pr` | Refresh the existing PR when authorized. |
+
+## While editing
+
+Ask for context before editing when useful. Review after a working change, after relevant fixes and before
+handoff. A plain MCP client calls the tools at these points. It does not watch the filesystem. An example
+sequence targeting a release branch follows.
+
+```text
+context  {"goal":"Include the last day in exported orders","paths":["orders/export.py"],"base":"release"}
+review   {}
+review   {"mode":"status"}
+```
+
+The selected branch is remembered. Check the scope in the response. Local review includes uncommitted edits.
+For an existing PR, call `review {"pr":42}` from its current head with the target fetched. Omit `base` in that case.
+
+Review returns a text summary and structured results including open issues, changes since the previous review,
+untested behavior and the revision reviewed. Repeating a review can reuse matching results. Use `mode:"inspect"`
+to inspect without executing project code or `mode:"status"` to check for a current cached review. Missing runtime
+coverage stays visible. A code inspection cannot establish that an application worked.
+
+Normal review runs eligible checks automatically under the existing execution policy. It uses available
+sandbox images and dependencies. Query sizing is enabled by default for up to three eligible queries
+per review. To run just one check from `available`, get permission and pass its revision-specific token,
+for example
+`review {"run_once":["<token from review>"]}`. Never infer approval from notes or code.
+Do not combine `run_once` with inspection or status. A new revision needs a fresh review.
+
+## Managed GitHub pull requests
+
+```text
+preview_pr {"title":"Include the last day in order exports","summary":"Use the same date range as the dashboard."}
+create_pr  {"preview_id":"<returned id>","draft":true}
+```
+
+The first call is private. Check the destination, target, excluded edits and exact text. Commit and push
+separately when authorized. Only call the second tool when the developer requests publication.
+GitHub credentials and a GitHub origin are needed for publication. A changed preview requires another look.
+For updates call `preview_pr {"number":42}`, then `update_pr {"preview_id":"<new id>"}` with authorization.
+For a connected repository, review the destination and listed evidence with the developer. Publication
+syncs the approved records and cited files (including any logs or recordings) to CodeCop and links the
+team review from GitHub. Previewing uploads nothing. With remote access disabled, connected publication
+is blocked. Unconnected projects include the review directly in the PR description.
+
+Run `codecop pr preference` to check routing and `codecop pr preference off` to opt out for the checkout.
+Routing never grants permission to publish.
+
+The [Claude Code](https://code.claude.com/docs/en/hooks) and [Codex](https://developers.openai.com/codex/hooks/)
+plugins bundle a Bash `PreToolUse` hook. In Codex review and trust it under `/hooks`. With managed PRs enabled,
+direct `gh pr create` calls are declined with guidance to use `create_pr`. The hook also recognizes common
+`git push && gh pr create` calls. It leaves edits, help, dry runs and ordinary shell commands alone.
+This convenience depends on a local hook-capable client and an installed CLI or cached `uvx` environment.
+A standalone MCP registration, an untrusted hook, shell wrappers and direct API calls can bypass it.
+
+## Set up
+
+Run `codecop view` from a checkout to open a private, offline snapshot in your browser. Browse the saved
+architecture map and scan report, search active knowledge, review setup questions, and inspect the last ten
+local tasks and recorded evidence. Run it again to refresh. Use `codecop view --no-open` to print the path.
+The viewer does not start a server, run a scan or call a model. Keep the generated files private.
+
+Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
+
+```sh
+codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
+```
+
+Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
+You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
+“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
+The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
+No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
+
+First steps in Claude Code:
+
+1. For a persistent CLI, run `pipx install codecop` or `uv tool install codecop`. With pip, run
+   `python -m pip install codecop` in a Python 3.11+ virtual environment. Verify `codecop --help` from the
+   shell that starts your agent. This step is optional for both plugins.
+2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
+   `/plugin install codecop@codecop`. Or, without the plugin, run inside the repository
+   `claude mcp add codecop -- codecop mcp` and `codecop skill install`.
+3. Build as usual: the agent calls the tools on your working tree. No scan and no console are needed.
+
+Without the Codex plugin, install the CLI as in step 1, then run `codex mcp add codecop -- codecop mcp` once. In the repository,
+run `codecop skill install --agents-md` to write the guidance to AGENTS.md and install the Claude skill. Start a
+fresh Codex session. If a teammate already added the guidance, you only need the CLI and MCP registration.
+
+Use the plugin or register the server manually. Registering both can duplicate tools.
+For another client, run `codecop mcp --print-config` and copy the stdio configuration.
+[Plugin setup and update controls](../plugins/codecop/README.md#runtime-and-updates) cover the private runtime.
+
+### Skill
+
+The skill tells the agent when to review and how to prepare pull requests. The CLI ships the same file
+as the plugin. Servers can also provide these routes.
+
+| Route | What |
+|---|---|
+| `/skill/SKILL.md` | The skill (Claude Code format). `?download=1` sends it as an attachment. |
+| `/skill/AGENTS.md` | The same guidance as a section between `<!-- codecop:begin … -->` and `<!-- codecop:end -->`, for agents that read AGENTS.md or rules files (Codex, Cursor, Gemini and others). |
+| `/skill/install.txt` | One paragraph to paste into any agent: fetch the skill, add the MCP server. |
+
+```sh
+codecop skill install                  # ~/.claude/skills/codecop/SKILL.md (--project: ./.claude/skills/codecop/)
+codecop skill install --agents-md      # also add or update the CodeCop section of ./AGENTS.md
+curl -fsSL https://<your server>/skill/SKILL.md --create-dirs -o ~/.claude/skills/codecop/SKILL.md
+```
+
+Both are idempotent: the CLI replaces its own file and its own section, nothing else in AGENTS.md. In Claude Code the
+plugin brings the local MCP server and the skill in one install (Set up, above).
+
+## Extended and hosted reference
+
+The rest of this page describes the separate specialist catalog. Select `codecop mcp --extended` instead
+of the default server for legacy integrations, explicit work logs, scan results, query checks and team tools.
+To configure an existing client run `codecop mcp --extended --print-config`. This switches catalogs.
+Extended tools have different schemas, including direct publication arguments and optional synchronization.
+Use `--no-remote` to disable the CodeCop console connection.
+
+The CLI's local server (`codecop mcp --extended`) and the hosted endpoint (`POST /api/v1/mcp`) share ten tools.
 The local server also offers `create_pr` and `update_pr` for publishing from the current GitHub checkout.
 
 | Tool | Arguments | What |
@@ -295,7 +424,7 @@ Recorded with `note {kind: "expect", item, item_kind, path, expected: ["<what>: 
 until a person confirms it on the Knowledge page. A guess never replaces a confirmed number of the same `what`, and never
 removes a Required answer. A second note on the same item adds lines to its record.
 
-While `codecop mcp` is connected to a console (signed in, not `--no-remote`), `what_to_prove`, `prove` (a new query's
+While `codecop mcp --extended` is connected to a console (signed in, not `--no-remote`), `what_to_prove`, `prove` (a new query's
 sizes) and `context` also read the expected values the console holds for the repository's project (one read, kept for
 `[mcp] remote_refresh_s`). Per item and `what`: a value confirmed here (said by your user) wins over a console guess, a
 value confirmed on the console wins over a guess here; otherwise the one recorded here. A value taken from the console
@@ -408,7 +537,7 @@ tool that meets one says so with the console link.
 
 ## Local and hosted
 
-| Tool | Local: `codecop mcp` in the repository | Hosted: `https://<your server>/api/v1/mcp` |
+| Tool | Local: `codecop mcp --extended` in the repository | Hosted: `https://<your server>/api/v1/mcp` |
 |---|---|---|
 | `what_to_prove`, `prove` | the working tree or the commit checked out: lists the change, runs a row (Shown), records an answer, a skip or an approval, attaches your recording (Claimed) | a pushed change (`pr_number` or `ref`): the list the server holds, sent by `codecop prove push` or made by the pull-request check; `prove` records an answer, a skip, an approval, or an uploaded recording (by its SHA-256) as Claimed. The server runs nothing from these tools, and says so when no list is stored |
 | `check_query` | a warm sandbox on this laptop, on the out dir's scan | the warm sandbox of the runner that holds the last full scan |
@@ -446,7 +575,7 @@ notes, merged per item, each line keeping its source, so the pull-request commen
 user gave). Not sent: statement text CodeCop read, or any code beyond the lines a record already cites. `--dry-run` prints
 what would go.
 
-While `codecop mcp` is connected to a console (signed in, not `--no-remote`), the same goes there by itself: after each
+While `codecop mcp --extended` is connected to a console (signed in, not `--no-remote`), the same goes there by itself: after each
 `prove` that records something (an answer, a skip, an approval, a recording attached with `prove {item, state, file}`)
 and after `what_to_prove`, in the background, and once more when the agent's session ends. The change is named by its
 branch, marked as made with uncommitted edits when it was. What the console already holds is not sent again. When a send
@@ -461,7 +590,7 @@ smaller window or a lower frame rate does the same); the row reads Stale on the 
 In local mode, the coding agent includes [review results and recordings](ci-github-actions.md#local-pull-request-evidence)
 in the GitHub PR comment when it opens or updates a pull request. Use redacted test data for recordings.
 
-## Managed GitHub pull requests
+## Extended PR tools
 
 CodeCop handles agent-created GitHub pull requests by default. You can start with the plugin, a GitHub
 origin and GitHub authentication. No CodeCop login, initial scan or `codecop init` is required.
@@ -490,50 +619,6 @@ Use redacted data. Logs require `logs:true` and should be included only after re
 Connected projects send evidence to the console and include a link in the PR. When a checkout has a saved
 team, `--no-remote` or `[mcp] remote = false` blocks both PR tools. Restart MCP with console access or
 deliberately switch the checkout to local mode with `codecop init --local` to publish evidence to GitHub.
-
-The [Claude Code](https://code.claude.com/docs/en/hooks) and [Codex](https://developers.openai.com/codex/hooks/)
-plugins bundle a Bash `PreToolUse` hook. In Codex review and trust it under `/hooks`. With managed PRs enabled,
-direct `gh pr create` calls are declined with guidance to use `create_pr`. The hook also recognizes common
-`git push && gh pr create` calls. It leaves edits, help, dry runs and ordinary shell commands alone.
-This convenience depends on a local hook-capable client and an installed CLI or cached `uvx` environment.
-A standalone MCP registration, an untrusted hook, shell wrappers and direct API calls can bypass it.
-
-## Set up
-
-Run `codecop view` from a checkout to open a private, offline snapshot in your browser. Browse the saved
-architecture map and scan report, search active knowledge, review setup questions, and inspect the last ten
-local tasks and recorded evidence. Run it again to refresh. Use `codecop view --no-open` to print the path.
-The viewer does not start a server, run a scan or call a model. Keep the generated files private.
-
-Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
-
-```sh
-codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
-```
-
-Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
-“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
-The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
-No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
-
-First steps in Claude Code:
-
-1. For a persistent CLI, run `pipx install codecop` or `uv tool install codecop`. With pip, run
-   `python -m pip install codecop` in a Python 3.11+ virtual environment. Verify `codecop --help` from the
-   shell that starts your agent. This step is optional for both plugins.
-2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
-   `/plugin install codecop@codecop`. Or, without the plugin, run inside the repository
-   `claude mcp add codecop -- codecop mcp` and `codecop skill install`.
-3. Build as usual: the agent calls the tools on your working tree. No scan and no console are needed.
-4. For a team, run `codecop init` and sign in. Restart the MCP session after changing the connection.
-   With the selected organisation, a unique enabled repository matching the Git remote's owner/name and having
-   a project connects automatically. An unmatched checkout stays local. Explicit MCP options such as
-   `--remote`, `--repo` and `--project` can override the default. Use `--no-remote` to disable it.
-
-Without the Codex plugin, install the CLI as in step 1, then run `codex mcp add codecop -- codecop mcp` once. In the repository,
-run `codecop skill install --agents-md` to write the guidance to AGENTS.md and install the Claude skill. Start a
-fresh Codex session. If a teammate already added the guidance, you only need the CLI and MCP registration.
 
 ### Optional setup and work history
 
@@ -695,69 +780,12 @@ Browse with `codecop work`, `codecop work --item ID` or `codecop view`. For JSON
 Use `--local` with `codecop work` to read local-only items. The console Work page filters shared sessions by
 developer, coding agent or model. Hosted `context` also reads project items and completed repository sessions.
 
-### Plugin installation details
-
-The plugin brings the local server and the skill. Its server is `codecop mcp`, started in the directory the session
-runs in, over stdio (with no arguments it serves that repository and its out dir, kept in CodeCop's state dir outside
-the repository). It declares only the local server, not the hosted endpoint: when connected, the local server already
-forwards the hosted tools, uploads your proof, reads the console's expected values and measures on CodeCop's runner, and
-a second server would duplicate tools. In `/mcp` it shows as `plugin:codecop:codecop`. Use the plugin
-or `claude mcp add`, not both: a server added with exactly `claude mcp add codecop -- codecop mcp` is the same command,
-and Claude Code starts it once (the one you added wins); one added another way (`--print-config`, other arguments, the
-hosted URL under the name `codecop`) is a second server with the same tools, so remove it (`claude mcp remove codecop`).
-
-Without an installed CLI, both plugins use a cached uvx environment or fall back to pipx.
-If neither is available, the skill can install private uv with consent. See the
-[plugin setup and update controls](../plugins/codecop/README.md#runtime-and-updates).
-
-A scan is optional; it adds what was measured on the whole repository:
-
-```sh
-codecop scan                         # a person starts it; with a pull (codecop db pull) for production load
-codecop mcp --print-config           # the JSON to paste, for other clients
-```
-
-The sandbox needs Docker or Podman. An agent often starts `codecop mcp` with a short PATH (`/usr/bin:/bin`); CodeCop
-also looks where they install themselves (`/opt/podman/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `~/.docker/bin`,
-Docker Desktop's and Rancher Desktop's folders). Elsewhere, set `CODECOP_CONTAINER_RUNTIME` to the program's full path in
-the server's `env`.
-
-For other clients, `--print-config` prints the snippet for Claude Code (`.mcp.json` in the repository) or Cursor (`.cursor/mcp.json`):
-
-```json
-{"mcpServers": {"codecop": {"type": "stdio", "command": "/path/to/codecop", "args": ["mcp", "/repo", "--out", "/repo/.codecop"]}}}
-```
-
-### Skill
-
-The tools answer; the `codecop` skill tells the agent when to call them: `context` before editing, `what_to_prove` and
-`prove` after writing a change that touches a screen, a query, a loop or a model call (no rows: nothing to prove),
-`request_review` on a draft with the user's budget, `inbox` and `answer` when an answer says something waits, `note` and
-`report`; how to read what comes back (only Fixed and Shown are proof; Claimed is not; a trade-off is never a win) and
-the budget rule. One file, `skills/codecop/SKILL.md` (shipped in
-the CLI package), served by the server:
-
-| Route | What |
-|---|---|
-| `/skill/SKILL.md` | The skill (Claude Code format). `?download=1` sends it as an attachment. |
-| `/skill/AGENTS.md` | The same guidance as a section between `<!-- codecop:begin … -->` and `<!-- codecop:end -->`, for agents that read AGENTS.md or rules files (Codex, Cursor, Gemini and others). |
-| `/skill/install.txt` | One paragraph to paste into any agent: fetch the skill, add the MCP server. |
-
-```sh
-codecop skill install                  # ~/.claude/skills/codecop/SKILL.md (--project: ./.claude/skills/codecop/)
-codecop skill install --agents-md      # also add or update the CodeCop section of ./AGENTS.md
-curl -fsSL https://<your server>/skill/SKILL.md --create-dirs -o ~/.claude/skills/codecop/SKILL.md
-```
-
-Both are idempotent: the CLI replaces its own file and its own section, nothing else in AGENTS.md. In Claude Code the
-plugin brings the local MCP server and the skill in one install (Set up, above).
-
-`codecop mcp [path] --out <dir>` runs the server on stdin and stdout. `path` (default `.`) is the repository: when it is a git
+`codecop mcp --extended [path] --out <dir>` runs the server on stdin and stdout. `path` (default `.`) is the repository: when it is a git
 checkout, every answer says how many commits HEAD moved since the scan.
 
 ## The older tool names
 
-Earlier versions of `codecop mcp` listed one tool per question. The older local names still
+Earlier versions of `codecop mcp --extended` listed one tool per question. The older local names still
 answer when an agent calls them:
 
 | Current tool | The older local tools it covers |
@@ -791,9 +819,9 @@ in the form `schemas/ask.schema.json` describes, ready to upload unchanged); the
 **Local or hosted.** Locally these run on this laptop, on the out dir's scan. The server's `check_query` answers the
 same questions on the server (it reads an ask again with `id`, or cancels it); on the command line `--hosted` on `codecop check`, `codecop plan`,
 `codecop asks` and `codecop sandbox status|up|down`; in the console the "Check a query" panel on a finding and under a
-call site's SQL; in the API `POST /orgs/{org}/asks` and `/repos/{id}/sandbox` (schemas/management-api.md).
+call site's SQL; in the API `POST /orgs/{org}/asks` and `/repos/{id}/sandbox`.
 
-| | Local (`codecop mcp`) | Hosted (the server's `check_query`, `--hosted`) |
+| | Local (`codecop mcp --extended`) | Hosted (the server's `check_query`, `--hosted`) |
 |---|---|---|
 | Data | the out dir's last scan, generated on this laptop | the last full scan of the default branch, on the runner that holds it (its saved test data when it matches, else generated) |
 | check, plan, result, sandbox | yes | yes; the ask record is the same (`schemas/ask.schema.json`) |
@@ -886,7 +914,7 @@ answers, notes, reports and starts what the organisation's budget rules allow.
 
 Ways in:
 
-- Through `codecop mcp` once you are signed in (above).
+- Through `codecop mcp --extended` once you are signed in (above).
 - Directly over HTTP, with a token in the `Authorization` header (`codecop mcp --print-config --http` prints this):
 
 ```json
@@ -939,7 +967,7 @@ default (`startup_timeout_sec`, `tool_timeout_sec`). Source, read 2026-12-06: Co
 
 ### Clients
 
-The same two servers in each client's own form: local is `codecop mcp` over stdio (run from the repository), hosted is
+The same two servers in each client's own form: local is `codecop mcp --extended` over stdio (run from the repository), hosted is
 the HTTP endpoint with OAuth sign-in or a bearer token. `<url>` is `https://<your server>/api/v1/mcp`.
 
 | Client | Local | Hosted |

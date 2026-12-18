@@ -1,8 +1,8 @@
-"""`codecop review`: the review of the measured fixes (sceptic.py) on its own, on a finished scan's out dir.
+"""`codecop scan-review`: the review of the measured fixes (sceptic.py) on its own, on a finished scan's out dir.
 
-    codecop review [PATH] --out DIR             ask about every measured fix with no stored review, write the report again
-    codecop review [PATH] --fresh               ask about all of them again
-    codecop review [PATH] --fresh-only C-001,app/api    ... or about these findings or paths only
+    codecop scan-review [PATH] --out DIR             ask about every measured fix with no stored review, write the report again
+    codecop scan-review [PATH] --fresh               ask about all of them again
+    codecop scan-review [PATH] --fresh-only C-001,app/api    ... or about these findings or paths only
 
 Nothing is measured again: the report is rebuilt from the stage files, and before a measured fix is called proven an
 agent reads the code behind it. It spends under a run budget of its own (`--budget`, else `[agent] budget_usd`).

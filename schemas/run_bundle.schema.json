@@ -889,7 +889,7 @@
         },
         "ui": {
           "type": "object",
-          "description": "Optional. The frontend part's profiles (docs/internal/frontend-part.md Contracts): `profile` (the product profile: schema_version, fields {mobile, dark_mode, languages, rtl, keyboard_heavy, primary_widths: {value, source inferred|user, confidence 0..1, signals [{signal, path, count, detail}]}}) and `render_profile` (how each route or component is rendered; opaque to the server). A hosted scan's console keeps both as repository settings: inferred fields replace inferred ones, a person's answers stay.",
+          "description": "Optional. The frontend part's profiles: `profile` (the product profile: schema_version, fields {mobile, dark_mode, languages, rtl, keyboard_heavy, primary_widths: {value, source inferred|user, confidence 0..1, signals [{signal, path, count, detail}]}}) and `render_profile` (how each route or component is rendered; opaque to the server). A hosted scan's console keeps both as repository settings: inferred fields replace inferred ones, a person's answers stay.",
           "properties": {"profile": {"type": "object"}, "render_profile": {"type": "object"}}
         }
       }

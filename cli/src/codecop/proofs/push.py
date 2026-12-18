@@ -17,6 +17,8 @@ No measurement runs here and nothing is recorded: a push only copies what `codec
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -99,9 +101,16 @@ def payload(doc: dict, records: list[dict], *, repo: str, branch: str, pr_number
     ids = {it["id"] for it in doc["items"]}
     slots = {it.get("slot") for it in doc["items"] if it.get("slot")}
     base = doc["change"].get("base") or ""
+    records = store.for_review(records, doc["change"])
     # the listed items' records, and what the agent said about items the list does not hold (found on its own) against this base
     mine = [r for r in records if r.get("item") in ids or (r.get("slot") and r["slot"] in slots)
             or (r.get("found") and base and (r.get("at") or {}).get("base") == base)]
+    if doc["change"].get("review_key"):
+        # A review preview only offers current evidence. Do not reintroduce
+        # superseded or stale attachments when reading the ledger for upload.
+        current = {p["record"] for item in doc["items"] for p in item.get("proof", [])
+                   if p.get("record") and p["status"] != "stale"}
+        mine = [r for r in mine if r.get("type") != "proof" or r.get("id") in current]
     files = {}
     for r in mine:
         f = (r.get("evidence") or {}).get("file") if r.get("type") == "proof" else None
@@ -138,7 +147,7 @@ def payload(doc: dict, records: list[dict], *, repo: str, branch: str, pr_number
 
 
 def push(client, org: str, root: Path, doc: dict, *, repo: str, branch: str, pr_number: int | None = None, agent: str = "",
-         dry_run: bool = False) -> dict:
+         dry_run: bool = False, approved: str = "") -> dict:
     """Send it. Returns {table, sent: {items, records}, files: [{sha256, name, bytes, sent, why?}], body (dry run only)}."""
     from .. import client as api
     try:
@@ -164,7 +173,15 @@ def push(client, org: str, root: Path, doc: dict, *, repo: str, branch: str, pr_
         for row in pairs:
             local[row["before"]] = store.folder(root) / "files" / (row["before"] + ".png")
     out = {"sent": {"items": len(body["list"]["items"]), "records": len(body["records"]), "expected_notes": len(notes)}, "files": [], "table": None}
+    if dry_run or approved:
+        # PR creation learns its number only after GitHub accepts the preview.
+        # Bind every other field, including recording hashes, to the private preview.
+        revision = {**body, "change": {k: v for k, v in body["change"].items() if k != "pr_number"}}
+        fingerprint = hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()
+        if approved and approved != fingerprint:
+            raise PushError("Evidence changed since preview. Review the current evidence before sharing.")
     if dry_run:
+        out["fingerprint"] = fingerprint
         out["body"] = body
         out["files"] = [{"sha256": sha, "name": p.name, "bytes": p.stat().st_size if p.is_file() else 0, "sent": False,
                          "why": "dry run" if p.is_file() else "the kept copy is gone"} for sha, p in local.items()]
@@ -191,7 +208,11 @@ def push(client, org: str, root: Path, doc: dict, *, repo: str, branch: str, pr_
             row["why"] = too_big(row["name"], f"larger than {cap // (1024 * 1024)} MB")
             continue
         try:
-            client.request("PUT", f"{base}/proofs/{table['id']}/files/{sha}?{urlencode({'name': p.name})}", data=p.read_bytes(), timeout=600)
+            data = p.read_bytes()
+            if approved and hashlib.sha256(data).hexdigest() != sha:
+                row["why"] = "The attachment changed after preview."
+                continue
+            client.request("PUT", f"{base}/proofs/{table['id']}/files/{sha}?{urlencode({'name': p.name})}", data=data, timeout=600)
             row["sent"] = True
         except api.ApiError as e:
             from .sync import too_big       # over the console's size limit: says the limit and to record a shorter clip

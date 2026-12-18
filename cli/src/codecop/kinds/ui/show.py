@@ -1,4 +1,4 @@
-"""How the frontend part's findings read (docs/internal/frontend-part.md "Report"): shown problems first, in rank order
+"""How the frontend part's findings read: shown problems first, in rank order
 (rank.py), the top few in view and the rest behind "more"; shown problems rated low or not likely (likely.py) as one
 line of counts whose rows open on demand; predicted, not shown below them under "not proven" (never
 blocks); one compact coverage line whose counts open to the element ids. report.html (the kind's report_html hook), the

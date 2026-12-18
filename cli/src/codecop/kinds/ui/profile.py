@@ -1,4 +1,4 @@
-"""The product profile (docs/internal/frontend-part.md "Product profile and ranking", shape in its "Contracts"): what the
+"""The product profile: what the
 product is meant for, so the frontend checks that do not apply are not run (and coverage says why), inferred from the
 repository's files without running anything.
 

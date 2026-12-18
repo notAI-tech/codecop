@@ -22,6 +22,8 @@ class ChangeError(RuntimeError):
 
 
 def git(root: Path, *args: str, ok: bool = False) -> str:
+    if args[:1] == ("diff",) and "--no-textconv" not in args:
+        args = ("diff", "--no-textconv", *args[1:])
     try:
         p = subprocess.run(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=off", *args],
                            capture_output=True, text=True, errors="replace")
@@ -82,12 +84,22 @@ def _strip_side(text: str, side: str) -> str:
     return t[2:] if t.startswith(side + "/") else t
 
 
+def regular(root: Path, rel: str) -> bool:
+    """Never treat links, directories or special files as changed source text."""
+    path = root / rel
+    try:
+        return (bool(rel) and not Path(rel).is_absolute() and ".." not in Path(rel).parts
+                and not path.is_symlink() and path.parent.resolve() == path.parent and path.is_file())
+    except (OSError, RuntimeError):
+        return False
+
+
 def read(root: Path, base: str | None = None, head: str | None = None, setting: str = "", scratch: list[str] | tuple = ()) -> dict:
     """{base, base_ref, head, commit, dirty, files: [{path, status, lines: [[first, last]], old_path?, binary?}], scratch}.
     head None: the working tree (the branch's commits, what is not committed, and new files git does not ignore, but the
     untracked ones `scratch` names: a harness or report the agent made to check its work; listed in `scratch`).
     head a ref: that commit against the base; it must be the commit checked out (the files are read from disk)."""
-    root = Path(root)
+    root = Path(root).resolve()
     if not git(root, "rev-parse", "--is-inside-work-tree", ok=True).strip():
         raise ChangeError(f"{root} is not a git checkout: a change is read with git")
     commit = sha_of(root, "HEAD")
@@ -149,9 +161,16 @@ def read(root: Path, base: str | None = None, head: str | None = None, setting: 
                 cur["lines"].append([first, first + max(count, 1) - 1])
     dirty = bool(git(root, "status", "--porcelain", "--untracked-files=no", ok=True).strip())
     skipped: list[str] = []
+    excluded = [p for p, entry in files.items() if entry["status"] != "deleted" and not regular(root, p)]
+    for path in excluded:
+        del files[path]
     if not head_sha:
-        for rel in git(root, "ls-files", "--others", "--exclude-standard", "--", ".", ok=True).splitlines():
+        for rel in git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", ".", ok=True).split("\0"):
             if not rel or rel in files:
+                continue
+            if not regular(root, rel):
+                excluded.append(rel)
+                dirty = True
                 continue
             if scratch_file(rel, scratch):
                 skipped.append(rel)
@@ -165,7 +184,7 @@ def read(root: Path, base: str | None = None, head: str | None = None, setting: 
                           **({"binary": True} if binary else {}), "untracked": True}
             dirty = True
     return {"base": base_sha, "base_ref": ref, "head": head_sha or "working tree", "commit": commit, "dirty": dirty,
-            "files": [files[k] for k in sorted(files) if files[k].get("path")], "scratch": skipped}
+            "files": [files[k] for k in sorted(files) if files[k].get("path")], "scratch": skipped, "excluded": excluded}
 
 
 def base_text(root: Path, change: dict, f: dict) -> str | None:

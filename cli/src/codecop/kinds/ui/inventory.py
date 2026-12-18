@@ -1,4 +1,4 @@
-"""The inventory of interactive UI elements (docs/internal/frontend-part.md, stage 1): deterministic, no agent, nothing of
+"""The inventory of interactive UI elements (stage 1): deterministic, no agent, nothing of
 the repository runs. Files are read from the working tree or from a commit (`git show`), never executed.
 
 Two modes over one parser:

@@ -152,7 +152,7 @@ def test_ran_and_at_beside_a_form_without_them_are_let_go():
 def test_failed_optional_review_visible_and_retried_on_provider_change(tmp_path, monkeypatch):
     from codecop import mcptools, mcpserver
 
-    server = mcpserver.Server(None, root=repo(tmp_path, BASE, CHANGE))
+    server = mcpserver.Server(None, root=repo(tmp_path, BASE, CHANGE), extended=True)
     monkeypatch.setenv("CODECOP_PROVE_REFINE", "agent")
     monkeypatch.setenv("CODECOP_AGENT", "claude")
     calls = []

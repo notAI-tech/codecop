@@ -90,7 +90,7 @@ def test_states_confirm_and_past_its_date():
 def test_note_records_an_exception_and_context_shows_it_confirmed_first(tmp_path):
     root = repo(tmp_path / "r", {"app/routes.py": ROUTES, "app/net.py": "import ssl\n\nctx = ssl.create_default_context()\nctx.verify_mode = ssl.CERT_NONE\n",
                                  "app/cors.py": "ORIGINS = ['*']\n", "app/other/x.py": "A = 1\n", "lib/far.py": "B = 2\n"}, {})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     got = call(srv, "note", {"kind": "exception", "what": "GET /orders/{code} has no sign-in check", "path": "app/routes.py", "line": 6,
                              "why": "the code is a signed link", "until": "2027-03-31", "topic": "auth"})
     assert not got["isError"], text(got)
@@ -123,7 +123,7 @@ def test_note_records_an_exception_and_context_shows_it_confirmed_first(tmp_path
 
 def test_stale_when_the_cited_line_changes_a_moved_line_stands_and_past_its_date_is_shown(tmp_path):
     root = repo(tmp_path / "r", {"app/net.py": "import ssl\n\nctx = ssl.create_default_context()\nctx.verify_mode = ssl.CERT_NONE\n"}, {})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     call(srv, "note", {"kind": "exception", "what": "TLS checks off", "path": "app/net.py", "line": 4, "why": "self-signed peer",
                        "until": "2026-01-01", "topic": "verification"})
     (x,) = X.exceptions_for(root, None)
@@ -143,7 +143,7 @@ def test_stale_when_the_cited_line_changes_a_moved_line_stands_and_past_its_date
 
 def test_a_dismissed_one_is_never_returned_and_the_console_s_copy_wins_when_confirmed(tmp_path, monkeypatch):
     root = repo(tmp_path / "r", {"app/a.py": "A = 1\nB = 2\n"}, {})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     call(srv, "note", {"kind": "exception", "what": "Open origin", "path": "app/a.py", "line": 1, "why": "public API", "topic": "origin"})
     call(srv, "note", {"kind": "exception", "what": "Second", "path": "app/a.py", "line": 2, "why": "public API", "topic": "origin"})
     there = []
@@ -275,7 +275,7 @@ def test_an_unrecorded_auth_off_route_is_one_question_closed_by_the_note_then_ap
     assert row["words"] == rules.NO_PROOF and row["counted"] == "optional" and not row.get("required")
     with pytest.raises(ValueError, match="record it as a security exception instead"):
         proofs.prove(root, row["id"], answer={"on_purpose": "yes", "why": "-", "at": "apps/api/routes.py:11"})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     assert not call(srv, "note", {"kind": "exception", "what": "POST /orders/{code}/items takes no sign-in", "path": "apps/api/routes.py",
                                   "line": 11, "why": "the warehouse scanner posts from the private network", "topic": "auth"})["isError"]
     (row,) = _rows(proofs.what_to_prove(root))
@@ -293,7 +293,7 @@ def test_an_unrecorded_auth_off_route_is_one_question_closed_by_the_note_then_ap
 
 def test_a_line_already_recorded_raises_no_question_and_the_setting_turns_the_reader_off(tmp_path):
     root = repo(tmp_path / "r", {"apps/api/routes.py": ROUTES}, {"apps/api/routes.py": ROUTES + ADDED})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     call(srv, "note", {"kind": "exception", "what": "POST items takes no sign-in", "path": "apps/api/routes.py", "line": 11,
                        "why": "private network only", "topic": "auth"})
     assert _rows(proofs.what_to_prove(root)) == []
@@ -306,7 +306,7 @@ def test_a_line_already_recorded_raises_no_question_and_the_setting_turns_the_re
 
 def test_the_comment_says_one_line_only_for_an_unconfirmed_exception_the_change_adds(tmp_path):
     root = repo(tmp_path / "r", {"apps/api/routes.py": ROUTES, "app/old.py": "X = 1\n"}, {"apps/api/routes.py": ROUTES + ADDED})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     call(srv, "note", {"kind": "exception", "what": "POST items takes no sign-in", "path": "apps/api/routes.py", "line": 11,
                        "why": "private network only", "topic": "auth"})
     doc = proofs.what_to_prove(root)

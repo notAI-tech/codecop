@@ -148,7 +148,7 @@ def test_semantic_conflict_and_duplicate(tmp_path, console):
 def test_no_implicit_replay_of_local_only_note_or_scan_upload(tmp_path, console):
     from codecop import mcpserver, statedir, mcptools
     onboarding.update(tmp_path, team=TEAM)
-    server = mcpserver.Server(None, None, root=tmp_path)
+    server = mcpserver.Server(None, None, root=tmp_path, extended=True)
     result = mcptools.call(server, "note", {"kind": "caveat", "about": "table:orders", "text": "Local only.", "where": "local"})
     assert not result["isError"] and len(learnings.Store(tmp_path, None).entries()) == 1
     assert not learnings.bundle_section(tmp_path, statedir.default_out(tmp_path))

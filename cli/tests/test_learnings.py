@@ -171,7 +171,7 @@ def _mcp(tmp_path):
     out = stage_dir(tmp_path / "repo" / ".codecop")
     stage = agentfacts.Stage(out)
     stage.learn_root = tmp_path / "repo"
-    return mcpserver.Server(stage), out
+    return mcpserver.Server(stage, extended=True), out
 
 
 def test_learn_and_learnings_tools(tmp_path):

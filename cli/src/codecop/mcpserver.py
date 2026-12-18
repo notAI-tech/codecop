@@ -1,4 +1,4 @@
-"""`codecop mcp`: a local Model Context Protocol server over the stage files of one out dir (docs/mcp.md).
+"""`codecop mcp`: review a checkout over the Model Context Protocol (docs/mcp.md).
 
 The stdio transport of MCP: one JSON-RPC 2.0 message per line on stdin, one per line on stdout, nothing else on stdout
 (logs go to stderr). The handshake revisions (`initialize`, 2024-11-05 to 2025-11-25) are served; a client that first
@@ -8,9 +8,7 @@ thirty dependencies (pydantic, starlette, uvicorn, cryptography, ...) into a CLI
 methods. tests/test_mcp.py runs a real stdio round trip, and, when the official SDK is installed, its client against
 this server.
 
-What it lists is mcpschema.py: the shared tools plus create_pr and update_pr, plain text, every answer with its
-source and basis and, last, how many items wait in the inbox. The tool names main's released
-CLI listed (agentfacts.py, learn, checks, hunt, ...) still answer when called by name; nothing lists them.
+By default reviewmcp serves five checkout tools. --extended selects the older local and hosted catalog.
 """
 
 from __future__ import annotations
@@ -20,12 +18,12 @@ import sys
 from pathlib import Path
 from typing import IO, Any
 
-from . import agentfacts, mcpremote, mcpschema, mcptools
+from . import agentfacts, mcpremote, mcpschema, mcptools, reviewmcp
 
 # The initialize-handshake revisions, oldest to newest; the newest is answered when the client asks for another.
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 SERVER_NAME = "codecop"
-INSTRUCTIONS = (
+EXTENDED_INSTRUCTIONS = (
     "For each code change, including small fixes, start or resume work before editing. Call context with "
     'work="project", then note with work={kind:"bug",title:"short task"} (or feature, other, or resume). '
     'Before handing off, call note with work={id:"session id",finish:"done"} or finish="blocked". '
@@ -64,16 +62,22 @@ def _error(mid: Any, code: int, message: str) -> dict:
 
 
 class Server:
-    def __init__(self, stage: agentfacts.Stage | None, remote=None, notify=None, root=None, settings: dict | None = None):
+    def __init__(self, stage: agentfacts.Stage | None, remote=None, notify=None, root=None, settings: dict | None = None, *, extended=False):
+        self.extended = extended
+        self.review_remote = False if (settings or {}).get("remote") is False else (remote or True)
+        if not extended:
+            remote = None
         self.stage = stage
         self.root = root                # the repository `codecop mcp` runs in, with or without a scan (the proof list)
         self.settings = settings or {}  # [mcp]: max_chars caps `context`
 
         self.remote = remote            # mcpremote.Remote: the console tools on the server, or None
         self.notify = notify            # writes one notification to the client (tools/list_changed)
+        self.client = "unknown"
+        if not extended:
+            return
         from . import assist_mcp
         self.assist = assist_mcp.Session(stage.out, stage.repo) if stage else None
-        self.client = "unknown"         # params.clientInfo.name of initialize: the `by` of a note `learn` writes
         from .proofs.sync import Sync
         self.sync = Sync(remote, root, agent=lambda: self.client)     # the change's proof to the console, by itself
         from .proofs import expectremote
@@ -102,14 +106,24 @@ class Server:
             return _result(mid, {
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[-1],
                 "capabilities": {"tools": {"listChanged": self.remote is not None}},
-                "serverInfo": {"name": SERVER_NAME, "title": "CodeCop evidence and learnings", "version": _version()},
-                "instructions": INSTRUCTIONS})
+                "serverInfo": {"name": SERVER_NAME, "title": "CodeCop change review", "version": _version()},
+                "instructions": EXTENDED_INSTRUCTIONS if self.extended else reviewmcp.INSTRUCTIONS})
         if method == "ping":
             return _result(mid, {})
         if method == "tools/list":
             return _result(mid, {"tools": mcpschema.listing(self)})
         if method == "tools/call":
             name = params.get("name")
+            if not self.extended:
+                if not isinstance(name, str) or name not in reviewmcp.TOOLS:
+                    return _error(mid, -32602, "Unknown tool. Use tools/list for available actions.")
+                from .agent import mcp_client
+                token = mcp_client.set(self.client)
+                try:
+                    root = self.root or (self.stage.repo if self.stage else None) or Path.cwd()
+                    return _result(mid, reviewmcp.call(Path(root), name, params.get("arguments", {}), remote=self.review_remote))
+                finally:
+                    mcp_client.reset(token)
             from . import assist_mcp
             given = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             if isinstance(name, str) and name in mcpschema.TOOLS:
@@ -193,7 +207,7 @@ class Server:
 
 
 def serve(stage: agentfacts.Stage | None, stdin: IO[str] | None = None, stdout: IO[str] | None = None, remote=None,
-          root=None, settings: dict | None = None) -> None:
+          root=None, settings: dict | None = None, *, extended=False) -> None:
     """Read messages until stdin closes."""
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
@@ -202,7 +216,7 @@ def serve(stage: agentfacts.Stage | None, stdin: IO[str] | None = None, stdout: 
         stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
         stdout.flush()
 
-    server = Server(stage, remote, notify, root, settings)
+    server = Server(stage, remote, notify, root, settings, extended=extended)
     for line in stdin:
         line = line.strip()
         if not line:
@@ -216,14 +230,17 @@ def serve(stage: agentfacts.Stage | None, stdin: IO[str] | None = None, stdout: 
         if reply is not None:
             stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             stdout.flush()
-    server.sync.flush()         # the session ended: what changed since the last send goes now
+    if extended:
+        server.sync.flush()         # the session ended: what changed since the last send goes now
 
 
-def client_config(out_dir: Path, repo: Path | None, command: str, http: str = "") -> dict:
+def client_config(out_dir: Path, repo: Path | None, command: str, http: str = "", *, extended=False) -> dict:
     """The JSON snippet Claude Code (.mcp.json) and Cursor (.cursor/mcp.json) read: one stdio server named codecop,
     or with `http` (the server URL) the hosted endpoint, the token left as <token>."""
     if http:
         return {"mcpServers": {SERVER_NAME: {"type": "http", "url": http.rstrip("/") + "/api/v1/mcp",
                                              "headers": {"Authorization": "Bearer <token>"}}}}
-    args = ["mcp"] + ([str(repo)] if repo else []) + ["--out", str(out_dir)]
+    args = ["mcp"] + ([str(repo)] if repo else [])
+    if extended:
+        args.extend(["--extended", "--out", str(out_dir)])
     return {"mcpServers": {SERVER_NAME: {"type": "stdio", "command": command, "args": args}}}

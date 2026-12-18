@@ -178,7 +178,7 @@ def test_the_change_names_at_most_three_missing_expected_values_and_the_row_asks
 
 def test_note_with_no_scan_records_expected_values_outside_the_checkout_and_the_row_is_sized_by_them(tmp_path):
     root = _change(tmp_path)
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     res = call(srv, "note", {"kind": "expect", "item": "album_photo", "item_kind": "table", "path": "app/repo.py#album_photos",
                              "expected": ["album_photo rows per album: up to 100,000", "photos API: 5 calls at once"], "source": "user"})
     assert not res["isError"], text(res)
@@ -256,11 +256,11 @@ def test_context_on_a_change_wider_than_its_cap_names_the_base_instead_of_readin
     root = _change(tmp_path)
     monkeypatch.setattr(mcptools, "CONTEXT_READS_MAX", 0)
     monkeypatch.setattr(IT, "discover", lambda *a, **k: pytest.fail("a change over the cap is not read"))
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     ctx = text(call(srv, "context", {"files": ["app/repo.py"]}))
     assert "changed files, so its new reads were not read here (over 0)" in ctx and "set `base` under [prove]" in ctx
     monkeypatch.undo()
-    assert "were not read here" not in text(call(mcpserver.Server(None, None, root=root), "context", {"files": ["app/repo.py"]}))
+    assert "were not read here" not in text(call(mcpserver.Server(None, None, root=root, extended=True), "context", {"files": ["app/repo.py"]}))
 
 
 def test_a_time_range_is_how_much_data_and_the_tightest_must_fit_in_line_is_the_budget():

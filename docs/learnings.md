@@ -109,7 +109,7 @@ so a scan does not change your working tree unless something changed.
   rule to an upload, and counts only that engine's uploads as "not confirmed". A `--changed-since` scan neither
   writes nor reads notes from the checkout.
 - **A person**: `codecop learn add`, `expect`, `edit`, or the file. Basis `user`.
-- **A coding agent**: MCP `note` (docs/mcp.md; the older name `learn` still answers). Basis `claimed` until a person runs `codecop learn accept`; `by` is
+- **A coding agent**: Extended MCP `note` (`codecop mcp --extended`, docs/mcp.md; the older name `learn` still answers). Basis `claimed` until a person runs `codecop learn accept`; `by` is
   `agent:<client>@<git user>`. The reply lists notes on the same `about` with a similar title (correct one instead of adding
   a duplicate) and the `area:` tags in use.
 - **The fix history** (a full scan, or `codecop history --build`): what keeps going wrong in this repository, from its own
@@ -323,7 +323,7 @@ stored: words that look like a credential's value are refused with the reason, o
   cited line is in those files or folders, each `{id, what, path, line, cited_line, why, until, topic, accepted_by,
   confirmed: bool, state, stale, stale_why, past_date, by, created, from}`, confirmed first; `covering(excs, path, line)`
   finds the one that covers a line (within 3 lines). It reads the repository's store as CodeCop does (on a hosted job,
-  the store seeded from the console), and the console's copies while `codecop mcp` is connected to one.
+  the store seeded from the console), and the console's copies while `codecop mcp --extended` is connected to one.
 
 ## Checks
 
@@ -408,7 +408,6 @@ What the last pass did: `.codecop/learnings_upkeep.json`.
 | `stale_after_scans` · `stale_retire_scans` | 10 · 5 | |
 | `duplicate_similarity` · `expect_tolerance` | 0.8 · 3.0 | |
 | `history_lines` | 20 | revisions kept per entry |
-| `agent_upkeep` · `agent_upkeep_min_flags` · `agent_upkeep_max_usd` | `"when_flagged"` · 3 · 0.25 | the optional paid balance pass |
 
 ## Projects with several repositories (`[project]` in codecop.toml)
 
@@ -436,6 +435,5 @@ findings, call patterns and kinds of waste, the shared-database group, the store
 and engine only), saved test data targets. On the laptop (`codecop learn --answers`, MCP `learnings {about}`):
 `[heat.entries]` of codecop.toml, and the console's answers after `codecop learn pull`.
 
-The paid balance pass (`agent_upkeep`: one agent call merging flagged near-duplicates) is not built yet; flagged pairs
-wait for a person.
+Flagged near-duplicates wait for a person.
 

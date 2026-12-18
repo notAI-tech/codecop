@@ -52,7 +52,7 @@ def load_phases() -> list[Phase]:
     phases += _optional("pull", "PullPhase")        # stored database connections
     phases.append(ScanPhase())
     phases += _optional("prove", "ProvePhase")      # proof jobs
-    phases += _optional("build", "BuildPhase")      # builder jobs (support for an unread library)
+    phases += _optional("build", "BuildPhase")      # builder jobs, when the module is present
     phases += _optional("archmap", "MapPhase")      # map jobs (the architecture map, `codecop arch`)
     phases += _optional("assist", "AssistPhase")    # query checks (a warm sandbox answering asks, `codecop assist serve`)
     return phases

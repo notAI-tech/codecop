@@ -152,7 +152,7 @@ def _observe(prefix, statements, schema, origins):
     return traced
 
 
-def _run(root, selectors, runner):
+def _run(root, selectors, runner, *, review=None):
     suite = unittest.TestSuite()
     for selector in selectors:
         path, *parts = selector.split('::')
@@ -176,7 +176,15 @@ def _run(root, selectors, runner):
             passed = 0
             skipped = 0
 
+            def pytest_runtest_makereport(self, item, call):
+                if review is not None and call.when == "call" and call.excinfo is not None:
+                    self.assertion = call.excinfo.errisinstance(AssertionError)
+
             def pytest_runtest_logreport(self, report):
+                if review is not None and report.when == "call":
+                    if report.failed and getattr(self, "assertion", False) and not hasattr(report, "wasxfail"):
+                        review["assertion_failed"] = True
+                    self.assertion = False
                 if report.skipped:
                     self.skipped += 1
                 if report.when == 'call' and report.passed:
@@ -189,6 +197,8 @@ def _run(root, selectors, runner):
         return status == 0 and results.passed >= len(selectors) and not results.skipped
     result = unittest.TestResult()
     suite.run(result)
+    if review is not None:
+        review["assertion_failed"] = bool(result.failures)
     return (result.wasSuccessful() and result.testsRun == len(selectors)
             and not result.skipped and not result.expectedFailures)
 
@@ -251,3 +261,18 @@ def capture(root, selectors, runner, sites=None):
         sqlite3.connect = sqlite3.dbapi2.connect = old_connect
         sys.path[:] = old_path
         os.chdir(cwd)
+
+
+def review_test(root, selector, runner, site):
+    """Run one selected test in a disposable child without database instrumentation."""
+    root = Path(root).resolve()
+    os.chdir(root)
+    reached = set()
+    outcome = {"assertion_failed": False}
+    sys.settrace(_observe_lines(root, [site], reached, {}))
+    try:
+        outcome["passed"] = _run(root, [selector], runner, review=outcome)
+    finally:
+        sys.settrace(None)
+    outcome["reached"] = (site["file"], site["line"]) in reached
+    return outcome

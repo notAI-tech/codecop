@@ -1,12 +1,51 @@
 # CodeCop
 
-CodeCop helps a coding agent check changes, test fixes and remember what it learns about a project.
-Start in a repository with the CLI installed.
+Review changes as you build them. Show your reviewer exactly what ran on the committed revision.
+Start in a Git checkout. Local review works without setup, an account or a repository scan.
 
 ```sh
-codecop init                       # optional guided setup
-codecop init --local --yes         # offline discovery and a static map, no questions
-codecop init --sibling ../worker   # include a related checkout
+codecop context orders/export.py --goal "Include the last day of the selected range"
+codecop review                    # run eligible local checks
+codecop                           # read the latest result, or see that it is stale
+codecop pr                        # privately preview the committed change
+```
+
+Use `codecop review --base release` to choose a target for this branch. CodeCop uses the locally
+available origin branch when present. Fetch it to see upstream changes. With no clear target,
+review covers local edits only. Use `codecop review --watch` for ongoing inspection, or ask your
+[coding agent](../docs/mcp.md) to review after a working change and again after fixes.
+
+Inspection covers the current contents of changed files, including staged, unstaged and new files.
+Ignored untracked files stay out. Review uses the existing PR checks for database queries, loops,
+model calls and screens across supported languages. It distinguishes code inspection from runtime evidence.
+Normal review runs eligible checks automatically under your execution policy, using available sandbox
+images and dependencies. It reuses matching evidence. Use `codecop review --no-run` for inspection
+only or `codecop review --run-once TOKEN` to run just one offered check on this revision.
+Query sizing runs by default for up to three eligible queries per review (`[prove] ci_sizes_max`).
+For example, CodeCop can measure SQL found in TypeScript on generated data. Query checks support
+PostgreSQL, ClickHouse and SQLite, with different checks available per engine. Screen checks require
+a render profile and cached dependencies. Changed Python tests can run in an offline container using locally available dependencies. For
+eligible Python functions CodeCop compares the old and new outputs on generated inputs. A difference
+is a question about intent. A matching sample covers those inputs only. The review identifies
+unavailable checks. Use `--json` for the full list.
+
+After committing, run review again to collect evidence for the exact commit. Check the title,
+summary, testing gaps and excluded edits with `codecop pr`. For a connected repository, also check
+the team destination and listed attachments. Publishing syncs evidence to CodeCop and links the
+team review in the PR description. Previewing uploads nothing. Push your branch separately, then use
+`codecop pr create` to preview and confirm publication. For an existing PR, check out its current
+head and use `codecop review --pr 42`, `codecop pr --number 42` and `codecop pr update 42`.
+GitHub handles approvals and merge.
+
+`codecop more` lists specialist commands. Search with `codecop more database`. Run any command
+directly, including `codecop scan` or `codecop scan-review` for the agent review of a finished scan.
+
+## Optional project setup
+
+```sh
+codecop setup                       # optional guided setup
+codecop setup --local --yes         # offline discovery and a static map, no questions
+codecop setup --sibling ../worker   # include a related checkout
 ```
 
 Each checkout starts with its own local project. CodeCop asks before adding a repository it discovers.
@@ -43,18 +82,12 @@ candidates from changed paths, including additions, renames and deletions. A col
 across the repository, and a dirty checkout can require fresh analysis. Full discovery for an explicitly
 configured performance scan remains separate. These caches do not cache test results as current proof.
 
-The local MCP architecture search can reuse cited paths from clean PR revisions. A coding agent can add
+The extended MCP architecture search can reuse cited paths from clean PR revisions. A coding agent can add
 a source-cited behavior note when analysis leaves a gap. See [the MCP workflow](../docs/mcp.md#pr-architecture-without-a-prior-scan).
-
-### Review a GitHub pull request locally
-
-Ask your agent to open a PR from a feature branch. With GitHub authentication and a GitHub origin,
-CodeCop checks the committed change and reports results and gaps without requiring setup or a CodeCop
-account. Updates reuse valid evidence and retry missing checks. Recordings and logs require separate
-approval. Use `codecop pr preference off` to opt out here or add `--global` for this machine.
 
 ### Investigate an unresolved UI calculation
 
+The following investigation applies to the advanced evidence upload commands and extended MCP server.
 During managed PR creation and updates, the coding agent reports the behavior it changed using
 [cited behavior notes](../docs/mcp.md#pr-architecture-without-a-prior-scan). It can submit a batch
 with the MCP PR call. CodeCop checks the sources against the PR merge base and head. For remaining
@@ -114,7 +147,7 @@ changes confined to imported frontend files and other backend languages can leav
 On macOS with Swift and Vision available, the viewer and proof push can locate text in current PNG and JPEG
 screen recordings locally. Repeated labels are paired in reading order only for distinct widget kinds in one component when counts agree. A match only
 locates text. It never upgrades a proof verdict. Other environments still have the list of elements.
-Local PRs include a folded preview. Connected PRs show aggregate counts and link to the console, where the change page uses the
+Advanced local uploads include a folded preview. Connected PRs show aggregate counts and link to the console, where the change page uses the
 same trace metadata and any matching recordings already held for the change. Trace metadata includes
 labels, identifiers, paths, query options, image coordinates and short arithmetic or aggregate expressions.
 It excludes full statements, predicate values and OCR transcripts.
@@ -133,11 +166,10 @@ No console login or AGENTS.md edit is required. Use either the plugin or a manua
 
 Without the Codex plugin, register the local MCP server once with `codex mcp add codecop -- codecop mcp`.
 Run `codecop skill install --agents-md` in the project to add the workflow to `AGENTS.md` and install the Claude
-skill. Restart Codex. The workflow asks the agent to check context before edits and record work and test results.
+skill. Restart Codex. The workflow asks the agent to review changes while editing and describe what ran.
 
 In Claude Code, install the plugin with `/plugin marketplace add notAI-tech/codecop` followed by
-`/plugin install codecop@codecop`. Its first local context request offers setup. You can keep coding without it.
-Ask your agent to show the project, search notes, find a route in the map or review recently recorded work.
+`/plugin install codecop@codecop`. Ask your agent to check the current change or preview the pull request.
 See [MCP setup](../docs/mcp.md) for other clients and team connections.
 
 Run a full scan separately when you want benchmarks and a report.

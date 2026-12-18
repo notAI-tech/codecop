@@ -204,6 +204,9 @@ def remote_tool(server, name: str) -> dict | None:
 
 def listing(server) -> list[dict]:
     """A tool the server also offers takes the server's arguments too, and `where`."""
+    if not server.extended:
+        from . import reviewmcp
+        return [{"name": name, **spec} for name, spec in reviewmcp.TOOLS.items()]
     # Read one consistent catalog, even when a remote refresh is due.
     hosted = {t["name"]: t for t in server.remote.tools()} if server.remote is not None else {}
     out = []

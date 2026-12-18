@@ -26,7 +26,7 @@ def run(root, *flags, answers=""):
 
 
 def context(root, **args):
-    response = Server(None, root=root).handle({"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+    response = Server(None, root=root, extended=True).handle({"jsonrpc": "2.0", "method": "tools/call", "id": 1,
         "params": {"name": "context", "arguments": args}})["result"]
     assert not response["isError"], response
     return response["content"][0]["text"]
@@ -113,7 +113,7 @@ def test_mcp_persists_only_recognized_origin(repo, monkeypatch):
     for url, matched in [("git@github.com:company/app.git", True), ("https://other.example/company/app", False),
                          ("https://github.com/company/app", True), ("/tmp/company/app", False)]:
         subprocess.run(["git", "remote", "set-url", "origin", url], cwd=repo, check=True)
-        result = CliRunner().invoke(app, ["mcp", str(repo), "--org", "acme"])
+        result = CliRunner().invoke(app, ["mcp", "--extended", str(repo), "--org", "acme"])
         assert result.exit_code == 0, (result.output, result.exception)
         assert bool(onboarding.state(repo).get("team")) == matched
 

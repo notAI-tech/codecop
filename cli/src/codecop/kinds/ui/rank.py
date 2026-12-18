@@ -1,4 +1,4 @@
-"""The order of frontend findings (docs/internal/frontend-part.md "Ranking of findings"): harm x reach x certainty, a pure
+"""The order of frontend findings: harm x reach x certainty, a pure
 function over the findings, the inventory and the product profile. Shown problems always come before predicted ones.
 
   harm       loses what the user configured or entered (silently replaced, removed, wiped) 5 > blocks an action (a dead

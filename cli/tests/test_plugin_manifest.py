@@ -73,6 +73,17 @@ def launch(tmp_path, request):
                                           capture_output=True, text=True)
 
 
+def test_standalone_plugin_starts_checkout_review_without_a_scan(tmp_path, launch):
+    import shlex
+    local = tmp_path / ".local/bin"
+    local.mkdir(parents=True)
+    _tool(local / "codecop", f'exec {shlex.quote(sys.executable)} -m codecop.cli "$@"')
+    got = launch(PYTHONPATH=str(ROOT / "cli/src"))
+    assert got.returncode == 0, got.stderr
+    instructions = json.loads(got.stdout)["result"]["instructions"]
+    assert "review" in instructions and "work=" not in instructions
+
+
 def test_setup_requires_consent(tmp_path, launch):
     got = launch()
     assert got.returncode == 127

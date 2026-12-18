@@ -217,12 +217,16 @@ def check_rows(root: Path, ch: dict, found: dict, st: dict, refine_agent: bool, 
     if not st.get("check_again", True):
         return [], {}
     t0 = __import__("time").monotonic()
-    key = RF.change_key(root, ch)
+    key = ch.get("review_key") if ch.get("dirty") and ch.get("review_key") else RF.change_key(root, ch)
+    if not st.get("time_patterns", True):
+        key += "-inspect"
     got = RF.cands_cached(root, key)
     if got is None:
         try:
             from ..discover import list_files
             tracked = list_files(root)
+            if st.get("inspect_only"):
+                tracked = [p for p in tracked if not (root / p).is_symlink()]
         except Exception:       # noqa: BLE001
             tracked = []
         try:
@@ -286,15 +290,21 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
     if required is not None:
         st["required"] = [str(x).lower() for x in required]
     ch = CH.read(root, base, head, st["base"], scratch=st["scratch_globs"])
+    if st.get("inspect_only"):
+        from . import refine
+        ch["review_key"] = refine.change_key(root, ch) if ch["dirty"] else ch["commit"]
     from . import reach
     with reach.graphs_scope():      # one listing run: a call graph of the same files is built once (reach.py)
         found = IT.discover(root, ch, st, config)
+        if ch.get("excluded"):
+            found["notes"].append(f"Skipped {len(ch['excluded'])} linked, unavailable or non-regular paths.")
         from . import elements
         ui = elements.inspect(root, ch)
         found["ctx"]["scratch"] = len(ch.get("scratch") or [])
         expected = _expected(root, ch, found, st, config)
         checks, meta = check_rows(root, ch, found, st, refine_agent, runner)
-        tenant = _tenant(root, ch, found, st, config, refine_agent, runner)
+        # Even without an agent, settling tenant questions can execute every query.
+        tenant = {} if st.get("inspect_only") else _tenant(root, ch, found, st, config, refine_agent, runner)
         if tenant:      # rows of one tenant only: its asks join the missing expected values; Filters' tenant questions go
             checks = _tenant_after(found, checks, tenant, expected)
     try:        # a Long run question: its two numbers asked first, and closed by CodeCop's arithmetic once both are recorded
@@ -319,14 +329,14 @@ def _list(root: Path, base: str | None, head: str | None, all_rows: bool = False
     if store._HOME is None:     # what CodeCop asks now: the fingerprint each item has the first time it is listed
         store.remember(root, found["items"], ch["base"], found["ctx"].get("other_code", []) + found["ctx"].get("other_data", []),
                        files=[f["path"] for f in ch["files"]])
-    records = store.load(root)
+    records = store.for_review(store.load(root), ch)
     items = store.apply(found["items"], records, root, bool(st["only_codecop_proof"]), base=ch["base"])
     items.sort(key=lambda it: not it.get("confirmed"))      # a problem confirmed and not fixed is listed first
     found["own"] = store.own_says(records, items, ch["base"])
     cov = coverage(found, items, st)
     doc = {"schema_version": SCHEMA_VERSION, "repository": root.name,
            "change": {"base": ch["base"], "base_ref": ch["base_ref"], "head": ch["head"], "commit": ch["commit"], "dirty": ch["dirty"],
-                      "files": found["files"]},
+                      "files": found["files"], **({"review_key": ch["review_key"]} if ch.get("review_key") else {})},
            "items": items, "coverage": cov, "hints": hints(found, items, st), "own": found["own"],
            "check_again": check_meta(found["ctx"].get("check_again") or {}, st),
            "strip": {**cov["strip"], "line": store.strip_line(cov["strip"]), "sentence": store.strip_sentence(cov["strip"])},

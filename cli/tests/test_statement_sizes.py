@@ -302,7 +302,7 @@ def test_prove_push_carries_the_expected_values_recorded_here(tmp_path):
     root = repo(tmp_path, {"db/schema.sql": SCHEMA, "app/repo.py": "X = 1\n"},
                 {"app/repo.py": "def album_photos(db, album_id):\n    return db.fetch('SELECT p.id FROM album_photo ap JOIN photo p "
                                 "ON p.id = ap.photo_id WHERE ap.album_id = $1 ORDER BY p.taken_at', album_id)\n"})
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": {
         "kind": "expect", "item": "album_photos", "item_kind": "query", "path": "app/repo.py#album_photos",
         "expected": ["album_photo rows per album: up to 100,000"], "source": "user"}}})
@@ -429,7 +429,7 @@ def test_a_time_the_user_gave_for_the_feature_is_the_reads_budget_and_a_handler_
                  "app/feed.controller.ts": "@Get('feed')\nfeed() { return this.repo.album_photos(1); }\n"})
     (q,) = [it for it in proofs.what_to_prove(root)["items"] if it["kind"] == "query"]
     assert q["detail"]["limit"]["budget_ms"] == 100 and q["detail"]["limit"]["budget_why"] == "on a request path"
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
     srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": {
         "kind": "expect", "item": "feed", "item_kind": "api", "path": "app/feed.controller.ts",
         "expected": ["feed answers within: 200 ms"], "source": "user"}}})

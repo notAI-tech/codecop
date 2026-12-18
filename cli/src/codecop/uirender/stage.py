@@ -499,6 +499,10 @@ def prepare(root: Path, st: dict, app_dir: str = "", audit=None) -> dict:
     rt = X.runtime()
     if not rt:
         return {"ok": False, "reason": "runtime_not_available"}
+    if st.get("cache_only"):
+        app = root.resolve() / app_dir
+        if app.resolve() != app or not app.is_relative_to(root.resolve()):
+            return {"ok": False, "reason": "no_lockfile"}
     found = lockfile(root, app_dir)
     if not found:
         return {"ok": False, "reason": "no_lockfile"}
@@ -506,10 +510,13 @@ def prepare(root: Path, st: dict, app_dir: str = "", audit=None) -> dict:
     keep, total, left_out = files(base, st)
     if total > int(st["stage_max_mb"]) << 20:
         return {"ok": False, "reason": "too_large", "detail": f"{total >> 20} MB of files, the limit is {st['stage_max_mb']} MB"}
-    pkgs, bad = local_packages(st)
-    srcs, sbad = package_sources(st)
-    bad += sbad
-    rc = N.load(st)
+    if st.get("cache_only"):
+        pkgs, bad, srcs, rc = [], [], [], {}
+    else:
+        pkgs, bad = local_packages(st)
+        srcs, sbad = package_sources(st)
+        bad += sbad
+        rc = N.load(st)
     for why in (rc.get("problem"), N.checkout_named(st)):
         if why:
             bad.append(why)
@@ -530,7 +537,13 @@ def prepare(root: Path, st: dict, app_dir: str = "", audit=None) -> dict:
            "manager": manager, "installed": False, "left_out": left_out[:20], "files": len(keep), "bytes": total, **local}
     if rel_app == ".":
         out["app"] = f"/cache/w-{key}"
-    if _sh([rt, "volume", "inspect", vol], 60).returncode != 0:     # a new (or removed) volume: nothing staged in it
+    if st.get("cache_only") and ((_index(vol).get(key) or {}).get("state") != "ok"
+                                 or _sh([rt, "image", "inspect", st["image"]], 60).returncode):
+        return {"ok": False, "reason": "dependencies_not_cached"}
+    if _sh([rt, "volume", "inspect", vol], 60).returncode != 0:
+        if st.get("cache_only"):
+            return {"ok": False, "reason": "dependencies_not_cached"}
+        # a new (or removed) volume: nothing staged in it
         _sh([rt, "volume", "create", "--label", "codecop=1", "--label", "codecop.role=sandbox", vol], 60)
         _save_index(vol, {})
     xst = X.policy(Path(root))["settings"]
@@ -547,6 +560,8 @@ def prepare(root: Path, st: dict, app_dir: str = "", audit=None) -> dict:
         idx[key] = got
         _save_index(vol, idx)
     if got.get("state") != "ok":
+        if st.get("cache_only"):
+            return {"ok": False, "reason": "dependencies_not_cached"}
         ok, detail, secs = install(rt, vol, key, manager, st, xst, rc)
         if audit:
             audit({"purpose": "ui-install", "manager": manager, "exit": 0 if ok else 1, "seconds": secs, "image": st["image"],

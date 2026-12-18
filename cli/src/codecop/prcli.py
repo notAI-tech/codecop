@@ -12,7 +12,7 @@ import typer
 from . import cicmd, onboard_sync, onboarding, prprefs
 from .proofs import change, github, push as proofs
 
-app = typer.Typer(help="Create and update GitHub pull requests with CodeCop evidence.", no_args_is_help=True)
+app = typer.Typer(help="Preview, open or update a pull request.", invoke_without_command=True)
 prprefs.register(app)
 
 
@@ -53,6 +53,8 @@ def _body(existing: str, review: str, summary: str = "") -> str:
 
 def _team_review(doc, counts, url, *, sync="ready"):
     lines = ["### CodeCop review", "", *github.review_lead(doc, counts, compact=True)]
+    if doc.get("_additional_review"):
+        lines += ["", doc["_additional_review"]]
     if sync == "failed":
         lines += ["", "**Evidence sync failed.** This revision may be missing from the console.", "",
                   f"[Open project]({url})"]
@@ -65,24 +67,25 @@ def _team_review(doc, counts, url, *, sync="ready"):
     return "\n".join(lines)
 
 
-def _connected(root, team, doc, branch, number, counts, warnings):
+def _connected(root, team, doc, branch, number, counts, warnings, *, approved=""):
     from . import client
 
     server, org = team["server"].rstrip("/"), team["org"]
     console = f"{server}/o/{quote(org, safe='')}"
     sync = "ready"
+    retry = f"codecop pr update {number}" if approved else "codecop prove push"
     try:
         token = client.load_token(server)
         if not token:
             raise ValueError("No console token")
         result = proofs.push(client.Client(server, token), org, root, doc, repo=team["repo"],
-                             branch=branch, pr_number=number)
+                             branch=branch, pr_number=number, **({"approved": approved} if approved else {}))
         url = f"{console}/building/changes/{int(result['table']['id'])}"
         if any(not f["sent"] for f in result["files"]):
             sync = "partial"
-            warnings.append("Some recordings did not reach the console. Run codecop prove push to retry.")
+            warnings.append(f"Some recordings did not reach the console. Run {retry} to retry.")
     except (proofs.PushError, client.ApiError, OSError, ValueError, KeyError, TypeError):
-        warnings.append("Proof sync failed. Check console access and retry with codecop prove push.")
+        warnings.append(f"Proof sync failed. Check console access and retry with {retry}.")
         return _team_review(doc, counts, _project_url(team), sync="failed")
     return _team_review(doc, counts, url, sync=sync)
 
@@ -252,8 +255,8 @@ def _run(as_json, **options):
             typer.echo(warning, err=True)
 
 
-@app.command()
-def create(title: str = typer.Option(...), summary: str = typer.Option(...), base: str = typer.Option(""),
+@app.command("create-with-attachments", hidden=True)
+def create_legacy(title: str = typer.Option(...), summary: str = typer.Option(...), base: str = typer.Option(""),
            draft: bool = typer.Option(False), push: bool = typer.Option(False, "--push", help="Push HEAD to origin first."),
            recordings: bool = typer.Option(False, "--recordings", help="Include reviewed local recordings and screenshots on GitHub."),
            logs: bool = typer.Option(False, "--logs", help="Include local proof logs on GitHub."),
@@ -262,11 +265,88 @@ def create(title: str = typer.Option(...), summary: str = typer.Option(...), bas
     _run(as_json, title=title, summary=summary, base=base, draft=draft, push=push, logs=logs, recordings=recordings)
 
 
-@app.command()
-def update(number: int, summary: str = typer.Option("", help="Add a paragraph without replacing the author's text."),
+@app.command("update-with-attachments", hidden=True)
+def update_legacy(number: int, summary: str = typer.Option("", help="Add a paragraph without replacing the author's text."),
            push: bool = typer.Option(False, "--push", help="Push HEAD to origin first."),
            recordings: bool = typer.Option(False, "--recordings", help="Include reviewed local recordings and screenshots on GitHub."),
            logs: bool = typer.Option(False, "--logs", help="Include local proof logs on GitHub."),
            as_json: bool = typer.Option(False, "--json")):
     """Refresh the review section of an existing GitHub pull request."""
     _run(as_json, number=number, summary=summary, push=push, logs=logs, recordings=recordings)
+
+
+def _preview_cli(*, action="", preview_id="", as_json=False, draft=False, **options):
+    from . import prpreview
+    root = Path.cwd()
+    try:
+        if preview_id:
+            if any(options.values()):
+                raise ValueError("Use --preview alone. To change the contents, make a new preview.")
+        else:
+            if action == "update" and options.get("number") is None:
+                raise ValueError("Specify the PR number or use --preview ID.")
+            result = prpreview.preview(root, **options)
+            preview_id = result["preview_id"]
+            if (result.get("sync") or {}).get("blocked"):
+                if action:
+                    raise ValueError(result["sync"]["blocked"])
+                typer.echo(json.dumps(result) if as_json else result["text"])
+                return
+            if not action:
+                if as_json:
+                    typer.echo(json.dumps(result))
+                else:
+                    typer.echo(result["text"])
+                    if not result["repo"] or not result["branch"]:
+                        typer.echo("To publish, use a feature branch with a github.com origin and preview again.")
+                        return
+                    command = "update" if options.get("number") else "create"
+                    typer.echo(f"\nTo publish, run codecop pr {command} --preview {preview_id}")
+                return
+            if as_json:
+                raise ValueError("To publish noninteractively, run codecop pr --json first and pass --preview ID.")
+            typer.echo(result["text"])
+            question = "Update this PR?" if action == "update" else "Open this draft PR?" if draft else "Open this PR?"
+            if result.get("sync"):
+                question = question.rstrip("?") + " and share the listed evidence with the team?"
+            if not typer.confirm(question):
+                typer.echo("Nothing published.")
+                return
+        result = prpreview.publish(root, preview_id=preview_id, draft=draft, update=action == "update")
+        typer.echo(json.dumps(result) if as_json else result["text"])
+    except (ValueError, change.ChangeError, OSError) as exc:
+        if as_json:
+            typer.echo(json.dumps({"error": str(exc)}))
+        else:
+            typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.callback()
+def preview(ctx: typer.Context,
+            base: str = typer.Option("", help="Target branch for a new pull request."),
+            number: int | None = typer.Option(None, min=1, help="Read the current PR from GitHub to preview an update."),
+            title: str = typer.Option("", help="Defaults to the latest commit subject."),
+            summary: str = typer.Option("", help="Explain why the change matters to reviewers."),
+            as_json: bool = typer.Option(False, "--json")):
+    """Preview the committed change privately. Use --number to read an existing PR from GitHub."""
+    if ctx.invoked_subcommand is None:
+        _preview_cli(base=base, number=number, title=title, summary=summary, as_json=as_json)
+    elif base or number is not None or title or summary or as_json:
+        raise typer.BadParameter("Place options after the subcommand.")
+
+
+@app.command()
+def create(title: str = typer.Option(""), summary: str = typer.Option(""), base: str = typer.Option(""),
+           draft: bool = typer.Option(False), preview_id: str = typer.Option("", "--preview"),
+           as_json: bool = typer.Option(False, "--json")):
+    """Preview and confirm a new GitHub pull request, or publish an inspected preview by ID."""
+    _preview_cli(action="create", title=title, summary=summary, base=base, draft=draft,
+                 preview_id=preview_id, as_json=as_json)
+
+
+@app.command()
+def update(number: int | None = typer.Argument(None), summary: str = typer.Option(""),
+           preview_id: str = typer.Option("", "--preview"), as_json: bool = typer.Option(False, "--json")):
+    """Preview and confirm a PR description update, or publish an inspected preview by ID."""
+    _preview_cli(action="update", number=number, summary=summary, preview_id=preview_id, as_json=as_json)

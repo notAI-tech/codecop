@@ -38,6 +38,7 @@ DEFAULTS = {
     "max_elements": 400,
     "max_shots": 60,                    # problem screenshots per target                # checked per page and variant; the rest are "not checked: element limit"
     "install_timeout_s": 900,
+    "cache_only": False,               # review checks may render only with previously prepared dependencies
     "stage_max_mb": 160,                # the repository's files sent to the volume (after the exclusions); a real app's
                                         # frontend was 60 MB
     "stage_file_max_kb": 4096,          # a larger file is left out (images, data, archives)
@@ -64,7 +65,7 @@ DEFAULTS = {
     "profile_focus_per_call": 16,       # listed elements per profile call, grouped by folder
 }
 
-# Out-dir layout (docs/internal/frontend-part.md "Contracts"): the part's files are under <out>/ui/.
+# Out-dir layout: the part's files are under <out>/ui/.
 #   ui/render_profile.json                         the render profile (profile.py); the runner seeds the stored one here
 #   ui/render.json                                 the last render job's summary: per target, state and counts
 #   ui/render/<target>/result.json                 per element: state, checks, problems and their files

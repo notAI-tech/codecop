@@ -1,4 +1,4 @@
-"""The agent steps of the frontend part (docs/internal/frontend-part.md, pipeline steps 4 and 5): the review predicts, per
+"""The agent steps of the frontend part (pipeline steps 4 and 5): the review predicts, per
 interactive element, a failure and the state that would show it; the prove step writes a probe (driver.cjs probe API) per
 prediction, run in the render container. The agent only reads the repository (the runner's read-only tools); nothing it
 writes runs on the host: a probe runs only inside the render container, against the rendered page.

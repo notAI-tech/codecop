@@ -10,7 +10,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
     root = tmp_path / "repo"
     root.mkdir()
-    server = mcpserver.Server(None, root=root)
+    server = mcpserver.Server(None, root=root, extended=True)
     server.client = "codex"
     return server
 
@@ -36,12 +36,12 @@ def test_local_work(server, monkeypatch):
     assert result["seconds"] == {"investigate": 15, "build": 22, "test": 13}
     assert result["elapsed_seconds"] == 50 and result["agent"] == "codex"
     assert result["basis"] == "agent-reported"
-    again = mcpserver.Server(None, root=server.root)
+    again = mcpserver.Server(None, root=server.root, extended=True)
     detail = mcptools.call(again, "context", {"work": key})
     assert detail["structuredContent"]["work"] == [result]
     assert "agent 1/2 run, 0 passed" in detail["content"][0]["text"]
     assert not list(server.root.iterdir())
-    other = mcpserver.Server(None, root=server.root.parent)
+    other = mcpserver.Server(None, root=server.root.parent, extended=True)
     assert mcptools.call(other, "context", {"work": key})["isError"]
     assert mcptools.call(other, "context", {"work": "recent"})["structuredContent"]["work"] == []
 
@@ -125,7 +125,7 @@ def test_project_sessions_and_pull_requests(server, monkeypatch):
     assert first["branch"] == "feature/orders" and first["git_user"] == "Dev" and len(first["commit"]) == 40
     write(server, id=first["id"], finish="blocked", prs=[4], test_requests=1,
           scenarios=[{"name": "empty file", "origin": "developer", "result": "failed"}])
-    peer = mcpserver.Server(None, root=other)
+    peer = mcpserver.Server(None, root=other, extended=True)
     peer.client = "claude"
     second = write(peer, resume=key, phase="test", prs=[5], model="claude-opus-4")
     assert second["id"] != key and second["item_id"] == key and second["title"] == first["title"]

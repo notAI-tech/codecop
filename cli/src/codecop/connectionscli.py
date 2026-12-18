@@ -148,7 +148,7 @@ def scan(repo: int = typer.Argument(..., help="The connected repository's id."),
     _print(c.request("POST", f"{base}/repos/{repo}/jobs", body), False)
 
 
-# --- the frontend part's profiles (docs/internal/frontend-part.md Contracts) --------------------------------------------
+# --- the frontend part's profiles --------------------------------------------
 
 UI_BOOLS = ("mobile", "dark_mode", "rtl", "keyboard_heavy")
 UI_FIELDS = ("mobile", "dark_mode", "languages", "rtl", "keyboard_heavy", "primary_widths")

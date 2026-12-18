@@ -736,7 +736,7 @@ def line(doc: dict | None) -> str:
 
 def lines(doc: dict | None) -> list[str]:
     if not doc:
-        return ["No likely issues in this out dir. A paid scan or `codecop review` reads the leads no sandbox measured."]
+        return ["No likely issues in this out dir. A paid scan or `codecop scan-review` reads the leads no sandbox measured."]
     out = [f"{LABEL} ({doc['counts'].get('total', 0)}): never counted as fixed or proven; both reviews said real and worth doing."]
     for it in doc.get("items") or []:
         out.append(f"  {it['lead']:<4} {it['what']}: {it['title']}" + (" [rare]" if it.get("rare") else "")

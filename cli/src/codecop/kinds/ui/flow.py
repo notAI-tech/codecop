@@ -1,4 +1,4 @@
-"""The frontend part's pipeline after the inventory (docs/internal/frontend-part.md "Pipeline", stage 2): render profile
+"""The frontend part's pipeline after the inventory (stage 2): render profile
 (stored, else built by the agent) -> the generic checks at the widths and themes the product profile allows -> the agent
 review -> a probe per prediction, run in the render container -> findings, ranked, and one coverage state per element.
 

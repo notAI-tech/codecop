@@ -63,7 +63,7 @@ def guard() -> None:
         if (repo / ".git").exists() and team_remote_name(repo) and enabled(repo):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": "CodeCop manages pull requests here. Use create_pr or codecop pr create "
+                "permissionDecisionReason": "CodeCop manages pull requests here. Use preview_pr then create_pr, or codecop pr create "
                                             "with the requested title and summary. Keep the user's base and draft choice.",
             }}))
     except (ValueError, TypeError, KeyError, OSError, RuntimeError):

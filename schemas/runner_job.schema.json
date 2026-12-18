@@ -664,7 +664,7 @@
         },
         "frontend": {
           "type": ["object", "null"],
-          "description": "When `parts` has `frontend`: the repository's stored product profile and render profile (hosted settings `frontend.product_profile`, `frontend.render_profile`; docs/internal/frontend-part.md Contracts), each null when none is stored. The runner writes them to /out/ui/profile.json and /out/ui/render_profile.json before the scan. Null otherwise; absent from an older console.",
+          "description": "When `parts` has `frontend`: the repository's stored product profile and render profile (hosted settings `frontend.product_profile`, `frontend.render_profile`), each null when none is stored. The runner writes them to /out/ui/profile.json and /out/ui/render_profile.json before the scan. Null otherwise; absent from an older console.",
           "properties": {"product_profile": {"type": ["object", "null"]}, "render_profile": {"type": ["object", "null"]},
             "npmrc": {"type": ["object", "null"], "description": "What the repository's stored .npmrc covers, never its content (the content is `secrets.npmrc`): `registry` (the default one or \"\"), `scopes` {\"@scope\": registry}, `hosts` (the registry and credential hosts it names: the npm network's proxy reaches only these and the public npm registry), `auth_hosts`, `env` (environment variables it reads). Null: none stored.",
               "properties": {"registry": {"type": "string"}, "scopes": {"type": "object"}, "hosts": {"type": "array", "items": {"type": "string"}},

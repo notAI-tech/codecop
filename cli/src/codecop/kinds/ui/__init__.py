@@ -1,11 +1,11 @@
-"""The ui kind: the frontend part (docs/internal/frontend-part.md). Deterministic: the inventory of interactive elements
+"""The ui kind: the frontend part. Deterministic: the inventory of interactive elements
 (inventory.py), the product profile (profile.py), the order of findings (rank.py) and coverage per element (states.py).
 Then (flow.py, review.py): the render profile (stored, else built by the agent), the generic checks in the render
 sandbox at the widths and themes the profile allows, the agent review of each element in scope (a PR check: every changed
 element; a full scan: ranked by risk within the budget), a probe per prediction, and findings: only a shown problem is
 one that blocks; a prediction no probe showed is "not proven". Off unless named (`--parts frontend`, `--only ui`).
 
-Files it writes under <out>/ui/ (docs/internal/frontend-part.md "Contracts"): inventory.json (the elements in scope, the
+Files it writes under <out>/ui/: inventory.json (the elements in scope, the
 mode, the files not read), profile.json (the product profile and the checks it turns off; a stored profile there, written
 by the runner, keeps its user fields), coverage.json (one state per element and the counts).
 """

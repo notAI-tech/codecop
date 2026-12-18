@@ -12,20 +12,15 @@ You can use the plugin without installing the CLI. If the server needs setup, as
 The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
 No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
 
-The plugin provides the following in Claude Code and Codex.
+The plugin starts `codecop mcp` in your checkout. Ask your agent to review a change as you build it.
+The skill uses `context` to find relevant knowledge and `review` to check edits, rerun fixes and explain gaps.
+For GitHub, `preview_pr` shows the committed change privately. Only `create_pr` and `update_pr` publish
+with your authorization. For a connected repository, check the listed evidence and attachments.
+Publication shares them with your CodeCop team and links the review in the PR. No full scan is required.
 
-- CodeCop's local MCP server: `codecop mcp`, started in the repository your session works in. Tools on your working
-  tree: `what_to_prove`, `prove`, `check_query`, `request_review`, `context`, `inbox`, `answer`, `note`, `report`,
-  `scan`, `create_pr` and `update_pr`. PR publication uses GitHub credentials. Signed in (`codecop login`, or `CODECOP_TOKEN`), the same server also reaches your CodeCop
-  console: it uploads your proof, reads the expected values recorded there, and measures on CodeCop's runner;
-- the `codecop` skill: read `context` before editing; after a change that touches a screen, a query, a loop or a model
-  call, ask `what_to_prove` and `prove` each row or record a blocker (no rows: nothing to prove); optionally
-  `request_review` on a draft pull request; answer what waits in the `inbox`; only Fixed and Shown are proof, Claimed is
-  not, a trade-off never is a win; never spend without a budget from the user.
-
-- a [managed PR hook](../../docs/mcp.md#managed-github-pull-requests). Agent-created GitHub PRs use CodeCop
-  by default. Run `codecop pr preference off` to opt out for the checkout. In Codex, review and trust the plugin hook under
-  `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
+The [managed PR hook](../../docs/mcp.md#managed-github-pull-requests) redirects supported shell requests
+to CodeCop. Run `codecop pr preference off` to opt out for this checkout. In Codex, review and trust the
+plugin hook under `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
 
 In Claude Code, enter these commands inside the agent.
 
@@ -40,6 +35,11 @@ other. A server added with exactly that line is the same command, so Claude Code
 (`claude mcp remove codecop`).
 
 ## Runtime and updates
+
+The selected CLI supplies the MCP tools. Updating the skill alone does not upgrade an older installed
+or pinned CLI. If your client lists `what_to_prove` instead of `review`, check the CLI on PATH, the runtime pin
+and any manual `--extended` registration. Restart the client after changing the runtime. The skill can still
+use older tools when those are the ones your server offers.
 
 On macOS or glibc Linux (arm64 and x86_64), the skill can install a checksum-verified release of
 Astral uv under `~/.codecop/plugin/bin` with your consent. It needs curl, tar and sha256sum or shasum.

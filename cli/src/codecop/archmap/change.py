@@ -84,7 +84,7 @@ CODE_EXT = (".svelte", ".vue", ".tmpl", ".html", ".sql", ".rs", ".java", ".kt", 
 TEST = re.compile(r"(^|/)(tests?|e2e|__tests__|spec|specs)/|[._-](test|spec)\.\w+$|_test\.go$|(^|/)test_[^/]+\.py$|(^|/)conftest\.py$")
 COND = re.compile(r"\b(if|else|elif|switch|case|match|when|unless|guard|while|for|return|raise|throw|throws|except|catch|"
                   r"where|filter|WHERE|AND|OR)\b|&&|\|\||[!=]==?|<=|>=|\?\?|\?\.")
-CALL = re.compile(r"[A-Za-z_][\w.]*\s*\(")
+CALL = re.compile(r"(?<![A-Za-z_])[A-Za-z_][\w.]*\s*\(")
 TRIVIAL = re.compile(r"^\s*(import |from \S+ import|use |package |#|//|/\*|\*|\*/|\}|\{|\)|\]|$|@|export \{|require\()")
 IMPORT = re.compile(r"^\s*(import\b|from \S+ import|use |package |require\(|#include|using |extern crate|export \{|\}\s*from\s)")
 COMMENT = re.compile(r"^\s*(#|//|/\*|\*|\*/|<!--|-->|\"\"\"|''')")
@@ -142,7 +142,7 @@ def diff(root: Path, base: str, head: str | None, *, paths=None) -> list[dict]:
     """The hunks of base..head (head None: the working tree): [{file, old_file, old: (a, b), new: (c, d), minus: [text],
     plus: [text]}]. A pure insertion's old range is the two lines around it, a pure deletion's new range likewise (as
     define.hunks), so the function around a deletion is a changed function."""
-    text = git(root, "--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "-M", base, *([head] if head else []), "--", *(paths or ["."]))
+    text = git(root, "--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, *([head] if head else []), "--", *(paths or ["."]))
     out: list[dict] = []
     old = new = ""
     cur = None

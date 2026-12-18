@@ -1,4 +1,4 @@
-"""Console actions from the terminal, as thin clients of the management API (schemas/management-api.md):
+"""Console actions from the terminal, as thin clients of the management API:
 
     codecop findings show|status|pattern-status|group-status|dismiss-dir
     codecop jobs [list]|show|cancel|retry|approve|authorize|delete

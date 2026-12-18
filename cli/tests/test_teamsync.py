@@ -29,7 +29,7 @@ def checkout(tmp_path, monkeypatch):
         return body
 
     monkeypatch.setattr(client.Client, "request", request)
-    return mcpserver.Server(None, root=root), calls
+    return mcpserver.Server(None, root=root, extended=True), calls
 
 
 def run(server, *args, answers="", code=0):
@@ -187,7 +187,7 @@ def test_offer_project_and_reuse_destination(checkout):
     assert len(calls) == 1 and "project_name=Commerce" in calls[0][1]
     assert not onboarding.state(api).get("sharing")
     assert key in run(server, "--preview")
-    other = mcpserver.Server(None, root=api)
+    other = mcpserver.Server(None, root=api, extended=True)
     output = run(other, answers="\nwork\ny\n")
     assert "studio/Commerce" in output
     assert len(calls) == 2 and "project_name=Commerce" in calls[1][1]
@@ -218,7 +218,7 @@ def test_project_offer_rejects_replaced_destination(checkout, monkeypatch):
     localprojects.group([server.root, api], "Shop")
     run(server, "--project", "Commerce", "--include", "work", answers="y\n")
     monkeypatch.setattr(client.Client, "request", lambda *_a, **_kw: {"slug": "commerce", "id": 43})
-    other = mcpserver.Server(None, root=api)
+    other = mcpserver.Server(None, root=api, extended=True)
     assert "project changed" in run(other, answers="\n\ny\n", code=1)
     assert not onboarding.state(api).get("sharing")
 

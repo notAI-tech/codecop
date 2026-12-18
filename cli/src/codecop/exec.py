@@ -315,6 +315,9 @@ def _detached(rt: str, args: list[str], name: str, timeout_s: float, env: dict |
     """run -d, wait, logs, rm: the calls the hosted runner's Docker filter allows (it has no attach route).
     (exit code, stdout, OOM-killed). `env`: values for `-e NAME` arguments, given to the runtime's own environment (never
     on its command line)."""
+    from .engines.base import LOCAL_IMAGES_ONLY
+    if LOCAL_IMAGES_ONLY.get():
+        args = ["--pull=never", *args]
     oom = False
     try:
         started = subprocess.run([rt, "run", "-d", "--name", name, *args], capture_output=True, timeout=180,
@@ -774,7 +777,7 @@ class Exec:
 
 MAX_SQL = 20000            # one statement a builder_sql run recorded
 MAX_TEXT = 2000             # the text of one output of diff_pair: longer is refused, whatever the plan asked
-STR_FIELDS = {"op": ("loop_helper", "setup_build", "diff_pair", "builder_sql", "probe", "sqlite_test", "other"), "mode": ("exact", "tolerance"),
+STR_FIELDS = {"op": ("loop_helper", "setup_build", "diff_pair", "builder_sql", "probe", "sqlite_test", "review_test", "other"), "mode": ("exact", "tolerance"),
               "code": ("",) + CODES + ("no_answer",), "exc": None}
 EXC_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,60}$")
 

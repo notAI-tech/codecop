@@ -1,4 +1,4 @@
-"""The live scan page's events (docs/internal/live-scan-events.md is the contract: names change there first).
+"""The live scan page's events.
 
 The CLI already sends stage events (live.py); this adds the ones the scan page reads:
 

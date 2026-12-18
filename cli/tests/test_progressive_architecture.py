@@ -32,7 +32,7 @@ def feature(tmp_path, monkeypatch):
 
 def test_agent_submission_reaches_pr_and_map_without_full_build(feature):
     root, base = feature
-    server = mcpserver.Server(None, root=root)
+    server = mcpserver.Server(None, root=root, extended=True)
     assert "behavior" in mcpschema.props("note")
     claim = dict(element="Share", before="Divides by 100", before_at=["share.py:2"],
                  after="Divides by all rows", after_at=["share.py:2"], unresolved="Check empty inputs")

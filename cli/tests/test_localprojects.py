@@ -45,7 +45,7 @@ def test_merge_whole_projects_and_detach(repos):
 
 def test_mcp_local_link_without_scan(repos):
     store, api, sdk, tools = repos
-    server = mcpserver.Server(None, root=store)
+    server = mcpserver.Server(None, root=store, extended=True)
 
     def link(path, **kwargs):
         return mcptools.call(server, "note", {"project": {"action": "add", "path": path, **kwargs}})

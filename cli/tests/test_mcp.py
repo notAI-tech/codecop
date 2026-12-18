@@ -152,7 +152,7 @@ CALLS = [
 
 def test_a_real_stdio_round_trip(tmp_path):
     out = stage_dir(tmp_path / "out")
-    p = _spawn(out)
+    p = _spawn(out, "--extended")
     msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -180,7 +180,7 @@ def test_only_current_tools_are_listed(tmp_path):
     p = _spawn(out, str(tmp_path / "repo"))
     stdout, stderr = p.communicate(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n", timeout=60)
     names = [t["name"] for t in json.loads(stdout.splitlines()[0])["result"]["tools"]]
-    assert names == LOCAL_NAMES
+    assert names == ["context", "review", "preview_pr", "create_pr", "update_pr"]
 
 
 class _Remote:
@@ -219,14 +219,14 @@ def test_where_each_tool_runs_when_signed_in(tmp_path):
     from codecop import mcpserver
     for name, args, want in ROUTES:
         remote = _Remote()
-        srv = mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / name / "out")), remote)
+        srv = mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / name / "out")), remote, extended=True)
         res = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]
         sent = [c for c in remote.calls if c[0] == name]
         assert bool(sent) == (want in ("hosted", "both")), (name, args, res)
         assert all("where" not in a for _, a in sent)
         last = res["content"][0]["text"].splitlines()[-1]
         assert last.startswith("Inbox: ") and (want != "both" or "server inbox" in res["content"][0]["text"]), (name, res)
-    listed = {t["name"]: t["inputSchema"]["properties"] for t in mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / "l")), _Remote()).handle(
+    listed = {t["name"]: t["inputSchema"]["properties"] for t in mcpserver.Server(agentfacts.Stage(stage_dir(tmp_path / "l")), _Remote(), extended=True).handle(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
     assert list(listed) == LOCAL_NAMES and "where" in listed["scan"] and "confirm" in listed["scan"] and "where" not in listed["report"]
     assert "where" in listed["prove"] and "item" in listed["prove"], "the proof tools also take the server's arguments: a pushed change is the server's"
@@ -244,23 +244,23 @@ def test_a_note_with_a_local_scan_reaches_the_console_at_once(tmp_path):
         return st
     args = {"text": "Orders are read in pages of 500.", "title": "Order pages", "about": "file:app/orders.py", "kind": "decision"}
     remote = _Remote()
-    srv = mcpserver.Server(stage("a"), remote)
+    srv = mcpserver.Server(stage("a"), remote, extended=True)
     res = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": dict(args)}})["result"]
     assert not res["isError"] and "Also on the console." in res["content"][0]["text"], res
     assert remote.calls == [("note", args)]
     assert any(e.get("title") == "Order pages" for e in srv.stage.learnings.entries()), "the local write stays"
     remote = _Remote()
-    srv = mcpserver.Server(stage("b"), remote)
+    srv = mcpserver.Server(stage("b"), remote, extended=True)
     srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": {**args, "where": "local"}}})
     assert remote.calls == []
-    srv = mcpserver.Server(stage("c"), None)
+    srv = mcpserver.Server(stage("c"), None, extended=True)
     res = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": dict(args)}})["result"]
     assert not res["isError"] and "console" not in res["content"][0]["text"]
 
     class Refusing(_Remote):
         def call(self, name, args, agent):
             return {"content": [{"type": "text", "text": "Pass `project`: no project matches."}], "isError": True}
-    srv = mcpserver.Server(stage("d"), Refusing())
+    srv = mcpserver.Server(stage("d"), Refusing(), extended=True)
     res = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "note", "arguments": dict(args)}})["result"]
     assert "Kept on this machine only; the console said: Pass `project`: no project matches." in res["content"][0]["text"]
 
@@ -273,7 +273,7 @@ def test_the_official_sdk_client_talks_to_it(tmp_path):
     from mcp.client.stdio import stdio_client
 
     out = stage_dir(tmp_path / "out")
-    params = StdioServerParameters(command=sys.executable, args=["-m", "codecop.cli", "mcp", "--out", str(out)],
+    params = StdioServerParameters(command=sys.executable, args=["-m", "codecop.cli", "mcp", "--extended", "--out", str(out)],
                                    env={**os.environ, "PYTHONPATH": str(SRC)})
 
     async def run():
@@ -290,7 +290,7 @@ def test_the_official_sdk_client_talks_to_it(tmp_path):
 def test_no_scan_local_tools_offer_the_local_next_step(tmp_path, monkeypatch):
     from codecop import mcpserver
     monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
-    server = mcpserver.Server(None, root=tmp_path)
+    server = mcpserver.Server(None, root=tmp_path, extended=True)
     for tool, args in [("context", {"where": "local"}), ("inbox", {"where": "local"}),
                        ("scan", {}), ("check_query", {"sql": "SELECT 1"}), ("answer", {"id": "R-1"})]:
         res = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -316,7 +316,7 @@ def test_connected_capabilities_are_merged_once():
             ]
 
     def hints(remote):
-        return {t["name"]: t["annotations"] for t in mcpschema.listing(mcpserver.Server(None, remote))}
+        return {t["name"]: t["annotations"] for t in mcpschema.listing(mcpserver.Server(None, remote, extended=True))}
 
     local = hints(None)
     assert local["scan"]["readOnlyHint"] and local["scan"]["idempotentHint"]
@@ -336,7 +336,7 @@ def test_codex_client_default_is_local_to_one_request(monkeypatch, client):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(agent, "CONFIG", {"provider": "", "model": ""})
     monkeypatch.setattr(mcptools, "call", lambda *_: {"chosen": agent.agent_name()})
-    server = mcpserver.Server(None)
+    server = mcpserver.Server(None, extended=True)
     server.handle(dict(jsonrpc="2.0", id=1, method="initialize", params={"clientInfo": {"name": client}}))
     call = dict(jsonrpc="2.0", id=2, method="tools/call", params={"name": "what_to_prove"})
     assert server.handle(call)["result"]["chosen"] == "codex"
@@ -349,7 +349,7 @@ def test_codex_client_default_is_local_to_one_request(monkeypatch, client):
 
 def test_empty_proof_list_warns_about_unavailable_query_checks(tmp_path, monkeypatch):
     from codecop import mcpserver, mcptools
-    server = mcpserver.Server(None, root=tmp_path)
+    server = mcpserver.Server(None, root=tmp_path, extended=True)
     doc = {"checks": [], "questions": {"rows": []}}
     monkeypatch.setattr(mcptools.prooflist, "what_to_prove", lambda *args, **kwargs: doc)
     monkeypatch.setattr(mcptools, "_logic_hint", lambda *_: "")

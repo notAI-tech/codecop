@@ -18,11 +18,12 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, crashlog, live, livescan
+from . import __version__, changecli, crashlog, live, livescan
 from . import stages as stages_mod
 from .agent import DEFAULT_AGENT
 
-app = typer.Typer(add_completion=False, no_args_is_help=True, help="Give coding agents project memory, verify changes and share evidence in merge requests.")
+app = typer.Typer(cls=changecli.MainMenu, add_completion=False, invoke_without_command=True,
+                  help="Review changes and show what you tested in a pull request. Run codecop for your latest review.")
 
 
 class _Console(Console):
@@ -71,7 +72,7 @@ RUN = None
 POOL = None
 # Set by `codecop scan` while its bench runs: writes the report of what is measured so far when the time budget is reached.
 REPORT_SO_FAR = None
-# Set by `codecop scan` and `codecop review` around their report: () -> the runner the review of the measured fixes asks
+# Set by `codecop scan` and `codecop scan-review` around their report: () -> the runner the review of the measured fixes asks
 # through (sceptic.py), and what it asks again. None: a report applies the stored reviews and asks nobody.
 REVIEWER = None
 REVIEW_FRESH = False
@@ -238,9 +239,10 @@ def _over_budget(est_low: float, est_high: float, yes: bool) -> str:
 
 
 @app.callback()
-def main() -> None:
-    """CodeCop: query optimization from the repo, tested on a sandbox database."""
+def main(ctx: typer.Context, as_json: bool = typer.Option(False, "--json", help="Print review status as JSON.")) -> None:
     _fork_safe()
+    if ctx.invoked_subcommand is None:
+        changecli.status(as_json)
 
 
 def _fork_safe() -> None:
@@ -2152,32 +2154,38 @@ def handoff(
 
 @app.command()
 def mcp(
-    path: Path = typer.Argument(Path("."), help="Repository that was scanned (for the line saying how far HEAD moved since the scan)."),
-    out: Optional[Path] = typer.Option(None, "--out", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
+    extended: bool = typer.Option(False, "--extended", help="Use the specialist tools for scans, notes, proofs and team workflows."),
+    path: Path = typer.Argument(Path("."), help="Git checkout. Defaults to the current repository."),
+    out: Optional[Path] = typer.Option(None, "--out", rich_help_panel="Extended tools", help="Directory holding the stage files. Default: its out dir in CodeCop's state dir, outside the repository"),
     print_config: bool = typer.Option(False, "--print-config", help="Print the JSON for Claude Code (.mcp.json) or Cursor (.cursor/mcp.json) and exit."),
-    remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", help="Also reach the server you are signed in to (request_review, report, the hosted inbox and scan). Default: [mcp] remote, true."),
-    server: Optional[str] = typer.Option(None, "--server", help="The CodeCop server for the hosted tools. Default: the one of `codecop login`."),
-    org: Optional[str] = typer.Option(None, "--org", help="Default organisation for the hosted tools. Default: the one chosen at login."),
-    project: Optional[str] = typer.Option(None, "--project", help="Default project for the hosted tools. Default: this repository's name."),
-    repo_name: Optional[str] = typer.Option(None, "--repo", help="The console repository this checkout is (owner/name), when its name there differs from origin's. Default: [mcp] repo, else origin's owner/name."),
+    remote: Optional[bool] = typer.Option(None, "--remote/--no-remote", rich_help_panel="Extended tools", help="Also reach the server you are signed in to (request_review, report, the hosted inbox and scan). Default: [mcp] remote, true."),
+    server: Optional[str] = typer.Option(None, "--server", rich_help_panel="Extended tools", help="The CodeCop server for the hosted tools. Default: the one of `codecop login`."),
+    org: Optional[str] = typer.Option(None, "--org", rich_help_panel="Extended tools", help="Default organisation for the hosted tools. Default: the one chosen at login."),
+    project: Optional[str] = typer.Option(None, "--project", rich_help_panel="Extended tools", help="Default project for the hosted tools. Default: this repository's name."),
+    repo_name: Optional[str] = typer.Option(None, "--repo", rich_help_panel="Extended tools", help="The console repository this checkout is (owner/name), when its name there differs from origin's. Default: [mcp] repo, else origin's owner/name."),
     http: bool = typer.Option(False, "--http", help="With --print-config: the config that reaches the server directly over HTTP."),
 ) -> None:
-    """A local MCP server (stdio) for coding agents. Tools: what_to_prove, prove, check_query, request_review,
-    context, inbox, answer, note, report, scan, create_pr, update_pr. The PR tools publish to GitHub using local credentials.
-    The other tools read the stage files of one out dir and the repository; check_query
-    measures on a warm sandbox of generated data on this laptop; note writes one note to local knowledge (basis
-    claimed). When you are signed in (`codecop login` or CODECOP_TOKEN) shared tools also reach the server (request_review,
-    report, the hosted inbox and scan); only their arguments leave the laptop. --no-remote or [mcp] remote = false turns
-    that off. See docs/mcp.md."""
+    """Serve context, review, preview_pr, create_pr and update_pr over stdio."""
     import shutil
     from . import agentfacts, client, mcpremote, mcpserver
 
-    root, out_dir = _stage_dir(path, out)
-    out_dir = out_dir.resolve()
+    root = path.resolve()
+    if not extended:
+        from .proofs.change import git
+        root = Path(git(root, "rev-parse", "--show-toplevel", ok=True).strip() or root)
+    out_dir = (out or statedir.out_dir(root, migrate=extended)).resolve()
     repo = root if (root / ".git").exists() else None
     if print_config:
         command = shutil.which("codecop") or "codecop"
-        print(json.dumps(mcpserver.client_config(out_dir, repo, command, client.server_url(server) if http else ""), indent=2))
+        config = mcpserver.client_config(out_dir, repo, command, client.server_url(server) if http else "", extended=extended)
+        if not http:
+            args = config["mcpServers"][mcpserver.SERVER_NAME]["args"]
+            if remote is not None:
+                args.append("--remote" if remote else "--no-remote")
+            for flag, value in (("--server", server), ("--org", org), ("--project", project), ("--repo", repo_name)):
+                if value:
+                    args.extend([flag, value])
+        print(json.dumps(config, indent=2))
         err.print("Teach the agent when to use these tools: `codecop skill install` (Claude Code; --agents-md for AGENTS.md).")
         return
     settings = mcpremote.settings_of(load_config(root))
@@ -2186,6 +2194,12 @@ def mcp(
     settings["allow_team_sync"] = settings["remote"]
     if repo_name:
         settings["repo"] = repo_name
+    if not extended:
+        # Keep the selected destination for validation. No login discovery,
+        # background uploads or hosted catalog lookup on local server startup.
+        target = mcpremote.Remote(server, org, project, settings, repo_name=settings.get("repo")) if settings["remote"] else None
+        mcpserver.serve(None, root=root, settings=settings, remote=target, extended=False)
+        return
     # a scan's out dir; one that holds only notes (`note` with no scan writes them there) is not a scan
     has_stage = out_dir.is_dir() and (out is not None or any((out_dir / f).exists() for f in agentfacts.Stage.FILES))
     if not has_stage and not settings["remote"] and repo is None:
@@ -2212,7 +2226,7 @@ def mcp(
         console = mcpremote.Remote(server, org, project, settings,
                                    repo_name=named or mcpremote.project_of(out_dir if has_stage else None)
                                    or (repo_of(settings, repo) if repo is not None else None))
-    mcpserver.serve(stage, remote=console, root=repo, settings=settings)
+    mcpserver.serve(stage, remote=console, root=repo, settings=settings, extended=True)
 
 
 def _tier(out_dir: Path, rank_data: dict, measured_tier: str) -> str:
@@ -3848,7 +3862,7 @@ def _loops_reviewed(root: Path, out_dir: Path) -> None:
 
 def _reviewed(root: Path, out_dir: Path, data: dict, kind_names: list[str] | None = None) -> None:
     """The review of every would-be-proven finding (sceptic.py), in place: stored answers, and new ones when a scan or
-    `codecop review` gave a runner (REVIEWER)."""
+    `codecop scan-review` gave a runner (REVIEWER)."""
     from . import ctxgate, sceptic
     cfg = load_config(root)
     # the facts the code states, checked before the review reads anything (ctxgate.py)
@@ -6864,7 +6878,7 @@ from .heatcli import heat_app  # noqa: E402
 from .verifycli import verify_cmd  # noqa: E402
 app.command("verify")(verify_cmd)
 from .reviewcli import review_cmd  # noqa: E402
-app.command("review")(review_cmd)
+app.command("scan-review")(review_cmd)
 from .reviewcli import likely_cmd  # noqa: E402
 app.command("likely")(likely_cmd)
 from .attributioncli import attribution_cmd  # noqa: E402
@@ -6935,6 +6949,9 @@ from .assist_cli import register as _assist_register  # noqa: E402
 
 _assist_register(app)       # check, plan, asks, sandbox (agent assist, docs/mcp.md)
 __import__(f"{__package__}.verifyone", fromlist=["register"]).register(app)  # noqa: E402 -- verify-one (a hosted check of a change)
+
+
+changecli.register(app, init_cmd)
 
 
 if __name__ == "__main__":

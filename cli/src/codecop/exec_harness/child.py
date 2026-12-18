@@ -551,11 +551,13 @@ def main():
                 members.sort(key=lambda path: -len(path) if target.startswith(path + "/") else 0)
             sys.path[:0] = [p for folder in [*members, root] for p in (folder + "/src", folder)]
         _snippet()          # the snippet's own module-level code runs here, after the hook
-        if plan["op"] == "sqlite_test":
+        if plan["op"] == "review_test":
+            answer = _snippet().review_test(root, plan["selector"], plan["runner"], plan["site"])
+        elif plan["op"] == "sqlite_test":
             answer = _snippet().capture(root, plan["selectors"], plan["runner"], plan["sites"])
         else:
             answer = OPS[plan["op"]](plan)
-        if plan.get("package") and plan["op"] != "sqlite_test":
+        if plan.get("package") and plan["op"] not in ("sqlite_test", "review_test"):
             target = "/work/in/repo/" + plan["target"]
             if not any(getattr(m, "__file__", None) == target for m in list(sys.modules.values())):
                 raise ImportError("target not loaded")

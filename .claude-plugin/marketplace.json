@@ -6,7 +6,7 @@
     {
       "name": "codecop",
       "source": "./plugins/codecop",
-      "description": "CodeCop's local MCP server (the codecop CLI) and the codecop skill: what a change must prove, proof of it, and CodeCop's questions answered while building."
+      "description": "Review changes as you build, check fixes and prepare GitHub pull requests with evidence."
     }
   ]
 }

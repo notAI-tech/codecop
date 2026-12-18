@@ -467,6 +467,8 @@ def discover(root: Path, change: dict, st: dict, config: dict) -> dict:
     # ---- queries, loops, model calls: one discover call over the changed files and what resolves them
     if src or sqls:
         tracked = list_files(root)
+        if st.get("inspect_only"):
+            tracked = [p for p in tracked if not (root / p).is_symlink()]
         known = set(tracked)
         tracked += [p for p in src + sqls if p not in known]     # the change's new files git does not track yet
         extra = _resolve_files(root, tracked, src + sqls, st)

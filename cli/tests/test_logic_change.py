@@ -309,7 +309,7 @@ def test_the_agent_s_statement_and_the_what_to_prove_line(tmp_path, monkeypatch)
     monkeypatch.setenv("CODECOP_STATE_DIR", str(tmp_path / "state"))
     root = repo(tmp_path, {})
     (root / "app/orders.py").write_text(ORDERS2)          # not committed: the working tree's change against main
-    srv = mcpserver.Server(None, None, root=root)
+    srv = mcpserver.Server(None, None, root=root, extended=True)
 
     def call(name, args):
         return srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]

@@ -1,4 +1,4 @@
-"""The ui kind's contracts with the runner and the server (docs/internal/frontend-part.md "Contracts"): a user's profile
+"""The ui kind's contracts with the runner and the server: a user's profile
 field is kept over inference, and coverage gives every listed element exactly one state."""
 
 from codecop.kinds.ui import inventory, profile, states

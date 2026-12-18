@@ -203,7 +203,7 @@ def main():
     began = time.monotonic()
     eq = {"rtol": float(plan.get("rtol") or 0.0), "atol": float(plan.get("atol") or 0.0), "exact_only": bool(plan.get("exact_only"))}
     ans = run_child(plan, float(plan.get("timeout_s") or 300), int(plan.get("max_answer_bytes") or 64 << 20))
-    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "diff_pair", "probe", "sqlite_test") else "other",
+    result = {"v": 1, "nonce": nonce, "op": plan.get("op") if plan.get("op") in ("loop_helper", "setup_build", "diff_pair", "probe", "sqlite_test", "review_test") else "other",
               "ok": False, "code": "", "exc": "", "audit": audit_of(ans), "seconds": round(time.monotonic() - began, 3)}
     if ans.get("error"):
         code = ans["error"] if ans["error"] in CODES else "other"
@@ -216,6 +216,13 @@ def main():
             data, checks = (summarise_loop if plan["op"] == "loop_helper" else summarise_setup)(ans, eq)
             result.update(ok=True, data=data, same=merge(checks))
         except Exception:       # noqa: BLE001 -- an answer of the wrong shape
+            result.update(code="other")
+    elif plan.get("op") == "review_test":
+        # Test output, assertions and exception messages never leave the container.
+        keys = ("passed", "assertion_failed", "reached")
+        if all(type(ans.get(k)) is bool for k in keys) and not (ans["passed"] and ans["assertion_failed"]):
+            result.update(ok=True, data={k: ans[k] for k in keys})
+        else:
             result.update(code="other")
     elif plan.get("op") == "sqlite_test":
         # Keep paths, test output and bound values off the wire. Only return positions

@@ -26,7 +26,7 @@ def call(server, name, **args):
 
 
 def test_machine_preference_is_local_and_context_reflects_checkout(repo):
-    server = mcpserver.Server(None, root=repo)
+    server = mcpserver.Server(None, root=repo, extended=True)
     setup = call(server, "context", setup=True)["content"][0]["text"]
     assert "Managed GitHub PRs on (default)" in setup and "repository readers" in setup
     from codecop import localprojects
@@ -51,7 +51,7 @@ def test_pr_tools_dispatch_to_checkout_without_scan_or_cloud(repo, monkeypatch):
         calls.append((root, args))
         return {"number": 42, "url": "https://github.com/example/shop/pull/42", "body": "long review", "warnings": ["No recording"]}
     monkeypatch.setattr(prcli, "publish", publish)
-    server = mcpserver.Server(None, root=repo)
+    server = mcpserver.Server(None, root=repo, extended=True)
     tools = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     for tool in tools:
         if tool["name"] in ("create_pr", "update_pr"):
@@ -129,7 +129,7 @@ def test_guard_matches_invocation_only(repo, command, blocked):
 def test_saved_team_pr_refused_when_console_disabled(repo, flag):
     from codecop import onboarding
     onboarding.update(repo, team={"repo": "example/shop", "org": "example", "project": "shop", "server": "https://example.org"})
-    argv = [sys.executable, "-m", "codecop.cli", "mcp"]
+    argv = [sys.executable, "-m", "codecop.cli", "mcp", "--extended"]
     if flag:
         argv.append("--no-remote")
     else:

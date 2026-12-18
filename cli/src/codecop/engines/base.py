@@ -21,6 +21,7 @@ same few methods whatever the engine:
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 import shutil
 import os
 import subprocess
@@ -137,6 +138,10 @@ def split_limit(sql: str) -> dict | None:
     return {"sql": (text[:start].rstrip() + " " + text[tail:]).strip(), "order_by": order_text, "has_order": bool(order)}
 
 
+# Interactive reviews must not download an image, even if it disappears after inspection.
+LOCAL_IMAGES_ONLY = ContextVar("local_images_only", default=False)
+
+
 def image_ready(image: str, runtime: str | None = None, pull: bool = True, log=lambda msg: None) -> tuple[bool, str]:
     """Is the sandbox image there to start a container from? (True, "local" | "pulled") or (False, why).
 
@@ -144,7 +149,7 @@ def image_ready(image: str, runtime: str | None = None, pull: bool = True, log=l
     rt = runtime or find_runtime()
     if subprocess.run([rt, "image", "inspect", image], capture_output=True).returncode == 0:
         return True, "local"
-    if not pull:
+    if not pull or LOCAL_IMAGES_ONLY.get():
         return False, "not pulled"
     log(f"pulling {image}")
     proc = subprocess.run([rt, "pull", "-q", image], capture_output=True, text=True)
@@ -433,14 +438,15 @@ def sandbox_run_args(runtime: str, name: str, data_dir: str, image: str | None =
     import os
     if image:
         data_dir = image_volumes(runtime, image, data_dir)[0]
+    pull = ["--pull=never"] if LOCAL_IMAGES_ONLY.get() else []
     given = GIVEN_VOLUME.pop("volume", "")
     if given:
         # saved test data (testdata.attach): a copy made for this run, kept by its owner; never removed with the sandbox
-        return ["--label", SANDBOX_LABEL, "--label", f"{OWNER_LABEL}={os.getpid()}", "-v", f"{given}:{data_dir}", *limit_args()]
+        return [*pull, "--label", SANDBOX_LABEL, "--label", f"{OWNER_LABEL}={os.getpid()}", "-v", f"{given}:{data_dir}", *limit_args()]
     vol = volume_name(name)
     subprocess.run([runtime, "volume", "create", "--label", SANDBOX_LABEL, "--label", f"{CONTAINER_LABEL}={name}",
                     "--label", f"{OWNER_LABEL}={os.getpid()}", vol], capture_output=True)
-    return ["--label", SANDBOX_LABEL, "--label", f"{OWNER_LABEL}={os.getpid()}", "-v", f"{vol}:{data_dir}", *limit_args()]
+    return [*pull, "--label", SANDBOX_LABEL, "--label", f"{OWNER_LABEL}={os.getpid()}", "-v", f"{vol}:{data_dir}", *limit_args()]
 
 
 REMOVE_TIMEOUT_S = 120     # a removal the runtime does not finish in this long is left behind (it is retried next start)

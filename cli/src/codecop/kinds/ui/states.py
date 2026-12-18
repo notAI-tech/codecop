@@ -19,7 +19,7 @@ from pathlib import Path
 
 STATES = ("shown", "predicted_not_shown", "checked_fine", "not_rendered", "not_reviewed")
 DIR, FILE = "ui", "coverage.json"
-# Reason codes: the shared ones (docs/internal/frontend-part.md "Contracts") and two of stage 1 (render_not_run,
+# Reason codes: the shared ones and two of stage 1 (render_not_run,
 # unsupported_file). Words are short: they sit in brackets after a count.
 REASON_WORDS = {
     "ui.render_not_run": "render not run",

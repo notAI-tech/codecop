@@ -1,14 +1,14 @@
 {
   "name": "codecop",
-  "version": "0.6.0",
-  "description": "Discover project architecture, remember decisions and verify changes with CodeCop in the current checkout.",
+  "version": "0.6.1",
+  "description": "Review changes as you build and prepare GitHub pull requests with evidence.",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "skills": "./skills/",
   "mcpServers": "./codex.mcp.json",
   "interface": {
     "displayName": "CodeCop",
-    "shortDescription": "Map your project and verify code changes locally.",
-    "defaultPrompt": ["Help me get started with CodeCop in this repository."]
+    "shortDescription": "Review edits and prepare a PR with test results.",
+    "defaultPrompt": ["Review my current changes and show me what remains untested."]
   }
 }

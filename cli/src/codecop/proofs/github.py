@@ -39,19 +39,18 @@ def _check(data: bytes, ext: str):
         raise ValueError("An attachment does not match its media format. Attach a new recording.")
 
 
-def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True, verify: bool = False):
+def collect(root: Path, base: str | None, logs: bool, *, attachments: bool = True, verify: bool = False, inspection: bool = False):
     """Re-apply normal freshness and supersession rules. Never resolve user paths from the record."""
-    doc, found, st, config = _list(root, base, None, all_rows=True, refine_agent=False)
-    if doc["change"]["dirty"]:
-        raise ValueError("Commit your changes and run from a clean checkout of the pull request head.")
-    if verify:
-        from . import coverage, hints
-        from .localreview import verify_missing
-        verify_missing(root, doc, found, st, config)
-        doc["coverage"] = coverage(found, doc["items"], st)
-        doc["hints"] = hints(found, doc["items"], st)
-        strip = doc["coverage"]["strip"]
-        doc["strip"] = {**strip, "line": store.strip_line(strip), "sentence": store.strip_sentence(strip)}
+    from . import localreview
+    if inspection:
+        if verify:
+            raise ValueError("Inspection cannot run project checks.")
+        logs = attachments = False
+        doc, found, _, _ = localreview.collect(root, base)
+        if doc["change"]["dirty"]:
+            raise ValueError("Commit your changes and run from a clean checkout of the pull request head.")
+    else:
+        doc, found, _, _ = localreview.collect_pr(root, base, verify=verify)
     files, labels = {}, {}
     counts = Counter()
     directory = store.folder(root) / "files"

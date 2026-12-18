@@ -89,7 +89,7 @@ def test_a_recording_attached_while_connected_reaches_the_console_without_a_push
     monkeypatch.setattr(api, "load_token", lambda url=None: "tok")
     monkeypatch.setattr(api, "Client", _Client)
     _Client.calls, _Client.held, _Client.limit, _Client.cap = [], set(), 10_000_000, 0
-    srv = mcpserver.Server(None, _Remote(), root=repo)
+    srv = mcpserver.Server(None, _Remote(), root=repo, extended=True)
     listed = _call(srv, "what_to_prove", {})
     assert not listed["isError"], listed
     (row,) = [it for it in listed["structuredContent"]["checks"] if it["kind"] == "screen"]
@@ -146,7 +146,7 @@ def test_a_failed_upload_reaches_an_agent_that_reads_the_structured_answer(tmp_p
             return super().request(method, path, body, **kw)
     monkeypatch.setattr(api, "Client", Refusing)
     monkeypatch.setattr(_Client, "calls", [])
-    srv = mcpserver.Server(None, _Remote(), root=repo)
+    srv = mcpserver.Server(None, _Remote(), root=repo, extended=True)
     listed = _call(srv, "what_to_prove", {})
     (row,) = [it for it in listed["structuredContent"]["checks"] if it["kind"] == "screen"]
     srv.sync.wait()
@@ -162,19 +162,19 @@ def test_local_only_sends_nothing_and_an_unreachable_console_is_one_line(tmp_pat
     repo = _repo(tmp_path, monkeypatch)
     monkeypatch.setattr(api, "Client", _Client)
     _Client.calls = []
-    srv = mcpserver.Server(None, None, root=repo)       # --no-remote
+    srv = mcpserver.Server(None, None, root=repo, extended=True)       # --no-remote
     _call(srv, "what_to_prove", {})
     assert not srv.sync.on and srv.sync._thread is None and _Client.calls == []
     away = _Remote("unreachable")
     away.message = "Cannot reach http://console.test."
-    srv = mcpserver.Server(None, away, root=repo)
+    srv = mcpserver.Server(None, away, root=repo, extended=True)
     said = _call(srv, "what_to_prove", {})["content"][0]["text"]
     srv.sync.wait()
     line = f"Not on the console yet: Cannot reach http://console.test. {S.RETRY}"
     assert _Client.calls == [] and (line in said or srv.sync.note() == line), "in this answer or the next, once"
     off = _Remote()
     off.settings = {"push": False}                      # [mcp] push = false
-    assert not mcpserver.Server(None, off, root=repo).sync.on
+    assert not mcpserver.Server(None, off, root=repo, extended=True).sync.on
 
 
 def test_the_size_limit_words():
@@ -187,7 +187,7 @@ def test_a_recording_sent_with_an_answer_is_told_how_to_attach_it(tmp_path, monk
     """A real run sent `prove {item, state, file, answer: {ran: "yes", at}, found}` on a screen row; the refusal named
     every way but the one it needed (the file alone)."""
     repo = _repo(tmp_path, monkeypatch)
-    srv = mcpserver.Server(None, None, root=repo)
+    srv = mcpserver.Server(None, None, root=repo, extended=True)
     (row,) = [it for it in _call(srv, "what_to_prove", {})["structuredContent"]["checks"] if it["kind"] == "screen"]
     png = tmp_path / "error.png"
     png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
@@ -205,15 +205,15 @@ def test_mcp_repo_names_the_console_repository_for_the_upload_and_the_project(tm
     from codecop import cli as C, mcpremote
     repo = _repo(tmp_path, monkeypatch)
     seen = {}
-    monkeypatch.setattr(mcpserver, "serve", lambda stage, remote=None, root=None, settings=None: seen.update(remote=remote, settings=settings))
-    assert CliRunner().invoke(C.app, ["mcp", str(repo)]).exit_code == 0
+    monkeypatch.setattr(mcpserver, "serve", lambda stage, remote=None, root=None, settings=None, **kwargs: seen.update(remote=remote, settings=settings))
+    assert CliRunner().invoke(C.app, ["mcp", "--extended", str(repo)]).exit_code == 0
     assert seen["remote"] is None, "an unrecognised checkout stays local without explicit connection"
-    assert CliRunner().invoke(C.app, ["mcp", str(repo), "--remote"]).exit_code == 0
+    assert CliRunner().invoke(C.app, ["mcp", "--extended", str(repo), "--remote"]).exit_code == 0
     assert seen["remote"].repo_name == "acme/shop" and S.repo_of(seen["settings"], repo) == "acme/shop", "no scan: origin's name"
     (repo / "codecop.toml").write_text('[mcp]\nrepo = "acme/shop-api"\n')
-    assert CliRunner().invoke(C.app, ["mcp", str(repo)]).exit_code == 0
+    assert CliRunner().invoke(C.app, ["mcp", "--extended", str(repo)]).exit_code == 0
     assert seen["remote"].repo_name == "acme/shop-api" and S.repo_of(seen["settings"], repo) == "acme/shop-api"
-    assert CliRunner().invoke(C.app, ["mcp", str(repo), "--repo", "acme/shop-web"]).exit_code == 0
+    assert CliRunner().invoke(C.app, ["mcp", "--extended", str(repo), "--repo", "acme/shop-web"]).exit_code == 0
     assert seen["remote"].repo_name == "acme/shop-web" and S.repo_of(seen["settings"], repo) == "acme/shop-web"
     r = seen["remote"]
     r._tools = [{"name": "check_query", "inputSchema": {"properties": {"repo": {}, "org": {}}}}]

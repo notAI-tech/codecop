@@ -1,5 +1,5 @@
-"""The review order by likely user harm, before any finding exists (docs/internal/frontend-part.md "Ranking of findings":
-the same harm levels, read from the element and its markup instead of from a prediction).
+"""The review order by likely user harm, before any finding exists
+(the same harm levels, read from the element and its markup instead of from a prediction).
 
 A budget that cannot review every element in scope reaches the files first whose elements most likely lose or misstate
 what a user enters. Whole files are ranked (the review reads a file once, and one large risky file is not cut into

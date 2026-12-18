@@ -81,6 +81,22 @@ def load(root: Path) -> list[dict]:
     return out
 
 
+def for_review(records: list[dict], change: dict) -> list[dict]:
+    """Scope proof evidence to the checkout inputs. Legacy listings retain the usual freshness rules."""
+    if not change.get("review_key"):
+        return records
+
+    def matches(rec):
+        if rec.get("type") != "proof":
+            return True
+        at = rec.get("at") or {}
+        return (at.get("commit") == change["commit"] and at.get("base") == change["base"]
+                and at.get("dirty") is change["dirty"]
+                and (not change["dirty"] or at.get("review_key") == change["review_key"]))
+
+    return [r for r in records if matches(r)]
+
+
 def append(root: Path, rec: dict) -> dict:
     d = _ready(root)
     with open(d / "records.jsonl", "a", encoding="utf-8") as fh:
@@ -92,6 +108,8 @@ def at_of(change: dict, item: dict, root: Path | None = None) -> dict:
     """Where a record was made: the commit on disk, whether the tree had uncommitted edits, the item's fingerprint, the
     base commit the change was read against, and (`asked`) the item's fingerprint when CodeCop first listed it."""
     out = {"commit": change.get("commit") or "", "dirty": bool(change.get("dirty")), "fingerprint": item.get("fingerprint") or ""}
+    if change.get("dirty") and change.get("review_key"):
+        out["review_key"] = change["review_key"]
     if change.get("base"):
         out["base"] = change["base"]
     asked = item.get("asked_fingerprint") or (asked_of(root, item, change.get("base") or "") if root is not None else "")
@@ -281,7 +299,11 @@ def fresh(rec: dict, item: dict, root: Path | None) -> tuple[bool, str]:
         if root is None or not ln.get("sha"):
             continue
         try:
-            text = (Path(root) / str(ln.get("file") or "")).read_text(errors="replace")
+            from .change import regular
+            rel = str(ln.get("file") or "")
+            if not regular(Path(root).resolve(), rel):
+                return False, "the cited file is missing or linked"
+            text = (Path(root) / rel).read_text(errors="replace")
         except OSError:
             return False, f"{ln.get('file')} is gone"
         if not any(line_sha(t) == ln["sha"] for t in text.splitlines()):
