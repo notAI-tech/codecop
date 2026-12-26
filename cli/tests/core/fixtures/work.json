@@ -1,0 +1,28 @@
+{
+  "at": "2026-01-02T03:04:05Z",
+  "by": "author",
+  "corrects": "",
+  "data": {
+    "detail": "Checked single item removal",
+    "status": "done",
+    "title": "Cart review",
+    "type": "Work",
+    "v": 1
+  },
+  "id": "f2c8da58b38fae6cea5bbac58a5c10c41ab923f42c83fab2b407fa17f776bdf2",
+  "lifecycle": "draft",
+  "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+  "origin": "",
+  "refs": [
+    {
+      "line": 18,
+      "path": "shop/cart.py",
+      "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+      "type": "Ref",
+      "v": 1
+    }
+  ],
+  "run_id": "b85b415ece5b33cbf52228b97838e4d5b28336ecdc66ff2019eeb95ffbe6046c",
+  "type": "Item",
+  "v": 1
+}

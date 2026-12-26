@@ -1,0 +1,15 @@
+{
+  "deleted": false,
+  "new": false,
+  "path": "shop/cart.py",
+  "ranges": [
+    [
+      17,
+      20
+    ]
+  ],
+  "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+  "skipped": "",
+  "type": "File",
+  "v": 1
+}

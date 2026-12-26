@@ -1,0 +1,83 @@
+{# The value charts. Each macro only draws what a page computed: chart 1 from views.caught (Overview, organisation
+   home), chart 2 from review.lanes (a review with a problem of its own). A mark only where someone still has to act:
+   one solid amber square per still-open problem, a link to it with its title as the tip. Fixed work is one pale bar
+   with its number; what a round found, a grey bar with its number. Colour is never alone: column heads and numbers. #}
+
+{# The header's third figure, smaller and grey: problems already in the code before the change(s), outside the
+   squares and the status. already: (count, href or none, flash id or none, serious count or none); nothing when the
+   count is 0. #}
+{% macro already_fig(already) %}{% if already and already[0] %}{% set grave %}{% if already|length > 3 and already[3] %} <span class="cc-already-serious">({{ already[3] }} serious)</span>{% endif %}{% endset %}{% if already[1] %}<a class="cc-already" href="{{ already[1] }}"{% if already[2] %} data-flash="{{ already[2] }}"{% endif %}><b class="num">{{ already[0] }}</b> {{ v.STATES.pre_existing|lower }}{{ grave }}</a>{% else %}<span class="cc-already"><b class="num">{{ already[0] }}</b> {{ v.STATES.pre_existing|lower }}{{ grave }}</span>{% endif %}{% endif %}{% endmacro %}
+
+{# The header's figures: fixed and still open (links when `links` gives their hrefs), then the grey one. #}
+{% macro nums(fixed, opened, who, links=none, already=none) %}
+{% if links %}<p class="cc-nums"><a href="{{ links[0] }}"><b class="num">{{ fixed }}</b> fixed {{ who }}</a><a href="{{ links[1] }}"><b class="num">{{ opened }}</b> still open</a>{{ already_fig(already) }}</p>
+{% else %}<p class="cc-nums"><span><b class="num">{{ fixed }}</b> fixed {{ who }}</span><span><b class="num">{{ opened }}</b> still open</span>{{ already_fig(already) }}</p>{% endif %}
+{% endmacro %}
+
+{# The legend: only the marks on the chart; open_first for chart 1, where the still-open column comes first. #}
+{% macro legend(found=false, fixed=false, opened=false, who='by the coding agent', open_first=false) %}
+{% set o %}{% if opened %}<span><i class="vz-key open"></i>Still open, one mark each</span>{% endif %}{% endset %}
+{% if found or fixed or opened %}<p class="cc-legend">{{ o if open_first }}{% if found %}<span><i class="vz-key found"></i>Found in that round</span>{% endif %}{% if fixed %}<span><i class="vz-key fixed"></i>Fixed {{ who }}</span>{% endif %}{{ o if not open_first }}</p>{% endif %}
+{% endmacro %}
+
+{# Chart 1. links: (fixed href, still open href) for the header's two numbers. who: words after "fixed" ("by the
+   coding agent", "by the coding agents"); found: the found-by line; impact_link: the Problems page to filter by impact
+   and state, or none (counts are plain); already: the grey figure (already_fig). Call body: the "Still open:" line. #}
+{% macro caught(c, here, who, found, impact_link=none, links=none, already=none) %}
+<section class="panel chart-card caught" id="caught">
+  <div class="cc-head">
+    <div class="cc-title">
+      <h2>Problems found during review</h2>
+      {% if found %}<p class="cc-found">{{ found }}</p>{% endif %}
+      {% if c.by_round %}{% set first, later = c.by_round %}<p class="cc-found">{% if later %}{{ first }} {{ 'was' if first == 1 else 'were' }} found in the first review round, {{ later }} in later rounds.{% elif first > 1 %}{{ 'Both' if first == 2 else 'All ' ~ first }} were found in the first review round.{% endif %}</p>{% endif %}
+    </div>
+    {{ nums(c.fixed, c.open, who, links, already) }}
+  </div>
+  <div class="vz-c1">
+    <span></span><span class="vz-colhead open-h">{{ v.STATES.open }}</span><span class="vz-colhead">Fixed {{ who }}</span>
+    {% for label, rows in c.groups %}
+    <p class="vz-group">{{ label }}</p>
+    {% for row in rows %}
+    {% set nothing = not row.fixed and not row.open %}
+    <span class="vz-label">{{ row.label }}{% if row.existing and not nothing %}<span class="cc-old">{{ row.existing }} {{ v.STATES.pre_existing|lower }}</span>{% endif %}</span>
+    <span class="vz-marks">{% for x in row.marks %}<a class="vz-mark" href="{{ here.link(x.path) }}{{ x.anchor }}" data-tip="{{ x.title }}" aria-label="{{ v.STATES.open }}: {{ x.title }}"></a>{% endfor %}{% if row.more %}{% if impact_link %}<a class="vz-more" href="{{ here.link(impact_link, impact=row.key or 'none', state='open') }}">+{{ row.more }}</a>{% else %}<span class="vz-more">+{{ row.more }}</span>{% endif %}{% endif %}{% if nothing %}<span class="cc-none">{{ 'not looked at' if row.unlooked else '0 new' }}{% if row.existing %} · {{ row.existing }} {{ v.STATES.pre_existing|lower }}{% endif %}</span>{% endif %}</span>
+    <span class="vz-fixed">{% if row.fixed %}<i class="vz-bar fixed" style="width: {{ row.width }}px"></i>{% if impact_link %}<a class="vz-n" href="{{ here.link(impact_link, impact=row.key or 'none', state='fixed') }}">{{ row.fixed }}</a>{% else %}<span class="vz-n">{{ row.fixed }}</span>{% endif %}{% endif %}</span>
+    {% endfor %}
+    {% endfor %}
+  </div>
+  {{ legend(false, c.fixed, c.open, who, true) }}
+  <p class="cc-scope">{{ v.CHART_SCOPE }}</p>
+  {% if caller is defined %}{% set below = caller() %}{% if below|trim %}<p class="cc-open">{{ below }}</p>{% endif %}{% endif %}
+</section>
+{% endmacro %}
+
+{# Chart 2: problems through the review rounds. l: from review.lanes, or none for a review with no problem of its
+   own (one plain line). rounds: the review's round count; found: the found-by line; already: the grey figure. #}
+{% macro lanes(l, found, already=none, rounds=1) %}
+<section class="panel chart-card lanes" id="through-rounds">
+  <div class="cc-head">
+    <div class="cc-title">
+      <h2>Problems through the review rounds</h2>
+      {% if l %}<p class="cc-hint">In each round the AI reviewers read the change and the coding agent fixes what they find.</p>
+      {% if found %}<p class="cc-found">{{ found }}</p>{% endif %}{% endif %}
+    </div>
+    {% if l %}{{ nums(l.fixed, l.open, 'by the coding agent', none, already) }}{% else %}<p class="cc-nums">{{ already_fig(already) }}</p>{% endif %}
+  </div>
+  {% if l %}
+  <div class="vz-c2">
+    <span></span><span class="vz-colhead">Found</span><span class="vz-colhead">Fixed by the coding agent</span>
+    {% for r in l.rows %}
+    <span class="vz-label">Round {{ r.number }}</span>
+    <span class="vz-fixed">{% if r.found %}<i class="vz-bar found" style="width: {{ r.found_px }}px"></i><span class="vz-n">{{ r.found }}</span>{% else %}<span class="cc-none">nothing new</span>{% endif %}</span>
+    <span class="vz-fixed">{% if r.fixed %}<i class="vz-bar fixed" style="width: {{ r.fixed_px }}px"></i><span class="vz-n">{{ r.fixed }}</span>{% endif %}</span>
+    {% endfor %}
+    <span class="vz-sep"></span>
+    <span class="vz-label end">Still open after round {{ l.last }}</span>
+    <span class="vz-marks wide">{% for x in l.marks %}<a class="vz-mark" href="#f-{{ x.n }}" data-flash="f-{{ x.n }}" data-tip="{{ x.title }}" aria-label="{{ v.STATES.open }}: {{ x.title }}"></a>{% endfor %}{% if l.open %}<b class="vz-n open">{{ l.open }}</b>{% else %}<span class="cc-none">none</span>{% endif %}</span>
+  </div>
+  {{ legend(l.found, l.fixed, l.open) }}
+  {% else %}
+  <p class="vz-empty">No problems found in this change in {{ rounds }} review round{{ 's' if rounds != 1 }}.</p>
+  {% endif %}
+</section>
+{% endmacro %}

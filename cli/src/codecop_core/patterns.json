@@ -1,0 +1,133 @@
+{
+  "validation or parsing": {
+    "*": [
+      "(?ix)\\b(?:parse\\w*|validat\\w*|split|isinstance)\\s*\\("
+    ]
+  },
+  "background work": {
+    "*": [
+      "(?ix)\\b(?:enqueue|schedule|delay|create_task)\\s*\\("
+    ]
+  },
+  "permission": {
+    "*": [
+      "(?ix)\\b(?:has_perm|authorize|check_permission)\\s*\\("
+    ]
+  },
+  "migration": {
+    "*": [
+      "(?ix)\\b(?:ALTER\\s+TABLE|CREATE\\s+(?:INDEX|TABLE)|op\\.create_index)\\b"
+    ]
+  },
+  "setting": {
+    "*": [
+      "(?ix)\\b(?:os\\.(?:environ|getenv|lookupenv)|getenv|env|process\\.env|import\\.meta\\.env|system\\.getproperty|system\\.getenv|settings|config|featureflags?|isEnabled|ENV)\\s*[.(\\[]"
+    ]
+  },
+  "outbound call": {
+    "*": [
+      "(?ix)\\b(?:requests|axios|httpx?|https|client|httpclient|guzzle|curl)\\s*(?:\\.|::|->)(?:get|post|put|delete|patch|do|send|sendasync|request|newrequest)\\s*\\(|\\b(?:fetch|curl_exec|axios|urlopen|file_get_contents)\\s*\\("
+    ]
+  },
+  "model call": {
+    "*": [
+      "(?ix)\\b(?:openai|anthropic|completions|generateContent|invoke_model|chatCompletion|generateText|streamText|chat\\.send|responses\\.create|messages\\.create|llm\\.invoke)\\b"
+    ]
+  },
+  "route": {
+    "*": [
+      "(?ix)\\b(?:router|route|app|api|server|mux|http|blueprint)\\s*(?:\\.|::|->)(?:get|post|put|delete|patch|route|match|any|handle|handlefunc)\\s*\\(|\\b(?:HandleFunc|urlpatterns|RequestMapping|GetMapping|Route::resource)\\b|\\bexport\\s+(?:async\\s+)?function\\s+(?:GET|POST|DELETE|PUT|PATCH)\\b|<Route\\s"
+    ]
+  },
+  "screen": {
+    "*": [
+      "(?ix)\\bon(?:click|change|submit|press|input|focus|keydown)\\s*[:=]|\\.addEventListener\\(|<(?:button|input|select|form|dialog|textarea|screen|view|modal|link|a)\\b|\\b(?:render|render_template|setContentView|view|TextButton|Scaffold)\\s*\\("
+    ]
+  },
+  "query": {
+    "*": [
+      "(?i)\\b(?:SELECT(?=\\s|\\()[^;]{0,2048}?\\bFROM(?=\\s)|INSERT\\s+INTO|UPDATE\\s+(?:[\\w.$`\"{}\\[\\]]+(?:\\s+\\w+)?\\s+)?SET|DELETE\\s+FROM|WITH\\s+(?:RECURSIVE\\s+)?\\w+\\s+AS)\\b"
+    ],
+    "sql psql": [
+      "(?i)\\b(?:select|merge|truncate|call|replace)\\b"
+    ],
+    "py pyi": [
+      "\\b(?:objects|qs|queryset|db|session|cursor|pool|collection)\\s*\\.\\s*(?:\\w+\\.)?\\w+\\s*\\(",
+      "\\.(?:execute(?:many)?|executescript|fetch(?:row|val|all|one|many)?|filter(?:_by)?|exclude|select_related|prefetch_related|values_list|find(?:_one|_many|_all)?|aggregate|insert_(?:one|many)|(?:update|delete)_(?:one|many)|bulk_create|bulk_update|values|annotate|order_by|select_from|scalar|scalars|stream_scalars|a?get_or_create|a?update_or_create|save|raw|where)\\s*\\(",
+      "(?<!def )\\b(?:select|insert|update|delete|text|get_object_or_404)\\s*\\(",
+      "\\b(?:conn|connection)\\.(?:cursor|run|execute|fetch\\w*|copy\\w*)\\s*\\("
+    ],
+    "js jsx mjs cjs ts tsx mts cts vue svelte": [
+      "\\b(?:prisma|db|knex|sequelize|mongo|tx|clickhouse|repository|entityManager)\\s*\\.\\s*(?:\\w+\\.)?\\$?\\w+\\s*(?:<[^;\\n]+>)?\\s*[(`]",
+      "\\b(?:knex|sql|queryRaw|executeRaw|queryRawUnsafe|executeRawUnsafe|rawQuery|findMany|findUnique(?:OrThrow)?|findFirst(?:OrThrow)?|findOne\\w*|findAll|createQueryBuilder|selectFrom|insertInto|deleteFrom|where|leftJoin|orderBy|countDocuments|aggregate|(?:update|delete|insert|create)(?:One|Many))\\s*(?:<[^;]{1,512}?>)?\\s*[(`]",
+      "\\.(?:query|execute|collection|select)\\s*(?:<[^;\\n]+>)?\\s*\\(",
+      "\\b(?:knex|trx)\\s*\\(|(?<!Alpine)\\.raw\\s*\\(",
+      "\\b(?:from|join)\\s+\\$\\{\\w+\\}|\\.(?:findBy|findAndCount|upsert|groupBy|createManyAndReturn|bulkWrite|distinct|findOrCreate|findOrFail)\\s*\\("
+    ],
+    "go": [
+      "\\b(?:db|tx|sess|engine)\\.(?:Find|Get|Exist|Insert|Update|Delete|Count|Iterate|Where)(?:\\[[^\\]\\n]+\\])?\\s*\\(",
+      "(?<!URL)\\.(?:Query(?:Row|x|Rowx)?|GetRow|Exec|MustExec|NamedExec|NamedQuery|Prepare|Select|GetContext|Where|Raw|First|Find|Preload|Joins|Model|Updates|Create|Save|Delete|Scan|CopyFrom|SendBatch)(?:Context)?\\s*\\(",
+      "(?i)\\b(?:\\w*db|tx|sqlx|pgx|pool)\\.(?:Get|Named|In|Rebind|Order|Limit|Table|Count|Take|Last)\\s*\\("
+    ],
+    "rb erb": [
+      "\\.(?:where|pluck|find(?:_by\\w*)?|joins|includes|eager_load|preload|order|group|exists|update_all|delete_all|destroy_all|save|create|first|last|all|select_all|execute|limit|count)\\b",
+      "\\b(?:where|pluck|find_by|joins|includes|preload|scope)\\s*\\(",
+      "\\.(?:find_each|find_in_batches|update!?|destroy!?|pick|sum|average|maximum|minimum|select|in_batches|find_or_create_by|first_or_create|insert_all|upsert_all)\\b"
+    ],
+    "java kt kts": [
+      "\\b(?:find\\w*By\\w*|findAll|save(?:All)?|deleteBy\\w+|create(?:Native)?Query|prepareStatement|execute(?:Query|Update|Batch)?|queryFor\\w+|selectFrom|fetchOne|fetchInto)\\s*\\(",
+      "@Query\\b|\\b\\w*(?:jdbc|Jdbc|dsl|Repository|entityManager)\\w*\\.\\w+\\s*\\(",
+      "\\b(?:query|queryForObject|batchUpdate|fetchCount|fetchExists|persist|merge|remove|executeUpdate|countBy\\w*|existsBy\\w*)\\s*\\("
+    ],
+    "php": [
+      "\\b(?:DB::\\w+|(?!Route\\b|Cache\\b|Http\\b)\\w+::(?:query|find\\w*|all|get|first|create|leftJoin|join|orderBy|select|with|where\\w*))\\s*\\(|->(?:where\\w*|pluck|leftJoin|orderBy|select|join|execute|prepare|query|save|firstOrFail|updateOrCreate)\\s*\\("
+    ],
+    "rs": [
+      "\\b(?:query(?:_as|_scalar|_file(?:_as|_scalar)?)?|insert_into|update|delete|select|sql_query)!?\\s*(?:::[^;\\n(]+)?\\(",
+      "\\.(?:filter|inner_join|left_join|execute|load|get_results?|fetch(?:_all|_one|_optional)?|first|returning)\\s*(?:::[^;\\n(]+)?\\(",
+      "::(?:read|create|find_by\\w*|list)\\s*\\([^)]{0,80}\\bpool\\b"
+    ],
+    "cs": [
+      "\\.(?:Where|Include|ThenInclude|ToList|ToArray|Single(?:OrDefault)?|First(?:OrDefault)?|Find|SaveChanges|FromSql\\w*|Execute\\w*|Query\\w*|Count|Any)(?:Async)?\\s*(?:<[^;\\n]+>)?\\s*\\(",
+      "\\bfrom\\s+\\w+\\s+in\\s+\\w+\\.",
+      "\\b(?:SqlCommand|NpgsqlCommand|DbCommand)\\s*\\("
+    ]
+  },
+  "regex": {
+    "*": [
+      "(?i)\\b(?:regex|regexp|pattern|\\w+(?:regex|regexp))\\s*(?:\\.|::)\\s*\\w+\\s*\\("
+    ],
+    "py pyi": [
+      "\\b(?:re|regex)\\s*\\.\\s*(?:compile|search|match|fullmatch|findall|finditer|subn?|split)\\s*\\(",
+      "\\.(?:fullmatch|finditer|findall|search|match)\\s*\\(",
+      "\\b(?:rx|\\w+_re|\\w+_RE|pattern)\\.(?:subn?|split)\\s*\\("
+    ],
+    "js jsx mjs cjs ts tsx mts cts vue svelte": [
+      "(?:^|[=(,:!&|?;\\[]|\\breturn)[ \\t]*/(?![/*])(?:\\\\.|\\[(?:\\\\.|[^\\]\\\\\\n])*\\]|[^/\\\\\\[\\n])+/[a-z]*",
+      "\\bRegExp\\s*\\(|\\.(?:exec|test|matchAll|match|search)\\s*\\(",
+      "\\.(?:replace(?:All)?|split)\\s*\\(\\s*(?=/|\\w*(?:Regex|Pattern|REGEX|_RE)\\b)"
+    ],
+    "go": [
+      "\\.(?:MatchString|Find\\w*Submatch\\w*|ReplaceAllString\\w*|FindAllString\\w*)\\s*\\(",
+      "\\b(?:re|rx|\\w+RE)\\.(?:Match|Find\\w*|Split|ReplaceAll\\w*)\\s*\\("
+    ],
+    "rb erb": [
+      "(?:^|[=(,:!~&|?;\\[]|\\breturn)[ \\t]*/(?![/*])(?:\\\\.|\\[(?:\\\\.|[^\\]\\\\\\n])*\\]|[^/\\\\\\[\\n])+/[a-z]*",
+      "%r[^\\w\\s]|=~|!~|\\.(?:match\\??|g?sub!?|scan)\\s*\\("
+    ],
+    "java kt kts": [
+      "\\b(?:Regex|matches|matcher|toRegex|replaceAll|replaceFirst|split)\\s*\\("
+    ],
+    "php": [
+      "\\bpreg_\\w+\\s*\\("
+    ],
+    "rs": [
+      "\\b(?:RegexSet::new|is_match|captures\\w*|find_iter)\\s*\\(",
+      "\\b(?:re|rx|\\w+_RE)\\.(?:find|split|replace\\w*)\\s*\\("
+    ],
+    "cs": [
+      "\\b(?:GeneratedRegex|Regex|IsMatch|Matches)\\s*\\(",
+      "\\b(?:regex|\\w+Regex)\\.(?:Match|Replace|Split)\\s*\\("
+    ]
+  }
+}

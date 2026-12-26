@@ -1,0 +1,203 @@
+{% extends "layout.html" %}
+{% import "_m.html" as m with context %}
+{% set section = 'environment' %}
+{% set crumb = 'Not tested' %}
+{% block title %}Not tested · {{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/environment.css') }}">{% endblock %}
+
+{% macro cause(tag, label, group) %}<span class="chip g-{{ group if group in groups else 'agent' }}">{{ label }}</span>{% endmacro %}
+{% macro review_link(r, part='') %}<a class="rev" href="{{ here.link(base ~ '/r/' ~ r.key) }}{{ part }}">{% if many and r.repo %}<span class="repo">{{ r.repo.split('/')[-1] }}</span> {% endif %}{% if r.pr %}<span class="prno">#{{ r.pr }}</span> {% endif %}{{ r.title or r.branch or (r.files|length ~ ' changed files') }}</a>{% endmacro %}
+
+{# A stopped step as the attempt behind a check not made: what ran, the error, what it needed, where. #}
+{% macro attempt(s, with_review=True) %}<li class="attempt"><span class="row-main"><i class="dot seg-{{ s.colour }}" aria-hidden="true"></i>{{ v.words(s.kind, v.STEPS) }} <span class="chip g-{{ s.chip.group }}">{{ 'Gave up' if s.outcome == 'gave_up' else 'Blocked' }}{% if s.stop %}: {{ s.chip.label|lower }}{% endif %}</span>{% if s.needs %} <span class="chip needs mono">{{ s.needs }}</span>{% endif %}{% if s.seconds %}<span class="muted nowrap"> · {{ s.seconds|duration }}</span>{% endif %}</span>
+  {% if s.what %}<div class="cmd-row"><code class="cmdline">{{ s.what }}</code></div>{% endif %}
+  {% if s.error %}<div class="sub err mono">{{ s.error }}</div>{% endif %}
+  {% if with_review %}<div class="sub">{{ review_link(s.review) }} · <span title="{{ s.at|when }}">{{ s.at|ago }}</span></div>{% endif %}</li>{% endmacro %}
+
+{% block content %}
+<div class="page-head" id="top">
+  <div>
+    <h1>Not tested</h1>
+  </div>
+</div>
+
+{% if not revs %}
+{% if local %}<section class="panel">{{ ui.empty('No reviews yet', 'Reviews appear here after the coding agent\'s first CodeCop review in this checkout.') }}</section>
+{% else %}<section class="panel">{{ ui.empty('No reviews yet', 'The repository is connected. A review appears here after the coding agent first reviews a change with CodeCop. Teammates connect with:') }}
+  <div class="body">{{ ui.copy('codecop sync connect ' ~ ctx.org.slug ~ '/' ~ ctx.project.slug) }}</div></section>{% endif %}
+{% else %}
+
+{% set time_view = here.get('view') == 'time' %}
+{% set t = tiles %}
+{% if time_view %}{# the time tab's headline counts what that tab shows #}
+<p class="headline">{% if t.time.value %}{{ period.label }}: the coding agent spent <b class="num">{{ t.time.value|duration }}</b> on tests, builds, screenshots and AI reviewers in {{ inside|length }} review{{ 's' if inside|length != 1 }}{% if t.stops.value %}; {{ t.stops.value }} step{{ 's' if t.stops.value != 1 }} stopped{% endif %}.{% else %}No working time recorded.{% endif %}</p>
+{% else %}
+<p class="headline">{{ headline }}{% if not inside %} <a href="{{ here.link(range='all') }}">See all time</a>{% endif %}</p>
+{% endif %}
+
+{{ ui.tabs([('checks', 'Not tested', here.link(view=None) ~ '#top'), ('time', 'How the coding agent spent its time', here.link(view='time') ~ '#top')], 'time' if time_view else 'checks', 'View') }}
+
+{% if time_view %}
+<div class="tiles two">
+  {{ ui.tile("Coding agent's working time", t.time.value|duration if t.time.value else '0', '#time', t.time.spark, t.time.change, '', "Time the coding agent spent on tests, builds, servers, screenshots and AI reviewers, all rounds.") }}
+  {{ ui.tile('Stopped steps', t.stops.value, here.link(stopped='any') ~ '#steps', '', t.stops.change, 's-open' if t.stops.value else '', '', (t.time.stopped|duration) if t.time.stopped else '') }}
+</div>
+{% endif %}
+
+{% if not time_view %}
+{% if chosen %}<p class="filter-note"><span class="muted">Only</span> <a class="fchip" aria-current="true" href="{{ here.link(review=None) }}" title="Show every review">{{ chosen.title|truncate(60) if chosen.title else chosen.key }} {{ ui.icon('x') }}</a></p>{% endif %}
+{% if not inside %}<section class="panel">{{ ui.empty('No reviews in this period', revs|length ~ ' older review' ~ ('s' if revs|length != 1 else '') ~ ' outside it.') }}</section>{% endif %}
+{% for sec in sections if inside %}
+<section class="panel" id="{{ 'fix' if sec.key == 'env' else 'chose' }}">
+  {% call ui.head(sec.title, '', '') %}<span class="fcount">{{ sec.total }}</span>{% endcall %}
+  {% if sec.key == 'env' and sec.total %}<p class="sec-lead">Where a tool, a service or data was missing, add it to the machine the coding agent works on, and the coding agent can run the check next time.</p>
+  {% if (missing_options|length > 1 and sec.total >= 8) or here.get('cause') %}<div class="toolbar">{{ ui.chips(here, 'cause', missing_options, 'Any', '#fix', label='What stopped it') }}</div>{% endif %}{% endif %}
+  {% if sec.rows %}
+  <table class="env-checks">
+    <thead><tr><th>What was not tested</th>{% if sec.key == 'env' %}<th>What stopped it</th>{% endif %}<th class="hide-narrow">The coding agent's reason</th></tr></thead>
+    <tbody>
+    {% for x in sec.rows %}
+    {% if loop.first or x.review.key != loop.previtem.review.key %}
+    <tr class="rev-group"><td colspan="{{ 3 if sec.key == 'env' else 2 }}">{{ review_link(x.review, '#not-checked') }} <span class="muted small nowrap">{% set r = x.review %}· {% if r.pr_state %}{{ 'Pull request open' if r.pr_state == 'open' else v.PR_STATES[r.pr_state] }}{% elif r.pr %}{{ v.PR_UNKNOWN }}{% else %}{{ v.no_pr_words(r) }}{% endif %} · <span title="{{ r.at|when }}">reviewed {{ r.at|ago }}</span></span></td></tr>
+    {% endif %}
+    <tr>
+      <td class="title-cell"><span class="row-main">{{ x.what }}</span>
+        {% if x.detail %}<div class="sub narrow-only">“{{ x.detail }}”</div>{% endif %}
+        {% if x.tried %}<details class="tried-in"><summary>What the coding agent tried ({{ x.tried|length }})</summary><ul class="tried">{% for s in x.tried[:5] %}{{ attempt(s, False) }}{% endfor %}</ul></details>{% endif %}</td>
+      {% if sec.key == 'env' %}<td class="need-cell"><a class="plain" href="{{ here.link(cause=x.why or 'none') }}#fix">{{ x.label }}</a>{% if x.needs %} <a class="chip needs mono" href="{{ here.link(needs=x.needs) }}#fix">{{ x.needs }}</a>{% endif %}</td>{% endif %}
+      <td class="hide-narrow reason">{% if x.detail %}“{{ x.detail }}”{% else %}<span class="muted">no reason given</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% elif sec.total %}{{ ui.empty('Nothing matches', 'Clear the filter to see the others.') }}
+  {% elif sec.key == 'agent' %}<p class="sec-none">None reported by the coding agent.</p>
+  {% else %}<p class="sec-none">None reported by the coding agent.</p>{% endif %}
+</section>
+{% endfor %}
+
+{% if outside %}
+<section class="panel"><details class="fold">
+  <summary><span class="fold-title">Also listed, not counted: {{ outside|length }} not needed for these changes</span><span class="hint">{{ group_help.outside }} They are not among the {{ sections|sum(attribute='total') }} above.</span></summary>
+  <table class="env-checks">
+    <tbody>{% for x in outside %}<tr><td class="title-cell"><span class="row-main">{{ x.what }}</span>{% if x.detail %}<div class="sub">“{{ x.detail }}”</div>{% endif %}</td><td class="hide-narrow change-cell">{{ review_link(x.review, '#not-checked') }}</td></tr>{% endfor %}</tbody>
+  </table>
+</details></section>
+{% endif %}
+
+{% if flags %}
+<section class="panel" id="settings"><details class="fold">
+  <summary><span class="fold-title">Settings and flags in these changes</span><span class="hint">{{ flags|length }} setting{{ 's' if flags|length != 1 }} these changes add or read, with what the coding agent said about each</span></summary>
+  <div class="scroll"><table class="env-flags">
+    <thead><tr><th>Name</th><th>Added or read</th><th>Default and where to set it, says the coding agent</th><th class="hide-narrow">Change</th></tr></thead>
+    <tbody>
+    {% for f in flags %}
+    <tr><td class="title-cell"><code>{{ f.name }}</code>{% if f.wheres %}<div class="sub mono">{{ f.wheres[0] }}{% if f.wheres|length > 1 %} <span class="muted">+{{ f.wheres|length - 1 }}</span>{% endif %}</div>{% endif %}</td>
+      <td>{% if f.new %}<span class="chip s-open">Added</span>{% else %}<span class="muted">Read, not added</span>{% endif %}</td>
+      <td data-label="Default and where to set it, says the coding agent">{% if f.answer %}<span class="flag-answer">{{ f.answer }}</span>{% endif %}<div class="sub"><span class="chip {{ 's-fixed' if f.how == 'proof' else 'outline' }}">{{ f.how_words }}</span></div></td>
+      <td class="hide-narrow">{% for r in f.reviews[:3] %}<div>{{ review_link(r) }}</div>{% endfor %}{% if f.reviews|length > 3 %}<div class="muted small">and {{ f.reviews|length - 3 }} more</div>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</details></section>
+{% endif %}
+
+{% else %}
+<section class="panel" id="time">
+  {{ ui.head("Where the coding agent's time goes") }}
+  {% if kinds %}
+  <div class="scroll">
+  <table class="env-kinds">
+    <thead><tr><th>Step</th><th class="n">Total</th><th class="n">Steps</th><th class="n hide-narrow">Median</th><th class="n hide-narrow">Longest</th><th class="hide-narrow share-col">Share</th><th class="hide-narrow">Stopped by</th></tr></thead>
+    <tbody>
+    {% for k in kinds %}
+    <tr>
+      <td><i class="dot seg-{{ k.colour }}" aria-hidden="true"></i><a class="plain" href="{{ here.link(kind=k.kind) }}#steps">{{ k.label }}</a></td>
+      <td class="n nowrap">{% if k.seconds %}{{ k.seconds|duration }}{% else %}<span class="zero">–</span>{% endif %}</td>
+      <td class="n"><a href="{{ here.link(kind=k.kind) }}#steps">{{ k.count }}</a></td>
+      <td class="n nowrap hide-narrow">{% if k.typical %}{{ k.typical|duration }}{% else %}<span class="zero">–</span>{% endif %}</td>
+      <td class="n nowrap hide-narrow">{% if k.longest %}{{ k.longest|duration }}{% else %}<span class="zero">–</span>{% endif %}</td>
+      <td class="hide-narrow"><span class="share"><span class="share-bar"><span class="seg-{{ k.colour }}" style="width: {{ '%.1f'|format(k.share * 100) }}%"></span></span><span class="num muted">{{ (k.share * 100)|round|int }}%</span></span></td>
+      <td class="hide-narrow">{% if k.stops %}<span class="chips">{% for c in k.stops %}<a class="chip g-{{ c.group }}" href="{{ here.link(kind=k.kind, stopped=c.tag) }}#steps">{{ c.label }}{% if c.n > 1 %} <span class="num">×{{ c.n }}</span>{% endif %}</a>{% endfor %}</span>{% else %}<span class="zero">–</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if not few %}<div class="body time-chart"><h3 class="sub-head">Minutes per day, by kind of step</h3>{{ ui.bars(time_chart, 'Minutes of agent time by step over ' ~ period.label|lower) }}</div>{% endif %}
+  {% else %}{{ ui.empty('No timed steps in this period', 'The agent times its tests, builds, servers and screenshots in each round.') }}{% endif %}
+</section>
+
+<section class="panel" id="steps">
+  {{ ui.head('Slow and stopped steps') }}
+  <div class="toolbar">
+    {{ ui.chips(here, 'kind', kind_options, 'Every step', '#steps') }}
+  </div>
+  {% if chosen %}<div class="toolbar sub"><span class="muted">Review</span> <a class="fchip" aria-current="true" href="{{ here.link(review=None) }}#steps" title="Remove this filter">{{ chosen.title|truncate(60) if chosen.title else chosen.key }} {{ ui.icon('x') }}</a></div>{% endif %}
+  {% if stop_options %}<div class="toolbar sub">{{ ui.chips(here, 'stopped', [('any', 'Stopped only', none)] + stop_options, 'Any outcome') }}</div>{% endif %}
+  {% if steps %}
+  {# A column whose rows would all say the same is left out: every step ended, or every step is of one review. #}
+  {% set show_outcome = steps|rejectattr('outcome', 'equalto', 'done')|list|length > 0 %}
+  {% set show_review = steps|map(attribute='review')|map(attribute='key')|unique|list|length > 1 %}
+  <table class="env-steps">
+    <thead><tr><th>Step and command</th>{{ ui.sort_th(here, sort, 'time', 'Time', 'n') }}{% if show_outcome %}<th class="hide-narrow">Outcome</th>{% endif %}{% if show_review %}<th class="hide-narrow">Review</th>{% endif %}{{ ui.sort_th(here, sort, 'when', 'When', 'n hide-narrow') }}</tr></thead>
+    <tbody>
+    {% for s in steps %}
+    <tr class="{{ 'stopped' if s.outcome != 'done' }}">
+      <td class="title-cell"><span class="row-main">{{ v.words(s.kind, v.STEPS) }}</span>
+        {% if s.what %}<div class="cmd-row"><code class="cmdline">{{ s.what }}</code></div>{% endif %}
+        {% if s.error %}<div class="sub err mono">{{ s.error }}</div>{% endif %}
+        {% if s.outcome != 'done' and s.skipped %}<div class="sub"><a href="{{ here.link(view=None, review=s.review.key, kind=None, stopped=None, sort=None) }}#chose">{{ s.skipped }} skipped check{{ 's' if s.skipped != 1 }} in that round</a></div>{% endif %}
+        <div class="sub narrow-only">{% if s.outcome != 'done' %}<span class="chip g-{{ s.chip.group }}">{{ 'Gave up' if s.outcome == 'gave_up' else 'Blocked' }}{% if s.stop %}: {{ s.chip.label|lower }}{% endif %}</span>{% endif %}{{ review_link(s.review) }} · {{ s.at|ago }}</div></td>
+      <td class="n nowrap">{% if s.seconds %}{{ s.seconds|duration }}{% else %}<span class="zero" title="No time recorded">–</span>{% endif %}</td>
+      {% if show_outcome %}<td class="hide-narrow">{% if s.outcome == 'done' %}<span class="muted" title="The step ended; it did not stop. Whether it passed is in its result.">Ended</span>{% else %}<span class="chips"><span class="chip g-{{ s.chip.group }}">{{ 'Gave up' if s.outcome == 'gave_up' else 'Blocked' }}{% if s.stop %}: {{ s.chip.label|lower }}{% endif %}</span>{% if s.needs %}<span class="chip needs mono">{{ s.needs }}</span>{% endif %}</span>{% endif %}</td>{% endif %}
+      {% if show_review %}<td class="hide-narrow">{{ review_link(s.review) }}</td>{% endif %}
+      <td class="n hide-narrow muted" title="{{ s.at|when }}">{{ s.at|ago }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {{ ui.more(here, steps|length, step_total) }}
+  {% if not with_command %}<p class="more">Commands not recorded.</p>{% endif %}
+  {% else %}{{ ui.empty('No step matches', 'Clear a filter to see more.') }}{% endif %}
+</section>
+
+<div class="{{ 'grid2' if checked else '' }}" id="setup">
+{% if checked %}
+<section class="panel">
+  {{ ui.head('Test, build and start commands') }}
+  <div class="scroll"><table class="compact">
+    <thead><tr><th>Command</th><th class="n hide-narrow">Runs</th><th class="n hide-narrow">Median</th><th class="n hide-narrow">Last result</th></tr></thead>
+    <tbody>
+    {% for c in checked %}
+    {% set res %}{% if c.result %}<span class="nowrap">{{ c.result[0] }} passed{% if c.result[1] %}, <span style="color: var(--bad, #c0392b)">{{ c.result[1] }} failed</span>{% else %}, 0 failed{% endif %}</span>{% elif c.said %}<span class="small" title="As the agent wrote it">{{ c.said }}</span>{% elif c.kind == 'tests' %}<span class="muted small">no result recorded</span>{% else %}<span class="muted">—</span>{% endif %}{% endset %}
+    <tr><td class="title-cell"><code class="cmdline">{{ c.what }}</code><div class="sub">{% if c.repo %}<span class="mono">{{ c.repo }}</span> · {% endif %}{{ c.label }} · last {{ c.last|ago }}</div>
+      {# On a phone the figures go under the command, so the command keeps the width and the result stays in view. #}
+      <div class="sub show-narrow cmd-narrow">{{ c.runs }} run{{ 's' if c.runs != 1 }}{% if c.typical %} · median {{ c.typical|duration }}{% endif %} · last result {{ res }}</div></td>
+      <td class="n hide-narrow">{{ c.runs }}</td><td class="n nowrap hide-narrow">{% if c.typical %}{{ c.typical|duration }}{% else %}<span class="zero">–</span>{% endif %}</td>
+      <td class="n hide-narrow">{{ res }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
+<section class="panel">
+  {{ ui.head('What the agents ran on') }}
+  {% if ran %}
+  <table class="compact">
+    <tbody>
+    {% for name, value, n in ran %}
+    <tr><td class="muted nowrap">{{ name }}</td><td class="mono">{{ value }}</td><td class="n muted">{{ n }} review{{ 's' if n != 1 }}</td></tr>
+    {% endfor %}
+    {% for names, first, n in since_lines %}
+    <tr class="since"><td colspan="3" class="muted small">{{ names }}: recorded on {{ n }} of {{ inside|length }} reviews, since {{ first }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}{{ ui.empty('Not recorded', 'Newer rounds record the agent and system.') }}{% endif %}
+  {% if not checked %}<p class="more">Newer reviews also record the commands, CodeCop version and system.</p>{% endif %}
+</section>
+</div>
+{% endif %}
+{% endif %}
+{% endblock %}

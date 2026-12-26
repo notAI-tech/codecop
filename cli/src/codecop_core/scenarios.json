@@ -1,0 +1,10 @@
+[
+  "For each new named thing (a setting, option, case, field, handler, cache, route, provider, helper): find its two closest existing siblings. Where are they declared, named, registered, forwarded, reset and consumed? Is the new one handled in each of those places? Can it call a sibling or other existing code that does the job?",
+  "Who else receives or inherits the changed code, and what else triggers it in real use? Exercise the path that no test covers.",
+  "For each result you observed: is it right for a user, given the purpose of the change, even if it is the same as before the change?",
+  "What happens when this runs twice with different data, or stops partway? What does the second run replace or lose?",
+  "For each new or changed query or loop over stored data: which tables, what size are they in real use as far as you can tell (ask the developer when you cannot tell), what size did you test at, and which index serves each condition?",
+  "For each call to another service, store or model: does the real reply have the shape the code expects, including an empty or a failed one?",
+  "For each changed screen state (pending, failed, empty, many items, each case it now appears in): read every text and control it shows, and screenshot it in a browser when you can. Is each sentence true for that user with realistic data? Read each error or message the change makes an API, a command or a log give the same way: does it tell the person who gets it what went wrong and what to do, and does it give away anything internal they should not see (a stack trace, a file path, a query, a key or token, another user's data)?",
+  "For every result you report: the revision, the exact input, the command and the output file. Write \"not run\" where there is none, and say what blocked you."
+]

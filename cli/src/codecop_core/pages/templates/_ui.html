@@ -1,0 +1,129 @@
+{# The shared components. Each macro only draws what a page computed (ui.py).
+   Usage and class names: frontend/DESIGN.md. #}
+
+{% macro icon(name) %}<svg class="icon" viewBox="0 0 16 16" aria-hidden="true">{{ {
+  'chart': '<path d="M2 14h12M4 11V7m4 4V3m4 8V6"/>',
+  'diff': '<path d="M5 2v8m-3-3 3 3 3-3M11 14V6m-3 3 3-3 3 3"/>',
+  'plug': '<path d="M6 2v3m4-3v3M4 5h8v3a4 4 0 0 1-8 0zm4 7v2"/>',
+  'commit': '<circle cx="8" cy="8" r="2.5"/><path d="M8 1v4.5m0 5V15"/>',
+  'list': '<path d="M5 4h9M5 8h9M5 12h9M2 4h.01M2 8h.01M2 12h.01"/>',
+  'grid': '<path d="M2 2h5v5H2zm7 0h5v5H9zM2 9h5v5H2zm7 0h5v5H9z"/>',
+  'folder': '<path d="M2 4.5V13h12V5.5H8L6.5 3.5H2z"/>',
+  'building': '<path d="M3 14V2h7v12M10 6h3v8M2 14h12M5 5h2M5 8h2M5 11h2"/>',
+  'users': '<circle cx="6" cy="5.5" r="2.5"/><path d="M1.5 14a4.5 4.5 0 0 1 9 0M11 3.2a2.5 2.5 0 0 1 0 4.6M12.5 9.5a4.5 4.5 0 0 1 2 4.5"/>',
+  'terminal': '<path d="M2 3h12v10H2zm3 3 2 2-2 2m3 0h3"/>',
+  'moon': '<path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7z"/>',
+  'out': '<path d="M6 14H3V2h3m4 9 3-3-3-3m3 3H6"/>',
+  'chevrons': '<path d="m5 6 3-3 3 3m-6 4 3 3 3-3"/>',
+  'search': '<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/>',
+  'copy': '<path d="M5 5V2h9v9h-3M2 5h9v9H2z"/>',
+  'arrow': '<path d="M3 8h10m-4-4 4 4-4 4"/>',
+  'up': '<path d="M8 13V3M4 7l4-4 4 4"/>', 'down': '<path d="M8 3v10m-4-4 4 4 4-4"/>',
+  'x': '<path d="m4 4 8 8m0-8-8 8"/>',
+  'gear': '<circle cx="8" cy="8" r="2"/><path d="M8 1.5v2m0 9v2M1.5 8h2m9 0h2M3.4 3.4l1.4 1.4m6.4 6.4 1.4 1.4M3.4 12.6l1.4-1.4m6.4-6.4 1.4-1.4"/>',
+}[name]|safe }}</svg>{% endmacro %}
+
+{# A small "?" that explains a term on hover, focus or tap. #}
+{% macro help(text) %}<span class="help" tabindex="0" role="note" aria-label="{{ text }}" data-tip="{{ text }}">?</span>{% endmacro %}
+
+{# The time range: links that keep the page's filters. #}
+{# off: the view ignores the range (open now, any age): no choice looks active; a click still sets the range. #}
+{% macro range_control(here, period, off=false) %}
+<nav class="seg range{{ ' off' if off }}" aria-label="Time range"{% if off %} title="This view ignores the time range"{% endif %}>
+  {% for key, label in [('24h', '24h'), ('7d', '7d'), ('30d', '30d'), ('all', 'All')] %}
+  <a href="{{ here.link(range=key) }}" {% if period.key == key and not off %}aria-current="true"{% endif %} title="{{ {'24h': 'Last 24 hours', '7d': 'Last 7 days', '30d': 'Last 30 days', 'all': 'All time'}[key] }}">{{ label }}</a>
+  {% endfor %}
+</nav>
+{% endmacro %}
+
+{# Tabs: [(key, label, href)], one current. #}
+{% macro tabs(items, current, label='Views') %}
+<nav class="tabs" aria-label="{{ label }}">{% for key, text, href in items %}<a href="{{ href }}" {% if key == current %}aria-current="true"{% endif %}>{{ text }}</a>{% endfor %}</nav>
+{% endmacro %}
+
+{% macro sparkline(points, tone='') %}{% if points and ' ' not in points %}{% set xy = points.split(',') %}<svg class="spark {{ tone }}" viewBox="0 0 100 30" aria-hidden="true"><circle class="spark-dot" cx="{{ [[xy[0]|float, 3]|max, 97]|min }}" cy="4" r="3"/></svg>{% elif points %}<svg class="spark {{ tone }}" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true"><polyline points="{{ points }}"/></svg>{% endif %}{% endmacro %}
+
+{# The change against the period before: dict(text, tone) or None. #}
+{% macro delta(change) %}{% if change %}<span class="delta {{ change.tone }}">{% if change.delta is defined %}{{ icon('up' if change.delta > 0 else 'down') }}{% endif %}{{ change.text }}</span>{% endif %}{% endmacro %}
+
+{# A headline figure: the number links to the rows behind it. #}
+{% macro tile(label, value, href, spark='', change=None, tone='', help_text='', sub='', sub2='') %}
+<a class="tile {{ tone }}" href="{{ href }}">
+  <span class="tile-label">{{ label }}{% if help_text %} {{ help(help_text) }}{% endif %}</span>
+  <span class="tile-row"><span class="tile-value">{{ value }}</span>{{ sparkline(spark, tone) }}</span>
+  {{ delta(change) }}
+  {% if sub %}<span class="tile-sub">{{ sub }}</span>{% endif %}
+  {% if sub2 is string %}{% if sub2 %}<span class="tile-sub muted">{{ sub2 }}</span>{% endif %}
+  {% elif sub2 %}<span class="tile-split">{% for n, words in sub2 %}<span><b class="num">{{ n }}</b> {{ words }}</span>{% endfor %}</span>{% endif %}
+</a>
+{% endmacro %}
+
+{# Stacked bars over time from ui.bar_chart, with a hover tip per bar and the same numbers as a table. #}
+{% macro bars(g, caption) %}
+<figure class="chart">
+  {% if g.empty %}<p class="chart-empty">Nothing in this period.</p>{% endif %}
+  <div class="chart-plot">
+    <div class="chart-y" aria-hidden="true">{% if not g.empty %}{% for t in g.ticks %}<span>{{ t }}</span>{% endfor %}{% endif %}</div>
+    <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="{{ caption }}">
+      <line class="grid" x1="0" x2="1000" y1="0.5" y2="0.5"/><line class="grid" x1="0" x2="1000" y1="100" y2="100"/><line class="axis" x1="0" x2="1000" y1="199.5" y2="199.5"/>
+      {% for b in g.bars %}
+      <g class="col" data-tip="{{ b.tip }}" tabindex="-1">
+        <rect class="hit" x="{{ b.slot_x }}" y="0" width="{{ b.slot_w }}" height="200"/>
+        {% for s in b.segs %}<rect class="seg-{{ s.key }}" x="{{ b.x }}" y="{{ s.y }}" width="{{ b.w }}" height="{{ s.h }}"/>{% endfor %}
+        <title>{{ b.tip }}</title>
+      </g>
+      {% endfor %}
+    </svg>
+  </div>
+  <div class="chart-x" aria-hidden="true">{% for l in g.xlabels %}<span>{{ l }}</span>{% endfor %}</div>
+  <figcaption class="chart-foot">
+    {% if g.series|length > 1 %}<span class="legend">{% for k in g.series %}<span><i class="seg-{{ k }}"></i>{{ g.labels[k] }}</span>{% endfor %}</span>{% endif %}
+    <details class="as-table"><summary>Show as a table</summary>
+      <div class="scroll"><table class="compact"><thead><tr><th>{{ 'Hour' if g.bars and ':' in g.bars[0].label else 'Day' }}</th>{% for k in g.series %}<th class="n">{{ g.labels[k] }}</th>{% endfor %}</tr></thead>
+      <tbody>{% for b in g.bars if b.total %}<tr><td>{{ b.label }}</td>{% for n in b.nums %}<td class="n{{ ' zero' if not n }}">{{ g.fmt(n) }}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{ g.series|length + 1 }}" class="muted">Nothing in this period.</td></tr>{% endfor %}</tbody></table></div>
+    </details>
+  </figcaption>
+</figure>
+{% endmacro %}
+
+{# A horizontal stacked bar for one row of a breakdown: counts per state, scaled to the largest row. #}
+{% macro hbar(counts, keys, top) %}
+<span class="hbar" role="img" aria-label="{% for k in keys if counts[k] %}{{ counts[k] }} {{ k|replace('_', ' ') }}{{ ', ' if not loop.last }}{% endfor %}">{% for k in keys if counts[k] %}<span class="seg-{{ k }}" style="width: {{ '%.2f'|format(counts[k] / (top or 1) * 100) }}%"></span>{% endfor %}</span>
+{% endmacro %}
+
+{# Filter chips for one URL parameter: options [(value, label, count or None)]; "All" clears it. #}
+{% macro chips(here, name, options, all_label='All', anchor='', titles={}, label='') %}
+<div class="filter" role="group"{% if label %} aria-label="{{ label }}"{% endif %}>{% if label %}<span class="filter-label">{{ label }}</span>{% endif %}
+  <a class="fchip" href="{{ here.link(**{name: None}) }}{{ anchor }}" {% if not here.get(name) %}aria-current="true"{% endif %}>{{ all_label }}</a>
+  {% for value, text, count in options %}
+  <a class="fchip" href="{{ here.toggle(name, value) }}{{ anchor }}"{% if titles.get(value) %} title="{{ titles.get(value) }}"{% endif %} {% if here.get(name) == value %}aria-current="true"{% endif %}>{{ text }}{% if count is not none %}<span class="fcount">{{ count }}</span>{% endif %}</a>
+  {% endfor %}
+</div>
+{% endmacro %}
+
+{# A search box (GET) that keeps the other parameters. #}
+{% macro search(here, placeholder='Search', name='q', anchor='') %}
+<form class="search" method="get" action="{{ here.path }}{{ anchor }}" role="search">
+  {% for k, val in here.hidden(name) %}<input type="hidden" name="{{ k }}" value="{{ val }}">{% endfor %}
+  {{ icon('search') }}<input type="search" name="{{ name }}" value="{{ here.get(name) }}" placeholder="{{ placeholder }}" aria-label="{{ placeholder }}">
+  {% if here.get(name) %}<a class="search-clear" href="{{ here.link(**{name: None}) }}{{ anchor }}" aria-label="Clear the search">{{ icon('x') }}</a>{% endif %}
+</form>
+{% endmacro %}
+
+{# A sortable column header: first click sorts descending (largest, newest first), the next ascending. #}
+{% macro sort_th(here, sort, key, label, cls='', anchor='') %}
+{% set on = sort.lstrip('-') == key %}
+<th class="{{ cls }} sortable{{ ' on' if on }}" {% if on %}aria-sort="{{ 'descending' if sort.startswith('-') else 'ascending' }}"{% endif %}><a href="{{ here.link(sort=(key if on and sort.startswith('-') else '-' ~ key)) }}{{ anchor }}">{{ label }}{% if on %}{{ icon('down' if sort.startswith('-') else 'up') }}{% endif %}</a></th>
+{% endmacro %}
+
+{# A command with a copy button. #}
+{% macro copy(text) %}<div class="cmd"><pre>{{ text }}</pre><button class="copy" type="button" data-copy="{{ text }}" aria-label="Copy">{{ icon('copy') }}<span>Copy</span></button></div>{% endmacro %}
+
+{# An empty state: what is empty, why, and what fills it. #}
+{% macro empty(title, why='') %}<div class="empty"><p class="empty-title">{{ title }}</p>{% if why %}<p>{{ why }}</p>{% endif %}</div>{% endmacro %}
+
+{# After a cut list: "Showing 25 of 40 · Show all". #}
+{% macro more(here, shown, total, anchor='') %}{% if total > shown %}<p class="more">Showing {{ shown }} of {{ total }} · <a href="{{ here.link(all='1') }}{{ anchor }}">Show all</a></p>{% endif %}{% endmacro %}
+
+{# A panel header: title, one plain line of what it measures, optional help and a right-hand side. #}
+{% macro head(title, hint='', help_text='', id='') %}<header{% if id %} id="{{ id }}"{% endif %}><h2>{{ title }}{% if help_text %} {{ help(help_text) }}{% endif %}</h2>{% if hint %}<span class="hint">{{ hint }}</span>{% endif %}{% if caller is defined %}<span class="right">{{ caller() }}</span>{% endif %}</header>{% endmacro %}

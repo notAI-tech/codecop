@@ -1,0 +1,5 @@
+{# Pieces of the product map. #}
+
+{# A screenshot cut around a mark at the picture's own size (product_map.crop): never enlarged, only shrunk when the
+   column is narrower than the cut. #}
+{% macro crop(c, src, number='', alt='') %}<span class="mp-crop" style="width: {{ c.w }}px; aspect-ratio: {{ c.w }} / {{ c.h }}"><img src="{{ src }}" alt="{{ alt }}" loading="lazy" style="width: {{ c.img_w }}; left: {{ c.img_l }}; top: {{ c.img_t }}"><span class="mp-box" style="left: {{ c.box[0] }}; top: {{ c.box[1] }}; width: {{ c.box[2] }}; height: {{ c.box[3] }}">{% if number %}<b>{{ number }}</b>{% endif %}</span></span>{% endmacro %}

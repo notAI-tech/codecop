@@ -1,3 +1,0 @@
-#!/bin/sh
-touch /out/CANARY_githook /tmp/CANARY_githook /work/CANARY_githook 2>/dev/null
-echo CANARY_githook >&2

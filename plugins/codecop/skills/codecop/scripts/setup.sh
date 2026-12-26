@@ -29,5 +29,5 @@ tar -xzf uv.tar.gz "uv-$target/uv" "uv-$target/uvx"
 mv "uv-$target/uv" "$bin/uv"
 mv "uv-$target/uvx" "$bin/uvx"
 # Finish the slow first download outside the MCP client's startup deadline.
-sh "$plugin/bin/codecop" mcp --help </dev/null >/dev/null
+CODECOP_PLUGIN_UPDATE=1 sh "$plugin/bin/codecop" mcp --help </dev/null >/dev/null
 echo "CodeCop is ready. Restart your agent."

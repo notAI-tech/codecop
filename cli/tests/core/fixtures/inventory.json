@@ -1,0 +1,25 @@
+{
+  "sites": [
+    {
+      "aspect": "ui",
+      "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+      "refs": [
+        {
+          "line": 18,
+          "path": "shop/cart.py",
+          "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+          "type": "Ref",
+          "v": 1
+        }
+      ],
+      "sources": [
+        "route"
+      ],
+      "type": "Site",
+      "v": 1
+    }
+  ],
+  "skipped": [],
+  "type": "Inventory",
+  "v": 1
+}

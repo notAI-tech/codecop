@@ -1,0 +1,188 @@
+{% extends "layout.html" %}
+{% import "_m.html" as m with context %}
+{# Out of the menu: reached from the Product map, which the menu shows as the current entry. #}
+{% set section = 'map' %}
+{% set crumb = 'Behaviour changes' %}
+{% set base = '/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug %}
+{% set parent = ('Product map', base ~ '/map') %}
+{# Behaviour now is what merged code does today: the date range does not apply, so the top bar says so instead. #}
+{% set range_off = here.get('view') == 'now' %}{% set range_note = ('All dates', 'What merged code does now, whatever the date') %}
+{% block title %}Behaviour changes · {{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/changes.css') }}">{% endblock %}
+
+{# One business rule: the after first (how it works now), the before as context, its places and its screenshot. #}
+{% macro rule(r, now=false) %}
+{% set link = base ~ '/r/' ~ r.review.key %}
+{% set mk = r.shot %}
+<li class="ch-rule{{ ' has-shot' if mk }}">
+  <div class="ch-text">
+    <p class="ch-after">{{ r.after }}</p>
+    {% if r.before %}<p class="ch-before"><span class="ch-was">Before</span>{{ r.before }}</p>{% endif %}
+    <div class="ch-facts">
+      {% if now %}{% set pull = r.review.pull %}<span class="ch-pr">{% if many and r.review.repo %}<span class="ch-repo">{{ r.review.repo.split('/')[-1] }}</span>{% endif %}{% if pull.url %}<a class="mono" href="{{ pull.url }}" target="_blank" rel="noopener" title="The pull request, on GitHub">#{{ r.review.pr }}</a>{% else %}<span class="mono">#{{ r.review.pr }}</span>{% endif %} <span class="chip pr-merged">Merged</span>{% if pull.state_at %} <span class="muted" title="{{ pull.state_at|when }}">{{ pull.state_at|ago }}</span>{% endif %}</span>{% endif %}
+      <a class="ch-key" href="{{ here.link(link) }}#rule-{{ r.n }}" title="Behaviour change {{ r.n }} on the review page">{{ r.n }}</a>
+      {% if r.component and not now %}<a class="chip outline" href="{{ here.toggle('part', r.component) }}" title="Only this part">{{ r.component }}</a>{% endif %}
+      {% set after = r.places|selectattr('side', 'equalto', 'after')|list %}
+      {% for p in after[:3] %}{% set label = p.path ~ (':' ~ p.line if p.line else '') %}
+        {% if r.linked %}<a class="ch-place" href="https://github.com/{{ r.review.repo }}/blob/{{ r.review.head }}/{{ p.path }}{{ '#L' ~ p.line if p.line }}" target="_blank" rel="noopener" title="{{ label }}">{{ short(p.path) }}{{ (':' ~ p.line) if p.line }}</a>
+        {% else %}<span class="ch-place" title="{{ label }}">{{ short(p.path) }}{{ (':' ~ p.line) if p.line }}</span>{% endif %}
+      {% endfor %}
+      {% if after|length > 3 %}<span class="ch-place" title="{% for p in after[3:] %}{{ p.path }}{{ (':' ~ p.line) if p.line }}{{ '\n' if not loop.last }}{% endfor %}">+{{ after|length - 3 }} more</span>{% endif %}
+      {% if r.marks and not mk %}<a href="{{ here.link(link) }}#mark-{{ r.marks[0].screen }}-{{ r.marks[0].n }}">On screenshot {{ r.marks[0].screen }}</a>{% endif %}
+    </div>
+  </div>
+  {% if mk %}
+  <a class="ch-thumb" href="{{ here.link(link) }}#mark-{{ mk.screen }}-{{ mk.n }}" title="Open screenshot {{ mk.screen }}, mark {{ mk.n }} on the review page">
+    <span class="ch-frame"><img src="{{ base }}/files/{{ mk.image }}" alt="{{ mk.shows or ('Screenshot ' ~ mk.screen) }}" style="width: {{ mk.crop.img_w }}; left: {{ mk.crop.img_l }}; top: {{ mk.crop.img_t }}">
+      <span class="ch-box" style="left: {{ mk.crop.box[0] }}; top: {{ mk.crop.box[1] }}; width: {{ mk.crop.box[2] }}; height: {{ mk.crop.box[3] }}"><span>{{ mk.n }}</span></span></span>
+    <span class="ch-cap">{{ mk.says or mk.shows or ('Screenshot ' ~ mk.screen) }}{% if r.marks|length > 1 %} <span class="muted">· {{ r.marks|length - 1 }} more mark{{ 's' if r.marks|length > 2 }}</span>{% endif %}</span>
+  </a>
+  {% endif %}
+</li>
+{% endmacro %}
+
+{# A breakdown row: a filter link, its count, and a bar of how many of its rules show on a screen. #}
+{% macro brow(label, name, value, b, top, mono=false, title='', repo='') %}
+<li><a class="ch-brow{{ ' on' if here.get(name) == value }}" href="{{ here.toggle(name, value) }}#feed" {% if title %}title="{{ title }}"{% endif %}>
+  {% if repo %}<span class="ch-blabel"><span class="ch-brepo">{{ repo }}</span><span class="ch-bpath{{ ' mono' if mono }}">{{ label }}</span></span>
+  {% else %}<span class="ch-blabel{{ ' mono' if mono }}">{{ label }}</span>{% endif %}<span class="num">{{ b.count }}</span>
+  <span class="ch-bbar" aria-hidden="true"><span class="seg-onscreen" style="width: {{ '%.2f'|format(b.shown / (top or 1) * 100) }}%"></span><span class="seg-plain" style="width: {{ '%.2f'|format((b.count - b.shown) / (top or 1) * 100) }}%"></span></span>
+</a></li>
+{% endmacro %}
+
+{% block content %}
+<div class="page-head"><div><h1>Behaviour changes</h1>
+  <p class="meta"><span>{{ 'Every merged pull request, whatever its date' if now_view else period.label }}</span><span><a href="{{ base }}/map">See them on the map</a></span></p></div></div>
+
+{% if not total %}
+<section class="panel">{{ ui.empty('No behaviour changes yet', 'For each behaviour a change alters, the coding agent writes how it worked before and after.') }}</section>
+{% else %}
+
+<nav class="ch-views" aria-label="View">
+  <a href="{{ here.link(view=None) }}" {% if not now_view %}aria-current="true"{% endif %}>Reviewed changes</a>
+  <a href="{{ here.link(view='now', q=None, review=None, area=None, part=None, screens=None, open=None) }}" {% if now_view %}aria-current="true"{% endif %}>Behaviour now</a>
+</nav>
+
+{% if now_view %}
+{% set n_now = now|map(attribute='rules')|map('length')|sum %}
+<p class="ch-headline">{% if n_now %}<b class="num">{{ n_now }}</b> behaviour change{{ 's' if n_now != 1 }} from {{ now_prs }} merged pull request{{ 's' if now_prs != 1 }}.{% else %}Nothing merged yet.{% endif %}</p>
+{% if not now %}
+<section class="panel">{{ ui.empty('Nothing merged yet', 'Behaviour changes appear here when their pull request merges.') }}</section>
+{% else %}
+<section class="panel" id="now">
+  {{ ui.head('Behaviour now', '', 'What merged code does now. Newest first: if two disagree, the upper one is newer.') }}
+  <div class="body ch-now">
+  {% for g in now %}
+  <h3 class="ch-part" id="part-{{ loop.index }}">{% if g.named %}<span>{{ g.part }}</span><span class="num muted">{{ g.rules|length }}</span>{% else %}<span class="muted">{{ g.rules|length }} with no part named</span>{% endif %}</h3>
+  <ol class="ch-rules">{% for r in g.rules %}{{ rule(r, true) }}{% endfor %}</ol>
+  {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% else %}
+
+<p class="ch-headline">{% if inside %}<b class="num">{{ inside|length }}</b> behaviour change{{ 's' if inside|length != 1 }} in {{ reviewed }} review{{ 's' if reviewed != 1 }}.{% else %}No behaviour changes in this period. <a href="{{ here.link(range='all') }}">See all time</a>{% endif %}</p>
+{% if inside and tiles.open.value == tiles.rules.value %}<p class="ch-sub muted">None is final yet: every review here still has open problems.</p>{% endif %}
+
+<div class="tiles ch-tiles">
+  {{ ui.tile('Behaviour changes', tiles.rules.value, '#feed', tiles.rules.spark if tiles.rules.value else '', tiles.rules.change, '', 'Before and after, as the coding agent wrote them.') }}
+  {{ ui.tile('Reviews that changed behaviour', tiles.reviews.value, '#by-review', '', tiles.reviews.change, '', 'Reviews in this period with at least one behaviour change.') }}
+  {% if screens %}{{ ui.tile('Shown on a screen', tiles.shown.value, here.link(screens='1') ~ '#feed', tiles.shown.spark if tiles.shown.value else '', tiles.shown.change, '', 'A screenshot mark points at it.', (((tiles.shown.value / inside|length * 100)|round|int) ~ '% of them') if inside else '') }}{% endif %}
+  {% if tiles.open.value != tiles.rules.value %}{{ ui.tile('In reviews with open problems', tiles.open.value, here.link(open='1') ~ '#feed', '', none, 's-open' if tiles.open.value else '', 'Its review still has open problems, so it may change again.') }}{% endif %}
+</div>
+
+
+
+{% if inside %}
+<div class="ch-layout">
+<section class="panel" id="feed">
+  {{ ui.head('Behaviour changes') }}
+  <div class="toolbar">
+    <div class="filter" role="group" aria-label="Show">
+      {% if screens %}<a class="fchip" href="{{ here.toggle('screens', '1') }}#feed" {% if here.get('screens') %}aria-current="true"{% endif %}>Shown on a screen<span class="fcount">{{ tiles.shown.value }}</span></a>{% endif %}
+      <a class="fchip" href="{{ here.toggle('open', '1') }}#feed" {% if here.get('open') %}aria-current="true"{% endif %}>In reviews with open problems<span class="fcount">{{ tiles.open.value }}</span></a>
+    </div>
+    {{ ui.search(here, 'Search behaviour changes') }}
+  </div>
+  {% if here.get('review') or here.get('area') or here.get('part') %}
+  <div class="toolbar sub ch-active">
+    <span class="muted">Only</span>
+    {% if chosen %}<a class="fchip" aria-current="true" href="{{ here.link(review=None) }}#feed" title="Remove this filter">{{ m.review_name(chosen, many)|truncate(60) }} {{ ui.icon('x') }}</a>{% endif %}
+    {% if here.get('area') %}<a class="fchip" aria-current="true" href="{{ here.link(area=None) }}#feed" title="Remove this filter"><span class="mono">{{ here.get('area') }}</span> {{ ui.icon('x') }}</a>{% endif %}
+    {% if here.get('part') %}<a class="fchip" aria-current="true" href="{{ here.link(part=None) }}#feed" title="Remove this filter">{{ 'Part not given' if here.get('part') == 'none' else here.get('part') }} {{ ui.icon('x') }}</a>{% endif %}
+  </div>
+  {% endif %}
+  {% if listed|length != inside|length %}<p class="ch-count">{{ listed|length }} of {{ inside|length }} · <a href="{{ here.link(q=None, review=None, area=None, part=None, screens=None, open=None) }}#feed">Clear filters</a></p>{% endif %}
+
+  {% for d in days %}
+  <h3 class="ch-day"><span>{{ d.day.strftime('%A') }} {{ d.day.day }} {{ d.day.strftime('%b') }}</span><span class="muted">{{ d.count }} change{{ 's' if d.count != 1 }}</span></h3>
+  {% for e in d.reviews %}
+  {% set rev = e.review %}
+  {% set link = base ~ '/r/' ~ rev.key %}
+  <article class="ch-rev">
+    <header class="ch-revhead">
+      <a class="ch-revname" href="{{ here.link(link) }}#behaviour">{% if many and rev.repo %}<span class="ch-repo">{{ rev.repo.split('/')[-1] }}</span> {% endif %}{% if rev.pr %}<span class="ch-prno">#{{ rev.pr }}</span> {% endif %}{{ rev.title or rev.branch or (rev.files|length ~ ' changed files') }}</a>
+      <span class="ch-revfacts">
+        {% set merged_open = rev.pr_state == 'merged' and rev.states.open %}
+        {% if rev.pr_state and not merged_open %}<span class="chip pr-{{ rev.pr_state }}">{{ v.PR_STATES[rev.pr_state] }}</span>{% elif rev.pr and not rev.pr_state %}<span class="chip outline" title="CodeCop has not recorded this pull request's state">{{ v.PR_UNKNOWN }}</span>{% elif not rev.pr %}{{ m.no_pr(rev) }}{% endif %}
+        {% if rev.states.open %}<a class="chip {{ 'ch-warn' if merged_open else 's-open' }}" href="{{ here.link(base ~ '/findings', review=rev.key, state='open') }}" title="Problems still open in the latest round">{{ ('Merged with ' if merged_open else '') ~ rev.states.open ~ ' open problem' ~ ('s' if rev.states.open != 1 else '') }}</a>{% endif %}
+        {% if rev.states.fixed %}<a class="ch-fixed" href="{{ here.link(base ~ '/findings', review=rev.key, state='fixed') }}">{{ v.fixed_words(rev.findings) }}</a>{% endif %}
+        {% if not rev.states.open and not rev.states.fixed %}<span class="muted">no new problems{% if rev.states.pre_existing %} · {{ rev.states.pre_existing }} already in the code{% endif %}</span>{% endif %}
+        <span class="muted" title="{{ rev.at|when }}">reviewed {{ rev.at|ago }}</span>
+        {% if rev.rules_round and rev.rules_round != rev.rounds[-1].number %}<span class="muted small" title="Later rounds sent no behaviour changes">from round {{ rev.rules_round }} of {{ rev.rounds[-1].number }}</span>{% endif %}
+      </span>
+    </header>
+    {% set opened = rev.findings|selectattr('state', 'equalto', 'open')|list %}
+    {% if opened %}<details class="ch-open"><summary>{{ opened|length }} problem{{ 's' if opened|length != 1 }} still open in this review</summary>
+      <ul>{% for f in opened %}<li>{% if f.impact %}<span class="chip outline">{{ v.words(f.impact, v.IMPACTS) }}</span> {% endif %}{{ f.title }}</li>{% endfor %}</ul>
+      <a href="{{ here.link(base ~ '/findings', review=rev.key, state='open') }}">See them in Problems</a></details>{% endif %}
+    <ol class="ch-rules">{% for r in e.rules[:first] %}{{ rule(r) }}{% endfor %}</ol>
+    {% if e.rules|length > first %}
+    <details class="ch-more"><summary>Show all {{ e.rules|length }}</summary>
+      <ol class="ch-rules">{% for r in e.rules[first:] %}{{ rule(r) }}{% endfor %}</ol></details>
+    {% endif %}
+  </article>
+  {% endfor %}
+  {% else %}
+  {{ ui.empty('Nothing matches', 'Clear a filter or the search to see more.') }}
+  {% endfor %}
+</section>
+
+<aside class="ch-rail">
+  {% if parts %}
+  <section class="panel">
+    {{ ui.head('By part of the product', '', 'Parts as the coding agent named them.') }}
+    {% set top = parts|map(attribute='count')|max %}
+    <ul class="ch-break">{% for b in parts[:6] %}{{ brow(b.key, 'part', b.key, b, top) }}{% endfor %}</ul>
+    {% if parts|length > 6 %}<details class="ch-bmore"><summary>{{ parts|length - 6 }} more part{{ 's' if parts|length - 6 != 1 }}</summary>
+      <ul class="ch-break">{% for b in parts[6:] %}{{ brow(b.key, 'part', b.key, b, top) }}{% endfor %}</ul></details>{% endif %}
+    {% if unparted %}<p class="ch-unparted muted small"><a class="plain" href="{{ here.toggle('part', 'none') }}#feed">{{ unparted }} with no part named</a></p>{% endif %}
+  </section>
+  {% endif %}
+  <section class="panel">
+    {{ ui.head('By area of the code', '', 'A change touching two folders is counted in both.') }}
+    {% set top = areas|map(attribute='count')|max %}
+    {# Several repositories: the repository on its own line, so a long folder never cuts it off. #}
+    {% macro arow(b, top) %}{% set repo, sep, path = b.key.partition(': ') if many and ': ' in b.key else ('', '', b.key) %}{{ brow(path, 'area', b.key, b, top, path != root, b.key, repo) }}{% endmacro %}
+    <ul class="ch-break">{% for b in areas[:8] %}{{ arow(b, top) }}{% endfor %}</ul>
+    {% if areas|length > 8 %}<details class="ch-bmore"><summary>{{ areas|length - 8 }} more area{{ 's' if areas|length - 8 != 1 }}</summary>
+      <ul class="ch-break">{% for b in areas[8:] %}{{ arow(b, top) }}{% endfor %}</ul></details>{% endif %}
+    {% if screens %}<p class="ch-legend legend"><span><i class="seg-onscreen"></i>Shown on a screen</span><span><i class="seg-plain"></i>No screenshot</span></p>{% endif %}
+  </section>
+  <section class="panel" id="by-review">
+    {{ ui.head('By review') }}
+    {% set top = by_review|map(attribute='count')|max %}
+    <ul class="ch-break">{% for b in by_review %}{{ brow(m.review_name(b.review, many)|trim, 'review', b.key, b, top, false, m.review_name(b.review, many)|trim) }}{% endfor %}</ul>
+  </section>
+</aside>
+</div>
+{% if not few %}<section class="panel">
+  {{ ui.head('Over time') }}
+  <div class="body">{{ ui.bars(graph, 'Behaviour changes over ' ~ period.label|lower) }}</div>
+</section>{% endif %}
+{% else %}
+<section class="panel">{{ ui.empty('No behaviour changes in this period', (total ~ ' from earlier reviews outside it.')) }}<p class="more"><a href="{{ here.link(range='all') }}">Show all time</a></p></section>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

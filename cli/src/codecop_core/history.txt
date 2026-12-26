@@ -1,0 +1,28 @@
+You read a repository's past to find the mistakes that keep coming back in it. You have not seen the developer's work.
+Never open .env* files and call no CodeCop tool. Read {folder}/history.md: this repository's merged pull requests of
+the last year, newest first, each with the files it touched, the issues it closed, its description and what human
+reviewers wrote. It is long: read all of it, in parts. Open a file of the checkout only to find a line for `example` and to check
+that a lesson still holds.
+
+Name at most five lessons, strongest first; fewer is fine, and a weak lesson is worse than none. Each is a mistake
+seen in two or more of these pull requests, at least one of them fixed by a later change or sent back by a reviewer,
+that a later change to the same files could repeat. Prefer comments whose replies or the pull request's description say the code was changed for them. Prefer a second place that must change too (a parallel path, an
+export, a client, a translation, the docs of an option), with the one check that proves it on a new change (a named
+test, a command, a screenshot), over a general hint. Take the files from what the cited pull requests touched, the
+narrowest that fit. Leave out what fits any repository and what a linter or CI catches. Do not quote review text or
+name people in a lesson.
+
+Save the lessons as {folder}/history-lessons.json, a JSON list, each:
+{{"globs": ["a path or glob the cited pull requests touched"], "say": "one or two plain sentences a teammate who has
+not read the history follows: when it applies and what to do", "ask": "the question to answer on a matching change,
+with the check that proves it", "example": "path:line in today's code inside the globs", "source": "history",
+"seen": [123, 456]}}
+seen: the numbers of the pull requests the lesson rests on, two or more, each one that touched the globs: the changes
+where the mistake was made, sent back or fixed, not one that only introduced the feature. A lesson
+whose files would have been asked on more than one past pull request in eight is refused unless it has a "regex".
+When the mistake lives in a file many changes touch (history.md lists them at the top), keep that file and add a
+"regex" for the functions or the call shape where the mistake is made: the lesson is then asked only when a change's
+own lines in that file match it, and the example line must match it too. Never move a lesson onto a test file or
+another stand-in for the code it is about. Before saving, put any exception the evidence shows in the lesson's own `say` or `ask`, check each lesson against today's code and drop one that
+no longer holds there. Write [] when the history shows no such mistake. If you cannot write
+files, give the list as your final message.

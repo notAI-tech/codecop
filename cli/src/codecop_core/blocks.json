@@ -1,0 +1,36 @@
+{
+  "start": "Fresh agents. Start, from the checkout and while you review, only the looks this change gives a reason for; give\neach only its brief as the whole prompt, never your context:\n{looks}\n{saw}\nA change of documentation or tests alone, a rename, or a small fix inside one function usually needs none of these.\nIn note `skipped`, name each look you did not start and why, in a few words: {{\"security\": \"no route or input touched\"}},\nbefore you start the second look: it judges each choice.",
+  "declines": "If your own rules do not let you run the security look, begin its why with `declined`.",
+  "smaller": "Could be smaller (answer each)\n{}\nAnswer each id in `answers`. If a long file grew, move what this change adds or needs into its own file when it\ncan stand alone. Rerun affected tests and name the new file, or say in one sentence why the code stays.\nReuse an existing definition or explain how they differ. Delete comments that repeat the code and say how many\nyou kept and why. Leave the rest of a long file for a separate change. A small fix stays small.",
+  "looks": {
+    "missing": "it adds or alters something other places must follow (an option, a field, a rule or a\n  format that other callers, lists, clients or documents use).",
+    "rules": "it changes what the product does for a user. When you skip it, send the rules yourself in\n  note `changes`.",
+    "breaks": "it touches stored data, work done per request or per item, locks, retries, calls to other\n  services, background work or start-up.",
+    "security": "it touches a way in or what someone may see or do (a route, a command, a permission, a\n  token, a file path, input from outside)."
+  },
+  "carried": "The looks that answered last round, and your answers to their points, carry over (copies in your folder); so do\nthe looks you skipped, with your reasons, and the screens look while you send the same screenshots. Start one\nagain, or one you skipped, from the checkout, when a fix added behaviour it never read (a new rule, query, way in\nor screen) or the second look names it; new tests or helpers are no reason. Give each only its brief, never your\ncontext.",
+  "decisions_carried": "The decisions look and your answers to its points carry over too: no developer message was recorded since it ran.",
+  "delta": "Since review {prev}, these files changed: {files}. The second look reads only them (brief.md); your answers,\nproofs and test runs from review {prev} stand for the files that did not change. Start review.md from\nreview-before.md and change only what the edits change. Rerun the tests that exercise the changed files and\nretest each F id; rerun a full suite only when code other than tests changed since its last full run.\n",
+  "same": "CodeCop review {id}: the same content as review {prev}, now at {head}; only the commit changed. That round's\nrecord carries over to this version. Call preview_pr.",
+  "L": "Learned in earlier reviews of this project. Give each a line in `answers`:",
+  "DREP": "CodeCop's patterns noticed these. The list is not complete; give each a line too, or say why it is not one:",
+  "F": "Found in the last review of this work. Retest each on the current code and give it a line in `answers`: repaired,\nstill there, or a mistake, with what shows it. It is repaired when a user now gets a right result, also when that is\nnot the fix you suggested. In `findings`, give it that state (open, fixed or mistake) and `from` its F id.",
+  "settled": "Settled in the last review, kept as they are; list one again only to change it, with its id in `from`:\n- {}",
+  "moved": "The base moved since the last review (main merged or rebased). Name in `from` the ids whose work is still in this\nchange; the others are not kept:\n- {}",
+  "ask": {
+    "model call": "Model call: which model, how many calls and tokens one request makes at real scale and what that costs, and whether the calls can be batched or cached; proof: a run that logs the counts.",
+    "background work": "Background work: what happens when it runs twice, fails halfway or overlaps a run of itself; proof: a run that does each.",
+    "outbound call": "Outbound call: its timeout and retries, and what the caller sees when the other side is slow or fails; proof: a run against a slow or failing stand-in.",
+    "migration": "Migration: how long it runs and which locks it holds at the real table size, and how to undo it; proof: a timed run on that many rows.",
+    "permission": "Permission: who is allowed; proof: a test or request as someone who is not, and its response.",
+    "validation or parsing": "Validation or parsing: the worst input from outside (empty, huge, malformed, hostile) and what it does; proof: a run with it.",
+    "route": "Route: who can reach it and what guards it; proof: a request signed out or as another user or tenant, and its response.",
+    "screen": "Screen: what the user sees in each state the change alters (empty, failed, many items); proof: screenshots in proofs/, listed in screens.md."
+  },
+  "heard": "If the developer's request, or something they decided, is missing from messages.md in your folder (typed\n   before CodeCop was installed or before a restart, or there is no messages.md), first add it there word for\n   word, at the end, under the heading `## From my conversation, not recorded by CodeCop`. ",
+  "decided": "   `decisions` and `assumptions`, once: the lists that end decisions-look.md as your answers to its U points correct\n   them, plus choices of your own the change does not show. decisions: {decision, said, state, where, missing}: the\n   decision in your plain words, the developer's words (quote them only here), followed, partly, not_followed or\n   not_about, path:line and what is missing. assumptions: {assumption, where}, in your plain words, most important first.\n",
+  "decisions_choice": ", and the decisions look when the developer decided things beyond the opening request\n   (else name it in `skipped`, and still send the asks of the developer's opening request in `decisions`, on\n   your word).",
+  "wrap": "Round {n} of this work: fix only what your own earlier fixes broke. Record every other point as a finding\nwith state open, which the pull request shows, and go to preview_pr.",
+  "second_skip": "In this later round a new second look is worth it when a fix changed behaviour; after an edit to\n   documentation, tests or comments alone you may skip it: name it in note `skipped`\n   ({\"second_look\": \"why\"}). The choice and its reason show in the pull request.",
+  "skipped_brief": "The author chose not to start these looks, for these reasons:"
+}

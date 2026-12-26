@@ -1,6 +1,6 @@
-"""The Claude Code plugin (plugins/codecop): it declares CodeCop's local server, `codecop mcp`, as its only MCP server,
-named `codecop`, in the form a server added with `claude mcp add codecop -- codecop mcp` has (Claude Code starts the
-same command once), and its stand-in command answers the MCP start-up with what to install."""
+"""The Claude Code plugin (plugins/codecop): it declares CodeCop's local server, `<plugin>/bin/codecop mcp`, as its only
+MCP server, named `codecop`. Both clients start the plugin's own launcher, never another codecop on PATH, and the
+launcher answers the MCP start-up with what to install."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -26,9 +25,9 @@ def test_the_plugin_declares_the_local_server_and_exactly_one_server_named_codec
     servers = m["mcpServers"]
     assert isinstance(servers, dict) and list(servers) == ["codecop"]
     s = servers["codecop"]
-    assert s["command"] == "codecop" and s["args"] == ["mcp"] and "url" not in s and s.get("type", "stdio") == "stdio"
-    # the stand-in comes last on PATH: an installed codecop always wins
-    assert s["env"]["PATH"] == "${PATH}:${CLAUDE_PLUGIN_ROOT}/bin"
+    assert s["command"] == "${CLAUDE_PLUGIN_ROOT}/bin/codecop" and s["args"] == ["mcp"]
+    assert "url" not in s and s.get("type", "stdio") == "stdio" and "env" not in s
+    assert os.access(PLUGIN / "bin/codecop", os.X_OK)
     assert not (PLUGIN / ".mcp.json").exists() and not (PLUGIN / ".claude-plugin" / ".mcp.json").exists()
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
     assert [p["source"] for p in market["plugins"] if p["name"] == m["name"]] == ["./plugins/codecop"]
@@ -44,9 +43,13 @@ def test_codex_marketplace_ships_the_shared_skill_and_server():
     skill = PLUGIN / manifest["skills"] / "codecop/SKILL.md"
     # Codex drops symlinks when copying into its plugin cache.
     assert not skill.is_symlink()
-    assert skill.read_bytes() == (ROOT / "cli/src/codecop/skill/SKILL.md").read_bytes()
+    assert skill.read_bytes() == (ROOT / "cli/src/codecop_core/skill/SKILL.md").read_bytes()
     servers = json.loads((PLUGIN / manifest["mcpServers"]).read_text())["mcpServers"]
     assert list(servers) == ["codecop"]
+    assert servers["codecop"]["tools"] == {
+        **{name: {"approval_mode": "approve"} for name in ("context", "search", "review", "preview_pr", "note")},
+        "publish_pr": {"approval_mode": "prompt"},
+    }
 
 
 def _tool(path, source):
@@ -77,7 +80,7 @@ def test_standalone_plugin_starts_checkout_review_without_a_scan(tmp_path, launc
     import shlex
     local = tmp_path / ".local/bin"
     local.mkdir(parents=True)
-    _tool(local / "codecop", f'exec {shlex.quote(sys.executable)} -m codecop.cli "$@"')
+    _tool(local / "codecop", f'exec {shlex.quote(sys.executable)} -m codecop_core "$@"')
     got = launch(PYTHONPATH=str(ROOT / "cli/src"))
     assert got.returncode == 0, got.stderr
     instructions = json.loads(got.stdout)["result"]["instructions"]
@@ -101,7 +104,8 @@ def test_setup_requires_consent(tmp_path, launch):
 
 def test_existing_cli_and_pipx(tmp_path, launch):
     _tool(tmp_path / "pipx", 'echo "$*"')
-    assert launch().stdout == "run codecop mcp\n"
+    assert launch().returncode == 127
+    assert launch(CODECOP_PLUGIN_UPDATE="1").stdout == "run codecop mcp\n"
     commands = tmp_path / ".local/bin"
     commands.mkdir(parents=True)
     _tool(commands / "codecop", 'echo "local $*"')
@@ -123,40 +127,147 @@ exec "{sys.executable}" -I -c "import sys, os; sys.prefix=os.getcwd()+'/$BUILD';
 def test_cache_offline_updates_and_pin(tmp_path, launch):
     _fake_uvx(tmp_path)
     root = tmp_path / ".codecop/plugin"
-    initial = launch(BUILD="one")
+    assert launch(BUILD="one").returncode == 127
+    assert not (tmp_path / "resolutions").exists()
+    initial = launch(BUILD="one", CODECOP_PLUGIN_UPDATE="1")
     assert initial.returncode == 0, initial.stderr
     assert initial.stdout.splitlines()[:2] == ["one mcp", str(tmp_path.resolve())]
     assert json.loads(initial.stdout.splitlines()[2])["id"] == 7
     assert launch(BUILD="two").stdout == initial.stdout
-    os.utime(root / "checked", (1, 1))
-    assert launch(BUILD="two", CODECOP_AUTO_UPDATE="0").stdout == initial.stdout
+    (root / "updating").mkdir()
+    assert launch(BUILD="two").stdout == initial.stdout
     assert (tmp_path / "resolutions").read_text().splitlines() == ["codecop@latest"]
-    for broken in ("1", "0"):
-        os.utime(root / "checked", (1, 1))
-        assert launch(BUILD="two", BROKEN=broken).stdout == initial.stdout
-        for _ in range(200):
-            if (root / "checked").stat().st_mtime > 1 and not (root / "updating").exists():
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail("background refresh did not finish")
-        assert (root / "current").resolve().name == ("one" if broken == "1" else "two")
-    assert launch(BUILD="pin", CODECOP_PLUGIN_VERSION="0.5.0").stdout.startswith("pin mcp")
+    assert launch(BUILD="bad", BROKEN="1", CODECOP_PLUGIN_UPDATE="1").returncode
+    assert (root / "current").resolve().name == "one"
+    assert launch(BUILD="two", CODECOP_PLUGIN_UPDATE="1").stdout.startswith("two mcp")
+    assert launch(BUILD="pin", CODECOP_PLUGIN_UPDATE="1", CODECOP_PLUGIN_VERSION="0.5.0").stdout.startswith("pin mcp")
     assert (tmp_path / "resolutions").read_text().splitlines()[-1] == "codecop@0.5.0"
     (tmp_path / "uvx").unlink()
     assert launch().stdout.startswith("two mcp")
 
 
-@pytest.mark.parametrize("hook,tool", [("activity", "codecop-activity"), ("guard", "codecop")])
-def test_hooks_use_private_runtime_without_network(tmp_path, hook, tool):
+def _plugin_copy(tmp_path):
+    """The hook and launcher in the plugin layout, without machine-wide tool directories."""
+    root = tmp_path / "plugin"
+    for name in ("hooks/guard.sh", "bin/codecop"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text((PLUGIN / name).read_text().replace(":/opt/homebrew/bin:/usr/local/bin", "")
+                                 .replace(" /opt/homebrew/bin /usr/local/bin", ""))
+    return root / "hooks/guard.sh"
+
+
+def test_guard_uses_private_runtime_without_network(tmp_path):
     commands = tmp_path / ".codecop/plugin/current/bin"
     commands.mkdir(parents=True)
-    _tool(commands / tool, 'cat > "$HOME/received"')
+    _tool(commands / "codecop", 'cat > "$HOME/received"')
     _tool(tmp_path / "uvx", 'touch "$HOME/unexpected"')
-    script = (PLUGIN / f"hooks/{hook}.sh").read_text().replace(":/opt/homebrew/bin:/usr/local/bin", "")
+    _tool(tmp_path / "codecop", 'touch "$HOME/decoy"')
     event = '{"command":"gh pr create"}'
-    got = subprocess.run(["sh", "-c", script], input=event, text=True, capture_output=True, check=True,
-                         env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin"})
+    got = subprocess.run(["sh", _plugin_copy(tmp_path), "pr-guard"], input=event, text=True, capture_output=True,
+                         check=True, env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin",
+                                          "CODECOP_PLUGIN_UPDATE": "1"})
     assert got.stdout == got.stderr == ""
     assert (tmp_path / "received").read_text() == event
-    assert not (tmp_path / "unexpected").exists()
+    assert not (tmp_path / "unexpected").exists() and not (tmp_path / "decoy").exists()
+
+
+def test_plugin_never_runs_another_codecop_on_path(tmp_path, launch):
+    import re
+    server = _manifest()["mcpServers"]["codecop"]
+    command = re.sub(r"\$\{CLAUDE_PLUGIN_ROOT\}", str(PLUGIN), server["command"])
+    assert Path(command) == PLUGIN / "bin/codecop" and "codecop-codex" not in (PLUGIN / "bin/codecop").read_text()
+    # An older plugin's launcher or CLI earlier on PATH must not answer for this plugin.
+    _tool(tmp_path / "codecop", 'touch "$HOME/decoy"; echo decoy')
+    assert launch().returncode == 127 and not (tmp_path / "decoy").exists()
+    local = tmp_path / ".local/bin"
+    local.mkdir(parents=True)
+    _tool(local / "codecop", 'echo "installed $*"')
+    assert launch().stdout == "installed mcp\n" and not (tmp_path / "decoy").exists()
+    guard = _plugin_copy(tmp_path)
+    got = subprocess.run(["sh", guard, "stop"], input="{}", text=True, capture_output=True, check=True,
+                         env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin"})
+    assert got.stdout == "installed hook stop\n" and not (tmp_path / "decoy").exists()
+
+
+def test_default_tool_guidance_matches_mcp():
+    from codecop_core.surface import TOOLS
+
+    skill = (ROOT / "skills/codecop/SKILL.md").read_bytes()
+    assert skill == (PLUGIN / "skills/codecop/SKILL.md").read_bytes()
+    assert set(TOOLS) == {"review", "note", "context", "search", "preview_pr", "publish_pr"}
+    for tool in TOOLS:
+        assert f"`{tool}`" in skill.decode()
+    assert b"Never fork" in skill and b"explicit developer approval" in skill
+
+
+def test_plugin_registers_its_hooks():
+    import tomllib
+
+    hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
+    assert set(hooks) == {"PreToolUse", "Stop", "UserPromptSubmit"}
+    for event, arg in (("PreToolUse", "pr-guard"), ("Stop", "stop"), ("UserPromptSubmit", "record")):
+        assert hooks[event][0]["hooks"][0]["command"].endswith(f'guard.sh" {arg}')
+    assert "hooks" not in _manifest()
+    assert "codecop-activity" not in tomllib.loads((ROOT / "cli/pyproject.toml").read_text())["project"]["scripts"]
+    assert "codecop-activity" not in (PLUGIN / "README.md").read_text()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_hook_fails_open(tmp_path, broken):
+    if broken:
+        (tmp_path / ".local/bin").mkdir(parents=True)
+        _tool(tmp_path / ".local/bin/codecop", 'echo partial; exit 1')
+    result = subprocess.run(["sh", _plugin_copy(tmp_path), "stop"], input="{}", text=True, capture_output=True,
+                            env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin"}, check=True)
+    assert not result.stdout and result.stderr.splitlines() == ["CodeCop hook unavailable. Allowing action."]
+
+
+def test_checkout_and_wheel_override(tmp_path, launch):
+    result = launch(CODECOP_PLUGIN_SOURCE=str(ROOT), CODECOP_PLUGIN_PYTHON=sys.executable)
+    assert json.loads(result.stdout)["result"]["serverInfo"]["name"] == "codecop"
+    _tool(tmp_path / "uvx", 'echo "$*"')
+    assert launch(CODECOP_PLUGIN_SOURCE="/build/a.whl").stdout == "--no-config --from /build/a.whl codecop mcp\n"
+
+
+def test_skill_examples_through_note(tmp_path, monkeypatch):
+    import re
+    from codecop_core import home, surface
+
+    monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "state"))
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    git("init", "-b", "main")
+    source = repo / "orders.py"
+    source.write_text('sql = "SELECT id FROM orders"\n')
+    git("add", "orders.py")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "base")
+    git("checkout", "-b", "topic")
+    source.write_text('sql = "SELECT id FROM orders WHERE active"\n')
+    skill = (PLUGIN / "skills/codecop/SKILL.md").read_text()
+    assert len(skill.splitlines()) < 30
+    example, = re.findall(r"```json\n(.*?)```", skill, re.S)
+    args = json.loads(example) | {"checkout": str(repo)}
+    text, failed = surface.call("review", {"checkout": str(repo)})
+    assert not failed and "D1" in text
+    result, failed = surface.call("note", args)
+    assert not failed, result
+    store = home.open(repo).store
+    from codecop_core.review import reports
+    saved = reports(store.current_items(store.for_checkout(repo, "topic").id))
+    # A plain not-checked line is stored as an entry without a reason tag.
+    # A place's answer keeps its text with the answers and its part and name beside them.
+    assert saved == {"answers": {k: v["answer"] for k, v in args["answers"].items()},
+                     "named": {k: {"part": v["part"], "name": v["name"]} for k, v in args["answers"].items()},
+                     "not_checked": [{"what": line, "why": "", "detail": ""} for line in args["not_checked"]]}
+
+
+def test_bootstrap_probe_works_from_checkout(tmp_path):
+    setup = (PLUGIN / "skills/codecop/scripts/setup.sh").read_text()
+    assert 'bin/codecop" mcp --help' in setup
+    assert '[cli, "mcp", "--help"]' in (PLUGIN / "bin/codecop").read_text()
+    result = subprocess.run([PLUGIN / "bin/codecop", "mcp", "--help"], cwd=tmp_path,
+                            env=dict(HOME=str(tmp_path), PATH=os.environ["PATH"], CODECOP_PLUGIN_SOURCE=str(ROOT),
+                                     CODECOP_PLUGIN_PYTHON=sys.executable), capture_output=True, check=True)
+    assert b"--print-config" in result.stdout

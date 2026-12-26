@@ -1,12 +1,12 @@
 {
   "name": "codecop",
-  "description": "CodeCop for coding agents: the MCP server and the skill that says when and how to use it.",
+  "description": "Your agent answers review questions with proof and gets a fresh second look. Pull requests show findings, changes, evidence and gaps. Team lessons return on the next change.",
   "owner": { "name": "CodeCop" },
   "plugins": [
     {
       "name": "codecop",
       "source": "./plugins/codecop",
-      "description": "Review changes as you build, check fixes and prepare GitHub pull requests with evidence."
+      "description": "Your agent answers review questions with proof and gets a fresh second look. Pull requests show findings, changes, evidence and gaps. Team lessons return on the next change."
     }
   ]
 }

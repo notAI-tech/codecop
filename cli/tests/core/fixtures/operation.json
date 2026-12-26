@@ -1,0 +1,8 @@
+{
+  "aliases": [
+    "cart.delete"
+  ],
+  "name": "cart.remove",
+  "type": "Operation",
+  "v": 1
+}

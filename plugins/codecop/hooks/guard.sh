@@ -1,19 +1,17 @@
 #!/bin/sh
-# Both clients supply CLAUDE_PLUGIN_ROOT. Leave unrelated calls out of the CLI
-# entirely, and never download software or print the shell input on failure.
-event=$(cat) || exit 0
-case "$event" in *gh*pr*create*) ;; *) exit 0 ;; esac
-PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
-export PATH
-managed="$HOME/.codecop/plugin/${CODECOP_PLUGIN_VERSION:+pins/$CODECOP_PLUGIN_VERSION/}current/bin/codecop"
-if command -v codecop >/dev/null; then
-  set -- codecop pr guard
-elif [ -x "$managed" ]; then
-  set -- "$managed" pr guard
-elif command -v uvx >/dev/null; then
-  set -- uvx --offline codecop pr guard
-else
+# Never install from a hook or echo the event on failure.
+allow() { echo "CodeCop hook unavailable. Allowing action." >&2; exit 0; }
+kind=${1:-pr-guard}
+if [ "$kind" = record ]; then
+  # The developer's message, kept on this machine; then, only when it names code CodeCop knows, that code for the
+  # agent. Never blocks, never fails the prompt.
+  CODECOP_PLUGIN_UPDATE=0 sh "$(dirname "$0")/../bin/codecop" hook record 2>/dev/null || :
   exit 0
 fi
-answer=$(printf '%s' "$event" | "$@" 2>/dev/null) || exit 0
+event=$(cat) || allow
+if [ "$kind" = pr-guard ]; then
+  case "$event" in *gh*pr*create*|*gh*pr*edit*|*gh*api*) ;; *) exit 0 ;; esac
+fi
+# Always the plugin's own launcher, never another codecop on PATH. It never downloads unless asked to update.
+answer=$(printf '%s' "$event" | CODECOP_PLUGIN_UPDATE=0 sh "$(dirname "$0")/../bin/codecop" hook "$kind" 2>/dev/null) || allow
 [ -z "$answer" ] || printf '%s\n' "$answer"

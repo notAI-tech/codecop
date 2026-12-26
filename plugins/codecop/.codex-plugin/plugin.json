@@ -1,7 +1,7 @@
 {
   "name": "codecop",
-  "version": "0.6.3",
-  "description": "Review changes as you build and prepare GitHub pull requests with evidence.",
+  "version": "0.7.0",
+  "description": "Your agent answers review questions with proof and gets a fresh second look. Pull requests show findings, changes, evidence and gaps. Team lessons return on the next change.",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "skills": "./skills/",

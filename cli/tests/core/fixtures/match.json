@@ -1,0 +1,16 @@
+{
+  "lapsed": false,
+  "learning_id": "c2b11d11e11b02779e53ecdb6824e283c35f1893a26839d64c96a4ec310a0813",
+  "missing_paths": [],
+  "refs": [
+    {
+      "line": 18,
+      "path": "shop/cart.py",
+      "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+      "type": "Ref",
+      "v": 1
+    }
+  ],
+  "type": "Match",
+  "v": 1
+}

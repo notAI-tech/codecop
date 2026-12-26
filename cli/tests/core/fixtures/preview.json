@@ -1,0 +1,46 @@
+{
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "body": "Show empty cart",
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "id": "cart",
+  "shared": [],
+  "item_ids": [
+    "dd1c9c9d513c18ab5f2c90ebbccdd6ec00c6dfe0727f1729a34e1e589576b83b",
+    "ab5ac14b66d5107e10b11f18ab6238add4af7bcd55f6ecc8d63274ae87bbcfa4",
+    "1ed7a1d90d4a75b1b4e887e329629b11341dba0060f557d7e73d97e186c400de",
+    "96efb9f7042c3b80218ce622f4468132e3e7ffd8bb5adc699b5c6c4a3d98fb62",
+    "8aa7d25f1364ea8cc2bcbe16276ba2f6f8591467f6ea22d0fc2e91e01adbb43d",
+    "32359d038ae9ed8603076c6917fb0f600852c5ea4ea9cb1c6f9b6e351c022811",
+    "88dbc8288fef36d902ee83478a5438944c9aa9ef1e1a2c3811acf2bee6918c89",
+    "9fe12e691db4c8180f1c0a9ab903417ebaebec62e777fd185c48619567ec9fa3",
+    "c2b11d11e11b02779e53ecdb6824e283c35f1893a26839d64c96a4ec310a0813",
+    "f2c8da58b38fae6cea5bbac58a5c10c41ab923f42c83fab2b407fa17f776bdf2",
+    "a13273dd246497d2d9df9300ef280a7c0654307058bbeaa9c9f11ae0da176bfd"
+  ],
+  "run_id": "b85b415ece5b33cbf52228b97838e4d5b28336ecdc66ff2019eeb95ffbe6046c",
+  "target": {
+    "base": "main",
+    "branch": "cart",
+    "draft": true,
+    "number": 7,
+    "repo": "web",
+    "title": "Show empty cart",
+    "type": "Target",
+    "v": 1
+  },
+  "type": "Preview",
+  "uploads": [
+    {
+      "bytes": 3456,
+      "height": 480,
+      "mime": "image/png",
+      "name": "",
+      "sha256": "39d0b2febb3cf1396bf2c5e1861c4a9b7c0f619797f8f5413de6b8e7a526fa63",
+      "tracked": "",
+      "type": "Blob",
+      "v": 1,
+      "width": 640
+    }
+  ],
+  "v": 1
+}

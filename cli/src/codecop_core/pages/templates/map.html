@@ -1,0 +1,196 @@
+{% extends "layout.html" %}
+{% import "_m.html" as m with context %}
+{% import "_map.html" as mp %}
+{% set section = 'map' %}
+{% set crumb = chosen.name if chosen else 'Product map' %}
+{% set base = '/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug %}
+{% if chosen %}{% set parent = ('Product map', here.link(part=none)) %}{% endif %}
+{# The map is a state, not a period: every review counts whatever its date, so the top bar says so instead. #}
+{% set range_off = true %}{% set range_note = ('All dates', 'The map keeps what every review taught, whatever its date') %}
+{% block title %}{{ (chosen.name ~ ' · ') if chosen }}Product map · {{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/map.css') }}">{% endblock %}
+
+{# The map (product_map.layout places every box; this template only draws them): one lane per repository, three
+   columns (how people use a part, the parts, what they rely on), lines between them, a band between lanes for how
+   the repositories connect. ?part= opens a part beside the map; the rest dims. #}
+
+{% macro open_link(p) %}{{ here.link(part=p.slug) }}{% endmacro %}
+{% set PSTATE = {'fixed': 'fixed', 'open': 'still open', 'pre_existing': 'already in the code', 'mistake': 'not a problem after all'} %}
+{% macro pills(c) %}{% if c.fixed %}<span class="mp3-pill fixed">{{ c.fixed }} fixed</span>{% endif %}{% if c.open %}<span class="mp3-pill open">{{ c.open }} still open</span>{% endif %}{% if c.already %}<span class="mp3-pill already">{{ c.already }} already in the code</span>{% endif %}{% endmacro %}
+{% set TRIED_WORDS = {'tried': 'the coding agent ran it on the changed code', 'explained': 'the coding agent described it, did not run it', 'not tried': 'nobody tried it'} %}
+{% macro dot(t) %}<span class="mp3-dot {{ t|replace(' ', '-') }}" title="{{ TRIED_WORDS[t]|capitalize }}"></span>{% endmacro %}
+{# A path breaks after each "/" rather than anywhere (product_map.nlines sizes the box the same way). #}
+{% macro slashes(text) %}{% for bit in text.split('/') %}{{ bit }}{% if not loop.last %}/<wbr>{% endif %}{% endfor %}{% endmacro %}
+{% macro label(x) %}{% if x.mono %}<code>{{ slashes(x.label) }}</code>{% else %}{{ slashes(x.label) }}{% endif %}{% endmacro %}
+{% set ICONS = {'setting': '⚙', 'table': '▦', 'outside service': '↗'} %}
+{% macro lit(slugs) %}{% if chosen %}{{ ' lit' if chosen.slug in slugs else ' dim' }}{% endif %}{% endmacro %}
+
+{% macro node(n) %}
+{% set at = 'left: %dpx; top: %dpx; width: %dpx;'|format(n.x, n.y, n.w) ~ (' height: %dpx'|format(n.h) if n.h else '') %}
+{% if n.kind in ('part', 'chip') %}{% set p = n.part %}
+<a class="mp3-node mp3-{{ n.kind }}{{ ' merged' if p.merged }}{{ ' unnamed' if not p.named }}{{ ' only' if not p.behaves }}{{ ' sel' if chosen and chosen.slug == p.slug }}{{ ' dim' if chosen and chosen.slug != p.slug }}" style="{{ at }}" href="{{ open_link(p) }}" data-part="{{ p.slug }}">
+  {% set has = p.counts.fixed or p.counts.open or p.counts.already %}
+  {% if n.kind == 'part' %}<span class="mp3-top"><span class="mp3-pn">{{ p.name }}</span>{% if has %}<span class="mp3-pp">{{ pills(p.counts) }}</span>{% endif %}</span>
+  <span class="mp3-ps">{{ p.sub }}</span>
+  {% else %}<span class="mp3-pn">{{ p.name }}</span>
+  {% if p.sub %}<span class="mp3-ps">{{ p.sub }}</span>{% endif %}
+  {% if has %}<span class="mp3-pp">{{ pills(p.counts) }}</span>{% endif %}{% endif %}
+</a>
+{% elif n.kind == 'shot' %}{% set s = n.item %}
+<a class="mp3-node mp3-shot{{ lit([n.part.slug]) }}" style="{{ at }}" href="{{ open_link(n.part) }}#screens">
+  {% if s.thumb %}<span class="mp3-thumb" style="width: {{ s.thumb.w }}px; aspect-ratio: {{ s.thumb.w }} / {{ s.thumb.h }}"><img src="{{ base }}/files/{{ s.image }}" alt="" loading="lazy" style="width: {{ s.thumb.img_w }}; left: {{ s.thumb.img_l }}; top: {{ s.thumb.img_t }}"><span class="mp3-mk" style="left: {{ s.thumb.box[0] }}; top: {{ s.thumb.box[1] }}; width: {{ s.thumb.box[2] }}; height: {{ s.thumb.box[3] }}"></span></span>{% endif %}
+  <span class="mp3-sl"><b>{{ v.plural(n.part.shot_count, 'screenshot') }}</b><small>{% if s.side %}{{ s.side|capitalize }}: {% endif %}{{ s.says or s.shows }}</small></span>
+</a>
+{% elif n.kind == 'way' %}{% set w = n.item %}
+<a class="mp3-node mp3-way{{ lit([n.part.slug]) }}" style="{{ at }}" href="{{ open_link(n.part) }}#reach" title="{{ TRIED_WORDS[w.tried]|capitalize }}{{ (' · ' ~ w.where) if w.where }}">{{ dot(w.tried) }}<span class="mp3-wl">{{ label(w) }}</span>{% if w.word %}<small>{{ w.word }}</small>{% endif %}</a>
+{% elif n.kind == 'more' %}
+<a class="mp3-node mp3-more{{ lit([n.part.slug]) }}" style="{{ at }}" href="{{ open_link(n.part) }}#reach">+ {{ n.item }} more</a>
+{% elif n.kind == 'rel' %}{% set r = n.item %}
+{% set known = n.words|select('in', ICONS)|list %}
+<a class="mp3-node mp3-rel {{ (known[0] if known else 'other')|replace(' ', '-') }}{{ lit(n.owners|map(attribute='slug')|list) }}" style="{{ at }}" href="{{ open_link(n.owners[0]) }}#relies" data-node="{{ n.id }}" title="{{ r.where }}">
+  <span class="mp3-ic" aria-hidden="true">{{ ICONS[known[0]] if known else '◆' }}</span><b>{{ label(r) }}</b>{% if r.code %}<code class="mp3-code">{{ r.code }}</code>{% endif %}{% set small = ([] if r.code else n.words) + (['used by ' ~ n.owners|length ~ ' parts'] if n.owners|length > 1 else []) %}<small>{{ small|join(' · ') }}</small>
+</a>
+{% elif n.kind == 'label' %}
+<span class="mp3-node mp3-glabel{{ ' dim' if chosen }}" style="{{ at }}">{{ n.text }}</span>
+{% elif n.kind == 'more-parts' %}
+<a class="mp3-node mp3-more{{ ' dim' if chosen }}" style="{{ at }}" href="#more-{{ n.lane }}">+ {{ v.plural(n.hidden|length, 'more part') }}</a>
+{% elif n.kind == 'empty' %}
+<span class="mp3-node mp3-empty{{ ' dim' if chosen }}" style="{{ at }}">{{ n.text }}</span>
+{% endif %}
+{% endmacro %}
+
+{% macro added_row(a) %}
+<tr>
+  <td class="muted nowrap" title="{{ a.review.at|when }}">{{ a.review.at|ago }}</td>
+  <td class="mp-rev"><a href="{{ here.link(base ~ '/r/' ~ a.review.key) }}#behaviour">{{ m.review_name(a.review, pm.many) }}</a></td>
+  <td class="mp-chips">{% for x in a.parts %}<a class="chip outline{{ ' mp-new' if x.new }}" href="{{ open_link(x.part) }}" title="{{ 'First seen in this review' if x.new else 'Seen in an earlier review too' }}">{{ '+ ' if x.new }}{{ x.part.name }}</a>{% endfor %}{% if a.unnamed %}<a class="muted small" href="{{ open_link(a.unnamed) }}">{{ a.unnamed.behaves|length }} with no part named</a>{% endif %}</td>
+  <td class="muted nowrap">{{ v.plural(a.count, 'behaviour change') }}</td>
+</tr>
+{% endmacro %}
+
+{% block content %}
+<div class="page-head"><div><h1>Product map</h1></div></div>
+{% if not revs %}
+<section class="panel">{{ ui.empty('Nothing learnt yet', 'Each review adds the parts of the product its change touched.') }}</section>
+{% else %}
+{% set pr = pm.problems %}
+<div class="mp3-intro{{ ' beside' if chosen }}">
+<p class="mp3-headline">The parts of <b>{{ ctx.project.slug }}</b> your coding agent changed, how people use them, what they rely on, and what the reviews found. Learnt from CodeCop’s reviews of {{ v.plural(revs|length, 'change') }}; each new one adds to it.</p>
+{% set figs = [v.plural(drawn.parts_drawn, 'part') ~ ((' in ' ~ drawn.lanes|length ~ ' repositories') if pm.many else '')] %}
+{% if not pm.total %}{% set _ = figs.append('no behaviour changes yet') %}
+{% elif pm.merged == pm.total %}{% set _ = figs.append(v.plural(pm.total, 'behaviour change') ~ ', all merged') %}
+{% elif not pm.merged %}{% set _ = figs.append(v.plural(pm.total, 'behaviour change') ~ ', none merged yet') %}
+{% else %}{% set _ = figs.append(v.plural(pm.total, 'behaviour change') ~ ': ' ~ pm.merged ~ ' merged, ' ~ (pm.total - pm.merged) ~ ' not merged yet') %}{% endif %}
+{% set older = v.older_words(pr.already, pr.already_serious, many=revs|length > 1) if pr.already else none %}
+<p class="mp3-figs">{{ figs|join(' · ') }}{% if pr.fixed or pr.open %} · <b class="g">{{ v.plural(pr.fixed, 'problem') }} fixed</b>{% if pr.open %} · <b class="o">{{ pr.open }} still open{% if pr.open_serious %} ({{ pr.open_serious }} serious){% endif %}</b>{% else %}, none open{% endif %}{% endif %}.{% if older %} <a class="plain-link" href="{{ here.link(base ~ '/findings', state='pre_existing', range='all') }}">{{ older[0] }}</a> {{ older[1] }}{% endif %}</p>
+<p class="mp3-def">A behaviour change: one thing the product does differently, said as before and after.{% if pm.total %} <a href="{{ here.link(base ~ '/changes', range='all', part=none) }}" id="as-list">All {{ v.plural(pm.total, 'behaviour change') }} as a list</a>{% endif %}</p>
+<div class="mp3-legend">
+  <span><i class="mp3-sw merged"></i>merged</span><span><i class="mp3-sw"></i>not merged yet</span>
+  <span class="sep">Problems the reviews found:</span><span class="mp3-pill fixed">fixed</span><span class="mp3-pill open">still open</span><span class="mp3-pill already">already in the code</span>
+</div>
+<div class="mp3-legend">
+  {% for t in ('tried', 'explained', 'not tried') %}<span>{{ dot(t) }}{{ TRIED_WORDS[t] }}</span>{% endfor %}
+</div>
+</div>
+
+<div class="mp3-scroll{{ ' with-drawer' if chosen }}" id="map">
+  <div class="mp3-cols" style="width: {{ map_w }}px">
+    <span style="left: {{ cols.left[0] }}px; width: {{ cols.left[1] }}px">How people use it</span>
+    <span style="left: {{ cols.mid[0] }}px; width: {{ cols.mid[1] }}px">Parts of {{ ctx.project.slug }}</span>
+    <span style="left: {{ cols.right[0] }}px; width: {{ cols.right[1] }}px">What it relies on</span>
+  </div>
+  <div class="mp3-map" style="width: {{ map_w }}px; height: {{ drawn.height }}px">
+    {% for l in drawn.lanes %}<div class="mp3-lane" style="top: {{ l.y|int }}px; height: {{ l.h|int }}px"><span class="mp3-repo">{{ l.repo }}{% if l.state %}<span class="mp3-lstate"> · every part {{ l.state[:1]|lower ~ l.state[1:] }}</span>{% endif %}</span></div>{% endfor %}
+    {% for b in drawn.bands %}
+    <div class="mp3-band" style="top: {{ b.y|int }}px; height: {{ b.h|int }}px">{% if b.text %}<span class="mp3-band-note">{{ b.text }}</span>{% endif %}</div>
+    {% for pl in b.pills %}<span class="mp3-conn{{ lit([pl.c.part.slug] if pl.c.part else []) }}" style="left: {{ pl.x|int }}px; top: {{ pl.y|int }}px; width: {{ pl.w|int }}px; height: {{ pl.h|int }}px" title="{{ pl.c.where }}"><b>{{ pl.words }}</b><span>{{ pl.c.how }}</span>{% if pl.c.review %}<a href="{{ here.link(base ~ '/r/' ~ pl.c.review.key) }}">From the review of “{{ review_name(pl.c.review, pm.many) }}”</a>{% endif %}</span>{% endfor %}
+    {% endfor %}
+    <svg class="mp3-lines" width="{{ map_w }}" height="{{ drawn.height }}" viewBox="0 0 {{ map_w }} {{ drawn.height }}" aria-hidden="true">
+      <defs><marker id="mp3-head" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      {% for l in drawn.lines %}<path class="mp3-ln{{ l.cls }}{{ lit(l.parts) }}" d="{{ l.d }}"{% if l.node %} data-node="{{ l.node }}"{% endif %}{% if 'mp3-to' in l.cls %} marker-end="url(#mp3-head)"{% endif %}/>{% endfor %}
+    </svg>
+    {% for n in drawn.nodes %}{{ node(n) }}{% endfor %}
+  </div>
+</div>
+{% for n in drawn.nodes if n.kind == 'more-parts' %}
+<div class="mp3-hidden" id="more-{{ n.lane }}"><div class="mp3-hidden-in"><header><b>More parts</b><a href="#map" aria-label="Close">{{ ui.icon('x') }}</a></header>
+  <ul>{% for p in n.hidden %}<li><a href="{{ open_link(p) }}">{{ p.name }}</a> <span class="muted small">{{ p.sub }}</span> {{ pills(p.counts) }}</li>{% endfor %}</ul></div></div>
+{% endfor %}
+
+{% if pm.unplaced %}
+<details class="mp3-fold" id="unplaced"><summary>{% set kinds = pm.unplaced|map(attribute=0)|list %}{{ kinds[0] if kinds|length == 1 else kinds[:-1]|join(', ') ~ ' and ' ~ kinds[-1] }} from CodeCop’s reviews {{ 'is' if kinds|length == 1 and kinds[0].startswith('1 ') else 'are' }} not on the map yet; each says why.</summary>
+  {% for kind, items in pm.unplaced %}<h3>{{ kind|capitalize }}</h3>
+  <ul>{% for u in items %}<li data-n="{{ u.n }}">{{ u.text }}</li>{% endfor %}</ul>{% endfor %}
+</details>
+{% endif %}
+
+{% if pm.added %}
+<section class="panel mp-added" id="added">
+  {{ ui.head('Added by each review') }}
+  <div class="scroll"><table class="compact"><tbody>{% for a in pm.added[:first_reviews] %}{{ added_row(a) }}{% endfor %}</tbody></table></div>
+  {% if pm.added|length > first_reviews %}<details class="mp-more"><summary>Show all {{ pm.added|length }}</summary><div class="scroll"><table class="compact"><tbody>{% for a in pm.added[first_reviews:] %}{{ added_row(a) }}{% endfor %}</tbody></table></div></details>{% endif %}
+</section>
+{% endif %}
+
+{% if chosen %}{% set p = chosen %}
+{# The part opened beside the map: what it does word for word, its screenshots before and after, its problems, how
+   people reach it and what it relies on, and its review(s). #}
+<aside class="mp3-drawer" id="drawer" aria-label="{{ p.name }}">
+  <p class="mp3-dcrumb"><span class="mono">Part of {{ p.repo }}</span><a href="{{ here.link(part=none) }}#map" aria-label="Close">{{ ui.icon('x') }}</a></p>
+  <h2>{{ p.name }}</h2>
+  {% set c = p.counts %}{% set found = c.fixed + c.open %}
+  <p class="mp3-dprobs">{% if p.findings %}<a href="#problems">{% endif %}{% if found %}{{ v.plural(found, 'problem') }} found here{% if not c.open %}, all fixed{% elif not c.fixed %}, {{ 'it is' if found == 1 else 'all' }} still open{% else %}: {{ c.fixed }} fixed, {{ c.open }} still open{% endif %}{% if c.already %} · {{ c.already }} already in the code{% endif %}{% elif c.already %}{{ v.plural(c.already, 'problem') }} here {{ 'was' if c.already == 1 else 'were' }} already in the code{% else %}No problems found here{% endif %}{% if p.findings %}</a>{% endif %}</p>
+  {% if not p.named %}<p class="muted small">The coding agent named no part for these behaviour changes.</p>{% endif %}
+  {% set revs_of = p.reviews.values()|list %}
+  <p class="mp3-dstate{{ ' merged' if p.merged }}">{% if p.behaves %}{{ p.state|capitalize }} · {% endif %}{{ 'See the review' if revs_of|length == 1 else 'See the reviews' }}: {% for r in revs_of %}<a href="{{ here.link(base ~ '/r/' ~ r.key) }}">{{ m.review_name(r, pm.many) }}</a>{{ ', ' if not loop.last }}{% endfor %}</p>
+  {% if p.behaves %}
+  <h3>What it does</h3>
+  <ol class="mp3-behaves">{% for b in p.behaves %}<li id="b-{{ loop.index }}"><span class="mp3-n">{{ loop.index }}</span><div><p class="mp3-after">{{ b.after }}</p>{% if b.before %}<p class="mp3-before">Before: {{ b.before }}</p>{% endif %}{% if p.reviews|length > 1 %}<p class="muted small">{{ b.state.words|capitalize }}</p>{% endif %}</div></li>{% endfor %}</ol>
+  {% endif %}
+  {% if shots %}
+  <h3 id="screens">On screen <span class="muted">{{ v.plural(p.shot_count, 'screenshot') }}{% if shots|length > p.shot_count %}, {{ shots|length }} places marked on them{% endif %}</span></h3>
+  {% for r in shot_rows %}
+  <div class="mp3-pair{{ ' two' if r|length == 2 }}">{% for s in r %}
+    <figure id="m-{{ s.i }}">
+      {% if s.side %}<span class="mp3-tag{{ ' after' if s.side == 'after' }}">{{ s.side|capitalize }}</span>{% endif %}
+      {% if s.opens %}<a href="#shot-{{ s.i }}" title="Open the whole screenshot">{% if s.crop %}{{ mp.crop(s.crop, base ~ '/files/' ~ s.image, s.number, s.says or s.shows) }}{% else %}<img class="mp-thumb" src="{{ base }}/files/{{ s.image }}" alt="{{ s.shows }}" loading="lazy">{% endif %}</a>{% endif %}
+      <figcaption>{% if s.number %}<b class="mp-badge">{{ s.number }}</b>{% endif %}{% if s.number %}Shows behaviour {{ s.number }}{% if s.side %}, {{ s.side }} the change{% endif %}: {% elif s.get("problem") %}Shows the problem “{{ s.problem }}”{% if s.side %}, {{ s.side }} the change{% endif %}: {% elif s.side %}{{ s.side|capitalize }} the change: {% endif %}{{ s.shows or 'Screenshot' }}{% if s.says and s.says != s.shows %}. {{ s.says }}{% endif %}</figcaption>
+    </figure>{% endfor %}
+  </div>
+  {% endfor %}
+  {% endif %}
+  {% if p.findings %}
+  <h3 id="problems">Problems here</h3>
+  <ul class="mp3-probs">{% for f in p.findings %}<li><span class="mp3-pill {{ {'fixed': 'fixed', 'open': 'open', 'pre_existing': 'already'}.get(f.state, 'none') }}">{{ PSTATE.get(f.state, f.state) }}</span> {{ v.short_title(f.title, f.detail or '')[0] }}</li>{% endfor %}</ul>
+  <p class="small"><a href="{{ here.link(base ~ '/findings', range='all', part=p.problem_part) }}">See {{ 'it' if p.findings|length == 1 else 'them' }} on Problems</a></p>
+  {% endif %}
+  {% if p.ways %}
+  <h3 id="reach">How people use it</h3>
+  <ul class="mp3-reach">{% for w in p.ways %}<li>{{ dot(w.tried) }}<span>{{ label(w) }}{% if w.word %} <small class="muted">{{ w.word }}</small>{% endif %}<small class="mp3-answer">{{ TRIED_WORDS[w.tried]|capitalize }}{% if w.answer %}: {{ w.answer }}{% endif %}</small></span></li>{% endfor %}</ul>
+  {% endif %}
+  {% if p.right %}
+  <h3 id="relies">What it relies on</h3>
+  <ul class="mp3-relies">{% for r in p.right %}<li>{% set words = thing_words(r.words) %}{% if not r.code and words %}<span class="muted small">{{ words|join(', ') }}</span> {% endif %}{{ label(r) }}{% if r.code %} <code>{{ r.code }}</code>{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+</aside>
+
+{# The whole screenshot of a mark, with its behaviour beside it: opened by the picture, closed back to it. #}
+{% for s in shots if s.opens %}
+<div class="mp-view" id="shot-{{ s.i }}" role="dialog" aria-label="Whole screenshot">
+  <div class="mp-view-in">
+    <header><b>{{ s.shows or 'Screenshot' }}</b><a class="mp-close" href="#m-{{ s.i }}" aria-label="Close">{{ ui.icon('x') }}</a></header>
+    <div class="mp-view-body">
+      <div class="mp-whole"><img src="{{ base }}/files/{{ s.image }}" alt="{{ s.shows }}" loading="lazy">{% if s.whole %}<span class="mp-box" style="left: {{ s.whole[0] }}; top: {{ s.whole[1] }}; width: {{ s.whole[2] }}; height: {{ s.whole[3] }}">{% if s.number %}<b>{{ s.number }}</b>{% endif %}</span>{% endif %}</div>
+      <aside>
+        {% if s.side %}<p class="mp3-tag-line">{{ s.side|capitalize }} the change</p>{% endif %}
+        {% if s.says %}<p class="mp-cap">{{ s.says }}</p>{% endif %}
+        {% if s.item %}<p class="mp3-after">{{ s.item.after }}</p>{% if s.item.before %}<p class="mp3-before">Before: {{ s.item.before }}</p>{% endif %}{% endif %}
+        <p><a href="{{ here.link(base ~ '/r/' ~ s.review.key) }}{% if s.n %}#mark-{{ s.screen }}-{{ s.n }}{% else %}#screen-{{ s.screen }}{% endif %}">See the review</a></p>
+      </aside>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
+{% endif %}
+{% endblock %}

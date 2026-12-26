@@ -1,0 +1,132 @@
+/* Team lessons page: the lessons by who gets them, and their history as a git log with diffs.
+   Loaded by learnings.html. Rules: frontend/DESIGN.md. */
+
+.headline { font-size: var(--fs-5); line-height: 1.4; color: var(--ink); max-width: 80ch; }
+.headline b { font-weight: 600; }
+
+/* --- Lessons: one group per state (who gets them), each lesson with where it came from and its removal --- */
+.body.files { display: flex; flex-direction: column; gap: var(--sp-6); padding: var(--sp-6); }
+.blame { border: 1px solid var(--line); border-radius: var(--r-2); overflow: hidden; background: var(--surface); }
+.blame-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); padding: var(--sp-4) var(--sp-5); background: var(--surface-2); border-bottom: 1px solid var(--line); font-size: var(--fs-2); }
+.blame-title { display: inline-flex; align-items: center; gap: var(--sp-3); font-weight: 600; color: var(--ink); }
+.blame-head .num { padding: 0 var(--sp-3); border-radius: 10px; background: var(--surface-3); color: var(--ink-2); font-size: var(--fs-1); }
+.blame-head .hint { color: var(--ink-3); }
+.blame-hint { flex-basis: 100%; color: var(--ink-2); font-weight: 400; }
+.bl { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; border-bottom: 1px solid var(--line); }
+.bl:last-child { border-bottom: 0; }
+.bl:target { box-shadow: inset 3px 0 0 var(--accent); }
+.btn-like { cursor: pointer; text-decoration: underline; }
+
+.panel details.ls > summary { display: block; padding: var(--sp-4) var(--sp-5); font-weight: 400; list-style: none; border-bottom: 0; }
+.panel details.ls > summary::-webkit-details-marker { display: none; }
+.panel details.ls > summary:hover { background: var(--surface-2); }
+.ls-say { display: block; color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
+.ls-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); margin-top: var(--sp-2); font-size: var(--fs-1); color: var(--ink-3); }
+.ls-meta code { color: var(--ink-2); overflow-wrap: anywhere; }
+.ls-open { margin-left: auto; color: var(--accent); white-space: nowrap; }
+.ls-open::after { content: " ▸"; }
+details.ls[open] .ls-open::after { content: " ▾"; }
+.ls-more { display: flex; flex-direction: column; gap: var(--sp-4); padding: 0 var(--sp-5) var(--sp-5); font-size: var(--fs-2); color: var(--ink-2); }
+.ls-more p { margin: 0; overflow-wrap: anywhere; }
+.ls-more code { padding: 0 3px; background: var(--surface-3); border-radius: 3px; overflow-wrap: anywhere; }
+.lbl { display: inline-block; min-width: 84px; margin-right: var(--sp-4); color: var(--ink-3); font-size: var(--fs-1); font-weight: 500; }
+.code-ex { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
+.code-ex .lbl { margin: var(--sp-3) 0 0; }
+.code-ex pre { margin: 0; padding: var(--sp-3) var(--sp-4); border-radius: var(--r-1); border-left: 3px solid; font-size: var(--fs-1); white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-ex.ok pre { background: var(--win-bg); border-color: var(--win); color: var(--ink); }
+.code-ex.no pre { background: var(--fail-bg); border-color: var(--fail); color: var(--ink); }
+.gone-note { margin: 0; }
+
+/* --- History: a git log, grouped by day, each entry opening into a diff --- */
+.log { padding: var(--sp-5) var(--sp-6) var(--sp-6); }
+.log-day { display: flex; align-items: baseline; gap: var(--sp-4); margin: var(--sp-5) 0 var(--sp-4); font-size: var(--fs-2); font-weight: 600; color: var(--ink); }
+.log-day:first-child { margin-top: 0; }
+.log-day .muted { font-weight: 400; font-size: var(--fs-1); }
+.log-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-2); overflow: hidden; }
+.log-entry { border-bottom: 1px solid var(--line); }
+.log-entry:last-child { border-bottom: 0; }
+.log-entry:target { box-shadow: inset 3px 0 0 var(--accent); }
+.panel .log-entry details > summary { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-5); padding: var(--sp-4) var(--sp-5); font-weight: 400; list-style: none; border-bottom: 0; }
+.panel .log-entry details > summary::-webkit-details-marker { display: none; }
+.panel .log-entry details > summary:hover { background: var(--surface-2); }
+.panel .log-entry details[open] > summary { background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--line-strong); background: var(--surface); }
+.v-proposed .dot { border-color: var(--warn); }
+.v-merged .dot { border-color: var(--win); background: var(--win); }
+.v-closed .dot { border-color: var(--neutral); background: var(--neutral); }
+.v-replaced .dot { border-color: var(--accent); }
+.msg { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.msg b { font-weight: 600; color: var(--ink); }
+.subj { color: var(--ink-3); }
+.log-side { display: flex; align-items: center; gap: var(--sp-5); white-space: nowrap; font-size: var(--fs-1); color: var(--ink-3); }
+.stat { font-size: var(--fs-1); }
+.stat .add { color: var(--win); }
+.stat .del { color: var(--fail); }
+.log-time { min-width: 72px; text-align: right; }
+.log-body { padding: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4); }
+.log-links { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-6); margin: 0; font-size: var(--fs-2); }
+
+.diff { border: 1px solid var(--line); border-radius: var(--r-1); overflow: hidden; font: var(--fs-1)/1.6 var(--font-mono); }
+.diff-head { padding: var(--sp-2) var(--sp-4); background: var(--surface-3); color: var(--ink-3); border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.dl { display: grid; grid-template-columns: 22px auto minmax(0, 1fr); padding: 1px var(--sp-4) 1px 0; }
+.dl .sign { text-align: center; user-select: none; }
+.dl .dk { min-width: 72px; padding-right: var(--sp-4); color: var(--ink-3); }
+.dl .dt { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+.dl:not(:has(.dk)) .dt { grid-column: 2 / 4; font-weight: 500; }
+.dl.add { background: var(--win-bg); }
+.dl.add .sign { color: var(--win); }
+.dl.del { background: var(--fail-bg); }
+.dl.del .sign { color: var(--fail); }
+.dl.del .dt { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--fail) 45%, transparent); }
+
+@media (max-width: 900px) {
+}
+@media (max-width: 640px) {
+  .headline { font-size: var(--fs-4); }
+  .tile-value { font-size: var(--fs-6); }
+  .body.files, .log { padding: var(--sp-4); }
+  .panel .log-entry details > summary { grid-template-columns: 12px minmax(0, 1fr) auto; gap: var(--sp-2) var(--sp-4); }
+  .panel .log-entry details > summary .lesson-id { display: none; }
+  .msg { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .log-side .log-time { min-width: 0; }
+  .log-side .stat { display: none; }
+  .code-ex { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+  .lbl { display: block; margin-bottom: var(--sp-1); }
+}
+
+/* The events chart stays small: a strip of what happened each day, not the page's largest thing. */
+.memory-chart .body { padding-top: var(--sp-3); padding-bottom: var(--sp-3); }
+.ls-waiting { display: block; margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-4); font-size: var(--fs-2); color: var(--ink-2); background: var(--warn-bg); border-radius: var(--r-1); }
+.gl-actions { padding: var(--sp-4) var(--sp-5); font-size: var(--fs-1); max-width: 300px; }
+.gl-actions summary { cursor: pointer; color: var(--ink-3); list-style: none; display: inline; }
+.gl-actions summary::-webkit-details-marker { display: none; }
+.gl-actions summary:hover { color: var(--ink); text-decoration: underline; }
+.gl-actions form { margin-top: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface); }
+.gl-actions form p { margin: 0 0 var(--sp-3); color: var(--ink-2); }
+.gl-actions .btn { height: 28px; padding: 0 var(--sp-4); }
+/* The removal: one link; open, it becomes "Cancel" and the confirmation takes the row's whole width under the lesson. */
+.panel details.gl-actions > summary, .panel details.gl-actions[open] > summary { padding: 0; font-weight: 400; border-bottom: 0; }
+.gl-actions .ga-open, .gl-actions[open] .ga-closed { display: none; }
+.gl-actions[open] .ga-open { display: inline; }
+.gl-actions[open] { grid-column: 1 / -1; max-width: none; padding-top: 0; }
+.gl-actions[open] form { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3) var(--sp-5); }
+.gl-actions[open] form p { margin: 0; }
+/* "Cancel" sits inside the box, beside the Remove button (on its line), not above the box. */
+.gl-actions[open] { position: relative; }
+.panel details.gl-actions[open] > summary { position: absolute; right: calc(var(--sp-5) + var(--sp-4)); bottom: calc(var(--sp-4) + var(--sp-3) + 5px); line-height: 18px; }
+.gl-actions[open] form { margin-top: 0; padding-right: calc(var(--sp-4) + 64px); }
+
+.head-tabs { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3) var(--sp-5); padding: var(--sp-3) var(--sp-6) 0; border-bottom: 1px solid var(--line); }
+h3.blame-head { margin: 0; }
+.ls-from a { color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-strong); }
+.ls-from a:hover { color: var(--accent); }
+details.blame.facts > summary { list-style: none; cursor: pointer; border-bottom: 0; }
+details.blame.facts > summary::-webkit-details-marker { display: none; }
+details.blame.facts > summary::before { content: "▸"; color: var(--ink-3); }
+details.blame.facts[open] > summary::before { content: "▾"; }
+details.blame.facts[open] > summary { border-bottom: 1px solid var(--line); }
+.memory-chart { border-top: 1px solid var(--line); }
+@media (max-width: 760px) {
+  .bl { grid-template-columns: minmax(0, 1fr); }
+  .gl-actions { padding: 0 var(--sp-5) var(--sp-4); max-width: none; }
+}

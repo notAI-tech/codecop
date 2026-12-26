@@ -1,0 +1,6 @@
+{
+  "block": true,
+  "reason": "Answer empty cart question",
+  "type": "Decision",
+  "v": 1
+}

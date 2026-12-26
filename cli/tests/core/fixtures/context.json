@@ -1,0 +1,101 @@
+{
+  "comments": [],
+  "gaps": [],
+  "helpers": [],
+  "items": [
+    {
+      "at": "2026-01-02T03:04:05Z",
+      "by": "author",
+      "corrects": "",
+      "data": {
+        "as_of": "2026-01-01",
+        "basis": "developer",
+        "dimension": "items",
+        "subject": "cart",
+        "type": "Fact",
+        "v": 1,
+        "value": "50"
+      },
+      "id": "ab5ac14b66d5107e10b11f18ab6238add4af7bcd55f6ecc8d63274ae87bbcfa4",
+      "lifecycle": "draft",
+      "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+      "origin": "",
+      "refs": [
+        {
+          "line": 18,
+          "path": "shop/cart.py",
+          "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+          "type": "Ref",
+          "v": 1
+        }
+      ],
+      "run_id": "b85b415ece5b33cbf52228b97838e4d5b28336ecdc66ff2019eeb95ffbe6046c",
+      "type": "Item",
+      "v": 1
+    },
+    {
+      "at": "2026-01-02T03:04:05Z",
+      "by": "author",
+      "corrects": "",
+      "data": {
+        "also": [
+          "tests/cart.py"
+        ],
+        "ask": "Where does focus move?",
+        "aspect": "",
+        "counter_example": "shop/cart.py:2",
+        "example": "shop/cart.py:18",
+        "globs": [
+          "shop/*.py"
+        ],
+        "proof": "Keyboard trace",
+        "regex": "remove",
+        "say": "Check empty cart",
+        "scope": "changed_lines",
+        "source": "review 7",
+        "type": "Learning",
+        "v": 1
+      },
+      "id": "c2b11d11e11b02779e53ecdb6824e283c35f1893a26839d64c96a4ec310a0813",
+      "lifecycle": "draft",
+      "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+      "origin": "",
+      "refs": [
+        {
+          "line": 18,
+          "path": "shop/cart.py",
+          "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+          "type": "Ref",
+          "v": 1
+        }
+      ],
+      "run_id": "b85b415ece5b33cbf52228b97838e4d5b28336ecdc66ff2019eeb95ffbe6046c",
+      "type": "Item",
+      "v": 1
+    }
+  ],
+  "next": "done for this change",
+  "operations": [],
+  "sites": [
+    {
+      "aspect": "ui",
+      "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+      "refs": [
+        {
+          "line": 18,
+          "path": "shop/cart.py",
+          "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+          "type": "Ref",
+          "v": 1
+        }
+      ],
+      "sources": [
+        "route"
+      ],
+      "type": "Site",
+      "v": 1
+    }
+  ],
+  "type": "Context",
+  "v": 1
+}

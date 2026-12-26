@@ -1,0 +1,109 @@
+/* Environment page. Loaded by environment.html only. Rules: frontend/DESIGN.md. */
+
+.headline { font-size: var(--fs-5); line-height: 1.4; color: var(--ink); max-width: 90ch; }
+.headline b { font-weight: 600; }
+.tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 50%; }
+.panel[id], #setup { scroll-margin-top: calc(var(--top-h) + 16px); }
+.tabs { margin-bottom: var(--sp-5); }
+
+/* The two lists: what the coding agent chose not to test, then what it could not test and what was missing. */
+.sec-lead { margin: 0; padding: var(--sp-3) var(--sp-6) var(--sp-4); color: var(--ink-2); font-size: var(--fs-2); border-bottom: 1px solid var(--line); }
+.sec-none { margin: 0; padding: var(--sp-4) var(--sp-6); color: var(--ink-3); font-size: var(--fs-2); }
+.panel > header .fcount { font-size: var(--fs-2); }
+table.env-checks td.reason { color: var(--ink-2); font-size: var(--fs-2); max-width: 46ch; }
+table.env-checks td.need-cell { white-space: nowrap; font-weight: 500; }
+table.env-checks td.need-cell .chip { margin-left: var(--sp-2); }
+table.env-checks td.change-cell { max-width: 30ch; font-size: var(--fs-2); }
+.toolbar .filter { flex-wrap: wrap; }
+.toolbar .fchip { white-space: nowrap; }
+table.env-checks tr.rev-group td { padding-top: var(--sp-4); background: var(--surface-2); font-size: var(--fs-2); }
+table.env-checks td.reason { width: 45%; }
+table.env-checks td.title-cell .row-main { font-weight: 500; }
+.filter-note { display: flex; align-items: center; gap: var(--sp-3); margin: 0 0 var(--sp-4); font-size: var(--fs-2); }
+.panel > details.fold > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2) var(--sp-5); min-height: 52px; padding: var(--sp-4) var(--sp-6); list-style: none; cursor: pointer; }
+.panel > details.fold > summary::-webkit-details-marker { display: none; }
+.panel > details.fold > summary::before { content: "▸"; color: var(--ink-3); width: 12px; }
+.panel > details.fold[open] > summary::before { content: "▾"; }
+.panel > details.fold[open] > summary { border-bottom: 1px solid var(--line); }
+.fold-title { font-size: var(--fs-4); font-weight: 600; }
+.panel > details.fold .hint { color: var(--ink-3); font-size: var(--fs-2); }
+
+/* The attempt beside the skip: the stopped steps of the same round, under a Fix first row or a skipped check. */
+.tried { margin: 0; padding: var(--sp-3) var(--sp-6) var(--sp-4); background: var(--surface-2); border-top: 1px dashed var(--line); list-style: none; }
+.tried-head { margin: 0 0 var(--sp-2); font-size: var(--fs-2); font-weight: 600; color: var(--ink-2); }
+.tried ul { margin: 0; padding: 0; list-style: none; }
+.attempt { padding: var(--sp-3) 0; border-bottom: 1px solid var(--line); font-size: var(--fs-2); }
+.attempt:last-child { border-bottom: 0; }
+.attempt .row-main { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-weight: 500; }
+details.tried-in { margin-top: var(--sp-2); font-size: var(--fs-2); }
+.panel details.tried-in > summary { cursor: pointer; color: var(--accent); padding: 0; font-weight: 400; border: 0; }
+details.tried-in .tried { padding: var(--sp-2) var(--sp-4); margin-top: var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-2); }
+.why { display: inline-flex; align-items: center; }
+tr.since td { padding-top: var(--sp-3); }
+/* Review names read as links, as on the overview and findings (a.rev-name), but wrap inside their table cell. */
+a.rev { color: var(--accent); font-weight: 500; }
+a.rev:hover { text-decoration: underline; }
+a.rev .repo { color: var(--ink-3); font-weight: 400; }
+
+.grid2.wide-left { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.panel.quiet h2 { color: var(--ink-2); }
+
+.chart-note { margin: var(--sp-3) 0 0; font-size: var(--fs-1); }
+
+/* Time per kind: a share bar. */
+.share-col { width: 18%; }
+.share { display: flex; align-items: center; gap: var(--sp-4); }
+.share-bar { flex: 1; height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.share-bar > span { display: block; height: 100%; border-radius: 4px; }
+table.env-kinds td, table.env-steps td, table.env-checks td { vertical-align: middle; }
+
+/* A row's review and time under its main cell, only where the columns are hidden. */
+.title-cell .sub.narrow-only { display: none; }
+.cmd-row { margin-top: var(--sp-2); }
+
+/* Commands */
+code.cmdline { font: var(--fs-1)/1.5 var(--font-mono); color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-1); padding: 1px var(--sp-3); word-break: break-word; }
+.sub.err { color: var(--fail); margin-top: var(--sp-2); font-size: var(--fs-1); }
+tr.stopped td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+
+@media (max-width: 1100px) {
+  .tiles.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tiles.three .spark { display: none; }
+  .grid2.wide-left { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .headline { font-size: var(--fs-4); }
+  .tiles.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tiles.four .tile { padding: var(--sp-4); }
+  .tiles.four .spark { display: none; }
+  .tile-value { font-size: var(--fs-6); }
+  .tiles.two { max-width: none; }
+  .tiles.three { grid-template-columns: minmax(0, 1fr); }
+  .tiles.three .spark { display: none; }
+  .tried { padding-left: var(--sp-5); padding-right: var(--sp-5); }
+  table.env-checks td.need-cell { white-space: normal; }
+  .title-cell .sub.narrow-only { display: flex; }
+  /* Settings and flags: one setting per block, nothing cut at the right */
+  table.env-flags, table.env-flags tbody, table.env-flags tr, table.env-flags td { display: block; }
+  table.env-flags thead, table.env-flags td.hide-narrow { display: none; }
+  table.env-flags tr { padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--line); }
+  table.env-flags tr:last-child { border-bottom: 0; }
+  table.env-flags td, table.env-flags td:first-child, table.env-flags td:last-child { padding: var(--sp-1) 0; border: 0; }
+  table.env-flags td[data-label]::before { content: attr(data-label); display: block; margin-top: var(--sp-2); font-size: var(--fs-1); color: var(--ink-3); }
+  table.env-flags .chip { white-space: normal; }
+}
+.time-chart { border-top: 1px solid var(--line); margin-top: var(--sp-2); padding-top: var(--sp-6); }
+.time-chart .sub-head { margin: 0 0 var(--sp-4); font-size: var(--fs-2); font-weight: 600; color: var(--ink-2); }
+.env-flags td { vertical-align: top; }
+.env-flags .flag-answer { display: block; max-width: 60ch; white-space: pre-line; }
+
+/* Commands: the command takes the width and breaks only at spaces */
+#setup .compact td.title-cell { width: 70%; }
+#setup .cmdline { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  #setup .compact td.title-cell { width: auto; }
+  #setup .cmd-narrow.show-narrow { display: block; }
+}

@@ -1,0 +1,9 @@
+{
+  "digest": "0eb3dbd5844130e08e65ee572e028b34835edecdc8752b3b7a3ba3dd7debae60",
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "number": 7,
+  "repo": "web",
+  "type": "Receipt",
+  "url": "https://example.org/web/pull/7",
+  "v": 1
+}

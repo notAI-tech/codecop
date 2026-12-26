@@ -1,0 +1,30 @@
+{
+  "at": "2026-01-02T03:04:05Z",
+  "by": "author",
+  "corrects": "",
+  "data": {
+    "as_of": "2026-01-01",
+    "basis": "developer",
+    "dimension": "items",
+    "subject": "cart",
+    "type": "Fact",
+    "v": 1,
+    "value": "50"
+  },
+  "id": "ab5ac14b66d5107e10b11f18ab6238add4af7bcd55f6ecc8d63274ae87bbcfa4",
+  "lifecycle": "draft",
+  "operation": "d303b3b23579b51411618d4270e024ab6b46923f3c000267b0ffd21cd4975a73",
+  "origin": "",
+  "refs": [
+    {
+      "line": 18,
+      "path": "shop/cart.py",
+      "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+      "type": "Ref",
+      "v": 1
+    }
+  ],
+  "run_id": "b85b415ece5b33cbf52228b97838e4d5b28336ecdc66ff2019eeb95ffbe6046c",
+  "type": "Item",
+  "v": 1
+}

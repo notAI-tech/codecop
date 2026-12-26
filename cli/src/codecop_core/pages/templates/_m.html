@@ -1,0 +1,31 @@
+{# Small pieces shared by the pages. Class names come from fixed tables here, never from records. #}
+{% macro state(key, v, existing=False) %}<span class="chip s-{{ key if key in v.STATES else 'none' }}" title="{{ v.STATE_HELP.get(key, '') }}">{{ v.STATES.get(key, key) }}</span>{% if existing %}<span class="chip outline" title="This problem was in the code before these changes; the coding agent fixed it during the review.">{{ v.EXISTING }}</span>{% endif %}{% endmacro %}
+
+{% macro legend(v) %}<div class="legend">{% for k in ('fixed','open','pre_existing','mistake') %}<span><i class="s-{{ k }}"></i>{{ v.STATES[k] }}</span>{% endfor %}</div>{% endmacro %}
+
+{% macro inline(text, v) %}{% for kind, part in v.inline(text) %}{% if kind == 'code' %}<code>{{ part }}</code>{% elif kind == 'strong' %}<strong>{{ part }}</strong>{% else %}{{ part }}{% endif %}{% endfor %}{% endmacro %}
+
+{% macro prose(text, v) %}
+<div class="prose">
+{% for kind, value in v.blocks(text) %}
+{% if kind == 'heading' %}<h3>{{ inline(value, v) }}</h3>
+{% elif kind == 'code' %}<pre>{{ value }}</pre>
+{% elif kind == 'table' %}<table>{% for row in value %}{% set head = loop.first %}<tr>{% for cell in row %}{% if head %}<th>{{ inline(cell, v) }}</th>{% else %}<td>{{ inline(cell, v) }}</td>{% endif %}{% endfor %}</tr>{% endfor %}</table>
+{% elif kind == 'list' %}<ul>{% for line in value %}<li>{{ inline(line, v) }}</li>{% endfor %}</ul>
+{% elif kind == 'ordered' %}<ol>{% for line in value %}<li>{{ inline(line, v) }}</li>{% endfor %}</ol>
+{% else %}<p>{{ inline(value, v) }}</p>{% endif %}
+{% endfor %}
+</div>
+{% endmacro %}
+
+{# many: the project holds several repositories, so a pull request number names its repository too. #}
+{% macro review_name(r, many=false) %}{% if many and r.repo %}{{ r.repo.split('/')[-1] }} {% endif %}{% if r.pr %}#{{ r.pr }} {% endif %}{{ r.title or r.branch or (r.files|length ~ ' changed files') }}{% endmacro %}
+
+{# A change with no pull request (views.no_pr_words): "On branch fix-cart, no pull request yet". #}
+{% macro no_pr(r, chip=true) %}{% if chip %}<span class="chip outline">{{ v.no_pr_words(r) }}</span>{% else %}<span>{{ v.no_pr_words(r) }}</span>{% endif %}{% endmacro %}
+
+{# A problem's impact: one neutral tag, and a small "Serious" mark on the rows a serious count counts (views.SERIOUS). #}
+{% macro impact(key) %}{% if key %}<span class="chip imp" title="{{ v.IMPACT_HELP.get(key, '') }}">{{ v.words(key, v.IMPACTS) }}</span>{% if key in v.SERIOUS %}<span class="serious-mark" title="{{ v.HELP.serious }}">Serious</span>{% endif %}{% else %}<span class="muted small">not given</span>{% endif %}{% endmacro %}
+
+{# Checks the change did not get (views.coverage not_made): "3 things not tested", a link to Not tested for that change. #}
+{% macro not_tested(n, href) %}{% if n %}<a class="plain" href="{{ href }}">{{ n }} {{ 'thing' if n == 1 else 'things' }} not tested</a>{% else %}<span class="zero word">none</span>{% endif %}{% endmacro %}

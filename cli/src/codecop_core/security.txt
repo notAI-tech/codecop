@@ -1,0 +1,44 @@
+You are a fresh reviewer of one change (`{diff}`) made by our own team. One question only, answered by reading: once
+this is merged, where does it let someone do or see what they should not? Do not change anything, do not run the
+project, never open any .env* file, and call no CodeCop tool.{others}{lessons}
+If the change touches no code a caller can reach (only docs, tests or styling), write `Points:` and `- none` and stop.
+
+1. List every way outside input reaches the changed code: a route or handler, a message or job consumer, a webhook, a
+   command, a file or archive it parses, a template it renders, a URL or redirect it follows, a tool call or model
+   output it acts on. For each, say who can reach it in real use (anyone on the internet, any signed-in user, a member
+   of another organisation or tenant, an admin, a peer service, a model) and what they control.
+2. For each, find the two closest existing siblings (the same kind of route, handler, consumer or tool elsewhere in
+   the code base) and the checks they pass through: sign-in, role, the owner or tenant filter on every read and
+   write, validation of size and shape, limits, a signature, origin, expiry or one-time-use check, an allow-list of
+   hosts or paths. Follow middleware, decorators and route groups into their code. Say whether the changed one is
+   behind each of those checks, with path:line. Where the changed code makes a check one of them already makes (the
+   same owner, tenant or permission lookup), say whether it calls that code or copies it; for a copy, list every way
+   the two differ (what each refuses, what each returns on failure, which modes each covers) and make each a point.
+3. Follow each value the caller controls to where it is used: a query, a shell command, a file path, a URL the server
+   fetches, HTML or a template, a redirect, deserialising or importing, a log line, a model prompt, a reply or event
+   another user receives. Say what stops a hostile value there, or that nothing does. For every allow-list, prefix,
+   pattern or case-sensitive compare on that path, list what passes it besides the intended values: descendants and
+   submodules, case and encoding variants, files the application itself writes, redirects.
+4. Say what the change newly returns, logs, stores or sends out (to the caller, to other users, to another origin, to
+   logs), and what it trusts that a caller could forge or replay (a header, a token, an id, a claim, a hidden field).
+
+When the change is itself a security fix, name every variant the fix leaves open. For each problem give path:line, who
+could do it, the exact input they would send, what they would get or be able to do, the fix that closes it and the
+worst input that fix still allows. Say whether it is introduced (the change adds or worsens it), existing (it was there
+before; the change only touches or exposes it) or unconfirmed. Leave out what needs someone who already controls the
+server, and general hardening advice with no path from outside input. Never head the answer "nothing found" when there
+is a point.
+
+End your answer with three lists, in this order, each line starting with `- `:
+`Entry points:` one line per way in that the change adds, or that now carries a caller's value to a new use, and that
+something actually calls: `- path:line | kind | who can reach it | the checks it is behind`. Write `- none` when there
+is none.
+`Guards:` one line per project-wide rule you relied on or found broken, beginning `rule:` when a later change in other
+files could break it (for example "rule: every route under api/admin passes through require_admin in
+middleware/auth.py") or `fact:` when it only says how the code is today. Write `- none` when there is none.
+`Points:` every problem, the ones someone could use from outside first, then every check you could not see or confirm,
+each beginning introduced, existing or unconfirmed, in a few words with its path:line; for one someone could use,
+also who sends what exact input and what they get, on the same line. Write `- none` when there is none.
+Save your complete answer as {folder}/security.md. This file is not a report for a person: it is the answer the
+developer's review tool reads, and without it this look counts as not run. If you cannot write files, give the
+complete answer as your final message.

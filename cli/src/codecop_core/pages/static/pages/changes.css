@@ -1,0 +1,102 @@
+/* Changes page (owner: its builder). Loaded by changes.html only. Rules: frontend/DESIGN.md. */
+
+.ch-headline { font-size: var(--fs-5); line-height: 1.4; max-width: 80ch; }
+/* Chart and breakdown series: on a screen in the screenshot marks' colour, the rest neutral. */
+.seg-onscreen { background: var(--brand-line); fill: var(--brand-line); }
+.seg-plain { background: var(--neutral); fill: var(--neutral); }
+
+.ch-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: var(--sp-6); align-items: start; }
+.ch-rail { display: flex; flex-direction: column; gap: var(--sp-6); align-self: start; }
+.ch-count { padding: var(--sp-4) var(--sp-6); font-size: var(--fs-2); color: var(--ink-3); border-bottom: 1px solid var(--line); }
+.ch-active { gap: var(--sp-3); }
+.ch-active .fchip .icon { width: 12px; height: 12px; }
+
+/* The feed: a day, its reviews, their rules. */
+.ch-day { display: flex; justify-content: space-between; gap: var(--sp-5); padding: var(--sp-4) var(--sp-6); background: var(--surface-2); border-bottom: 1px solid var(--line); font-size: var(--fs-2); font-weight: 600; position: sticky; top: var(--top-h); z-index: 2; }
+.ch-day .muted { font-weight: 400; }
+.ch-rev { border-bottom: 1px solid var(--line); }
+.ch-rev:last-child { border-bottom: 0; }
+.ch-revhead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2) var(--sp-5); padding: var(--sp-5) var(--sp-6) var(--sp-2); }
+.ch-revname { color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+.ch-prno { color: var(--ink-3); font-family: var(--font-mono); font-weight: 400; }
+.ch-revfacts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); font-size: var(--fs-1); }
+.ch-fixed { color: var(--win); font-weight: 500; }
+
+.ch-rule { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); margin: 0 var(--sp-6); padding: var(--sp-5) 0 var(--sp-5) var(--sp-5); border-left: 2px solid var(--line); }
+.ch-rule.has-shot { grid-template-columns: minmax(0, 1fr) 240px; }
+.ch-rule + .ch-rule { border-top: 1px dashed var(--line); }
+.ch-rule:hover { border-left-color: var(--accent); }
+.ch-text { min-width: 0; max-width: 78ch; }
+.ch-after { color: var(--ink); font-size: var(--fs-4); line-height: 1.5; overflow-wrap: anywhere; }
+.ch-before { margin-top: var(--sp-3); color: var(--ink-3); font-size: var(--fs-2); line-height: 1.45; overflow-wrap: anywhere; }
+.ch-was { display: inline-block; margin-right: var(--sp-3); padding: 0 var(--sp-3); border-radius: var(--r-1); background: var(--surface-3); color: var(--ink-2); font-size: var(--fs-1); font-weight: 600; }
+.ch-facts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-5); margin-top: var(--sp-4); font-size: var(--fs-1); color: var(--ink-3); }
+.ch-key { font: 600 var(--fs-1)/1 var(--font-mono); color: var(--ink-3); }
+.ch-place { font-family: var(--font-mono); color: var(--ink-3); overflow-wrap: anywhere; }
+a.ch-place:hover { color: var(--accent); }
+
+/* A screenshot cropped around the mark that shows the rule; opens that mark on the review page. */
+.ch-thumb { display: flex; flex-direction: column; gap: var(--sp-2); align-self: start; color: var(--ink-2); font-size: var(--fs-1); }
+.ch-thumb:hover { text-decoration: none; }
+.ch-thumb:hover .ch-frame { border-color: var(--brand-line); box-shadow: 0 0 0 1px var(--brand-line); }
+.ch-frame { position: relative; display: block; aspect-ratio: 16 / 10; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface-2); }
+.ch-frame img { position: absolute; max-width: none; height: auto; }
+.ch-box { position: absolute; border: 2px solid var(--brand-line); border-radius: 3px; background: rgba(255, 208, 33, .14); box-shadow: 0 0 0 1px rgba(23, 22, 15, .35); }
+.ch-box span { position: absolute; top: -9px; left: -9px; display: grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 9px; background: var(--brand); color: var(--brand-ink); border: 1px solid var(--brand-ink); font: 600 11px/1 var(--font-sans); }
+.ch-cap { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.35; }
+
+.panel details.ch-more { border-top: 0; }
+.panel details.ch-more > summary { padding: var(--sp-3) var(--sp-6) var(--sp-5) calc(var(--sp-6) + var(--sp-5) + 2px); color: var(--accent); font-weight: 400; font-size: var(--fs-2); }
+.panel details.ch-more[open] > summary { display: none; }  /* "Show all" goes once the list is open */
+.ch-more .ch-rules { padding-bottom: var(--sp-4); }
+
+/* Merged with problems still open: the one fact a lead must not miss. The open problems, on demand. */
+.chip.ch-warn { background: var(--fail-bg); color: var(--fail); font-weight: 600; }
+.panel details.ch-open { margin: 0 var(--sp-6) var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-2); background: var(--warn-bg); }
+.panel details.ch-open > summary { padding: var(--sp-3) var(--sp-5); color: var(--warn); font-size: var(--fs-2); }
+.panel details.ch-open[open] > summary { border-bottom: 0; }
+.ch-open ul { display: flex; flex-direction: column; gap: var(--sp-3); padding: 0 var(--sp-5) var(--sp-3); font-size: var(--fs-2); color: var(--ink); overflow-wrap: anywhere; }
+.ch-open > a { display: inline-block; padding: 0 var(--sp-5) var(--sp-4); font-size: var(--fs-2); }
+
+/* The rail's breakdowns: each row is a filter. */
+.ch-break { padding: var(--sp-3) 0; }
+.ch-brow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-2) var(--sp-4); padding: var(--sp-3) var(--sp-6); color: var(--ink); font-size: var(--fs-2); }
+.ch-brow:hover { background: var(--surface-2); text-decoration: none; }
+.ch-brow.on { background: var(--accent-bg); box-shadow: inset 3px 0 0 var(--accent); }
+.ch-blabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-brepo { display: block; font-size: var(--fs-1); color: var(--ink-3); }
+.ch-bpath { display: block; overflow: hidden; text-overflow: ellipsis; }
+.ch-repo { color: var(--ink-3); font-weight: 400; margin-right: var(--sp-2); }
+.ch-brow .num { color: var(--ink-2); }
+.ch-bbar { grid-column: 1 / -1; display: flex; height: 6px; border-radius: 2px; overflow: hidden; background: var(--surface-3); }
+.ch-bbar span { display: block; height: 100%; }
+.panel details.ch-bmore > summary { padding: var(--sp-3) var(--sp-6); color: var(--accent); font-weight: 400; font-size: var(--fs-2); border-top: 1px solid var(--line); }
+.ch-legend { padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--line); }
+
+@media (max-width: 1100px) {
+  .ch-layout { grid-template-columns: minmax(0, 1fr); }
+  .ch-rail { position: static; max-height: none; overflow: visible; order: -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; }
+}
+@media (max-width: 640px) {
+  .ch-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ch-tiles .spark { display: none; }
+  .panel details.ch-open { margin-left: var(--sp-5); margin-right: var(--sp-5); }
+  .ch-headline { font-size: var(--fs-4); }
+  .ch-rail { grid-template-columns: minmax(0, 1fr); }
+  .ch-rail { order: 1; }
+  .ch-day, .ch-revhead, .ch-count { padding-left: var(--sp-5); padding-right: var(--sp-5); }
+  .ch-rule, .ch-rule.has-shot { grid-template-columns: minmax(0, 1fr); margin: 0 var(--sp-5); padding-left: var(--sp-4); gap: var(--sp-4); }
+  .ch-thumb { max-width: 300px; }
+  .ch-after { font-size: var(--fs-3); }
+  .panel details.ch-more > summary { padding-left: var(--sp-7); }
+}
+.ch-unparted { margin: 0; padding: var(--sp-3) var(--sp-6) var(--sp-4); border-top: 1px solid var(--line); }
+
+/* Two views: the period's changes and the rules in force now */
+.ch-views { display: flex; width: fit-content; gap: var(--sp-2); margin: 0 0 var(--sp-5); padding: 3px; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface-2); }
+.ch-views a { padding: var(--sp-1) var(--sp-4); border-radius: var(--r-2); color: var(--ink-2); font-weight: 500; white-space: nowrap; }
+.ch-views a:hover { color: var(--ink); text-decoration: none; }
+.ch-views a[aria-current] { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--line-strong); }
+.ch-now .ch-part { display: flex; align-items: baseline; gap: var(--sp-3); margin: var(--sp-6) 0 var(--sp-2); font-size: var(--fs-3); font-weight: 600; }
+.ch-now .ch-part:first-child { margin-top: 0; }
+.ch-pr { display: inline-flex; align-items: center; gap: var(--sp-2); }

@@ -2,14 +2,14 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^Bash$",
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\" pr-guard",
             "timeout": 5
           }
-        ]
+        ],
+        "matcher": "^(Bash|shell|shell_command|exec_command)$"
       }
     ],
     "UserPromptSubmit": [
@@ -17,8 +17,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/activity.sh\"",
-            "timeout": 3
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\" record",
+            "timeout": 5
           }
         ]
       }
@@ -28,8 +28,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/activity.sh\"",
-            "timeout": 3
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\" stop",
+            "timeout": 5
           }
         ]
       }

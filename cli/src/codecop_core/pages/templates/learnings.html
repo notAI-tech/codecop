@@ -1,0 +1,167 @@
+{% extends "layout.html" %}
+{% set section = 'learnings' %}
+{% set crumb = 'Team lessons' %}
+{% set base = '/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug %}
+{% set range_hidden = tab != 'history' %}
+{% block title %}Team lessons · {{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/learnings.css') }}">{% endblock %}
+
+{# A diff block: removed lines then added lines, as git shows them. #}
+{% macro diff(minus, plus, title) %}
+<div class="diff" role="group" aria-label="{{ title }}">
+  <div class="diff-head mono">{{ title }}</div>
+  {% for label, text in minus %}<div class="dl del"><span class="sign" aria-label="removed">−</span>{% if label %}<span class="dk">{{ label }}</span>{% endif %}<span class="dt">{{ text }}</span></div>{% endfor %}
+  {% for label, text in plus %}<div class="dl add"><span class="sign" aria-label="added">+</span>{% if label %}<span class="dk">{{ label }}</span>{% endif %}<span class="dt">{{ text }}</span></div>{% endfor %}
+</div>
+{% endmacro %}
+
+{# The lesson in full: what to check, the example and the counter-example as code, where it was learned. #}
+{% macro detail(l) %}
+{% set x = l.data %}
+<div class="ls-more">
+  {% if l.kind == 'learning' %}
+  {% if x.get('ask') %}<p><span class="lbl">Ask</span>{{ x.get('ask') }}</p>{% endif %}
+  {% if x.get('proof') %}<p><span class="lbl">Evidence</span>{{ x.get('proof') }}</p>{% endif %}
+  {% if l.aspect %}<p><span class="lbl">Kind</span>{{ l.aspect }}</p>{% endif %}
+  <p><span class="lbl">Files</span>{% for g in x.get('globs') or () %}<code>{{ g }}</code>{{ ' ' }}{% endfor %}{% if x.get('scope') and x.get('scope') != 'changed_lines' %}<span class="muted">· {{ {'new_files': 'new files only', 'all': 'every matching line, changed or not'}.get(x.get('scope'), x.get('scope')) }}</span>{% endif %}</p>
+  {% if x.get('regex') %}<p><span class="lbl">Pattern</span><code>{{ x.get('regex') }}</code> {{ ui.help('Asked only on lines that match this pattern.') }}</p>{% endif %}
+  {% if x.get('example') %}<div class="code-ex ok"><span class="lbl">Example</span><pre>{{ x.get('example')|trim|trim('"')|trim }}</pre></div>{% endif %}
+  {% if x.get('counter_example') %}<div class="code-ex no"><span class="lbl">Not this</span><pre>{{ x.get('counter_example')|trim|trim('"')|trim }}</pre></div>{% endif %}
+  {% else %}
+  <p><span class="lbl">Basis</span>{{ x.get('basis') }}</p><p><span class="lbl">As of</span>{{ x.get('as_of') }}</p>
+  {% endif %}
+  {% for p in l.proposals %}
+  <p class="ls-src"><span class="lbl">{{ 'From' if loop.first else 'Also from' }}</span>
+    {% if p.review %}<a href="{{ here.link(base ~ '/r/' ~ p.review.key) }}">{{ p.review.title or 'the review' }}</a>{% if p.review.round %}, round {{ p.review.round }}{% endif %}{% else %}a review not on the console{% endif %}
+    {% if p.pr is not none %}· pull request {% if p.url %}<a class="mono" href="{{ p.url }}">{{ p.name }}</a>{% else %}<span class="mono">{{ p.name }}</span>{% endif %}{% endif %}
+    · <span title="{{ p.at|when }}">{{ p.at|ago }}</span>
+    {% if p.refs %}<br><span class="muted">from </span>{% for ref in p.refs %}<code>{{ ref }}</code>{{ ' ' }}{% endfor %}{% endif %}
+  </p>
+  {% endfor %}
+  {% if l.replaces %}<p><span class="lbl">Replaces</span><a class="mono" href="{{ here.link(tab='history', open=l.short) }}#c-{{ l.short }}">{{ l.replaces.short }}</a> {{ l.replaces.text }}</p>{% endif %}
+  {% if l.replaced_by %}<p><span class="lbl">Replaced by</span><a class="mono" href="#l-{{ l.replaced_by.short }}">{{ l.replaced_by.short }}</a> {{ l.replaced_by.text }}</p>{% endif %}
+  <p><a href="{{ here.link(tab='history', open=l.short, q=None, state=None) }}#c-{{ l.short }}">See it in the history</a>{% if not period.holds(l.at) %} <span class="muted small">(outside this period)</span>{% endif %}</p>
+</div>
+{% endmacro %}
+
+{# Where a lesson came from and what made it apply: "From the review of <change>" (the headline says the coding agent
+   writes them down), in use since its pull request merged (or on its branch while the pull request is not merged). #}
+{% macro prname(x) %}pull request {% if x.url %}<a class="mono" href="{{ x.url }}">{{ x.name }}</a>{% else %}<span class="mono">{{ x.name }}</span>{% endif %}{% endmacro %}
+{% macro origin(l) %}{% set p = l.proposals[0] %}{% set merged = l.prs|selectattr('pr_state', 'equalto', 'merged')|list %}
+<span class="ls-from">{% if l.data.get("working") %}Recorded while working{% elif l.seen %}From this repository's history:{% for n, url in l.seen %} {% if url %}<a class="mono" href="{{ url }}">#{{ n }}</a>{% else %}<span class="mono">#{{ n }}</span>{% endif %}{% endfor %}{% else %}From the review of {% if p.review %}<a href="{{ here.link(base ~ '/r/' ~ p.review.key) }}">{{ p.review.title or 'a change' }}</a>{% else %}a change not on the console{% endif %}{% endif %}
+{%- if l.state == 'force' and merged %}{% set x = merged[0] %} · in use since {{ prname(x) }} merged{% if x.state_at %} <span title="{{ x.state_at|when }}">{{ x.state_at|ago }}</span>{% endif %}
+{%- elif l.state == 'proposed' %}{% for x in l.prs %} · {{ prname(x) }} not merged yet{% endfor %}
+{%- elif l.state == 'gone' %}{% for x in l.prs if x.pr_state in pr_words %} · {{ prname(x) }} {{ pr_words[x.pr_state][0]|lower }}{% endfor %}{% endif %}</span>
+{% endmacro %}
+
+{# One lesson: what it says and the files it applies to, where it came from, the rest on demand, and its removal. #}
+{% macro row(l) %}
+<div class="bl" id="l-{{ l.short }}">
+  <details class="ls"{% if here.get('open') == l.short %} open{% endif %}>
+    <summary>
+      <span class="ls-say">{{ l.shown }}</span>
+      <span class="ls-meta">{% if l.kind == 'learning' %}{% for g in l.data.get('globs', ()) %}<code>{{ g }}</code>{% else %}<span>Any file</span>{% endfor %}{% endif %}{% if l.state == 'gone' %}<span class="chip pr-closed">{{ l.word }}</span>{% endif %}<span class="ls-open btn-like" role="button">Details</span></span>
+      <span class="ls-meta">{{ origin(l) }}</span>
+      {% if l.waiting %}<span class="ls-waiting">{{ l.waiting.name }} merged{% if l.waiting.state_at %} {{ l.waiting.state_at|ago }}{% endif %}. In use for everyone once CodeCop records the merge.</span>{% endif %}
+      {% if l.withdrawn %}<span class="ls-meta">Withdrawn by {{ l.withdrawn.retired_by }} · <span title="{{ l.withdrawn.retired_at|when }}">{{ l.out_stamp }}</span></span>{% endif %}
+    </summary>
+    {{ detail(l) }}
+  </details>
+  {% if l.state in ('force', 'proposed') and l.ids %}<details class="gl-actions">
+    <summary title="Stops CodeCop giving it to any coding agent."><span class="ga-closed">{{ 'Remove for everyone…' if l.state == 'force' else 'Remove…' }}</span><span class="ga-open">Cancel</span></summary>
+    <form method="post" action="{{ base }}/learnings/withdraw">
+      <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ l.ids }}">
+      <p class="small">{{ ('Coding agents on this computer stop getting it from their next review' ~ (', and for your team at the next sync.' if local == 'connected' else '.')) if local else 'Coding agents stop getting it from their next sync with the console.' }} This cannot be undone.</p>
+      <button class="btn" type="submit">{{ 'Remove for everyone' if l.state == 'force' else 'Remove' }}</button>
+    </form>
+  </details>{% endif %}
+</div>
+{% endmacro %}
+
+{# One group of lessons under its heading, the heading saying who gets them. #}
+{% macro group(key, title, hint='') %}
+{% if groups.get(key) %}
+<div class="blame">
+  <h3 class="blame-head"><span class="blame-title">{{ title }}</span><span class="num">{{ groups[key]|length }}</span>{% if hint %}<span class="blame-hint">{{ hint[:1]|upper }}{{ hint[1:] }}</span>{% endif %}</h3>
+  {% for l in groups[key] %}{{ row(l) }}{% endfor %}
+</div>
+{% endif %}
+{% endmacro %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Team lessons</h1>
+  </div>
+</div>
+
+{% if not lessons %}
+<section class="panel">{{ ui.empty('No team lessons yet', 'At the end of a review the coding agent may propose one, such as “in these files, check X when Y”. It applies to everyone once its pull request merges.') }}</section>
+{% else %}
+
+<p class="headline">{{ headline }}</p>
+
+{% if notice in ('withdrawn', 'not-withdrawn') %}<p class="notice" role="status">{{ ('Lesson removed. Coding agents on this computer stop getting it from their next review' ~ (', and for your team at the next sync.' if local == 'connected' else '.') if local else 'Lesson removed. Coding agents stop getting it from their next sync with the console.') if notice == 'withdrawn' else 'Nothing removed. It was already removed or replaced.' }}</p>{% endif %}
+
+<section class="panel" id="memory">
+  <div class="head-tabs">{{ ui.tabs([('force', 'Lessons', here.link(tab=None, open=None) ~ '#memory'), ('history', 'History', here.link(tab='history', open=None) ~ '#memory')], tab, 'View') }}
+    {% if lessons|length > 8 or here.get('q') %}{{ ui.search(here, 'Search lessons, files, pull requests') }}{% endif %}</div>
+
+  {% if tab == 'force' %}
+    {% if not listed %}
+    {{ ui.empty('No lessons match', 'Clear the search to see the others.') }}
+    {% else %}
+    {% set n_wait = (groups.get('proposed') or [])|length %}
+    <div class="body files">
+      {{ group('force', 'In use for everyone') }}
+      {{ group('proposed', 'Waiting for a merge', ('this lesson is used only on the branch it came from' if n_wait == 1 else 'each of these lessons is used only on the branch it came from') ~ ". Once that branch's pull request merges, it is used for every later change.") }}
+      {{ group('history', "Not yet in a pull request", "asked on this computer whenever a change touches their files, on any branch. Each goes with the next pull request from here and is used for every later change once that merges.") }}
+      {% if groups.get('facts') %}<details class="blame facts">
+        <summary class="blame-head"><span class="blame-title">Measured figures</span><span class="num">{{ groups.facts|length }}</span><span class="hint" title="Numbers the coding agent measured during a review, given to coding agents along with the lessons">{{ groups.facts[0].shown|truncate(90) }}</span></summary>
+        {% for l in groups.facts %}{{ row(l) }}{% endfor %}
+      </details>{% endif %}
+      {% if here.get('state') == 'gone' %}{{ group('gone', 'Removed') }}
+      {% elif counts.gone %}<p class="muted small gone-note">{{ counts.gone }} removed lesson{{ 's' if counts.gone != 1 }} not shown. <a href="{{ here.link(state='gone') }}">Show {{ 'them' if counts.gone != 1 else 'it' }}</a></p>{% endif %}
+    </div>
+    {% endif %}
+  {% else %}
+    {% if not days %}
+    {{ ui.empty('No changes ' ~ period.phrase(), ('Clear the search or a filter, or ' if here.get('q') or here.get('state') else '') ~ 'choose a longer time range.') }}
+    {% else %}
+    <div class="log">
+      {% for label, items in days %}
+      <h3 class="log-day">{{ label }} <span class="muted">{{ items|length }} change{{ 's' if items|length != 1 }}</span></h3>
+      <ol class="log-list">
+        {% for e in items %}
+        <li class="log-entry v-{{ {'Proposed': 'proposed', 'Merged': 'merged', 'Closed': 'closed', 'Replaced': 'replaced', 'Withdrawn': 'closed'}[e.verb] }}" id="c-{{ e.short }}{{ '-' ~ e.verb|lower if e.verb in ('Merged', 'Closed', 'Withdrawn') }}">
+          <details{% if here.get('open') == e.short %} open{% endif %}>
+            <summary title="Lesson {{ e.short }}">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="msg"><b>{{ e.message }}</b> <span class="subj">{{ e.lesson.shown }}</span></span>
+              <span class="log-side">
+                {% if e.mark %}<span class="chip {{ {'merged': 's-fixed', 'closed': 'pr-closed', 'withdrawn': 'pr-closed'}[e.mark] }}" title="{{ 'Merged later. The time is not recorded.' if e.mark == 'merged' else 'Closed later. The time is not recorded.' if e.mark == 'closed' else 'Withdrawn later.' }}">{{ {'merged': 'Merged later', 'closed': 'Closed later', 'withdrawn': 'Withdrawn later'}[e.mark] }}</span>{% endif %}
+                <span class="log-time" title="{{ e.at|when }} · {{ e.at|ago }}">{{ e.clock }}</span>
+              </span>
+            </summary>
+            <div class="log-body">
+              {{ diff(e.minus, e.plus, 'lesson · ' ~ e.lesson.area ~ ' · ' ~ e.message) }}
+              <p class="log-links">
+                {% if e.proposal.review %}<a href="{{ here.link(base ~ '/r/' ~ e.proposal.review.key) }}">Review{% if e.proposal.review.round %}, round {{ e.proposal.review.round }}{% endif %}</a>{% endif %}
+                {% if e.proposal.url %}<a href="{{ e.proposal.url }}">{{ e.proposal.name }} on GitHub</a>{% endif %}
+                <a href="{{ here.link(tab=None, open=e.lesson.short, state='gone' if e.lesson.state == 'gone' else None, q=None) }}#l-{{ e.lesson.short }}">Show in the list</a>
+              </p>
+            </div>
+          </details>
+        </li>
+        {% endfor %}
+      </ol>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if not few %}<div class="body memory-chart">{{ ui.bars(graph, 'Lessons proposed, put in use and removed over ' ~ period.label|lower) }}{% if undated %}<p class="muted small">{{ undated }} merge{{ 's' if undated != 1 }} or close{{ 's' if undated != 1 }} without a recorded time {{ 'are' if undated != 1 else 'is' }} not counted.</p>{% endif %}</div>{% endif %}
+  {% endif %}
+</section>
+
+
+{% endif %}
+{% endblock %}

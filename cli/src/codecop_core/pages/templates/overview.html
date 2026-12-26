@@ -1,0 +1,142 @@
+{% extends "layout.html" %}
+{% import "_m.html" as m with context %}
+{% import "_charts.html" as vz with context %}
+{% set section = 'overview' %}
+{% set crumb = 'Overview' %}
+{% set base = '/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug %}
+{% block title %}{{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/overview.css') }}">{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ ctx.project.slug }}</h1>
+    <p class="meta">{% for r in repos %}<span class="mono">{{ r }}</span>{% endfor %}{% if revs %}<span>reviewed {{ revs[0].at|ago }}</span>{% endif %}</p>
+  </div>
+</div>
+
+{% if not revs %}
+{% if local %}<section class="panel">{{ ui.empty('No reviews yet', 'Reviews appear here after the coding agent\'s first CodeCop review in this checkout.') }}</section>
+{% else %}<section class="panel">{{ ui.head('No reviews yet') }}
+  <ol class="empty-steps">
+    <li>Install the CodeCop plugin in your coding agent (Claude Code or Codex): <a href="/o/{{ ctx.org.slug }}/settings?tab=connect">the install lines</a>.</li>
+    <li>In this project's folder on your machine, run:{{ ui.copy('codecop sync connect ' ~ ctx.org.slug ~ '/' ~ ctx.project.slug) }}</li>
+    <li>Ask the agent to make a change. It has separate AI reviewers check the change before the pull request, and the review shows up on this page.</li>
+  </ol></section>{% endif %}
+{% else %}
+
+<p class="headline">{{ headline }}{% if older_words %} <a class="plain-link" href="{{ here.link(base ~ '/findings', state='pre_existing') }}">{{ older_words[0] }}</a> {{ older_words[1] }}{% endif %}{% if not inside %} <a href="{{ here.link(range='all') }}">See all time</a>{% endif %}</p>
+<p class="how-line">{{ v.HOW_LINE[0] }}{{ v.HOW_LINE[1] if not local and revs|selectattr('pr')|list else '.' }}</p>
+{% if need %}<p class="look-line" role="status"><span class="status st-look">{{ need[0] }}</span> {{ need[1] }}</p>{% endif %}
+{% if merged.reviews %}
+<p class="alert"><span><a href="{{ here.link(base ~ '/findings', state='open', pr='merged') }}"><b>{{ merged.reviews }} merged pull request{{ ' still has' if merged.reviews == 1 else 's still have' }} {{ 'an open problem' if merged.open == 1 else merged.open ~ ' open problems' }}</b>{% if merged.serious_n %} ({{ merged.serious_n }} serious){% endif %}</a> {{ ui.help(v.MERGED_HELP) }}</span></p>
+{% endif %}
+
+<div class="chart-row">
+  {% set fw = caught.found ~ ((' · ' ~ no_evidence ~ ' fixed without evidence') if no_evidence else '') %}
+  {% call vz.caught(caught, here, 'by the coding agent', fw, base ~ '/findings', (here.link(base ~ '/findings', state='fixed'), here.link(base ~ '/findings', state='open')), (existing, here.link(base ~ '/findings', state='pre_existing'), none, existing_serious)) %}{% if opened %}<span class="cc-open-label">Still open:</span>
+    {% for f in opened[:3] %}<a class="cc-open-item{{ ' grave' if f.impact in v.SERIOUS }}" href="{{ here.link(base ~ '/r/' ~ f.review.key) }}#f-{{ f.n }}" title="{{ m.review_name(f.review, repos|length > 1)|striptags }}"><b>{{ v.IMPACT_SHORT.get(f.impact, v.words(f.impact, v.IMPACTS)) }}</b>: {{ f.title|truncate(90) }}{% if f.review.pr %} (#{{ f.review.pr }}){% endif %}{% if f.stands == 'stale' %}, no activity for {{ v.STALE_DAYS }}+ days{% elif f.stands == 'merged' %}, merged{% endif %}</a>{% endfor %}
+    {% if opened|length > 3 %}<a href="{{ here.link(base ~ '/findings', state='open') }}">all {{ opened|length }}</a>{% endif %}{% endif %}{% endcall %}
+  <div class="chart-side">
+  <a class="tile side-tile" href="#reviews">
+    <span class="tile-label">{{ v.SPOTS }}</span>
+    <span class="tile-sub spot-what">{{ v.SPOT_WHAT }}</span>
+    {% if spot.places %}<span class="tile-row"><span class="tile-value">{{ spot.proof }} <span class="of">of {{ spot.places }}</span></span></span>
+    {% else %}<span class="tile-row"><span class="tile-value word">{{ spot.value }}</span></span>{% endif %}
+    <span class="tile-sub">{{ spot.sub }}</span>
+  </a>
+  </div>
+</div>
+
+<section class="panel" id="reviews">
+  {{ ui.head('Reviews') }}
+  {% if total > filter_from %}
+  <div class="toolbar">
+    {{ ui.chips(here, 'show', show_options, 'All', '#reviews') }}
+    {{ ui.search(here, 'Search title or branch', 'q', '#reviews') }}
+  </div>
+  {% endif %}
+  {% if listed %}
+  <table class="reviews">
+    <thead><tr>
+      <th>Change</th>
+      {{ ui.sort_th(here, sort, 'fixed', v.STATES.fixed, 'n', '#reviews') }}
+      {{ ui.sort_th(here, sort, 'open', v.STATES.open, 'n', '#reviews') }}
+      <th class="n hide-narrow">{{ v.SPOTS }}</th>
+      {{ ui.sort_th(here, sort, 'skipped', v.NOT_TESTED, 'n hide-narrow', '#reviews') }}
+      {{ ui.sort_th(here, sort, 'updated', 'Reviewed', 'n hide-narrow', '#reviews') }}
+    </tr></thead>
+    <tbody>
+    {% for r in listed %}
+    {% set link = base ~ '/r/' ~ r.key %}
+    <tr class="rowlink">
+      <td class="title-cell">
+        <a class="rev-name" href="{{ here.link(link) }}" title="{{ m.review_name(r, repos|length > 1) }}">{{ m.review_name(r, repos|length > 1) }}</a>
+        <div class="sub">
+          {% if r.pr_state %}<span class="chip pr-{{ r.pr_state }}">{{ v.PR_STATES[r.pr_state] }}</span>{% elif not r.pr %}{{ m.no_pr(r) }}{% else %}<span>{{ v.PR_UNKNOWN }}</span>{% endif %}
+          {% if repos|length > 1 %}<span>{{ r.repo }}</span>{% endif %}
+          {% if r.ran_by %}<span class="ran-by muted" title="{{ r.ran_by_email }}">{{ r.ran_by }}</span>{% endif %}
+          <span class="show-narrow muted">{{ r.at|ago }}</span>
+        </div>
+        {% if r.status.key != 'clear' and (r.notes or r.status.key == 'look') %}<div class="sub row-note"><span class="status small st-{{ r.status.key }}">{{ r.status.label }}</span> {{ r.notes[:2]|join(' · ') }}{% if r.notes|length > 2 %} · {{ r.notes|length - 2 }} more{% endif %}</div>
+        {% elif r.notes %}<div class="sub row-note">{{ r.notes|join(' · ') }}</div>{% endif %}
+      </td>
+      <td class="n">{% if r.states.fixed %}<a class="t-fixed" href="{{ here.link(base ~ '/findings', review=r.key, state='fixed') }}">{{ r.states.fixed }}</a>{% else %}<span class="zero">0</span>{% endif %}</td>
+      <td class="n">{% if r.states.open %}<a class="t-open" href="{{ here.link(base ~ '/findings', review=r.key, state='open') }}">{{ r.states.open }}</a>{% else %}<span class="zero">0</span>{% endif %}</td>
+      <td class="n hide-narrow">{% if r.spots in ('none', 'not recorded') %}<span class="zero word">{{ r.spots }}</span>{% else %}<a class="plain" href="{{ here.link(link) }}#spots">{{ r.spots }}</a>{% endif %}</td>
+      <td class="n hide-narrow">{{ m.not_tested(r.not_tested, here.link(base ~ '/environment', review=r.key)) }}</td>
+      <td class="n hide-narrow muted" title="{{ r.at|when }}">{{ r.at|ago }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {{ ui.more(here, listed|length, matched, '#reviews') }}
+  {% elif total %}{{ ui.empty('No review matches', 'Clear the filter or the search to see more.') }}
+  {% else %}{{ ui.empty('No reviews in this period', revs|length ~ ' older review' ~ ('s' if revs|length != 1 else '') ~ ' outside it.') }}<p class="more"><a href="{{ here.link(range='all') }}">Show all time</a></p>{% endif %}
+  {% if older_rows %}
+  <div class="older-group" id="older">
+    <h3 class="older-head">Reviewed before this period, problems still open</h3>
+    <table class="reviews older">
+      <thead><tr><th>Change</th><th class="n">{{ v.STATES.open }}</th><th class="n hide-narrow">Last activity</th></tr></thead>
+      <tbody>
+      {% for r in older_rows %}
+      <tr class="rowlink">
+        <td class="title-cell"><a class="rev-name" href="{{ here.link(base ~ '/r/' ~ r.key) }}">{{ m.review_name(r, repos|length > 1) }}</a>
+          <div class="sub">{% if r.pr_state %}<span class="chip pr-{{ r.pr_state }}">{{ v.PR_STATES[r.pr_state] }}</span>{% elif not r.pr %}{{ m.no_pr(r) }}{% endif %}{% if r.notes %}<span class="row-note">{{ r.notes|join(' · ') }}</span>{% endif %}</div></td>
+        <td class="n"><a class="t-open" href="{{ here.link(base ~ '/findings', review=r.key, state='open') }}">{{ r.states.open }}</a></td>
+        <td class="n hide-narrow muted" title="{{ r.at|when }}">{{ r.at|ago }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="panel"><details class="fold">
+  <summary><b>By impact</b><span class="fold-toggle"></span></summary>
+  {% if by_impact %}
+  <table class="breakdown">
+    <thead><tr><th>Impact {{ ui.help(v.HELP.serious) }}</th><th class="n">{{ v.STATES.fixed }}</th><th class="n">{{ v.STATES.open }}</th><th class="n hide-narrow">{{ v.STATES.pre_existing }} {{ ui.help(v.HELP.pre_existing) }}</th><th class="hide-narrow bar-col"></th></tr></thead>
+    <tbody>
+    {% set top = by_impact|map(attribute='total')|max %}
+    {% for row in by_impact %}
+    <tr class="{{ 'serious' if row.key in v.SERIOUS }}">
+      <td><a class="plain" href="{{ here.link(base ~ '/findings', impact=row.key or 'none') }}">{{ row.label }}</a> {{ ui.help(row.help) }}</td>
+      {% for k in ('fixed', 'open') %}<td class="n">{% if row.counts[k] %}<a href="{{ here.link(base ~ '/findings', impact=row.key or 'none', state=k) }}">{{ row.counts[k] }}</a>{% else %}<span class="zero">0</span>{% endif %}</td>{% endfor %}
+      <td class="n hide-narrow">{% if row.counts.pre_existing %}<a class="muted" href="{{ here.link(base ~ '/findings', impact=row.key or 'none', state='pre_existing') }}">{{ row.counts.pre_existing }}</a>{% else %}<span class="zero">0</span>{% endif %}</td>
+      <td class="hide-narrow">{{ ui.hbar(row.counts, ['fixed', 'open', 'pre_existing'], top) }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}{{ ui.empty('No problems in this period', '') }}{% endif %}
+</details></section>
+
+<section class="panel"><details class="fold"{% if here.get('chart') %} open{% endif %}>
+  <summary><b>Over time</b><span class="fold-toggle"></span></summary>
+  <div class="head-tabs">{{ ui.tabs([('problems', "Problems in this period's reviews", here.link(chart='problems')), ('reviews', 'Reviews', here.link(chart='reviews'))], chart, 'Chart') }}</div>
+  <div class="body">{{ ui.bars(graph, ("Problems in this period's reviews" if chart == 'problems' else 'Reviews') ~ ', ' ~ period.label|lower) }}</div>
+</details></section>
+
+{% endif %}
+{% endblock %}

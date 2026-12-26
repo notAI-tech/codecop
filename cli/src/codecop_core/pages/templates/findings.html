@@ -1,0 +1,83 @@
+{% extends "layout.html" %}
+{% import "_m.html" as m with context %}
+{% set section = 'findings' %}
+{% set crumb = 'Problems' %}
+{% set base = '/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug %}
+{% set range_off = open_all %}{% set range_note = ('All dates', 'Open problems count whatever their date') %}
+{% block title %}Problems · {{ ctx.project.slug }} · CodeCop{% endblock %}
+{% block css %}<link rel="stylesheet" href="{{ asset('pages/findings.css') }}">{% endblock %}
+
+{# Who found a problem, as the row says it: the group; the names are in the unfolded row. #}
+{% macro by(fb) %}{% if fb.group %}{{ row_by[fb.group] }}{% else %}<span class="muted">Not recorded</span>{% endif %}{% endmacro %}
+
+{% macro problem(f) %}
+<details class="prow st-{{ f.state if f.state in v.STATES else 'none' }}{{ ' serious' if f.impact in v.SERIOUS and f.state == 'open' }}" role="listitem">
+  <summary>
+    <span class="pr-what"><span class="pr-title">{{ f.head }}</span>
+      <span class="pr-sub">{% if f.where %}<span class="mono">{{ f.where }}</span>{% endif %}
+        {% if f.older %}<span class="chip outline" title="Its change was last reviewed before this period. The problem is still open.">from an earlier review</span>{% endif %}
+        {% if f.state == 'open' and f.review.pr_state == 'merged' %}<span class="chip merged-open" title="The pull request merged while this was open">Merged while open</span>{% endif %}</span></span>
+    <span class="pr-by">{{ by(f.found) }}</span>
+    <span class="pr-imp">{{ m.impact(f.impact) }}</span>
+    <span class="pr-state">{{ m.state(f.state, v, f.existing) }}</span>
+  </summary>
+  <dl class="pr-facts">
+    {% if f.rest %}<div><dt>Detail</dt><dd>{{ f.rest }}</dd></div>{% endif %}
+    <div><dt>Found by</dt><dd>{% if f.found.group %}{{ by(f.found) }}{% if f.found.names %}: {% for n in f.found.names %}{{ n }}{% if f.found.plain[loop.index0] != n %} ({{ f.found.plain[loop.index0] }}){% endif %}{{ '; ' if not loop.last }}{% endfor %}{% endif %}{% else %}Not recorded: the record does not say who found it{% endif %}</dd></div>
+    {% if f.component %}<div><dt>Product area</dt><dd>{{ f.component }}</dd></div>{% endif %}
+    <div><dt></dt><dd><a href="{{ here.link(base ~ '/r/' ~ f.review.key) }}#{{ ('f-' ~ f.n) if f.n else 'findings' }}">Open it in its review{{ ui.icon('arrow') }}</a></dd></div>
+  </dl>
+</details>
+{% endmacro %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Problems</h1>
+    {% if open_all or here.get('pr') == 'merged' or review %}<p class="meta">{% if open_all %}<span>Still open, any date</span>{% endif %}
+      {% if here.get('pr') == 'merged' %}<span>in merged pull requests <a class="chip outline" href="{{ here.link(pr=None) }}">{{ ui.icon('x') }}any</a></span>{% endif %}
+      {% if review %}<span>in <a href="{{ here.link(base ~ '/r/' ~ review.key) }}">{{ m.review_name(review, many) }}</a> <a class="chip outline" href="{{ here.link(review=None) }}" aria-label="Show every review">{{ ui.icon('x') }}this change only</a></span>{% endif %}</p>{% endif %}
+  </div>
+</div>
+
+<p class="headline">{{ headline }}{% if older_words %} <a class="plain-link" href="{{ here.link(state='pre_existing') }}">{{ older_words[0] }}</a> {{ older_words[1] }}{% endif %}</p>
+{% if need %}<p class="look-line" role="status"><span class="status st-look">{{ need[0] }}</span> {{ need[1] }}</p>{% endif %}
+
+<section class="panel" id="list">
+  {% if total %}
+  <div class="toolbar">
+    {{ ui.chips(here, 'state', state_options, 'All', titles={'fixed': v.HELP.fixed, 'open': v.HELP.open, 'pre_existing': v.HELP.pre_existing, 'mistake': 'The coding agent checked it and found it was not a problem.'}, label='State') }}
+    {% if total > 10 or here.get('q') %}{{ ui.search(here, 'Search problems, files, changes') }}{% endif %}
+  </div>
+  {% set more = (source_options|length > 1) or (impact_options|length > 1) or (part_options|length > 1) %}
+  {% if more or here.get('source') or here.get('impact') or here.get('part') %}
+  <details class="more-filters"{% if here.get('source') or here.get('impact') or here.get('part') %} open{% endif %}>
+    <summary>More filters</summary>
+    <div class="toolbar sub">{{ ui.chips(here, 'source', source_options, 'Anyone', label='Found by') }} {{ ui.help("A fresh AI reviewer: one of the AI agents the coding agent starts on CodeCop's instructions. CodeCop's questions about risky places: its questions, the risky spots it lists and team lessons.") }}</div>
+    <div class="toolbar sub">{{ ui.chips(here, 'impact', impact_options, 'Any impact', label='Impact') }}</div>
+    {% if part_options %}<div class="toolbar sub">{{ ui.chips(here, 'part', part_options, 'Any product area', label='Product area') }}</div>{% endif %}
+  </details>
+  {% endif %}
+  {% endif %}
+  {% if groups %}
+  <div class="prows" role="list">
+    <div class="prow-head" aria-hidden="true"><span>Problem</span><span>Found by</span><span>Impact</span><span>State</span></div>
+    {% for g in groups %}{% set r = g.review %}
+    <div class="group-row">
+      <a class="rev-name" href="{{ here.link(base ~ '/r/' ~ r.key) }}">{{ m.review_name(r, many) }}</a>
+      <span class="group-facts dots">{% set st = v.status(r) %}{% if st.key == 'look' %}<a class="status small st-look" href="{{ here.link(base ~ '/r/' ~ r.key) }}#{{ st.reasons[0][2] if st.reasons else '' }}">{{ v.STATUS.look }}</a>{% endif %}{% if r.pr_state %}<span class="chip pr-{{ r.pr_state }}">{{ 'Pull request open' if r.pr_state == 'open' else v.PR_STATES[r.pr_state] }}</span>{% elif r.pr %}<span>{{ v.PR_UNKNOWN }}</span>{% else %}{{ m.no_pr(r, false) }}{% endif %}
+        {% if g.stands == 'stale' %}<span>no activity for {{ v.STALE_DAYS }}+ days</span>{% endif %}
+        <span title="{{ r.at|when }}">reviewed {{ r.at|ago }}</span>
+        {% if g.not_tested %}{{ m.not_tested(g.not_tested, here.link(base ~ '/environment', review=r.key, state=None, impact=None, source=None, q=None, part=None, alive=None, group=None)) }}{% endif %}</span>
+    </div>
+    {% for f in g.rows %}{{ problem(f) }}{% endfor %}
+    {% for key, label, xs in g.folded %}<details class="pfold"><summary>{{ label }}</summary>
+      {% for f in xs %}{{ problem(f) }}{% endfor %}
+    </details>{% endfor %}
+    {% endfor %}
+  </div>
+  {{ ui.more(here, shown, matched) }}
+  {% elif total %}{{ ui.empty('No problem matches', 'Clear a filter or the search to see the others.') }}
+  {% else %}{{ ui.empty('No problems in this period', 'Widen the time range to see older reviews.') }}{% endif %}
+</section>
+{% endblock %}

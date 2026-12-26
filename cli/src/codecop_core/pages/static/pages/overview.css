@@ -1,0 +1,67 @@
+/* Overview and findings pages. Loaded by overview.html and findings.html. Rules: frontend/DESIGN.md. */
+
+.headline { font-size: var(--fs-5); line-height: 1.4; color: var(--ink); max-width: 80ch; }
+.tiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tiles-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); margin-top: calc(-1 * var(--sp-3)); font-size: var(--fs-2); color: var(--ink-3); }
+.tiles-note a { color: var(--ink-2); }
+.tiles-note b { font-weight: 600; }
+table.breakdown td { vertical-align: middle; }
+table.breakdown .bar-col { width: 30%; }
+table.breakdown tr.serious td:first-child a { font-weight: 600; }
+/* The other pages, one line: each link a short sentence with its icon. */
+.pointers-line { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-7); margin: var(--sp-5) 0; font-size: var(--fs-2); color: var(--ink-2); }
+.pointers-line a { display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--ink-2); }
+.pointers-line a b { color: var(--ink); font-weight: 600; }
+.pointers-line a:hover b { color: var(--accent); }
+.pointers-line .icon { color: var(--ink-3); }
+details.fold .head-tabs { padding: var(--sp-3) var(--sp-6) 0; }
+.prno { color: var(--ink-3); font-family: var(--font-mono); font-weight: 400; }
+.rule-hint { color: var(--ink-2); font-style: italic; }
+table.reviews td { vertical-align: middle; }
+table.findings td { vertical-align: middle; }
+table.findings td:first-child { width: 1%; white-space: nowrap; }
+
+@media (max-width: 1100px) {
+}
+@media (max-width: 640px) {
+  .headline { font-size: var(--fs-4); }
+  .tiles.three { grid-template-columns: minmax(0, 1fr); }
+  .tile-value { font-size: var(--fs-6); }
+}
+
+/* Findings list: serious rows, the merged-with-open flag, more filters, grouped by review. */
+.chip.merged-open { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.chip.outline.serious { border-color: var(--warn); }
+.more-filters { padding: 0 var(--sp-5); }
+.more-filters > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-2); padding: var(--sp-2) 0; }
+.group-switch { justify-content: flex-end; }
+tr.group-row th { text-align: left; background: var(--surface-2); font-weight: 500; padding-top: var(--sp-3); white-space: normal; }  /* a review's lines wrap: a phone never scrolls sideways */
+tr.group-row th .muted { margin-left: var(--sp-3); }
+td.rev-cell { max-width: 320px; }
+.older-note { border-top: 1px solid var(--line); padding: var(--sp-4) var(--sp-6); font-size: var(--fs-2); color: var(--ink-3); margin: 0; }
+details.fold > summary { list-style: none; cursor: pointer; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-5); min-height: 52px; padding: var(--sp-4) var(--sp-6); }
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary b { font-size: var(--fs-4); font-weight: 600; }
+details.fold > summary .hint { color: var(--ink-3); font-size: var(--fs-2); }
+details.fold > summary .fold-toggle { margin-left: auto; color: var(--accent); font-size: var(--fs-2); }
+details.fold > summary .fold-toggle::after { content: "Show"; }
+details.fold[open] > summary { border-bottom: 1px solid var(--line); }
+details.fold[open] > summary .fold-toggle::after { content: "Hide"; }
+
+/* The reviews table: an exception under a row, in words; an older review still open. */
+table.reviews .row-note { color: var(--warn); font-size: var(--fs-1); font-weight: 500; }
+table.reviews .ran-by { font-size: var(--fs-1); }
+
+/* Reviews before the period that still have open problems: their own small group, so the table adds up to the headline. */
+.older-group { border-top: 1px solid var(--line); padding-top: var(--sp-4); }
+.older-head { margin: 0; padding: 0 var(--sp-6) var(--sp-3); font-size: var(--fs-2); font-weight: 600; color: var(--ink-2); }
+table.reviews .zero.word { font-family: var(--font-sans); font-size: var(--fs-1); }
+.tile .open-line { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: var(--fs-2); color: var(--ink-2); line-height: 1.4; }
+.tile .open-line b { color: var(--ink); font-weight: 600; }
+.tile .open-line.grave b { color: var(--fail); }
+/* A long change name uses the cell's width and wraps to two lines before it is cut. */
+table.reviews a.rev-name { max-width: none; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* An empty project: the three steps to the first review. */
+.empty-steps { display: flex; flex-direction: column; gap: var(--sp-5); margin: 0; padding: var(--sp-6) var(--sp-6) var(--sp-6) calc(var(--sp-6) + 20px); list-style: decimal; color: var(--ink-2); font-size: var(--fs-3); line-height: 1.5; }
+.empty-steps .cmd { color: var(--ink); }

@@ -1,0 +1,4 @@
+{
+  "steps": ["tests", "build", "run_code", "server", "database", "screens", "fresh_agents", "waiting", "mutation", "base_tests"],
+  "reasons": ["needs_secret", "needs_service", "not_started", "no_tool", "no_data", "too_slow", "no_ui", "unchanged", "not_tried"]
+}

@@ -1,0 +1,10 @@
+{
+  "errors": [],
+  "hits": 1,
+  "samples": [
+    "shop/cart.py:18"
+  ],
+  "type": "Validation",
+  "v": 1,
+  "valid": true
+}

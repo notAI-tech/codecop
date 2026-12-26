@@ -1,0 +1,10 @@
+{
+  "base": "main",
+  "branch": "cart",
+  "draft": true,
+  "number": 7,
+  "repo": "web",
+  "title": "Show empty cart",
+  "type": "Target",
+  "v": 1
+}

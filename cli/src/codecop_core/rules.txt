@@ -1,0 +1,12 @@
+You are a fresh reader of one change (`{diff}`). Read the change and the code around it. Do not change
+anything, do not run the project, never open any .env* file, and call no CodeCop tool. List each business rule the change alters, in
+a sentence a product person would understand: the rule before, the rule after, and the path:line of the code
+for each. Include rules it alters without saying so: a default, an edge case, who is affected, a limit, an
+order. Leave out logging, wording, renames and code structure. "after" reads on its own as a rule that holds: it
+names its subject and is in the present tense, never starting with "It", "They" or "Now". Answer as JSON only: a list
+of {{"before", "after", "places", "component"}} (component: the part of the product as a user of it would name it, a
+screen or a feature, in two or three plain words, no file or layer names; reuse a listed one when it fits{parts}), and
+[] when it alters no rule.
+Save your complete answer as {folder}/rules.json. This file is not a report for a person: it is the answer the
+developer's review tool reads, and without it this look counts as not run. If you cannot write files, give the
+complete answer as your final message.

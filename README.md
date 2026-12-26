@@ -1,89 +1,61 @@
 # CodeCop
 
-CodeCop gives coding agents project memory, verification and accountability.
-It maps related repositories, remembers past fixes and helps agents decide what to test.
-Review the evidence locally or include it in a merge request.
+CodeCop helps your coding agent check its own change before a pull request. The agent asks CodeCop what to check,
+runs the tests and screenshots it needs, hands in the proof and gets fresh agents for a second look. CodeCop keeps
+the record and writes a pull request that says what was found, what changed, what the evidence shows and what went
+unchecked. What the agent learns comes back on the next change. CodeCop makes no model calls of its own.
 
-## Get started locally
+## Install
 
-```sh
-pipx install codecop
-codecop init
-codecop view
-```
-
-Run these commands in your repository. For a static map without a model call, use
-`codecop init --local --yes`. The [agent plugins](#with-a-coding-agent) can also offer setup.
-A console account is optional.
-
-Run `codecop scan .` for a full scan. Database sandboxes use generated data to compare results and
-measure the work a query does before and after a change. Containerized checks need Docker or Podman.
-The PostgreSQL driver is included.
-
-## What it looks for
-
-- **Query rewrites**: the same result with fewer rows or bytes read.
-- **Indexes and table layout**: indexes, sorting keys, projections and partitions, with the cost on the insert side.
-- **Writes**: inserts, updates and deletes benchmarked like reads.
-- **Queries in loops**: one statement per item where one batched statement would do.
-- **Transactions and locks**: contention, lost updates, deadlocks.
-- **Regular expressions**: patterns that backtrack on hostile or long input.
-- **Outbound calls**: a client made per call, blocking calls in async code, calls with no timeout.
-
-Each finding ends in one of four states: Fixed, Problem found, no fix yet, Couldn't test, Nothing to fix.
-
-## With a coding agent
-
-Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
+In Codex, from your terminal on macOS or Linux:
 
 ```sh
 codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
 ```
 
-Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
-“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
-The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
-No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
+In Claude Code, inside the agent:
 
-In Claude Code, while the agent builds:
-
-1. Open Claude Code in your repository.
-2. Install the plugin, inside Claude Code: `/plugin marketplace add notAI-tech/codecop`, then
-   `/plugin install codecop@codecop` (or `claude mcp add codecop -- codecop mcp` and `codecop skill install`).
-3. Build as usual: the agent asks CodeCop what the change must prove and proves it on your working tree.
-4. Optionally `codecop login`, for the console.
-
-Other commands:
-
-```sh
-codecop scan .                          # the whole repository
-codecop scan . --changed-since main     # what a branch changes
-codecop mcp --print-config              # evidence for the agent over MCP (Claude Code, Cursor, any MCP client)
-codecop ci compare . --base-branch main # new and worse findings against the base branch, for CI
+```text
+/plugin marketplace add notAI-tech/codecop
+/plugin install codecop@codecop
 ```
 
-`codecop mcp` is a local MCP server on the repository: what a change must prove and its proof, what production runs
-most (from the last scan), what a change measured in the sandbox, what a table holds. See [docs/mcp.md](docs/mcp.md). For GitHub Actions, see
-[docs/ci-github-actions.md](docs/ci-github-actions.md).
+Start a new session in your Git checkout before you describe the task, so that your request is on record, and ask
+"Review this change with CodeCop." The
+[plugin](plugins/codecop/README.md) supplies the skill and starts the local server. For terminal use, install the
+[CLI](cli/README.md) with `pipx install codecop`.
 
-## In this repository
+On a new machine the plugin also needs the `codecop` program. The first time, your agent asks once to set it up for
+you; or install it yourself with `pipx install codecop` (or `uv tool install codecop`). Then start a new session. To
+check that it worked, type `/mcp` in the agent: `codecop` is listed with its six tools (`context`, `review`, `note`,
+`search`, `preview_pr`, `publish_pr`).
 
-| Path | What |
-|---|---|
-| `cli/` | the `codecop` command (PyPI: `codecop`) |
-| `runner/` | `codecop-runner`, the self-hosted runner: [docs/hosted-runner.md](docs/hosted-runner.md) |
-| `.github/actions/codecop-scan` | the GitHub Action; an example workflow is in `examples/github-actions` |
-| `docs/` | kinds of finding, query tags, MCP, CI, the runner |
-| `schemas/` | the run bundle, run events and runner job documents |
+## How a change goes
 
-The console at https://app.codecop.dev (team view, history, pull-request comments, the queue the runner takes jobs
-from) is a hosted service and is not in this repository. The CLI works without it.
+The agent calls `context` for what the project already knows, `review` after a working change, `note` with its
+answers and proof, and `review` again after fixes. `preview_pr` shows the pull request text; only after you approve
+that preview does the agent call `publish_pr`, which needs the branch pushed to GitHub and the GitHub CLI (`gh`)
+signed in.
 
-## Links
+- [The tools and a review round](docs/mcp.md)
+- [The pull request text](docs/pull-requests.md)
+- [Sign-in and sharing with a team console](docs/sharing.md)
 
-- Home: https://codecop.dev
+To share with a team console, in the checkout: `codecop login` (add `--server URL` when your team runs its own
+console), approve in the browser, `codecop login --finish`, then `codecop sync connect ORGANIZATION/PROJECT`.
+ORGANIZATION is your organisation's name on the console, which shows these commands with it filled in; PROJECT is a
+name you choose for this repository, and the console creates the project on the first connect.
 
-## Licence
+CodeCop makes no model calls of its own: the fresh agents are started by your own coding agent, in your own account.
+The plugin keeps the messages you type to the agent on your machine, in every Git checkout where the plugin is on, so
+that a fresh agent can check the change against your decisions; `codecop checks --off decisions`, run in a
+checkout, switches that off for its project. The pull request text goes to GitHub only after
+you approve the preview, and a team console receives reviews only after `codecop sync connect`.
 
-MIT. See [LICENSE](LICENSE).
+Without a team console, `codecop view` opens the same pages on your machine: the Overview, the Product map, the
+problems, the lessons and each review, drawn from this checkout's records. Nothing leaves the machine.
+
+## License
+
+[MIT](LICENSE), except the files under `cli/src/codecop_core/pages`, which are under the CodeCop Commercial License in
+that folder: free to use as part of CodeCop, not free for enterprises. See [NOTICE](NOTICE).

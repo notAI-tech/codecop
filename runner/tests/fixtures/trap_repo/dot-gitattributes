@@ -1,2 +1,0 @@
-*.py filter=trap diff=trap merge=trap
-*.sql filter=trap

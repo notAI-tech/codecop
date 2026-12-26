@@ -1,0 +1,172 @@
+/* Product map (owner: the map's builder). Loaded by map.html. Rules: frontend/DESIGN.md. Every box on the map is
+   placed by product_map.layout (absolute left/top in pixels); this file only gives them their look. */
+
+.mp3-headline { font-size: var(--fs-5); line-height: 1.4; color: var(--ink); max-width: 84ch; }
+.mp3-figs { margin-top: var(--sp-2); font-size: var(--fs-3); color: var(--ink-2); }
+.mp3-def { margin-top: var(--sp-1); font-size: var(--fs-1); color: var(--ink-3); }
+.mp3-figs .plain-link { color: inherit; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 2px; }
+/* While a part is open beside the map, the words above the map wrap beside it instead of under it. */
+@media (min-width: 900px) { .mp3-intro.beside { padding-right: 520px; } }
+.mp3-figs .g { color: var(--win); font-weight: 600; } .mp3-figs .o { color: var(--warn); font-weight: 600; }
+.mp3-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-5); margin-top: var(--sp-3); font-size: var(--fs-1); color: var(--ink-3); }
+.mp3-legend + .mp3-legend { margin-top: var(--sp-2); }
+.mp3-legend .first { color: var(--ink-2); font-weight: 500; }
+.mp3-legend > span { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.mp3-legend .sep { margin-left: var(--sp-4); color: var(--ink-2); font-weight: 500; }
+.mp3-sw { display: inline-block; width: 16px; height: 11px; border-radius: 3px; background: var(--surface); border: 1.5px dashed var(--line-strong); }
+.mp3-sw.merged { background: var(--accent-bg); border: 1.5px solid var(--accent); }
+.mp3-pill { display: inline-block; font: 500 11px/1 var(--font-sans); padding: 3px 6px; border-radius: 99px; white-space: nowrap; }
+.mp3-pill.fixed { color: var(--win); background: var(--win-bg); }
+.mp3-pill.open { color: var(--warn); background: var(--warn-bg); }
+.mp3-pill.already { color: var(--neutral); background: var(--neutral-bg); }
+.mp3-pill.none { color: var(--ink-3); background: var(--surface-3); }
+.mp3-dot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 99px; }
+.mp3-dot.tried { background: var(--win); }
+.mp3-dot.explained { background: var(--surface); border: 2px solid var(--neutral); }
+.mp3-dot.not-tried { background: var(--surface); border: 2px solid var(--warn); }
+
+/* The map: a fixed drawing, scrolled sideways on a narrow screen. */
+.mp3-scroll { overflow-x: auto; margin-top: var(--sp-4); padding: 0 2px var(--sp-3); }
+.mp3-cols { position: relative; height: 24px; }
+.mp3-cols span { position: absolute; top: 0; font: 600 11px/1.4 var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+.mp3-map { position: relative; }
+.mp3-lane { position: absolute; left: 0; right: 0; border: 1px solid var(--line-strong); border-radius: var(--r-3); background: var(--surface-2); }
+.mp3-repo { position: absolute; left: 14px; top: 9px; font: 500 var(--fs-1)/1.3 var(--font-mono); color: var(--ink-2); }
+.mp3-band { position: absolute; left: 0; right: 0; display: grid; place-items: center; }
+.mp3-band-note { padding: 4px 12px; font-size: var(--fs-1); color: var(--ink-3); background: var(--bg); border: 1px dashed var(--line-strong); border-radius: 99px; }
+.mp3-conn { position: absolute; z-index: 2; display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; column-gap: var(--sp-3); padding: 5px 14px; background: var(--surface); border: 1.5px solid var(--accent); border-radius: var(--r-3); font-size: var(--fs-1); line-height: 17px; color: var(--ink-2); }
+.mp3-conn b { font: 600 var(--fs-1)/17px var(--font-mono); color: var(--ink); white-space: nowrap; }
+.mp3-conn a { grid-column: 2; }
+svg.mp3-lines { position: absolute; left: 0; top: 0; z-index: 1; overflow: visible; pointer-events: none; }
+.mp3-ln { fill: none; stroke: var(--line-strong); stroke-width: 1.5; }
+.mp3-ln.mp3-link { stroke: var(--accent); stroke-width: 1.6; }
+.mp3-ln.mp3-to { stroke-dasharray: 3 3; }
+#mp3-head path { fill: var(--accent); }
+.mp3-ln.lit { stroke: var(--accent); stroke-width: 2.4; }
+.mp3-ln.dim { stroke: var(--line); }
+
+.mp3-node { position: absolute; z-index: 2; display: flex; min-width: 0; color: var(--ink); text-decoration: none; }
+.mp3-node:hover { text-decoration: none; }
+.mp3-node.dim { opacity: .38; }
+.mp3-part, .mp3-chip { flex-direction: column; justify-content: center; gap: 2px; padding: 6px 12px; overflow: hidden; background: var(--surface); border: 1.5px dashed var(--line-strong); border-radius: var(--r-2); }
+.mp3-part.merged, .mp3-chip.merged { background: var(--accent-bg); border: 1.5px solid var(--accent); }
+.mp3-chip.only { background: transparent; border-style: dotted; }
+.mp3-part:hover, .mp3-chip:hover { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.mp3-part.sel, .mp3-chip.sel { box-shadow: 0 0 0 3px var(--accent); }
+.mp3-pn { overflow-wrap: anywhere; font: 600 var(--fs-3)/18px var(--font-sans); }
+.mp3-top { display: flex; align-items: flex-start; gap: var(--sp-3); min-width: 0; }
+.mp3-top .mp3-pn { flex: 1; min-width: 0; font-size: 15px; line-height: 19px; }
+.mp3-chip .mp3-pn { font-size: var(--fs-2); }
+.mp3-chip.only .mp3-pn { font-weight: 500; color: var(--ink-2); }
+/* A node for behaviour changes with no part named: quieter than the named parts. */
+.mp3-part.unnamed, .mp3-chip.unnamed { background: transparent; border-style: dotted; }
+.mp3-part.unnamed .mp3-pn, .mp3-chip.unnamed .mp3-pn { font-style: italic; font-weight: 500; font-size: var(--fs-2); color: var(--ink-3); }
+.mp3-ps { font-size: var(--fs-1); line-height: 17px; color: var(--ink-3); overflow-wrap: anywhere; }
+.mp3-chip .mp3-ps { line-height: 16px; }
+.mp3-part.merged .mp3-ps, .mp3-chip.merged .mp3-ps { color: var(--accent); }
+.mp3-pp { display: flex; flex-wrap: wrap; gap: 4px; }
+.mp3-top .mp3-pp { flex: none; flex-wrap: nowrap; }
+.mp3-chip .mp3-pill { font-size: 10.5px; padding: 2px 5px; }
+
+.mp3-shot { align-items: center; gap: var(--sp-3); padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-2); }
+.mp3-shot:hover, .mp3-way:hover, .mp3-rel:hover { border-color: var(--accent); }
+.mp3-thumb { position: relative; display: block; flex: none; max-width: 150px; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-1); background: #fff; }
+.mp3-thumb img { position: absolute; max-width: none; height: auto; }
+.mp3-mk { position: absolute; border: 2px solid var(--brand-line); border-radius: 3px; background: rgba(255, 208, 33, .12); }
+.mp3-sl { display: grid; gap: 2px; min-width: 0; padding-right: 4px; font-size: var(--fs-2); }
+.mp3-sl small { font-size: var(--fs-1); line-height: 17px; color: var(--ink-3); overflow-wrap: anywhere; }
+.mp3-way { align-items: center; gap: var(--sp-3); padding: 6px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; font-size: var(--fs-1); }
+.mp3-wl { flex: 1; min-width: 0; line-height: 17px; overflow-wrap: anywhere; }
+.mp3-way small { color: var(--ink-3); white-space: nowrap; }
+.mp3-node code, .mp3-drawer code { font: 500 .95em var(--font-mono); padding: 0 3px; background: var(--surface-3); border-radius: 3px; }
+.mp3-more { align-items: center; padding-left: 12px; font-size: var(--fs-1); color: var(--accent); }
+.mp3-rel { flex-direction: column; justify-content: center; padding: 4px 12px 4px 36px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-2); }
+.mp3-rel b { font-weight: 500; font-size: var(--fs-2); line-height: 18px; overflow-wrap: anywhere; }
+.mp3-rel .mp3-code { font: 400 12px/16px var(--font-mono); color: var(--ink-2); background: none; padding: 0; overflow-wrap: anywhere; }
+.mp3-rel b code { background: none; padding: 0; }
+.mp3-rel small { font-size: var(--fs-1); line-height: 17px; color: var(--ink-3); }
+.mp3-ic { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); font-size: 15px; color: var(--ink-3); }
+.mp3-rel.setting .mp3-ic { color: var(--accent); } .mp3-rel.outside-service .mp3-ic { color: var(--warn); }
+.mp3-glabel { align-items: flex-end; font-size: var(--fs-1); font-weight: 500; color: var(--ink-3); }
+.mp3-empty { padding: 10px 12px; font-size: var(--fs-1); color: var(--ink-3); background: var(--surface); border: 1px dashed var(--line-strong); border-radius: var(--r-2); }
+
+/* "+ N more parts": a list opened in place (works without script: :target). */
+.mp3-hidden { display: none; }
+.mp3-hidden:target { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: var(--sp-6); background: rgba(16, 16, 12, .5); }
+.mp3-hidden-in { width: min(560px, 100%); max-height: 80vh; overflow: auto; padding: var(--sp-5) var(--sp-6); background: var(--surface); border-radius: var(--r-3); box-shadow: var(--shadow-pop); }
+.mp3-hidden-in header { display: flex; justify-content: space-between; margin-bottom: var(--sp-3); }
+.mp3-hidden-in li { padding: var(--sp-2) 0; border-bottom: 1px solid var(--line); }
+
+.mp3-fold { margin-top: var(--sp-5); font-size: var(--fs-2); color: var(--ink-2); }
+.mp3-fold summary { cursor: pointer; font-weight: 500; color: var(--ink); }
+.mp3-fold h3 { margin-top: var(--sp-4); font-size: var(--fs-2); font-weight: 600; color: var(--ink-2); }
+.mp3-lstate { font-family: var(--font-sans); color: var(--ink-3); }
+.mp3-fold ul { margin-top: var(--sp-3); padding-left: var(--sp-6); list-style: disc; display: grid; gap: var(--sp-1); }
+.mp-added { margin-top: var(--sp-6); }
+.mp-added .mp-rev a { color: var(--ink); }
+.mp-added .mp-rev a:hover { color: var(--accent); }
+.mp-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.chip.mp-new { color: var(--ink); font-weight: 600; border-color: var(--ink-3); }
+.panel details.mp-more[open] > summary { display: none; }
+.panel details.mp-more > summary { padding: var(--sp-3) var(--sp-6); color: var(--accent); font-weight: 400; font-size: var(--fs-2); border-top: 1px solid var(--line); }
+
+/* A part opened beside the map: the map stays visible on the left. */
+.mp3-drawer { position: fixed; top: var(--top-h); right: 0; bottom: 0; z-index: 40; width: min(540px, 100%); overflow-y: auto; padding: var(--sp-5) var(--sp-6) var(--sp-8); background: var(--surface); border-left: 1px solid var(--line-strong); box-shadow: -14px 0 32px rgba(24, 23, 15, .10); }
+.mp3-dcrumb { display: flex; justify-content: space-between; align-items: center; font-size: var(--fs-1); color: var(--ink-3); }
+.mp3-dcrumb a { display: grid; place-items: center; width: var(--ctl); height: var(--ctl); border-radius: var(--r-2); color: var(--ink-2); }
+.mp3-dcrumb a:hover { background: var(--surface-2); }
+.mp3-drawer h2 { margin-top: var(--sp-1); font: 700 var(--fs-6)/1.2 var(--font-display); overflow-wrap: anywhere; }
+.mp3-dprobs { margin-top: var(--sp-1); font-size: var(--fs-2); font-weight: 500; }
+.mp3-dprobs a { color: var(--ink); }
+.mp3-dstate { margin-top: var(--sp-2); font-size: var(--fs-2); font-weight: 500; color: var(--ink-2); }
+.mp3-dstate.merged { color: var(--accent); }
+.mp3-drawer h3 { margin-top: var(--sp-6); font: 600 11px/1.4 var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+.mp3-drawer h3 .muted { margin-left: var(--sp-2); text-transform: none; letter-spacing: 0; font-weight: 400; }
+.mp3-behaves { display: grid; gap: var(--sp-4); margin-top: var(--sp-3); }
+.mp3-behaves li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: var(--sp-2); }
+.mp3-n { font: 600 var(--fs-2)/1.6 var(--font-mono); color: var(--ink-3); }
+.mp3-after { font-size: var(--fs-3); line-height: 1.5; overflow-wrap: anywhere; }
+.mp3-before { margin-top: var(--sp-1); font-size: var(--fs-2); line-height: 1.45; color: var(--ink-3); overflow-wrap: anywhere; }
+.mp3-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); margin-top: var(--sp-3); }
+.mp3-pair.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.mp3-pair figure { position: relative; display: grid; gap: var(--sp-2); align-content: start; }
+.mp3-tag { position: absolute; z-index: 3; left: 6px; top: 6px; padding: 2px 6px; font: 600 11px/1.3 var(--font-sans); color: var(--ink-2); background: var(--surface-3); border-radius: 4px; }
+.mp3-tag.after { color: #fff; background: var(--ink); }
+.mp3-pair figcaption { font-size: var(--fs-1); line-height: 1.4; color: var(--ink-2); }
+.mp3-tag-line { font-weight: 600; }
+.mp3-probs, .mp3-reach, .mp3-relies { display: grid; gap: var(--sp-2); margin-top: var(--sp-3); font-size: var(--fs-2); line-height: 1.45; }
+.mp3-probs .mp3-pill { margin-right: var(--sp-2); }
+.mp3-reach li { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: baseline; gap: var(--sp-2); }
+.mp3-answer { display: block; color: var(--ink-3); }
+
+/* A screenshot cut at its own size (the opened part): never enlarged; it only shrinks with its column. */
+.mp-crop { position: relative; display: block; max-width: 100%; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface-2); }
+.mp-crop img { position: absolute; max-width: none; height: auto; }
+.mp-box { position: absolute; border: 2px solid var(--brand-line); border-radius: 3px; background: rgba(255, 208, 33, .12); box-shadow: 0 0 0 1px rgba(23, 22, 15, .35); pointer-events: none; }
+.mp-box b, .mp-badge { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 9px; background: var(--brand); color: var(--brand-ink); border: 1px solid var(--brand-ink); font: 600 11px/1 var(--font-sans); }
+.mp-box b { position: absolute; top: -9px; left: -9px; }
+.mp-badge { margin-right: var(--sp-2); vertical-align: 1px; }
+.mp-thumb { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--r-2); }
+
+/* The whole screenshot with the behaviour beside it, opened by a picture (works without script: :target). */
+.mp-view { display: none; }
+.mp-view:target { position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; padding: var(--sp-6); background: rgba(16, 16, 12, .62); }
+.mp-view-in { display: flex; flex-direction: column; max-width: 100%; max-height: 100%; background: var(--surface); border-radius: var(--r-3); box-shadow: var(--shadow-pop); overflow: hidden; }
+.mp-view-in > header { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5); padding: var(--sp-4) var(--sp-6); border-bottom: 1px solid var(--line); }
+.mp-close { display: grid; place-items: center; width: var(--ctl); height: var(--ctl); border-radius: var(--r-2); color: var(--ink-2); }
+.mp-close:hover { background: var(--surface-2); }
+.mp-view-body { display: flex; gap: var(--sp-6); padding: var(--sp-5) var(--sp-6); overflow: auto; }
+.mp-whole { position: relative; flex: 0 1 auto; align-self: flex-start; min-width: 0; }
+.mp-whole img { display: block; max-width: 100%; max-height: calc(100vh - 160px); width: auto; height: auto; border: 1px solid var(--line); }
+.mp-view-body aside { flex: 0 0 300px; display: flex; flex-direction: column; gap: var(--sp-3); }
+
+@media (max-width: 1100px) {
+  .mp-view-body { flex-direction: column; }
+  .mp-view-body aside { flex-basis: auto; }
+}
+@media (max-width: 640px) {
+  .mp3-headline { font-size: var(--fs-4); }
+  .mp3-drawer { top: 0; padding: var(--sp-4) var(--sp-5) var(--sp-7); }
+  .mp3-pair.two { grid-template-columns: minmax(0, 1fr); }
+  .mp-view:target { padding: var(--sp-3); }
+}

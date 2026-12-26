@@ -1,0 +1,111 @@
+<!doctype html>
+{# The shell. Inside an organisation: a sidebar (organisation and project switcher, the project's sections) and a top
+   bar (breadcrumbs, time range, theme, account). Elsewhere (sign-in, CLI approval, privacy, terms): a plain bar.
+   A page sets `section` (overview, map, findings, changes, environment, learnings, review, org, settings) and `crumb` (its name
+   in the breadcrumbs), may set `parent` (label, link) for a crumb between the project and itself, may add a stylesheet
+   in {% block css %}, and passes `here` and `period` to get the range. Links keep the range everywhere; the control
+   shows only on pages whose figures cover a period (a single review is not one: it lights no sidebar item either).
+   `local` (codecop view: "alone", or "connected" when the checkout syncs to a team console): this computer's records
+   of one project, so no organisation, switcher, settings, account or legal links. #}
+{% import "_ui.html" as ui with context %}
+{% set shell = ctx and ctx.org %}
+{% set has_range = period is defined and here is defined and ctx and ctx.org %}
+{% set show_range = has_range and section|default('') != 'review' %}
+{% set pbase = ('/o/' ~ ctx.org.slug ~ '/p/' ~ ctx.project.slug) if shell and ctx.project else '' %}
+{% set home = pbase if local else '/o/' ~ ctx.org.slug if shell else '/' %}
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}CodeCop{% endblock %}</title>
+<script src="{{ asset('theme.js') }}"></script>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{ asset('app.css') }}">
+{% block css %}{% endblock %}
+<script defer src="{{ asset('app.js') }}"></script>
+{% block js %}{% endblock %}
+</head>
+<body class="{{ 'app' if shell else 'bare' }}">
+{% if shell %}
+<aside class="side" aria-label="Sections">
+  <div class="side-head">
+    <a class="brand" href="{{ home }}"><img src="/static/favicon.svg" alt=""><span class="name">CodeCop</span></a>
+    {% if local %}
+    <div class="switch"><div class="switch-here"><span class="switch-org">{{ ctx.org.name }}</span><span class="switch-now">{{ ctx.project.slug }}</span></div></div>
+    {% else %}
+    <details class="switch pop-wrap">
+      <summary aria-label="Switch project">
+        <span class="switch-org">{{ ctx.org.name }}</span>
+        <span class="switch-now">{{ ctx.project.slug if ctx.project else 'All projects' }}</span>
+        {{ ui.icon('chevrons') }}
+      </summary>
+      <div class="pop">
+        <p class="pop-label">Projects of {{ ctx.org.name }}</p>
+        <a href="/o/{{ ctx.org.slug }}" {% if not ctx.project %}aria-current="true"{% endif %}>{{ ui.icon('grid') }}All projects</a>
+        {% for p in ctx.projects %}
+        <a href="{{ here.link('/o/' ~ ctx.org.slug ~ '/p/' ~ p.slug) if has_range else '/o/' ~ ctx.org.slug ~ '/p/' ~ p.slug }}" {% if ctx.project and p.slug == ctx.project.slug %}aria-current="true"{% endif %}>{{ ui.icon('folder') }}{{ p.slug }}</a>
+        {% endfor %}
+        {% if ctx.orgs|length > 1 %}
+        <p class="pop-label">Organisations</p>
+        {% for o in ctx.orgs %}<a href="/o/{{ o.slug }}" {% if o.slug == ctx.org.slug %}aria-current="true"{% endif %}>{{ ui.icon('building') }}{{ o.name }}</a>{% endfor %}
+        {% endif %}
+      </div>
+    </details>
+    {% endif %}
+  </div>
+  <details class="pop-wrap how">
+    <summary class="side-link" data-how>{{ ui.icon('list') }}<span>How CodeCop works</span></summary>
+    <div class="pop how-pop" role="note">
+      <p class="how-title">How CodeCop works</p>
+      {% for line in story %}<p>{{ line }}</p>{% endfor %}
+    </div>
+  </details>
+  <nav class="side-nav">
+    {% if ctx.project %}
+    {% for key, label, path, icon in [('overview', 'Overview', '', 'chart'), ('map', 'Product map', '/map', 'grid'), ('findings', 'Problems', '/findings', 'list'),
+                                       ('environment', 'Not tested', '/environment', 'plug'), ('learnings', 'Team lessons', '/learnings', 'commit')] %}
+    <a href="{{ here.link(pbase ~ path) if has_range else pbase ~ path }}" {% if section|default('') == key %}aria-current="page"{% endif %}>{{ ui.icon(icon) }}<span>{{ label }}</span></a>
+    {% endfor %}
+    {% else %}
+    <a href="{{ here.link('/o/' ~ ctx.org.slug) if has_range else '/o/' ~ ctx.org.slug }}" {% if section|default('') == 'org' %}aria-current="page"{% endif %}>{{ ui.icon('grid') }}<span>Projects</span></a>
+    {% endif %}
+  </nav>
+  {% if not local %}
+  <div class="side-foot">
+    <a href="/o/{{ ctx.org.slug }}/settings" {% if section|default('') == 'settings' %}aria-current="page"{% endif %}>{{ ui.icon('gear') }}<span>Organisation settings</span></a>
+  </div>
+  {% endif %}
+</aside>
+{% endif %}
+<div class="main">
+<header class="top">
+  {% if not shell %}<a class="brand" href="/"><img src="/static/favicon.svg" alt=""><span class="name">CodeCop</span></a>{% endif %}
+  {% if shell %}
+  <nav class="crumbs" aria-label="Breadcrumbs">
+    {% if local %}<span>{{ ctx.org.name }}</span>{% else %}<a href="/o/{{ ctx.org.slug }}">{{ ctx.org.name }}</a>{% endif %}
+    {% if ctx.project %}<span class="sep">/</span><a href="{{ here.link(pbase) if has_range else pbase }}">{{ ctx.project.slug }}</a>{% endif %}
+    {% if parent is defined and parent %}<span class="sep">/</span><a href="{{ parent[1] }}">{{ parent[0] }}</a>{% endif %}
+    {% if crumb is defined and crumb %}<span class="sep">/</span><span class="now" aria-current="page">{{ crumb }}</span>{% endif %}
+  </nav>
+  {% endif %}
+  <span class="spacer"></span>
+  {% if range_hidden|default(false) %}{# the page leaves the period switch out #}{% elif show_range and not range_off|default(false) %}{{ ui.range_control(here, period) }}{% elif show_range %}{% set note = range_note|default(('All dates', 'Open problems count whatever their date')) %}<span class="range-note" title="{{ note[1] }}">{{ note[0] }}</span>{% endif %}
+  <button class="icon-btn" type="button" data-theme-toggle aria-label="Switch between light and dark">{{ ui.icon('moon') }}</button>
+  {% if ctx and not local %}
+  <details class="account pop-wrap">
+    <summary aria-label="Account"><span class="avatar">{{ ctx.email[:1]|upper }}</span></summary>
+    <div class="pop right">
+      <p class="pop-label">Signed in as</p>
+      <p class="pop-text">{{ ctx.email }}</p>
+      <form method="post" action="/logout"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="pop-item">{{ ui.icon('out') }}Sign out</button></form>
+    </div>
+  </details>
+  {% endif %}
+</header>
+<main class="page{{ '' if shell else ' narrow' }}">
+{% block content %}{% endblock %}
+</main>
+{% if not local %}<footer class="foot"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>{% endif %}
+</div>
+</body>
+</html>

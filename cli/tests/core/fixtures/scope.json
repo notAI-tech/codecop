@@ -1,0 +1,32 @@
+{
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "branch": "cart",
+  "checkout": "/work/shop",
+  "destination": "local",
+  "dirty": false,
+  "files": [
+    {
+      "deleted": false,
+      "new": false,
+      "path": "shop/cart.py",
+      "ranges": [
+        [
+          17,
+          20
+        ]
+      ],
+      "sha256": "66f3d68b7627c9f6965029d01923daefa869b3f33123c145ddb25464b41a529a",
+      "skipped": "",
+      "type": "File",
+      "v": 1
+    }
+  ],
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "merge_base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mode": "committed",
+  "project": "shop",
+  "repo": "web",
+  "tree_hash": "ec545c4839b455042abf79ea8201df2aaf6c3eca68a4f4f63b45a0fd82501746",
+  "type": "Scope",
+  "v": 1
+}

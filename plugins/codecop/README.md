@@ -1,83 +1,18 @@
-# CodeCop plugin for Codex and Claude Code
+# CodeCop for Claude Code and Codex
 
-Install the CodeCop plugin for Codex from your terminal on macOS or Linux.
+Your coding agent checks its change against a short list of questions, hands in proof and asks a fresh agent for a second look. The pull request shows what the agents found, what changed, what the evidence shows and what went unchecked. Team lessons come back on the next change.
 
-```sh
-codex plugin marketplace add notAI-tech/codecop && codex plugin add codecop@codecop
-```
+## Install one plugin
 
-Start a new Codex session in your repository and ask “What does CodeCop know about this project?”
-You can use the plugin without installing the CLI. If the server needs setup, ask your agent to
-“Set up the CodeCop plugin runtime”. Approve the private uv download and restart the agent.
-The first download needs network access. Both clients use an existing CLI first, then uvx, then pipx.
-No console login or AGENTS.md edit is required. Use either the plugin or a manually registered server.
+In Codex, run `codex plugin marketplace add notAI-tech/codecop` and `codex plugin add codecop@codecop`. In Claude Code, use `/plugin marketplace add notAI-tech/codecop` and `/plugin install codecop@codecop`. Review the hooks in `/hooks` and trust them to enable reminders. Restart and ask “Review this change with CodeCop.”
 
-The plugin starts `codecop mcp` in your checkout. Ask your agent to review a change as you build it.
-The skill uses `context` to find relevant knowledge and `review` to check edits, rerun fixes and explain gaps.
-For GitHub, `preview_pr` shows the committed change privately. Only `create_pr` and `update_pr` publish
-with your authorization. For a connected repository, check the listed evidence and attachments.
-Publication shares them with your CodeCop team and links the review in the PR. No full scan is required.
+Use one server. To install or refresh the private runtime with uvx, run `CODECOP_PLUGIN_UPDATE=1 plugins/codecop/bin/codecop version` from the plugin repository. The launcher uses an installed CodeCop. If it is missing, ask your agent to set up the plugin runtime and approve the private download before restarting. For local builds, set `CODECOP_PLUGIN_SOURCE` to an absolute wheel path (requires uvx) or repository root and `CODECOP_PLUGIN_PYTHON` to Python with the CLI dependencies installed. Both clients start the plugin's own launcher, never another codecop on PATH.
 
-The [managed PR hook](../../docs/mcp.md#managed-github-pull-requests) redirects supported shell requests
-to CodeCop. Run `codecop pr preference off` to opt out for this checkout. In Codex, review and trust the
-plugin hook under `/hooks` before relying on it. The hook never posts a PR or changes an existing one.
+## Review and publication
 
-In Claude Code, enter these commands inside the agent.
+For the installed CLI, use `codecop review`, `codecop note` with your review folder files and optional `--answers`, and `codecop preview-pr --base main --title "List orders"` with your own base and title. Use `codecop publish-pr` only with the approved preview ID and digest. Run `codecop mcp --help` to check the server command.
+Stop can remind the agent once per hand-out. The shell hook routes direct GitHub CLI pull request writes through CodeCop. To opt out, set `codecop.managePRs` to false in the repository’s local Git config. The prompt hook keeps each message the developer types, with its time, session id and branch, in a file of CodeCop's state folder on this machine, so a fresh agent can check the change against the developer's decisions; it is never sent, never proof and never put in a pull request, and nothing is kept while `codecop checks --off decisions` is set. These hooks allow actions through on failure.
+At the end of a turn in which the Stop hook does not hold the agent back, it shows you one line with the newest state of the record: the published pull request, else that the pull request text is ready, else the round with the problems found, fixed and open and what is not tested. The first two say where the full record is (the console page when connected, otherwise `codecop view`; a published line without a console also names the console a team can share on). It shows a line only when it differs from the last one and prints nothing on failure; it is a hook message for your screen, and the hook adds nothing to the agent's context. `codecop checks --off status_line` switches it off for the project.
+When a prompt you type names a function, method or class written as code (`fooBar`, `foo_bar`, `name(`, `Class.method`) and the repository defines it, the prompt hook also puts that definition in front of the agent (at most three, about 80 lines, each block marked whole or part; a name with more than two definitions gets at most three of its places instead), tells the agent that more is in CodeCop's `search` tool, and shows you one line saying so (the first in a session also names the switch that turns it off). Every other prompt gets nothing. It never waits for the index to be built: the first time a prompt names code in a checkout, the index is built in the background and that prompt gets nothing; once the index is built, later prompts that name code get it. The index stays in CodeCop's state folder on your machine and is never sent. It is on by default; `codecop checks --off prompt_code` turns it off for the project.
 
-```
-/plugin marketplace add notAI-tech/codecop
-/plugin install codecop@codecop
-```
-
-Without the plugin, `claude mcp add codecop -- codecop mcp` and `codecop skill install` provide the server and skill without the shell hook. Use one or the
-other. A server added with exactly that line is the same command, so Claude Code starts it once; one added another way
-(`codecop mcp --print-config`, other arguments) is a second server with the same tools: remove it
-(`claude mcp remove codecop`).
-
-## Runtime and updates
-
-The selected CLI supplies the MCP tools. Updating the skill alone does not upgrade an older installed
-or pinned CLI. If your client lists `what_to_prove` instead of `review`, check the CLI on PATH, the runtime pin
-and any manual `--extended` registration. Restart the client after changing the runtime. The skill can still
-use older tools when those are the ones your server offers.
-
-On macOS or glibc Linux (arm64 and x86_64), the skill can install a checksum-verified release of
-Astral uv under `~/.codecop/plugin/bin` with your consent. It needs curl, tar and sha256sum or shasum.
-It leaves your PATH and shell profiles alone. uvx downloads Python if needed and resolves CodeCop
-from PyPI. Use `~/.codecop/plugin/current/bin/codecop` for shell commands after first startup.
-
-The managed runtime checks for updates in the background on startup at most once per day.
-A candidate must pass `codecop mcp --help` before activation. Failed downloads leave the cached
-runtime available offline. Restart to pick up a new version. Set `CODECOP_AUTO_UPDATE=0` in the
-agent environment to disable refreshes or `CODECOP_PLUGIN_VERSION=0.5.0` to use a specific release
-under `~/.codecop/plugin/pins/0.5.0/current`. Existing CLI installations and pipx-only launches
-follow their own package manager's update policy. Plugin skills and hooks update via the marketplace.
-
-To reclaim cached versions, close both agents and remove only `~/.codecop/plugin/cache`.
-The next launch needs network access. The sandbox needs Docker or Podman.
-
-Privacy: https://app.codecop.dev/privacy
-
-### Work activity
-
-The plugin registers prompt submission and stop hooks for work reports. Review and enable the hooks in your
-agent. They need the installed `codecop-activity` command (included with CodeCop) or an offline uvx cache.
-Manual CLI installations without the plugin can run `codecop skill hooks codex` or `codecop skill hooks claude`.
-Use `--remove` to unregister those manual hooks.
-
-Activity means time between submission and response, clipped to the work session. It includes waiting for tools
-and approvals. A pause runs from a response to the next submission in the same session while no other turn
-is active. Gaps of 30 minutes or longer count separately as interruptions. Pause totals, averages and longest
-pauses exclude those interruptions. Neither contributes to active time. Gaps across sessions and time after
-the final response are excluded. These timings cannot establish what the developer was doing between turns.
-Ambiguous conversations or incomplete timing can leave a metric unknown. Only Codex supplies a turn count here. [Claude Code may submit automatic prompts](https://code.claude.com/docs/en/hooks#userpromptsubmit).
-[Codex hook reference](https://developers.openai.com/codex/hooks/).
-
-Codex can provide the active model on prompt and stop events. Claude Code registers additional session start
-and model switch hooks. The work report uses the last known model ID for a matching conversation or the
-agent's reported model if available. Missing IDs stay unknown.
-
-Inside Git checkouts the hook keeps timestamps, event types, provider names, model IDs and hashed identifiers locally.
-The next event removes records older than seven days. No prompts, tool input, replies or transcripts are saved.
-Only the model ID, aggregate counts and seconds from hooks can accompany a shared work report. Set `CODECOP_ACTIVITY=off` for the
-agent and MCP server to disable hook collection and use.
+Codex asks you once to trust the plugin's hooks before any of them runs. Its interactive screen draws the line as "↳ Hook · CodeCop · …"; `codex exec` shows no hook messages. Codex preapproves `context`, `search`, `review`, `note` and `preview_pr`. It prompts every time for `publish_pr`. In both clients, approve the exact preview before creating or updating a pull request.

@@ -1,0 +1,125 @@
+CodeCop review {id}: {n} changed files against {base} at {head}.
+
+Answer these about the change by reading and running what you need. Leave out any that the change gives no reason
+for. A small, clean change needs no list of problems.
+
+{questions}
+
+Places. List every place where the change adds or alters a read or write of stored data (database, cache, search
+index, object store), following project helpers into their implementations, every regular expression it applies to
+input from outside, and every environment variable, setting or feature flag it adds. Give each a line in `answers`
+under its id below, or under its path:line when it is not listed; one line may cover several places. Send each as
+{{answer, part, name}}: part, the part of the product it belongs to, in the same words as the behaviour change it
+serves (its `component` below); name, the one thing itself as written in the code or configuration (the table
+`actions`, the setting `actions_keep`, the route as typed, the service's name), without its kind word or a
+description; several, comma-separated, only when the place really uses several. A place not listed below also takes
+its kind, one of CodeCop's words (setting, query: reads or writes a table, migration: alters the schema, route,
+outbound call, model call, permission, background work) or a new word: "path:line": {{"answer": "…", "part": "…", "name": "…", "kind": "…"}}. For stored data:
+the real size, the size you tested at and the index or plan; give a table's real size also as a `facts` entry
+(subject the table, value, dimension rows, basis: who or what told you). For a regular expression: the longest input
+you tried and the time it took. For a setting: its default, where it has to be set and what happens when it is not.
+For each other place listed (P ids), the line for its kind under the list says what to check and the proof.
+Name the proof file (proofs/NAME) in the answer when you have one; begin it with `not checked` and a why tag when you
+could not check it. Send none when the change has none.
+{blocks}
+Your folder for this review, outside the checkout: {folder}
+{repos}{delta}{start}
+Claude Code: a subagent per brief you start, its text as the whole prompt. Each saves its own answer; never rewrite or shorten it.
+One that returns its answer as a message instead: save that message as its file, word for word.
+Codex (only the looks you start):
+A `codex exec` line below that cannot run where you are (a sandbox, no network): start that brief as your own subagent instead, its text as the whole prompt, and save its answer as that file, word for word, before you go on.
+CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/missing.md "$(cat {folder}/missing-brief.md)" </dev/null &
+CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/rules.json "$(cat {folder}/rules-brief.md)" </dev/null &
+CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/breaks.md "$(cat {folder}/break-brief.md)" </dev/null &
+CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/security.md "$(cat {folder}/security-brief.md)" </dev/null &
+
+1. Write review.md there with the change, problems, evidence and measurements. Keep proof in proofs/. Its `# ` heading
+   names the change as a teammate would title its pull request, in plain words, no commit hash, branch or file names;
+   under it, two or three plain sentences on what the change does, before any `## ` section.
+   For a bug fix, name one nearby case that must still work exactly as before and try it on the base and the change.
+   A problem is a result a user would find wrong. It is this change's if the change causes or worsens it, leaves its
+   own new thing or part of its fix undone, or misses another path, caller or encoding of the operation the task names,
+   even one the base lacked. Not problems: the task's own bug, a slip in your own proof or text (fix it), a choice made
+   on purpose (state it as a rule, or in `assumptions`), a fault of this machine (a step with blocked_by
+   and error). A problem shown on the base revision (a base line you quote, or a run) and outside the task is existing
+   (never what works): put it under "Existing, not from this change" and say there if you fixed it (in note: state
+   pre_existing, or state fixed with existing: true and proof when you fixed it; fix one only when the task needs it);
+   it never changes your verdict. Leave the exploit steps of a security problem that was already there out of review.md.
+   What you came across while working counts too, even outside the task: a credential in code, a config file or a log
+   (name the place, never the value), a test that already fails or flickers, a dependency the tools report as
+   deprecated or vulnerable. Each is an existing problem.
+   When trying a changed interaction for a screenshot, also read the browser console and the server's log for errors
+   it caused (each is a finding), and reopen the screen when the result should persist.
+2. {heard}Start a fresh second look{decisions} If you saved screenshots in proofs/,
+   first write screens.md beside review.md (one line each: the file and what it shows) and start the screens look. Claude Code: the same way. Codex:
+   CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/screen-look.md "$(cat {folder}/screens-brief.md)" </dev/null &
+   CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/decisions-look.md "$(cat {folder}/decisions-brief.md)" </dev/null &
+   CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/second-look.md "$(cat {folder}/brief.md)" </dev/null
+3. Keep reviewing until every answer is in (you are told; never sleep or poll). Run a command that may take over ten
+   minutes (context lists slow ones) in the background and note its result later. Check each point yourself, then
+   revise review.md once. Put uncertainties only in `not_checked`, not in review.md.
+4. Call note, also after fixing and before any new review, with `findings`: each problem, including any you already
+   fixed (state fixed, with proof{again}): `title`, what goes wrong and for whom in plain words a non-programmer follows,
+   under 100 characters, no file, function or variable names where a plain word does; `detail`, the cause, the numbers
+   and the code names; `where`, path:line; `from` (every listed id that raised it, Q1… for questions: one fault several raised is one finding); `impact`, one word
+   (wrong_result, slow_or_down, data_loss, security, cost, user_confusion or upkeep); from a V point also `screen`
+   (the label it starts with).
+   Proof of a fix is a run that shows the behaviour (the test or command failing before and passing after, or its
+   output now); with only a search of the code or the diff itself leave `proof` out, and the pull request says the
+   fix is on your word.
+   For an open finding, end `detail` with the smallest correction and what you would see if it worked.
+   `not_checked` ({{what, why, detail}}: what, the thing left untested in plain words a non-programmer follows, no ids
+   of other items (C4, F2) and no function or variable names where a plain word does; detail, one plain sentence on
+   why it was not tested, not what you did instead) and `answers` per id, stored-data place and point
+   (M1… missing.md, B1… breaks.md, A1… security.md, S1… second-look.md, V1… screen-look.md, U1… decisions-look.md, in Points: order): what you checked and decided: finding, refuted and why, or new proof. Refute only with a quoted line or a saved
+   run; quote the other place when you say it matches one. A point you accept as real and leave unfixed is also a
+   finding with state open: an answer alone records no problem, and `not_checked` is only for checks you left undone.
+   A part of the change you did not read goes there too (name the file and the part), and so does changed code
+   you could not build or run here: say which and why.
+   W1… are the ways in under security.md's Entry points:, in order: who can reach each and what guards it, as you
+   found it yourself, each as {{answer, part, name}} like a place (part: the changed part of the product this way in
+   reaches, one this round's behaviour changes and findings name when there is one, not where the route is defined;
+   name: the route or command as typed); a way in at a route or permission listed above is that place, answered once under its id. Proof
+   for a way in is a request or test run against it (signed out, as another user or tenant, with the hostile input)
+   and its response, saved in proofs/; reading alone is an answer without proof.
+   A security point marked introduced that you keep as intended goes into review.md in a user's words (who can do
+   what), not only in its answer.
+   `learnings`: one lesson when a problem found this round could come back in a later change elsewhere (a sibling
+   place every such change must touch), and up to two lessons from the `rule:` lines under security.md's Guards (aspect security) that
+   the change relied on or broke and other files could break.
+   Compare each lesson with the lessons listed for these files: instead of adding one that contradicts a listed lesson,
+   correct that one, with its `learning_id` (`context` shows it) in the new lesson's `corrects`.
+   Teach CodeCop too. A place of a kind it asks about (a query, a model call, a route…) that its list missed gets a
+   lesson with that aspect and a regex for its form, so later reviews list it. A check worth doing again on later
+   changes gets a lesson with `ask`.
+   Put any exception the evidence shows in the lesson's own `say` or `ask`, and when reviewers raise the same harmless point again, write a narrow lesson saying what makes it harmless and what would change that.
+   Each lesson: globs (the narrowest that fit; ** only for a check every change needs), say (one or two sentences a
+   teammate who has not seen this change follows: when it applies and what to do, no "rule:" or "fact:" label), a regex for the call
+   shape when there is one, an example path:line inside the globs, and source. Send lessons only in a note on the reviewed code: after fixes, after the next review.
+   CodeCop reads the folder. rules.json goes into the pull request as written; in `changes` (C1, C2…) send the full
+   list, each rule your runs refuted or did not show dropped or corrected; each `after` names its subject in the
+   present tense, never starting with It, They or Now. Explain unavailable agents once in `second_look_unavailable`.
+   `screens`: each screenshot's path, what the user sees in a few words (shows, e.g. "Deployments page, one paused
+   deployment": what a user of the product sees there in plain words, not a test note, and before or after the change
+   when the pair exists; how you reached it goes in review.md), side (before or after: the base or the change) with of, a short
+   name both shots of one screen share, on every screenshot the `component` it shows, and marks for affected elements.
+   Give each mark a box [x, y, width, height] in image pixels (e.g. Playwright boundingBox, same viewport and scale), what
+   it does for the user (says), and what it shows: the rule (change: 1-based position or C1 id, also when you know the
+   code place) when it shows a rule, the finding (its F id or 1-based position in findings) when it shows a problem,
+   both when both; where (path:line) alone only when it shows neither.
+   `pitch`, if you can: one sentence, at most 140 characters, on what changes for the people who use the product, in their words.
+   `look_here`, if you can: up to three places where a reviewer's attention matters most, in reading order (one link for a repeated mechanical change), each {{where: path:line, why: what to confirm there in at most 80 characters}}.
+{decided}   `steps`, the round's full list: one per command or group of parallel agents over ten seconds, and each blocked
+   or given up. kind, seconds (timed, never guessed, over all its runs; a group by the clock), outcome done,
+   blocked or gave_up, blocked_by when not done (what stopped it), what (the command alone); for tests also passed and
+   failed, the run's counts as numbers copied from the runner's output, and when any failed, `error`: the first
+   failing test; a failure you leave is named by that test in a finding or not_checked entry. After fixes run the tests again, every failed test among them,
+   or add a not_checked entry whose what starts with Tests and names the failed test; a run that collected no tests is outcome blocked, not a pass. kind tests is the change's own tests run on the change; a run meant
+   to fail (the fix taken out, or on the base revision) is kind mutation or base_tests. It is outcome done only when the failing assertion
+   shows the missing behaviour (expected against actual); one that failed on a typo, an import or the set-up is outcome blocked. A look you chose not to start goes in `skipped`; one that could not start, in not_checked. Pick
+   tags that fit, or add a lowercase_word.
+   kind: {kinds}. why and blocked_by: {reasons}.
+   Each finding, rule in `changes` and screenshot names its `component`: the part of the product as a user of it would
+   name it, a screen or a feature, two or three plain words, no file or layer names; reuse a listed one when it fits{parts}. A not_checked line
+   or a stopped step may name its `needs`: the bare service or tool name, any version in detail{needs}; a stopped step its `error`.
+5. Call preview_pr and show the developer its text.
