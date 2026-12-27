@@ -1,11 +1,13 @@
 """Read project memory. Goal prefixes: table:, setting:, queue:, route:, function:, regex:."""
 import json
 import re
+from pathlib import Path
 from subprocess import CalledProcessError
 
 from .contracts import Context, Learning, Scope, digest
 from .evidence import check_text
 from .home import Runtime
+from .facts import paths as fact_paths
 
 LEARNING_HINT = ("While working, send learnings alone in note, with no review needed, to record what the team should know "
                  "about these files: a known trap, a test that already fails, a credential in the open (the place, never "
@@ -62,7 +64,29 @@ def _regex(pattern):
     ), next="Run these inputs against the pattern and record the results.")
 
 
-def context(rt: Runtime, scope: Scope, goal: str, refresh_pr: int | None = None) -> Context:
+def runtime_lines(rt, items, checkouts):
+    from . import facts, home, runs
+
+    catalog = rt.store.catalog(kind="RuntimeFiles")
+    checks = dict(catalog.data.checks) if catalog else {}
+    lines, bases = [], []
+    for item in items:
+        f = item.data
+        if f.runtime:
+            bases.append(f.basis)
+            mark = facts.mark(item.id, vars(f), checks)
+            lines.append(f"Runtime — {mark} · {f.subject}: {f.value} ({f.basis})")
+    for path in checkouts:
+        other = home.open(path).store.catalog(kind="RuntimeFiles")
+        for entry in other.data.entries if other else ():
+            if runs.paired(rt.store.project, vars(entry), Path(path).name, bases):
+                kind = "chart" if entry.kind == "Helm" else entry.kind
+                detail = ", ".join(filter(None, [f"{kind} {entry.name}", runs.summary(vars(entry))]))
+                lines.append(f"Deployment files: {Path(path).name} {entry.path} ({detail})")
+    return [" ".join(line.split())[:160] for line in lines[:4]]
+
+
+def context(rt: Runtime, scope: Scope, goal: str, refresh_pr: int | None = None, *, checkouts=()) -> Context:
     mode, sep, subject = goal.strip().partition(":")
     mode = mode.lower()
     if sep and mode == "regex" and refresh_pr is None:
@@ -110,10 +134,15 @@ def context(rt: Runtime, scope: Scope, goal: str, refresh_pr: int | None = None)
         for hit in match(rt, scope, learned):
             if not hit.lapsed and (not paths or any(r.path in paths for r in hit.refs)):
                 matches.add(hit.learning_id)
-    memory = learned + rt.store.latest_facts(visible)
+    facts = rt.store.latest_facts(visible)
+    if not helper:
+        helpers.extend(runtime_lines(rt, facts, checkouts))
+    memory = learned + [i for i in facts if not i.data.runtime]
     for i in memory:
         d = i.data
         text = f"{d.say} {d.ask}" if isinstance(d, Learning) else f"{d.subject} {d.dimension}"
+        if i.kind == "fact" and d.expectation and any(p in changed or p.casefold() in query for p in fact_paths(d)):
+            matches.add(i.id)
         if i.id in matches or relevant(text) or cited(i):
             selected.add(i.operation)
 
@@ -171,7 +200,7 @@ def context(rt: Runtime, scope: Scope, goal: str, refresh_pr: int | None = None)
         # Name a skip only for a file the goal names: elsewhere it says nothing the agent can use.
         gaps.extend(f"Not scanned: {x}." for x in sorted({x for inv in inventories for x in inv.skipped
                                                           if x.partition(": ")[0] in paths}))
-    if not rows and not found:
+    if not rows and not found and (helper or not helpers):
         gaps.append("No matching stored records.")
     limit = len(found) if helper else 12
     # Known problems have their own cut, as the sites do, so earlier change lines cannot crowd them out.

@@ -65,7 +65,13 @@ def test_a_local_text_names_the_console_to_share_on_unless_switched_off(loop):
     assert signin.server() in preview(rt).split("<sub>Reviewed")[1].split("</sub>")[0] and "console_link" in reply
     rt.store.save_checks(c.Checks(("console_link",)))
     reply = call(rt, "preview_pr", base="main", title="Example")
-    assert signin.server() not in reply and "console_link" not in reply
+    assert signin.server() not in reply and "console_link" not in reply and "name_in_pr" in reply
+    # The developer does not want CodeCop named in the pull request: nothing shown on the page names it.
+    rt.store.save_checks(c.Checks(("name_in_pr",)))
+    reply = call(rt, "preview_pr", base="main", title="Example")
+    shown = re.sub(r"<!--.*?-->", "", preview(rt))
+    assert "codecop" not in shown.lower() and "author's machine." in shown and "name_in_pr" not in reply
+    assert "keep it out of your own entries" in reply  # the author's own sentences are its to keep clean
 
 
 def test_fixed_problem_needs_impact_to_count_as_small(loop):
@@ -1404,3 +1410,9 @@ def test_review_line_names_the_agent_that_declines_the_security_look(loop, monke
     start(rt, CODE + "value = 1\n")
     call(rt, "note", review="Final")
     assert "not handed to reader" in preview(rt)
+    monkeypatch.setattr(notes, "CLIENT", "codecop cli 1")  # the command line as the caller, and no name wanted in the text
+    rt.store.save_checks(c.Checks(("name_in_pr",)))
+    start(rt, CODE + "value = 2\n")
+    call(rt, "note", review="Final", skipped={"security": "declined by my rules"})
+    text = re.sub(r"<!--.*?-->", "", preview(rt))
+    assert "declined by the agent" in text and "codecop" not in text.lower()

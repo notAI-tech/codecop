@@ -7,13 +7,14 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
-from . import frozen, learning
+from . import evidence, frozen, learning
 from .contracts import Inventory, Item, Ref, Site
 
 
 def _load():
     groups = defaultdict(list)
     data = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf8"))
+    runtime = data.pop("runtime")
     for aspect, rules in data.items():
         for extensions, patterns in rules.items():
             for pattern in patterns:
@@ -22,10 +23,10 @@ def _load():
                 compiled = re.compile(pattern, re.M)
                 for ext in extensions.split():
                     groups[ext].append((aspect, compiled))
-    return groups
+    return groups, runtime
 
 
-_RULES = _load()
+_RULES, RUNTIME = _load()
 _IGNORE = re.compile(
     r"(?i)(?:^|/)(?:tests?|__tests__|specs?|fixtures|testdata|generated|__generated__|vendor|third_party|node_modules)/"
     r"|(?:^|/)(?:test_|spec_)|[._-](?:tests?|spec|generated|g|designer|gen|pb)\."
@@ -37,6 +38,64 @@ _IGNORE = re.compile(
 
 _PARENS = re.compile(r"[()]")
 _SQL_END = re.compile(r"""[;`]|"{3}|'''|["']\s*[,)]?\s*$""", re.M)
+
+
+# Keep the changed-line check broad. The project's list needs literal names: no dynamic lookups, no method names.
+# A name read from the environment or a flag call always counts; one read from a settings or config object counts
+# only when written in capitals (settings.DEBUG), since any other field of such an object is ordinary data.
+_SETTINGS = [pattern for aspect, pattern in _RULES["*"] if aspect == "setting"]
+_KEY = re.compile(r"""\s*(?:\w+\s*\(\s*)?["'`]([\w.:-]+)["'`]""")
+_MEMBER = re.compile(r"([A-Za-z_]\w*)")
+_DEFAULT = re.compile(r"""\s*(?:,\s*(?:default\s*=\s*)?|(?:\|\||\?\?|or\b)\s*)"""
+                      r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[+-]?[\w.]+|\[\]|\{\})"""
+                      r"""(?=\s*(?:$|[,;)\]}#]|//))""")
+_FLAG = re.compile(r"(?i)(?:^|[_.-])(?:enable[ds]?|disable[ds]?|feature|flag)(?:$|[_.-])")
+
+
+_SENSITIVE = re.compile("PASSWORD|SECRET|TOKEN|KEY|CREDENTIAL", re.I)
+_USERINFO = re.compile(r"://[^\s/@]*:[^\s/@]*@")  # user:password@, either part may be empty
+
+
+def settings(line, hidden=None, defaults=None):
+    """Static reads on one line. Never evaluate a default or consult the environment.
+    Append each suppressed default to hidden before yielding its read, for comparison and omitting source quotes.
+    """
+    if line.lstrip().startswith(("#", "//", "/*", "*")):
+        return
+    for pattern in _SETTINGS:
+        for hit in pattern.finditer(line):
+            prefix = hit[0].lower()
+            if hit.start() and line[hit.start() - 1] in "'\"`":
+                continue
+            key = _KEY.match(line, hit.end())
+            call = key and "(" in line[hit.start():key.end()]
+            if not key and prefix.endswith("."):
+                key = _MEMBER.match(line, hit.end())
+            if not key:
+                continue
+            name = key[1]
+            rest = line[key.end():].lstrip()
+            if not call and prefix.endswith("."):
+                if rest.startswith("(") or prefix == "env." and not name.isupper():
+                    continue
+            if prefix.startswith(("settings", "config")) and not name.isupper():
+                continue
+            argument = call and rest.startswith(",")
+            if (call or prefix.endswith("[")) and not argument:
+                if not rest.startswith(")" if call else "]"):
+                    continue
+                rest = rest[1:].lstrip()
+            if re.match(r"\+?=(?!=)", rest):
+                continue
+            if defaults is not None and (argument or rest.startswith(("||", "??")) or re.match(r"or\b", rest)):
+                defaults.add(name)
+            default = _DEFAULT.match(rest) if argument or not rest.startswith(",") else None
+            value = default[1] if default else ""
+            if value and (_SENSITIVE.search(name) or _USERINFO.search(value) or evidence.mask(f"{name}={value}")[1]):
+                if hidden is not None:
+                    hidden.append(value)
+                value = ""
+            yield name, value, prefix.startswith(("featureflag", "isenabled")) or bool(_FLAG.search(name))
 
 
 def _hits(text, ext, file):

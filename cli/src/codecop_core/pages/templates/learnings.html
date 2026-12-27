@@ -117,7 +117,7 @@
       {{ group('proposed', 'Waiting for a merge', ('this lesson is used only on the branch it came from' if n_wait == 1 else 'each of these lessons is used only on the branch it came from') ~ ". Once that branch's pull request merges, it is used for every later change.") }}
       {{ group('history', "Not yet in a pull request", "asked on this computer whenever a change touches their files, on any branch. Each goes with the next pull request from here and is used for every later change once that merges.") }}
       {% if groups.get('facts') %}<details class="blame facts">
-        <summary class="blame-head"><span class="blame-title">Measured figures</span><span class="num">{{ groups.facts|length }}</span><span class="hint" title="Numbers the coding agent measured during a review, given to coding agents along with the lessons">{{ groups.facts[0].shown|truncate(90) }}</span></summary>
+        <summary class="blame-head"><span class="blame-title">Facts and expectations</span><span class="num">{{ groups.facts|length }}</span><span class="hint" title="Facts recorded during review and recalled with team lessons">{{ groups.facts[0].shown|truncate(90) }}</span></summary>
         {% for l in groups.facts %}{{ row(l) }}{% endfor %}
       </details>{% endif %}
       {% if here.get('state') == 'gone' %}{{ group('gone', 'Removed') }}

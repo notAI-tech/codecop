@@ -56,10 +56,18 @@ the record (the team console when connected, `codecop view` on the author's mach
   reviewer ran, that none ran in it (the second look is then not also named as not run); and where the full record
   is.
 
+  When the change adds or removes settings or changes their defaults, that small last line also names them.
+
   Where the full record is: connected, a link to the review on the project's console; local only, the author's machine
   (`codecop view`) and the address of the console a team can share the record on, the one `codecop login` signs in to.
   `codecop checks --off console_link` leaves that address out for the project; the `preview_pr` reply says so whenever
   the text carries it.
+
+  A developer who does not want CodeCop named in the pull request runs `codecop checks --off name_in_pr` once in the
+  checkout: the text then names neither CodeCop nor `codecop view` nor the console's address, and the rest of the
+  text is unchanged. A connected text keeps its link to the full record. The two hidden marks around the section
+  (`<!-- codecop:start -->` and `<!-- codecop:end -->`, not shown on the page) stay, because an update finds the
+  section by them.
 
 Folded, each with its count: the remaining and small fixes; three or more behaviours that change for users, before
 and now; problems already in the code, found on the way and not from this change; the author's other assumptions to

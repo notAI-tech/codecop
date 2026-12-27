@@ -22,6 +22,7 @@ from collections import Counter, defaultdict
 
 from blacksheep import Request, Response
 
+from .. import facts as runtime_facts, runs
 from . import ui, views
 from .views import IMAGES_MIME, _text
 from .web import redirect, render
@@ -222,7 +223,103 @@ def counts(findings: list[dict]) -> dict:
     return dict(fixed=c["fixed"], open=c["open"], already=c["pre_existing"])
 
 
-def project_map(revs: list[dict], rows: list[dict], files: dict) -> dict:
+def settings(rows, parts, revs):
+    history = defaultdict(list)
+    for rev in revs:
+        for change in (rev["latest"]["record"].get("round") or {}).get("setting_changes") or ():
+            if change["kind"] in ("added", "default changed"):
+                history[rev["repo"], change["name"]].append((change["kind"], rev))
+    owners = defaultdict(list)
+    for part in parts.values():
+        for item in part["right"]:
+            if "setting" in item["words"]:
+                owners[part["repo"], item["label"].casefold()].append(part)
+    found = []
+    for row in rows:
+        for entry in row["body"]["data"]["entries"]:
+            reads = list(dict.fromkeys(f"{path}:{line}" for path, line, _ in entry["reads"]))
+            defaults = list(dict.fromkeys(value for _, _, value in entry["reads"] if value))
+            if reads:
+                found.append(dict(entry, repo=row["repo"], defaults=defaults, reads=reads,
+                                  history=history[row["repo"], entry["name"]],
+                                  parts=owners[row["repo"], entry["name"].casefold()]))
+    return sorted(found, key=lambda e: (e["repo"], -len(e["reads"]), e["name"].casefold()))  # the most read first
+
+
+def build_boxes(entries):
+    groups = defaultdict(list)
+    for entry in entries:
+        groups[entry["kind"]].append(entry)
+    for kind, group in groups.items():
+        first = group[0]
+        if len(group) == 1:
+            yield first
+            continue
+        fields = [d for e in group for d in e["declarations"]]
+        if kind == "Compose":
+            names = [v for k, v, *_ in fields if k == "name"]
+            summary = ""
+        else:
+            names = [] if kind == "Container" else [e["name"] for e in group]
+            summary = runs.summary(dict(declarations=fields))
+        yield dict(first, kind=f"{kind} · {len(group)} files", name=", ".join(dict.fromkeys(names)), summary=summary)
+
+
+def latest_facts(rows, dimension):
+    facts = [r for r in rows if r["kind"] == "fact" and r["body"]["data"]["dimension"].strip().casefold() == dimension
+             and r["body"]["lifecycle"] in ("active", "proposed", "draft")]
+    replaced = {r["body"].get("corrects") for r in facts}
+    latest = {}
+    for r in sorted(facts, key=lambda r: r["body"]["at"], reverse=True):
+        if r["id"] not in replaced:
+            data = r["body"]["data"]
+            key = r["repo"], data["subject"].strip().casefold()
+            latest.setdefault(key, dict(data, repo=r["repo"], id=r["id"], branch=r.get("branch"),
+                                        pr=r.get("pr"), run=r["body"].get("run_id")))
+    return latest
+
+
+def runtime(rows, checkouts):
+    scans = {r["repo"]: r for r in rows if r["kind"] == "runtimefiles"}
+    repos = set(checkouts) | {r["repo"] for r in rows if r.get("repo")}
+    latest = latest_facts(rows, "runtime")
+    slots = {"Where it runs": [], "Machines": [], "Storage": [], "Migrations and jobs": []}
+    panels = {repo: dict(repo=repo, scan=scans.get(repo), build=[], more=[], workloads=defaultdict(list), answers=[])
+              for repo in sorted(repos)}
+    bases = defaultdict(list)
+    sets = defaultdict(list)
+    for (repo, subject), answer in latest.items():
+        checks = dict(scans[repo]["body"]["data"]["checks"]) if repo in scans else {}
+        answer["mark"] = runtime_facts.mark(answer["id"], answer, checks)
+        bases[repo].append(answer["basis"])
+        slots.get(subject.capitalize(), panels[repo]["answers"]).append(answer)
+    for repo, scan in scans.items():
+        panel = panels[repo]
+        for name, source, path, line in scan["body"]["data"]["set_in"]:
+            sets[repo, name].append((source, path, line))
+        folder = (checkouts.get(repo) or {}).get("folder", repo.split("/")[-1])
+        for entry in scan["body"]["data"]["entries"]:
+            box = dict(entry, summary=runs.summary(entry))
+            owners = [p for name, p in panels.items() if name != repo and
+                      runs.paired(name, entry, folder, bases[name])]
+            for owner in owners:
+                owner["workloads"][repo].append(box)
+            if not owners:
+                fold = entry["kind"].startswith(("Kubernetes", "Helm"))
+                panel["more" if fold else "build"].append(box)
+        panel["build"] = list(build_boxes(panel["build"]))
+        panel["charts"] = all(e["kind"] == "Helm" for e in panel["more"])
+    visible = [p for p in panels.values() if p["build"] or p["workloads"] or p["more"] or p["answers"]]
+    visible.sort(key=lambda p: not p["workloads"])
+    checkouts = {r: c for r, c in checkouts.items() if c}
+    asked = {r: c["asked"] for r, c in checkouts.items() if c["asked"]}
+    current = next(iter(checkouts), None)
+    different = [(r, c["branch"]) for r, c in checkouts.items() if c["branch"] and c["branch"] != checkouts[current]["branch"]]
+    return dict(slots=slots, panels=visible, scans=scans, sets=sets, many=len(repos) > 1, empty=not visible and not latest,
+                asked=asked, different=different, current=current, branch=checkouts[current]["branch"] if current else "")
+
+
+def project_map(revs: list[dict], rows: list[dict], files: dict, checkouts=None) -> dict:
     """The parts of every repository of the project, with what they are reached through and rely on, and what the
     map, the opened part and the fold under the map show."""
     found, loose = behaviours(revs, rows, files)
@@ -320,13 +417,20 @@ def project_map(revs: list[dict], rows: list[dict], files: dict) -> dict:
         fold[u["kind"]] += u["n"]
     states = Counter(f["state"] for rev in revs for f in rev["findings"])
     serious = Counter(f["state"] for rev in revs for f in rev["findings"] if f.get("impact") in views.SERIOUS)
-    links = connections(revs, rows)
+    review_of = {rnd["run"]: rev for rev in revs for rnd in rev["rounds"]}
+    links = connections(review_of, rows)
     for c in links:  # from the part whose behaviour change or problem has the connection's file, else from the lane
         path = c["where"].rpartition(":")[0] or c["where"]
         mine = [p for p in parts.values() if p["repo"] == c["source"] and path and path in p["files"]]
         mine.sort(key=lambda p: c["review"] is None or c["review"]["key"] not in p["reviews"])
         c["part"] = mine[0] if mine else None
-    return dict(parts=parts, total=len(found), added=added, connections=links, many=many,
+    scans = [r for r in rows if r["kind"] == "settings" and r["body"]["data"]["entries"]]
+    expectations = list(latest_facts(rows, "expectation").values())
+    for fact in expectations:
+        fact["mark"] = runtime_facts.mark(fact["id"], fact, {})
+        fact["review"] = review_of.get(fact["run"])
+    return dict(parts=parts, expectations=expectations, runtime=runtime(rows, checkouts or {}), settings=settings(scans, parts, revs), scans=scans,
+                total=len(found), added=added, connections=links, many=many,
                 repos=list(dict.fromkeys(r["repo"] for r in revs)),
                 merged=sum(b["state"]["key"] == "merged" for b in found),
                 closed=sum(b["state"]["key"] == "closed" for b in found),
@@ -439,11 +543,10 @@ def place(revs: list[dict], parts: dict, many: bool) -> list[dict]:
     return out
 
 
-def connections(revs: list[dict], rows: list[dict]) -> list[dict]:
+def connections(review_of: dict, rows: list[dict]) -> list[dict]:
     """How the project's repositories connect, as the coding agent recorded it (note `connects`, kind "connection"):
     from the record's repository to the one it names, the agent's sentence and the review it came from; newest first,
     the same connection (both repositories, words, file) once."""
-    review_of = {rnd["run"]: rev for rev in revs for rnd in rev["rounds"]}
     out = {}
     for r in reversed(rows):
         if r["kind"] != "connection":
@@ -451,8 +554,9 @@ def connections(revs: list[dict], rows: list[dict]) -> list[dict]:
         data = r["body"]["data"]
         to, how = " ".join(str(data.get("repo") or "").split()), " ".join(str(data.get("how") or "").split())
         if to and how:
-            out.setdefault((r["repo"], to, norm(how), (data.get("where") or "").strip()), dict(source=r["repo"], to=to, how=how, where=data.get("where") or "",
-                                                       review=review_of.get(r["body"]["run_id"])))
+            where = data.get("where") or ""  # the file is the key: a line that moved between rounds is the same connection
+            out.setdefault((r["repo"], to, norm(how), where.strip().partition(":")[0]),
+                           dict(source=r["repo"], to=to, how=how, where=where, review=review_of.get(r["body"]["run_id"])))
     return list(out.values())
 
 
@@ -736,7 +840,7 @@ def register(app, state_) -> None:
         rows = await state_.load(ctx.project["id"])
         files = await state_.files(ctx.project["id"])
         revs = views.reviews(rows)
-        pm = project_map(revs, rows, files)
+        pm = project_map(revs, rows, files, ctx.project.get("checkouts"))
         here = ui.here(request, ("part",))
         chosen = next((p for p in pm["parts"].values() if p["slug"] == here.get("part")
                        and (p["behaves"] or p["findings"])), None)

@@ -1,5 +1,7 @@
 CodeCop
 Copyright (c) 2026 CodeCop. Licensed under the MIT License (see LICENSE).
-The files under cli/src/codecop_core/pages are under the CodeCop Commercial License in that folder; everything else is MIT.
+The files under cli/src/codecop_core/pages (the project pages) are under the Functional Source License, Version 1.1,
+MIT Future License (FSL-1.1-MIT), in that folder: free for everyone to use, change and share, except to offer a
+competing product or service. Each version becomes MIT two years after its release. Everything else is MIT.
 
 The CodeCop console (https://app.codecop.dev) is a hosted service and is not part of this repository.

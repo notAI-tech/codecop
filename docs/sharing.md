@@ -70,6 +70,16 @@ only; saved records stay.
 Two choices, both on by default: `learnings` (learnings and facts) and `testing` (the review, findings, steps,
 business-rule changes, screenshots with their marks, the review texts and the proof files).
 
+With `testing`, the product map also shares one current settings list per repository. It includes names, flag
+labels, defaults visible in source, the file and line of each read, and any descriptions the coding agent supplied.
+The list identifies the branch and scan time, and each round includes settings added or removed and default changes with their before and after values.
+The list comes from the working tree, including changes outside the review. CodeCop never reads the runtime values
+for this list. Other checkouts of that repository receive the descriptions on sync.
+
+The same `testing` choice shares deployment file names and literal declarations, setting locations, refreshed
+citation marks, branch and scan time. Runtime facts follow the `learnings` choice. A fact’s proof file stays local.
+The team console shows a repository’s declarations only after that repository connects, and linked checkout paths never leave this machine.
+
 With `testing`, each round also carries:
 
 - the reviewed commit, whether the working tree had uncommitted changes, the changed file paths with lines added and

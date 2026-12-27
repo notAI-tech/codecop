@@ -13,7 +13,7 @@ from .contracts import Item, SyncResult
 from .publish import console_page, proof_bytes, round_preview
 
 _GROUPS = {"learnings": {"learning", "fact"},
-           "testing": {"report", "change", "finding", "review", "connection"}}
+           "testing": {"report", "change", "finding", "review", "connection", "settings", "runtimefiles"}}
 
 
 def _exchange(destination, payload):
@@ -54,6 +54,7 @@ def _round(store, run_id):
             "removed": sum(f["removed"] for f in files) if known else None,
             "aspects": dict(Counter(site.aspect for site in inventory.sites)) if inventory else {},
             "unchecked": unchecked(data),
+            "setting_changes": info.get("setting_changes", []),
             # The round's still-open lines before the not-checked ones, as the pull request text lists them. Left out
             # for a round reviewed before the core could list them: an empty list would say nothing is open.
             **({"still_open": still_open(info, rows)} if "ids" in info and "tested" in info else {}),
@@ -84,6 +85,8 @@ def record(store, item, names, branches, number=None, head=None, title=""):
     """One record as the console receives it, and as `codecop view` reads it: the item, its operation's name, its pull
     request (number, head, title) and its branch, and for a review its round (_round). `names` (the operations) and
     `branches` (run -> branch, filled here) are the caller's."""
+    if item.kind in ("settings", "runtimefiles"):
+        branches[item.run_id] = item.data.scanned_on or ""
     if item.run_id not in branches:
         branches[item.run_id] = store.run(item.run_id).scope.branch
     if item.kind in _GROUPS["learnings"]:
@@ -123,6 +126,9 @@ def _batch(rt):
             # A round preview has no pull request yet, so no head; its files go all the same.
             links[key] = (pid, number, preview.head if number else None, preview.uploads)
     rows, files, missing, branches = [], {}, set(), {}
+    for kind in ("Settings", "RuntimeFiles"):
+        if kind.lower() in allowed and (catalog := store.catalog(pending=True, kind=kind)):
+            pending[catalog.id], links[catalog.id] = catalog, ("", None, None, ())
     for key, item in pending.items():
         pid, number, head, uploads = links[key]
         row = record(store, item, names, branches, number, head, manifests[pid][0].target.title if pid else "")
@@ -158,7 +164,8 @@ def sync(rt) -> SyncResult:
         count = len(sent)
         result = _exchange(store.destination, payload)
         position = result["cursor"]
-        if type(position) is not int or position < payload["cursor"] or result["accepted"] != sent:
+        accepted = result["accepted"]
+        if type(position) is not int or position < payload["cursor"] or not isinstance(accepted, list) or not set(accepted) <= set(sent):
             raise ValueError("invalid acknowledgement")
         received = [Item.from_json(json.dumps(raw)) for raw in result["items"]]
         if isinstance(result.get("words"), dict):
@@ -175,11 +182,10 @@ def sync(rt) -> SyncResult:
                     store.transition([item.id], item.lifecycle)
             else:
                 store.receive([item], item.origin, heads)
-        store.acknowledge(position, [(key, link[0]) for key, link in links.items() if key not in missing])
-        if missing:
-            return SyncResult(count - len(missing), len(missing),
-                              ("Proof missing or changed. Restore the approved files before syncing.",))
-        return SyncResult(count, 0, ())
+        done = set(accepted) - missing
+        store.acknowledge(position, [(key, links[key][0]) for key in done])
+        warnings = ("Proof missing or changed. Restore the approved files before syncing.",) if missing else ()
+        return SyncResult(len(done), count - len(done), warnings)
     except signin.ConsoleError as exc:
         return SyncResult(0, count, (str(exc),))
     except Exception:
@@ -244,6 +250,8 @@ def main(argv) -> int:
         if rt.store.handout(run_id):  # a round stored without its hand-out has no texts to build
             rt.store.queue(round_preview(rt, rt.store.run(run_id)))
     if args.action in ("connect", "now"):
+        if rt.store.sharing().testing:
+            rt.store.update_settings(rt)
         result = sync(rt)
         if result.errors:
             print(result.errors[0])

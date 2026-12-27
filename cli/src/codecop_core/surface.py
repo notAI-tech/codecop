@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 from subprocess import CalledProcessError
-from . import __version__, history, home, notes, publish, repos, scope
+from . import __version__, facts, history, home, notes, publish, repos, scope
 from .contracts import Run, Target, digest
 from .context import LEARNING_HINT, first_line
 
@@ -31,10 +31,10 @@ TOOLS = {
                     check=_string("Instead of the change: a path with lines (src/db.py:10-40) or pasted text to check on request. No record is kept.")),
     "note": _tool("Save the reports and any of these fields once. Lists also accept one entry.",
                   **{k: {"description": v} for k, v in zip(notes.FIELDS, (
-                      "Lines or {title,detail,where,proof,state,from,screen,impact,existing}. title: what goes wrong and for whom, in plain words, under 100 characters, no code names where a plain word does. detail: the cause, the numbers, the code names. where: path:line. state: open (default), fixed, pre_existing or mistake. existing: true with state fixed, for a problem that was in the code before this change. proof: file paths, comma-separated. from: the ids (D1, M1…) or questions (Q1…) that raised it, or own. screen, from a V point: the label it starts with, contradiction, cannot_go_on or missing_state. impact: wrong_result, slow_or_down, data_loss, security, cost, user_confusion or upkeep.", "Lines or {what,why,detail}. what: the thing left untested, in plain words, no ids of other items and no code names where a plain word does. why: a tag from the hand-out or a new lowercase_word. detail: one plain sentence on why it was not tested.", "Map each id or path:line to its answer. A place (D, R, E, P and W ids, path:line) takes {answer, part, name}: part, the part of the product it belongs to; name, the one thing itself as written in the code or configuration (the table actions, the setting actions_keep, the route as typed, the service's name), no kind word or description, comma-separated only when it really uses several; a path:line no listed place has also takes kind (setting, query: reads or writes a table, migration: alters the schema, route…). A point (M1, S1, U1…) takes text. A place must have part and name: plain text alone makes the note an error. Name a proof file as proofs/NAME; begin with not checked when you could not check it.",
+                      "Lines or {title,detail,where,proof,state,from,screen,impact,existing}. title: what goes wrong and for whom, in plain words, under 100 characters, no code names where a plain word does. detail: the cause, the numbers, the code names. where: path:line. state: open (default), fixed, pre_existing or mistake. existing: true with state fixed, for a problem that was in the code before this change. proof: file paths, comma-separated. from: the ids (D1, M1…) or questions (Q1…) that raised it, or own. screen, from a V point: the label it starts with, contradiction, cannot_go_on or missing_state. impact: wrong_result, slow_or_down, data_loss, security, cost, user_confusion or upkeep.", "Lines or {what,why,detail}. what: the thing left untested, in plain words, no ids of other items and no code names where a plain word does. why: a tag from the hand-out or a new lowercase_word. detail: one plain sentence on why it was not tested.", "Map each id or path:line to its answer. A place (D, R, E, P and W ids, path:line) takes {answer, part, name}: part, the part of the product it belongs to; name, the one thing itself as written in the code or configuration (the table actions, the setting actions_keep, the route as typed, the service's name), no kind word or description, comma-separated only when it really uses several; a path:line no listed place has also takes kind (setting, query: reads or writes a table, migration: alters the schema, route…). A point (M1, S1, U1…) takes text. Advisory deployment questions take plain text. Other places require part and name. Name a proof file as proofs/NAME; begin with not checked when you could not check it.",
                       "Review text.", "Second look text.", "Review path.", "Second look path.", "Reason.",
                       LEARNING_HINT + " globs, say, example, source and optional regex, also, scope, ask, proof, aspect, corrects (the learning_id of the lesson this one replaces), seen (a lesson from history.md: the pull request numbers it rests on). say: one or two sentences a teammate who has not seen this change follows, when it applies and what to do, no rule: or fact: label.",
-                      "subject, value, basis and optional dimension (rows by default).", "before, after, before_refs, after_refs, component. after: the rule as it holds now, naming its subject, never starting with It, They or Now.",
+                      "subject, value, basis (path:line or source, cite the line of each number), optional dimension (default rows), proof (measurement file for dimension expectation, otherwise a file containing the value). Runtime citations verify only values with at least one digit-starting token, all present as whole tokens on cited lines.", "before, after, before_refs, after_refs, component. after: the rule as it holds now, naming its subject, never starting with It, They or Now.",
                       "path, shows, component, optional marks with box [x,y,width,height], says and change (1-based or C1) or where (path:line).", "Free note.",
                       "The round's full list of {kind,seconds,outcome,blocked_by,what,passed,failed,error}: one per command or group of parallel agents over about 10 s in all, and each blocked or given up. seconds: the timed total of all its runs; a group of parallel agents by the clock. A look never started goes in not_checked. outcome: done, blocked or gave_up. error: the failing line of a stopped step, or the first failing test.",
                       "The final list of {decision,said,state,where,missing}: each decision the developer made in this work, in your plain words; said: their words (kept on this machine only); state: followed, partly, not_followed or not_about (not about this change); where: path:line; missing: what is missing.",
@@ -42,7 +42,8 @@ TOOLS = {
                       "The full list of {repo,how,where}: each other repository of the project this change uses or is used by. repo: a linked checkout's folder name or the repository's name, never a path; how: one plain sentence (lists models through its /models endpoint); where: path:line here.",
                       "The looks you chose not to start, each with why: {\"security\": \"no route or input touched\"} or [{look, why}]; look is missing, rules, breaks, security or decisions, or second_look in a later round.",
                       "One sentence, at most 140 characters, on what changes for the people who use the product, in their words. Optional.",
-                      "Up to three [{where, why}]: where a reviewer's attention matters most; where: path:line; why: at most 80 characters. Optional."), strict=True)},
+                      "Up to three [{where, why}]: where a reviewer's attention matters most; where: path:line; why: at most 80 characters. Optional.",
+                      'Map touched setting names to one plain line each (up to 200 characters), e.g. {"REGION": "Chooses where files are stored."}.'), strict=True)},
                   link={"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
                         "description": "Paths of this product's other checkouts to link. Send it alone; needs no review."},
                   withdraw=_string("A learning_id or fact_id that is wrong: it is no longer asked about. Send it alone; needs no review.")),
@@ -71,13 +72,15 @@ def _context(rt, snapshot, args, lines):
     if sep and mode.lower() == "history":
         from .history import learn
         return learn(rt, wanted)
-    result = context(rt, snapshot, args.get("goal", ""), args.get("refresh_pr"))
+    found, gone = repos.linked(rt.store.project)
+    result = context(rt, snapshot, args.get("goal", ""), args.get("refresh_pr"), checkouts=found)
     names = rt.store.operations()
     lines.extend(_sites(result.sites, names))
     for i in result.items:  # one plain line each, never a raw record
         d = i.data
         if i.kind == "fact":
-            lines.append(f"Fact — {d.subject}: about {d.value} {d.dimension} ({d.basis}, {d.as_of}) · fact_id {i.id}")
+            line = facts.expectation(i) if d.expectation else f"Fact — {d.subject}: about {d.value} {d.dimension} ({d.basis}, {d.as_of})"
+            lines.append(f"{line} · fact_id {i.id}")
         elif i.kind == "learning":
             state = {"active": "in force", "proposed": "not merged yet"}.get(
                 i.lifecycle, "from this repository's history, in force in this checkout" if d.seen else
@@ -98,7 +101,6 @@ def _context(rt, snapshot, args, lines):
     lines[:] = dict.fromkeys(lines)  # each round of a review stores its lines again; say each once
     lines.extend("Gap — " + gap for gap in result.gaps)
     lines.extend((*result.helpers, *result.comments))  # operation names are grouping keys, not for the agent
-    found, gone = repos.linked(rt.store.project)
     lines.extend(filter(None, [repos.line(found), gone and "Linked checkouts not found: " + ", ".join(gone) + "."]))
     # Commands of earlier reviews on this machine that were slow or did not finish, on every branch: set-up, not rules.
     slow = {}
@@ -127,7 +129,7 @@ def _dispatch(rt, run, name, args, lines, moved=False):
         else:
             owed = None
         moved_text = "The code changed since review: stored against the reviewed version. Call review again before preview_pr."
-        if not owed and (notes.history_only(args) or notes.working_only(args, rt.store, run.scope)):
+        if not owed and (set(args) <= {"checkout", "descriptions", "facts"} or notes.history_only(args) or notes.working_only(args, rt.store, run.scope)):
             return ""
         if owed:
             lines.extend([moved_text] * moved)

@@ -41,6 +41,7 @@ def connected(tmp_path, monkeypatch):
     monkeypatch.delenv("CODECOP_SERVER", raising=False)
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
     monkeypatch.setattr(home, "repository", lambda root: "github.com/shop/web")
+    monkeypatch.setattr(home, "checkout", lambda path=".": tmp_path)  # connect runs in this test's folder, wherever the suite runs
     (tmp_path / "config.toml").write_text(f'server="{url}"')
     (tmp_path / "credentials.json").write_text(json.dumps({url: "test-only"}))
     try:
@@ -314,3 +315,108 @@ def test_the_developers_words_stay_on_this_machine(tmp_path, monkeypatch):
     assert sync.main(["now"]) == 0 and sent
     assert all(word not in payload for payload in sent) and word not in body
     assert any('"session": "s1"' in payload and "Page size stays at 50" in payload for payload in sent)
+
+
+def test_settings_sync_once_per_change(tmp_path, monkeypatch):
+    from test_publish import setup
+
+    monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "core"))
+    root = setup(tmp_path)
+    home.save_destination(home.repository(root), "https://example.org/api/v1/orgs/team/projects/shop/memory")
+    rt = home.open(root)
+    path = root / "cart.py"
+    path.write_text('if isEnabled("cart"): show()\n')
+    sent = []
+
+    def exchange(destination, payload):
+        items = [Item.from_json(json.dumps(r["item"])) for r in payload["rows"]]
+        assert all(r["branch"] == "cart" for r in payload["rows"] if r["item"]["data"]["type"] == "Settings")
+        sent.extend(items)
+        return dict(cursor=payload["cursor"] + 1, accepted=[i.id for i in items], items=[])
+
+    monkeypatch.setattr(sync, "_exchange", exchange)
+    rt.store.update_settings(rt, {"cart": "Shows the cart."}, wait=True)
+    rt.store.save_sharing(Sharing(testing=False))
+    assert sync.sync(rt).sent == 0
+    rt.store.save_sharing(Sharing())
+    with monkeypatch.context() as patch:
+        patch.setattr(sync, "_exchange", lambda *_: {})
+        assert sync.sync(rt).pending == 1
+    assert sync.sync(rt).sent == 1 and sent[0].data.entries[0].description == "Shows the cart."
+    path.touch()
+    rt.store.update_settings(rt)
+    assert sync.sync(rt).sent == 0 and rt.store.catalog() == sent[0]
+    path.unlink()
+    rt.store.update_settings(rt)
+    assert sync.sync(rt).sent == 1 and sent[-1].data.entries == ()
+
+
+def test_partial_catalog_acknowledgement(tmp_path, monkeypatch):
+    from codecop_core import review, scope
+    from test_publish import setup
+
+    monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "core"))
+    root = setup(tmp_path)
+    home.save_destination(home.repository(root), "https://example.org/api/v1/orgs/team/projects/shop/memory")
+    rt = home.open(root)
+    (root / "cart.py").write_text('os.getenv("PORT")\n')
+    (root / "Dockerfile").write_text("# escape=`\nFROM base\nENV NAME=x `\n CMD hidden\nCMD serve --fast NAME+=hidden\n")
+    (root / "app.yaml").write_text("runtime: python312\nbuild_env_variables:\n  size: hidden\n")
+    (root / "Procfile").write_text('web: curl -H "Authorization: Basic hidden" https://user:hidden@host\n')
+
+    def refresh():
+        run = rt.store.begin(scope.snapshot(root, "HEAD", "working", destination=rt.store.destination))
+        review.review(rt, run)
+        rt.store.update_settings(rt, wait=True)  # a review does not wait for the settings list
+
+    refresh()
+    sent = []
+
+    def exchange(destination, payload):
+        sent.append(json.dumps(payload))
+        if len(sent) == 1:
+            for row in payload["rows"]:
+                if row["item"]["data"]["type"] == "RuntimeFiles":
+                    row["item"]["data"]["type"] = "Future"
+        known = [row["item"]["id"] for row in payload["rows"] if row["item"]["data"]["type"] != "Future"]  # as an older console
+        return dict(cursor=payload["cursor"] + 1, accepted=known, items=[])
+
+    monkeypatch.setattr(sync, "_exchange", exchange)
+    result = sync.sync(rt)
+    assert (result.sent, result.pending) == (1, 1)
+    assert sync.sync(rt).sent == 1 and sync.sync(rt).sent == 0
+    assert "hidden" not in "".join(sent) and "Dockerfile" in sent[1] and "Settings" not in sent[1]
+    refresh()
+    assert sync.sync(rt).sent == 0
+    (root / "Dockerfile").write_text("FROM alpine")
+    refresh()
+    assert sync.sync(rt).sent == 1 and "alpine" in sent[-1]
+    assert sync.sync(rt).sent == 0
+
+
+def test_runtime_fact_sent_with_publication(tmp_path, monkeypatch):
+    from codecop_core import notes, publish
+    from test_publish import TARGET, begin, setup
+
+    monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "state"))
+    root = setup(tmp_path)
+    home.save_destination(home.repository(root), "https://example.org/api/v1/orgs/team/projects/shop/memory")
+    rt = home.open(root)
+    run = begin(rt)
+    proof = tmp_path / "machines.txt"
+    proof.write_text("private measurement: 3 nodes")
+    sent = []
+
+    def exchange(destination, payload):
+        assert not payload["files"] and "private measurement" not in json.dumps(payload)
+        sent.extend(row["item"]["data"] for row in payload["rows"] if row["item"]["data"]["type"] == "Fact")
+        return dict(cursor=payload["cursor"] + 1, accepted=[row["item"]["id"] for row in payload["rows"]], items=[])
+
+    monkeypatch.setattr(sync, "_exchange", exchange)
+    for count in ("3", "3", "4"):
+        notes.note(rt, run, dict(facts=dict(subject="machines", dimension="runtime", value=count, basis="operator", proof=str(proof))))
+        saved = publish.preview(rt, run.id, TARGET)
+        rt.store.record_publication(saved, 7)
+        assert not sync.sync(rt).errors
+        assert sync.sync(rt).sent == 0
+    assert [(d["value"], d["verified"]) for d in sent] == [("3", True), ("4", False)]

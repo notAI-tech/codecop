@@ -239,3 +239,36 @@ def test_callers_and_impact_follow_uses_by_name(repo):
     assert "first 500 uses of total" in reply and "and 494 more" in reply
     (repo / "app/attr.py").write_text("def show(order):\n    return order.read_only_total\n")  # a read, not a call
     assert "No call of read_only_total" in find(repo, "read_only_total", "callers") and "kind lines" in find(repo, "read_only_total", "impact")
+
+
+def test_settings_follow_incremental_edits_and_removals(repo):
+    from codecop_core import index
+    from codecop_core.contracts import Setting, Settings
+
+    py = repo / "app.py"
+    py.write_text('x = os.getenv("LIMIT", "12"), os.environ.get("MODE") or "fast"\n'
+                  'print(os.getenv("PORT"), "another argument")\n'
+                  'config.get(key)\nsettings.save()\n# process.env.COMMENT\n'
+                  'if settings.DEBUG and config.timeout and settings.theme:\n    pass\n')
+    ts = repo / "ui.ts"
+    ts.write_text('const n = process.env.LIMIT ?? 0; const mode = process.env.MODE || "slow";\n'
+                  'if (featureFlags.isEnabled("new-cart")) show();\nprocess.env[key] = value;\n')
+    (repo / "test_ui.py").write_text('os.getenv("TEST_ONLY")')
+    found = index.settings(repo, {})
+    assert Settings.from_json(found.to_json()) == Settings((
+        Setting("DEBUG", False, (("app.py", 6, ""),)),
+        Setting("LIMIT", False, (("app.py", 1, '"12"'), ("ui.ts", 1, "0"))),
+        Setting("MODE", False, (("app.py", 1, '"fast"'), ("ui.ts", 1, '"slow"'))),
+        Setting("PORT", False, (("app.py", 2, ""),)),
+        Setting("new-cart", True, (("ui.ts", 2, ""),)),
+    ))
+    py.unlink()
+    ts.write_text('const n = process.env.LIMIT ?? 10;\n')
+    assert index.settings(repo, {}).entries == (Setting("LIMIT", False, (("ui.ts", 1, "10"),)),)
+
+
+def test_sensitive_settings_have_no_default(repo):
+    from codecop_core import index
+
+    (repo / "app.py").write_text('os.getenv("app_password", "sample")\nos.getenv("DB_URL", "db://u:p@host/db")\n')
+    assert [s.reads for s in index.settings(repo, {}).entries] == [(("app.py", 2, ""),), (("app.py", 1, ""),)]

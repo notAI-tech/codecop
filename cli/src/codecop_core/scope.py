@@ -23,9 +23,10 @@ def _safe(path: str) -> bool:
                for part in path.split("/"))
 
 
-def _git(root, *args, data=None):
+def _git(root, *args, data=None, literal=True):
+    """literal=False only where the pathspecs are CodeCop's own constants: it lets them exclude by pattern."""
     return subprocess.check_output(
-        ["git", "--literal-pathspecs", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root, *args],
+        ["git", *(["--literal-pathspecs"] if literal else []), "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root, *args],
         input=data, stderr=subprocess.PIPE, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
 
 

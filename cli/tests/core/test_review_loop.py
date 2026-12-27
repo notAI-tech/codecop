@@ -1013,6 +1013,7 @@ def test_growth_waits_for_a_later_round_with_an_index(loop, monkeypatch):
     rt, root = loop
     long = root / "long.py"
     long.write_text("pass\n" * 60)
+    (root / "schema.sql").write_text("select 1;\n" * 100)
     for name in ("a.py", "b.py", "c.py"):
         (root / name).write_text("pass\n")
     subprocess.run(["git", "-C", root, "add", "."], check=True)
@@ -1077,3 +1078,171 @@ def test_comments_among_added_lines(loop):
     rt.store.save_checks(c.Checks(("checklist",)))
     (root / "said.py").write_text("# why\n" * 12)
     assert "Could be smaller" not in call(rt, "review", base="HEAD")
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_note_keeps_round_without_an_index(loop, monkeypatch, broken):
+    from codecop_core import view
+
+    rt, root = loop
+    (root / "app.py").write_text('os.getenv("REGION")\n')
+    starts = []
+    monkeypatch.setattr(index, "start", starts.append)
+    call(rt, "review", base="HEAD")
+    starts.clear()
+
+    def unavailable(root):
+        starts.append(root)
+        raise RuntimeError("scan failed")
+
+    if broken:
+        monkeypatch.setattr(index, "quick", unavailable)
+    call(rt, "note", review="Reviewed", descriptions={"REGION": "Selects the region."})
+    assert starts == [root] and not index.place(root).exists()
+    assert rt.store.descriptions()["REGION"] == "Selects the region."
+    assert any(r["kind"] == "review" for r in view.rows(rt, "Test"))
+
+
+def test_descriptions_do_not_make_a_round(loop):
+    from codecop_core import view
+
+    rt, root = loop
+    (root / "app.py").write_text('os.getenv("REGION")\nos.getenv("MODE")\n')
+    call(rt, "review", base="HEAD")
+    reply = call(rt, "note", descriptions={"REGION": "x" * 250, "MODE": "two\nlines"})
+    assert "REGION" in reply and "MODE" in reply
+    assert rt.store.descriptions() == {"REGION": "x" * 200, "MODE": ""}
+    assert not [r for r in view.rows(rt, "Test") if r["kind"] == "review"]
+    reply = call(rt, "note", descriptions={"OTHER": "Unrelated", "MODE": "Selects the mode."}, review="Reviewed")
+    assert "OTHER" in reply and "OTHER" not in rt.store.descriptions()
+    assert rt.store.descriptions()["MODE"] == "Selects the mode."
+    assert any(r["kind"] == "review" for r in view.rows(rt, "Test"))
+
+
+def test_round_measures_settings_against_the_base(loop):
+    from codecop_core import view
+    from test_publish import commit, git
+
+    rt, root = loop
+    (root / "other.py").write_text('os.getenv("SHARED")\n')
+    git(root, "add", "other.py")
+    commit(root, 'os.getenv("LIMIT", 10)\nos.getenv("OLD")\nos.getenv("SHARED")\n')
+    (root / "cart.py").write_text('os.getenv("LIMIT", 20)\nos.getenv("REGION", "west")\n')
+    call(rt, "review", base="HEAD")
+    call(rt, "note", review="Reviewed")
+    rnd = next(r["round"] for r in view.rows(rt, "Test") if r["kind"] == "review")
+    assert rnd["setting_changes"] == [
+        dict(name="LIMIT", kind="default changed", before="10", after="20", where="cart.py:1"),
+        dict(name="OLD", kind="removed", before="", after="", where="cart.py:2"),
+        dict(name="REGION", kind="added", before="", after='"west"', where="cart.py:2"),
+    ]
+
+
+def test_received_runtime_answer_precedes_first_review(loop):
+    from codecop_core.contracts import Fact, make_item
+
+    rt, root = loop
+    (root / "app.py").write_text("pass\n")
+    fact = Fact("production", "runtime", "unknown", "operator", rt.now())
+    rt.store.receive([make_item(None, "", (), "agent", rt.now(), fact, lifecycle="active")], "team")
+    assert "runtime" not in call(rt, "review", base="HEAD")
+
+
+def test_runtime_fact_alone_is_not_a_round(loop):
+    from codecop_core import view
+
+    rt, root = loop
+    (root / "app.py").write_text("pass\n")
+    call(rt, "review", base="HEAD")
+    rt.store.update_settings(rt, wait=True)
+    assert rt.store.catalog(kind="RuntimeFiles") is None
+    from codecop_core.pages.product_map import project_map
+    checkouts = {}
+    rows = view.rows(rt, "Test", checkouts)
+    local = next(iter(checkouts))
+    checkouts["shop/linked"] = dict(branch="preprod", asked=None)
+    panel = project_map([], rows, {}, checkouts)["runtime"]
+    assert panel["empty"] and set(panel["asked"]) == {local} and panel["asked"][local]
+    assert panel["different"] == [("shop/linked", "preprod")]
+    call(rt, "note", facts=dict(subject="storage", dimension="runtime", value="disk", basis="owner"))
+    assert "disk" in call(rt, "context", goal="cart")
+    assert not rt.store.publications(pending=True)
+    assert {r["kind"] for r in view.rows(rt, "Test")} == {"fact"}
+
+
+def test_runtime_answers_survive_review_facts(loop):
+    from codecop_core import view
+
+    rt, root = loop
+    (root / "app.py").write_text("pass\n")
+    call(rt, "review", base="HEAD")
+    for i in range(7):
+        call(rt, "note", facts=dict(subject=f"table{i}", dimension="runtime", value="runtimeValue" + "x"*200, basis="owner"))
+    call(rt, "note", review="Checked", second_look="Points:\n- none",
+         facts=dict(subject="table0", dimension="rows", value=42, basis="owner"))
+    assert len([r for r in view.rows(rt, "Test") if r["kind"] == "fact"]) == 8
+    lines = [line for line in call(rt, "context", goal="cart").splitlines() if "runtimeValue" in line]
+    assert len(lines) == 4 and max(map(len, lines)) <= 160
+    assert "runtimeValue" not in call(rt, "context", goal="table:table0")
+
+
+def test_deployment_review_leaves_settings_alone(loop, monkeypatch):
+    rt, root = loop
+    (root / "Dockerfile").write_text("FROM python\nEXPOSE 8000\n")
+    monkeypatch.setattr(index, "settings", lambda *a, **kw: pytest.fail("review refreshed settings"))
+    call(rt, "review", base="HEAD")
+    assert rt.store.catalog(kind="RuntimeFiles").data.entries
+
+
+def test_words_alone_do_not_verify_runtime_facts(loop):
+    rt, root = loop
+    (root / "config.yaml").write_text("storage: postgres\n")
+    call(rt, "review", base="HEAD")
+    call(rt, "note", facts=dict(subject="storage", dimension="runtime", value="storage: mysql", basis="config.yaml:1"))
+    assert "Estimated" in call(rt, "context", goal="storage")
+
+
+def test_unchanged_listener_does_not_raise_reachability(loop):
+    rt, root = loop
+    app = root / "app.js"
+    app.write_text("server.listen(8000)\n")
+    for args in (("add", "app.js"), ("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base")):
+        subprocess.run(["git", "-C", root, *args], check=True)
+    app.write_text("server.listen(8000, ready)\n")
+    (root / "Dockerfile").write_text("FROM node\nEXPOSE 8000\n")
+    call(rt, "review", base="HEAD")
+    info = rt.store.handout(rt.store.for_checkout(root, "topic").id)
+    assert not any(p[3] == "reachability" for p in info["places"])
+
+
+def test_load_expectations_follow_the_file(loop):
+    from codecop_core import view
+    from codecop_core.pages.product_map import project_map
+
+    rt, root = loop
+    start(rt, "pool = 20\n")
+    assert "dimension `expectation`" in call(rt, "review", base="HEAD")
+    call(rt, "note", facts=dict(subject="orders", value="500", basis="counted"))
+    claim = dict(subject="fetchOrders", dimension="expectation", value="20", basis="example.py:1")
+    call(rt, "note", facts=[claim, dict(claim, subject="exportOrders", value="90 MB", proof="missing.txt"),
+                            dict(claim, subject="archive", value="5 GB", basis="other.py:1")])
+    assert "Estimated" in next(line for line in call(rt, "context", goal="tune pool").splitlines() if "fetchOrders" in line)
+    kept = {i.data.subject for i in rt.store.current_items(rt.store.for_checkout(root, "topic").id) if i.kind == "fact"}
+    assert {"orders", "fetchOrders"} <= kept  # a later facts note adds to the round's facts
+    (root / "example.py").write_text("pool = 25\n")
+    assert "dimension `expectation`" not in call(rt, "review", base="HEAD")  # asked in the first round only
+    folder = Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"])
+    (folder / "proofs/load.txt").write_text("p95_ms=302\n")
+    call(rt, "note", facts=dict(claim, value="about 300 ms", basis="example.py:1 proofs/load.txt"))
+    (root / "example.py").write_text("pool = 30\n")
+    recalled = call(rt, "context", goal="tune pool")
+    assert "Verified" in next(line for line in recalled.splitlines() if "about 300 ms" in line)
+    assert "90 MB" in recalled and "5 GB" not in recalled
+    assert "5 GB" in call(rt, "context", goal="change other.py")
+    call(rt, "review", base="HEAD")
+    run = rt.store.for_checkout(root, "topic")
+    brief = (Path(rt.store.handout(run.id)["folder"]) / "break-brief.md").read_text()
+    assert "about 300 ms" in brief and "90 MB" in brief and "5 GB" not in brief
+    rows = project_map([], view.rows(rt, "Test"), {})["expectations"]
+    assert [(r["subject"], r["value"], r["mark"]) for r in rows] == [
+        ("fetchOrders", "about 300 ms", "Verified"), ("archive", "5 GB", "Estimated"), ("exportOrders", "90 MB", "Estimated")]

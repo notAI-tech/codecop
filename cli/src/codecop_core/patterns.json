@@ -1,4 +1,16 @@
 {
+  "runtime": {
+    "skip": "(?:^|/)(?:tests?|__tests__|fixtures?|examples?|samples?)/|\\.dockerignore$",
+    "files": {
+      "Container": "(?:^|/)(?:(?:docker|container)file(?:[.-][^/]*)?|[^/]+\\.(?:docker|container)file)$",
+      "Compose": "(?:^|/)(?:(?:docker|podman)-)?compose(?:[.-][^/]*)?\\.ya?ml$",
+      "Process": "(?:^|/)procfile(?:\\.[^/]*)?$",
+      "Platform": "(?:^|/)(?:fly\\.toml|render\\.ya?ml|vercel\\.json|netlify\\.toml|app\\.ya?ml|serverless\\.ya?ml|railway\\.(?:toml|json)|wrangler\\.toml|firebase\\.json)$",
+      "Manifest": "\\.ya?ml$"
+    },
+    "listener": "\\b(?:(?:[a-z_]+_)?port|containerPort|targetPort|listen|bind|expose|host|serve|published|target)\\b|:\\d{2,5}\\b|--port|-b\\b",
+    "bind": "(?:\\b(?:bind|host)\\s*[=(]|\\s--?(?:bind|host|b)\\s+|[\"']-b[\"'],)\\s*[\"']?(?:localhost|\\d+\\.\\d+\\.\\d+\\.\\d+|\\[?::)"
+  },
   "validation or parsing": {
     "*": [
       "(?ix)\\b(?:parse\\w*|validat\\w*|split|isinstance)\\s*\\("
@@ -6,7 +18,7 @@
   },
   "background work": {
     "*": [
-      "(?ix)\\b(?:enqueue|schedule|delay|create_task)\\s*\\("
+      "(?ix)\\b(?:enqueue|schedule|delay|create_task|Thread|setInterval|scheduleAtFixedRate|NewTicker|repeat_every|periodic_task|add_job)\\s*\\("
     ]
   },
   "permission": {
@@ -21,7 +33,7 @@
   },
   "setting": {
     "*": [
-      "(?ix)\\b(?:os\\.(?:environ|getenv|lookupenv)|getenv|env|process\\.env|import\\.meta\\.env|system\\.getproperty|system\\.getenv|settings|config|featureflags?|isEnabled|ENV)\\s*[.(\\[]"
+      "(?ix)\\b(?:os\\.(?:environ|getenv|lookupenv)|env::var(?:_os)?|getenvironmentvariable|getenv|env|process\\.env|import\\.meta\\.env|system\\.getproperty|system\\.getenv|settings|config|featureflags?|isEnabled|ENV)\\s*[.(\\[]"
     ]
   },
   "outbound call": {

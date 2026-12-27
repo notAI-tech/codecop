@@ -57,5 +57,7 @@ problems, the lessons and each review, drawn from this checkout's records. Nothi
 
 ## License
 
-[MIT](LICENSE), except the files under `cli/src/codecop_core/pages`, which are under the CodeCop Commercial License in
-that folder: free to use as part of CodeCop, not free for enterprises. See [NOTICE](NOTICE).
+[MIT](LICENSE), except the project pages under `cli/src/codecop_core/pages`, which are under the
+[Functional Source License](cli/src/codecop_core/pages/LICENSE) (FSL-1.1-MIT): free for everyone to use, change and
+share, except to offer a competing product or service. Each version becomes MIT two years after its release. See
+[NOTICE](NOTICE).

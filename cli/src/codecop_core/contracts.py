@@ -11,9 +11,10 @@ ASPECTS = ("query", "regex", "setting", "outbound call", "model call", "route", 
 CHECKS = {"missing": "missing anywhere else", "rules": "business rules", "breaks": "break look", "security": "security look",
           "screens": "screens look", "second_look": "second look", "decisions": "decisions look",
           "checklist": "CodeCop's checklist"}
-# CodeCop's own two lines, switched off like a check: the one on the developer's screen and the console's address in a
-# local-only pull request text. Never part of a review round.
+# CodeCop's own lines, switched off like a check: the one on the developer's screen, the console's address in a
+# local-only pull request text, and CodeCop's name in a pull request text. Never part of a review round.
 SHOWN = {"status_line": "CodeCop's line on your screen", "console_link": "console address in a local pull request text and published line",
+         "name_in_pr": "CodeCop's name in a pull request text",
          "prompt_code": "code CodeCop puts in front of the agent when your prompt names it"}
 Mode = Literal["working", "committed"]
 Lifecycle = Literal["draft", "proposed", "active", "withdrawn", "stale", "retired"]
@@ -26,7 +27,7 @@ def digest(value) -> str:
 
 
 def _encode(obj):
-    optional = {"original", "notice", "text_hash", "what", "component", "needs", "error", "passed", "failed", "existing", "off", "detail", "seen", "working", "screen"}  # left out when None, so older records keep their digest
+    optional = {"original", "notice", "text_hash", "what", "component", "needs", "error", "passed", "failed", "existing", "off", "detail", "seen", "working", "screen", "scanned_on", "verified", "supplied"}  # left out when None, so older records keep their digest
     return {"type": type(obj).__name__, "v": 1, **{k: v for k, v in vars(obj).items() if v is not None or k not in optional}}
 
 
@@ -206,6 +207,16 @@ class Fact(Record):
     value: str
     basis: str
     as_of: str
+    verified: bool | None = None
+    supplied: bool | None = None
+
+    @property
+    def runtime(self):
+        return self.dimension.strip().casefold() == "runtime"
+
+    @property
+    def expectation(self):
+        return self.dimension.strip().casefold() == "expectation"
 
 
 @dataclass(frozen=True)
@@ -273,7 +284,40 @@ class Connection(Record):
     where: str = ""
 
 
-Data = Report | Change | Learning | Fact | Work | Finding | Review | Connection
+@dataclass(frozen=True)
+class Setting(Record):
+    name: str
+    flag: bool
+    reads: tuple[tuple[str, int, str], ...]  # path, line, default as written (empty if unknown)
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class Settings(Record):
+    entries: tuple[Setting, ...]
+    scanned_on: str | None = None
+
+
+@dataclass(frozen=True)
+class RunFile(Record):
+    kind: str
+    name: str
+    path: str
+    line: int
+    declarations: tuple[tuple[str, str, str, int], ...]  # key, literal, relative path, line
+    members: Strings = ()
+
+
+@dataclass(frozen=True)
+class RuntimeFiles(Record):
+    entries: tuple[RunFile, ...]
+    scanned_on: str = ""
+    more: bool = False
+    set_in: tuple[tuple[str, str, str, int], ...] = ()
+    checks: tuple[tuple[str, bool], ...] = ()  # refreshed citations by immutable fact id
+
+
+Data = Settings | RuntimeFiles | Report | Change | Learning | Fact | Work | Finding | Review | Connection
 
 
 @dataclass(frozen=True)
@@ -294,10 +338,11 @@ class Item(Record):
         return type(self.data).__name__.lower()
 
 
-def make_item(run: Run, operation: str, refs: tuple[Ref, ...], by: str, at: str,
+def make_item(run: Run | None, operation: str, refs: tuple[Ref, ...], by: str, at: str,
               data: Data, lifecycle: Lifecycle = "draft", corrects: str = "") -> Item:
-    key = (run.id, operation, refs, by, at, data, corrects)
-    return Item(digest(key), run.id, operation, refs, by, at, data, lifecycle, corrects)
+    run_id = run.id if run else ""  # a repository snapshot has no review run
+    key = (run_id, operation, refs, by, at, data, corrects)
+    return Item(digest(key), run_id, operation, refs, by, at, data, lifecycle, corrects)
 
 
 @dataclass(frozen=True)

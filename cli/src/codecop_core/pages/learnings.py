@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from blacksheep import Request, Response
 
+from .. import facts
 from . import ui, views
 from .web import query, render
 
@@ -46,6 +47,8 @@ def text_of(kind: str, data: dict) -> str:
 
 def fact_words(data: dict) -> str:
     """A measured fact as a sentence: "Measured: 4800 rows tested (items)"."""
+    if str(data.get("dimension")).strip().casefold() == "expectation":
+        return f"{facts.mark('', data, {})} · {data['subject']}: {data['value']}"
     what = " ".join(f"{data.get('value', '')} {str(data.get('dimension') or '').replace('_', ' ')}".split())
     return f"Measured: {what}" + (f" ({data['subject']})" if data.get("subject") else "")
 
@@ -110,6 +113,8 @@ def build(rows: list[dict], revs: list[dict], pulls: dict, retired: dict | None 
             shown=fact_words(data) if r["kind"] == "fact" else unlabelled(key[2]), aspect=data.get("aspect", ""), repo=r["repo"],
             at=body["at"], proposals=[], lines=diff_lines(r["kind"], data), replaced_by=None, replaces=None,
             seen=[(n, github(r["repo"], n)) for n in data.get("seen") or ()]))  # from the repository's history
+        if r["kind"] == "fact":
+            lesson["shown"] = fact_words(data)  # the latest mark: an estimate measured later
         of_record[r["id"]] = lesson
         pull = pulls.get((r["repo"], r["pr"]), {})
         rev, number = rounds.get(body["run_id"], (None, None))

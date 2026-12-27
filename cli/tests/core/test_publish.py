@@ -410,3 +410,17 @@ def test_working_lesson_crosses_branches(rt):
     assert rt.store.item(item.id).lifecycle == "proposed"
     publish.merged(rt, 7)
     assert rt.store.item(item.id).lifecycle == "active"
+
+
+def test_pull_request_names_changed_settings_and_secret_defaults_stay_private(rt):
+    from codecop_core import notes, view
+
+    git(rt.root, "branch", "-f", "main", commit(rt.root, 'os.getenv("APP_PASSWORD", "previous-example")\n'))
+    commit(rt.root, 'os.getenv("APP_PASSWORD", "example-only")\nos.getenv("DB_URL", "db://u:p@host/db")\n')
+    run = begin(rt)
+    notes.note(rt, run, dict(review="Reviewed"))
+    body = publish.preview(rt, run.id, TARGET).body
+    assert "DB_URL" in body  # a reviewer sees the setting the change adds
+    records = json.dumps(view.rows(rt, "Test"))
+    for secret in ("previous-example", "example-only", "u:p@"):
+        assert secret not in records and secret not in body

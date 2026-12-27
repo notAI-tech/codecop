@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import subprocess
@@ -92,7 +93,8 @@ def test_ask_once_after_a_produced_handout_and_again_after_a_new_remote(pair, mo
     assert ask.endswith("send note `link` alone with their paths, then review again.") and len(ask.split()) <= 29
     assert LINE not in first and not any(LINE in b for b in briefs.values())
     again, _ = review(api)
-    assert again == first.replace(ask + "\n", "")
+    runtime = next(line for line in first.splitlines() if "`facts`" in line and "runtime" in line)
+    assert again == first.replace(ask + "\n", "").replace(runtime + "\n", "")
     subprocess.run(["git", "-C", api, "remote", "set-url", "origin", "https://github.com/acme/api-renamed.git"], check=True)
     assert ASK in review(api)[0]
 
@@ -254,3 +256,96 @@ def test_withdraw_a_lesson_locally_and_not_when_connected(pair):
     assert surface.call("note", {"checkout": str(api), "withdraw": lesson.id})[1]
     home.save_destination("github.com/acme/api", "https://console.example/api/v1/orgs/acme/projects/shop/memory")
     assert surface.call("note", {"checkout": str(api), "withdraw": lesson.id})[1]
+
+
+def test_linked_deployment_crossings_and_citation(pair):
+    from codecop_core import view
+    api, infra = pair
+    call(api, "note", link=str(infra))
+    spec = infra / "live.yaml"
+    spec.write_text("kind: Deployment\nspec:\n  replicas: 3\n  containers:\n  - image: api\n    ports:\n    - containerPort: 8000\n")
+    (infra / "db.yaml").write_text("kind: StatefulSet\nmetadata:\n  name: db\nspec:\n  replicas: 1\n")  # not this repository's by name
+    docker = api / "Dockerfile"
+    docker.write_text('FROM python\nEXPOSE 8000\nCMD ["gunicorn", "-w", "4", "app"]\n')
+    for args in (("add", "Dockerfile"), ("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base")):
+        subprocess.run(["git", "-C", api, *args], check=True)
+    docker.write_text(docker.read_text().replace("8000", "9000"))
+    (api / "app.py").write_text('limit = os.environ["LIMIT"]\nasyncio.create_task(sweep())\n')
+    text = call(api, "review", base="HEAD")
+    rt = home.open(api)
+    info = rt.store.handout(rt.store.for_checkout(api, "topic").id)
+    questions = {p[5]: p[2] for p in info["places"] if p[0] == "deployment"}
+    assert len(questions) == 3 and all(q in text for q in questions.values())
+    assert "live.yaml:7" in text and "live.yaml:3" in text
+    repeated = call(api, "review", base="HEAD")
+    assert not any(q in repeated for q in questions.values())
+    call(api, "note", review="Checked", facts=dict(subject="machines", dimension="runtime", basis="client/live.yaml:3-7", value="3 replicas on port 8000"),
+         answers={next(iter(questions)): "Proxy updated"})
+    body = call(api, "preview_pr", base="main", title="Change API")
+    assert "Proxy updated" in body and "live.yaml:3" in body
+
+    def mark():
+        from codecop_core.pages.product_map import project_map
+        return project_map([], view.rows(rt, "agent"), {})["runtime"]["slots"]["Machines"][0]["mark"]
+
+    assert mark() == "Verified"
+    spec.write_text(spec.read_text().replace("replicas: 3", "replicas: 31"))
+    (api / "more.py").write_text("pass")
+    again = call(api, "review", base="HEAD")
+    assert not any(q in again for q in questions.values())
+    assert not any(p[0] == "deployment" for p in rt.store.handout(rt.store.for_checkout(api, "topic").id)["places"])
+    assert mark() == "Estimated" and "Estimated" in call(api, "context", goal="cart")
+
+
+def test_chart_members_and_linked_settings(pair):
+    from codecop_core import view
+    from codecop_core.pages.product_map import project_map
+
+    api, charts = pair
+    (api / "cart.py").write_text('os.environ["LIMIT"]\nos.environ["SHARED"]\n')
+    nested = charts / "app/templates/jobs"
+    nested.mkdir(parents=True)
+    (charts / "app/Chart.yaml").write_text("name: api\nOTHER_LIMIT: hidden\n")
+    (nested / "job.yaml").write_text("kind: Job\n  replicas: {{ .Values.count }}\n  LIMIT: hidden\n")
+    sub = charts / "app/charts/helper"
+    sub.mkdir(parents=True)
+    (sub / "Chart.yaml").write_text("name: helper\n")
+    (sub / "values.yaml").write_text("repository: registry.example/team/api:v2\n")
+    (charts / "Chart.yaml").write_text("name: config\n")
+    (charts / "values.yaml").write_text("SHARED: private\n")
+    call(api, "note", link=str(charts))
+    assert "Chart.yaml" not in call(api, "context", goal="cart")
+    rt = home.open(api)
+    rt.store.update_settings(rt, wait=True)
+    call(api, "review", base="HEAD")
+    info = rt.store.handout(rt.store.for_checkout(api, "topic").id)
+    assert not any(p[0] == "deployment" for p in info["places"])
+    rows = asyncio.run(view.Local(api).load(1))
+    panel = project_map([], rows, {})["runtime"]
+    code, deploy = panel["panels"]
+    assert [e["name"] for e in code["workloads"]["acme/client"]] == ["api", "helper"]
+    assert [e["name"] for e in deploy["more"]] == ["config"]
+    assert panel["sets"] == {("acme/api", "LIMIT"): [("client", "app/templates/jobs/job.yaml", 3)]}
+    assert all(word not in json.dumps(rows) for word in (str(charts), "hidden", "private", "{{"))
+    brief = (Path(info["folder"]) / "break-brief.md").read_text()
+    lines = [line for line in call(api, "context", goal="cart").splitlines() if "Chart.yaml" in line]
+    assert len(lines) == 2 and all(line in brief for line in lines)
+    assert "Chart.yaml" not in call(api, "context", goal="table:cart")
+
+
+def test_project_deployments_survive_catalog_limit(pair):
+    api, infra = pair
+    call(api, "note", link=str(infra))
+    for i in range(200):
+        (infra / f"a{i:03}.yaml").write_text("kind: Service\n")
+    (infra / "z.yaml").write_text("kind: Deployment\nimage: registry/team/api:v2\nreplicas: 3\n")
+    (infra / "web").mkdir()
+    (infra / "web/Chart.yaml").write_text("name: client\n")
+    (api / "app.py").write_text("asyncio.create_task(sweep())\n")
+    call(api, "review", base="HEAD")
+    catalog = home.open(infra).store.catalog(kind="RuntimeFiles").data
+    assert catalog.more and len(catalog.entries) == 200
+    assert [e.path for e in catalog.entries[:3]] == ["web/Chart.yaml", "z.yaml", "a000.yaml"]
+    rt = home.open(api)
+    info = rt.store.handout(rt.store.for_checkout(api, "topic").id)
+    assert any(p[3] == "copies" for p in info["places"])

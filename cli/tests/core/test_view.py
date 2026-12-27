@@ -139,3 +139,81 @@ def test_a_problem_already_in_the_code_recorded_under_two_changes_counts_once_on
                    ("Everyone can read the list", "api.py:4"))]
     row = next(r for _, rows in views.caught(revs, [], lambda r: "/r").get("groups") for r in rows if r["key"] == "security")
     assert row["existing"] == 3
+
+
+def test_settings_across_reviews_and_on_the_map(rt):  # noqa: F811
+    import pytest
+    from blacksheep.testing import TestClient
+    from codecop_core import review, scope
+    from test_publish import commit
+
+    commit(rt.root, 'limit = os.getenv("CART_LIMIT", "25")\n')
+    run = begin(rt)
+    for bad in (["CART_LIMIT"], {}):
+        with pytest.raises(ValueError, match="descriptions"):
+            notes.note(rt, run, dict(descriptions=bad))
+    meaning = "Limits the number of items in a cart."
+    notes.note(rt, run, dict(descriptions={"CART_LIMIT": meaning}, changes=dict(before="Any size", after="25 items", component="Cart"),
+                             answers={"E1": dict(answer="25", part="Cart", name="CART_LIMIT")}))
+    commit(rt.root, 'limit = os.getenv("CART_LIMIT", "30")\nother = os.getenv("OTHER")\n')
+    second = rt.store.begin(scope.snapshot(rt.root, "main", "committed"))
+    prompt = review.review(rt, second)
+    assert '"OTHER":' in prompt and '"CART_LIMIT":' not in prompt
+    assert '"OTHER":' not in review.review(rt, second)
+    notes.note(rt, second, dict(descriptions={"OTHER": "Chooses <other>."}, changes=dict(
+        before="25 items", after="30 items", component="Cart"), answers={"E1": dict(answer="30", part="Cart", name="CART_LIMIT")}))
+
+    async def page():
+        app = view.app(rt.root)
+        await app.start()
+        try:
+            response = await TestClient(app).get(f"/o/local/p/{rt.root.name}/map")
+            assert response.status == 200
+            return await response.text()
+        finally:
+            await app.stop()
+
+    html = asyncio.run(page()).split('id="settings"')[1]
+    assert html.count("CART_LIMIT") == 1 and meaning in html and "cart.py:1" in html
+    assert html.count(f"/r/{run.lineage[:16]}") == 2
+    assert "30" in html and "&lt;other&gt;" in html and "part=cart" in html
+
+
+def test_setting_history_links_to_latest_review(rt):  # noqa: F811
+    from blacksheep.testing import TestClient
+    from test_publish import commit, git
+
+    git(rt.root, "branch", "-f", "main", commit(rt.root, 'os.getenv("LIMIT", 125)\nos.getenv("OLD_MODE")\n'))
+    commit(rt.root, 'os.getenv("LIMIT", 250)\nos.getenv("REGION", "west")\n')
+    run = begin(rt)
+    notes.note(rt, run, dict(review="Reviewed"))
+    rt.store.record_publication(publish.preview(rt, run.id, TARGET), 12)
+
+    async def pages():
+        app = view.app(rt.root)
+        await app.start()
+        try:
+            client = TestClient(app)
+            base = f"/o/local/p/{rt.root.name}"
+            link = f"{base}/r/{run.lineage[:16]}"
+            review = await (await client.get(link)).text()
+            project = (await (await client.get(base + "/map")).text()).split('id="settings"')[1]
+            assert all(word in review for word in ("LIMIT", "125", "250", "OLD_MODE", "REGION", "west", "cart.py:2"))
+            assert project.count(link) == 2 and project.count("#12") == 2
+            assert "OLD_MODE" not in project and "cart" in project
+        finally:
+            await app.stop()
+
+    asyncio.run(pages())
+
+
+def test_expectation_shared_as_fact(rt, tmp_path):  # noqa: F811
+    rt, run = screenshot_round(rt, tmp_path)
+    notes.note(rt, run, dict(facts=dict(subject="cart", dimension="expectation", value="slow past 500 items", basis="cart.py:1")))
+    saved = publish.preview(rt, run.id, TARGET)
+    assert "slow past 500 items" not in saved.body
+    publish.publish(rt, saved.id, saved.digest)
+    sent, = [r for r in sync._batch(rt)[0]["rows"] if r["item"]["data"]["type"] == "Fact"]
+    local, = [r for r in view.rows(rt, "Test") if r["kind"] == "fact"]
+    same(local, sent)
+    assert local["pr"] == 7 and local["body"]["data"]["verified"] is False

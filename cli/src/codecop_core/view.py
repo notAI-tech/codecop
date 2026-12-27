@@ -14,6 +14,7 @@ import webbrowser
 from pathlib import Path
 
 from . import home, repos
+from .contracts import Item
 from .publish import round_records
 from .sync import record
 
@@ -35,7 +36,7 @@ def who(root) -> str:
     return name or getpass.getuser()
 
 
-def rows(rt, sender: str) -> list[dict]:
+def rows(rt, sender: str, checkouts=None) -> list[dict]:
     """The checkout's records as the pages read them (as the console's load returns them): each round's records as
     sync sends them (publish.round_records, sync.record), then the lessons of each run; the pull request of a record
     published in one, with that pull request as CodeCop last read it from GitHub."""
@@ -47,7 +48,13 @@ def rows(rt, sender: str) -> list[dict]:
             published[key] = (number, preview.head, preview.target.title)
     pulls = {p["number"]: dict(p, repo=repo) for p in store.pulls()}
     with store._db() as db:
+        if checkouts is not None:  # Local page metadata, never a record or part of a publication.
+            asked = db.execute("SELECT body FROM settings WHERE id=3").fetchone()
+            checkouts[repo] = dict(folder=rt.root.name, asked=asked[0] if asked else None,
+                                   branch=home._git(rt.root, "branch", "--show-current").decode().strip())
         runs = [run for run, in db.execute("SELECT id FROM runs ORDER BY rowid")]
+        team = [Item.from_json(body) for body, in db.execute(
+            "SELECT body FROM received WHERE json_extract(body,'$.data.type')='Fact'")]
     out, seen, lessons = [], set(), []
 
     def add(item):
@@ -61,6 +68,9 @@ def rows(rt, sender: str) -> list[dict]:
         out.append(dict(id=item.id, kind=item.kind, pr=number, head=head, title=title, branch=row["branch"], repo=repo,
                         body=body, round=row.get("round"), received_at=None, retired_by=None, retired_at=None,
                         sender=sender, pull=pulls.get(number)))
+    for kind in ("Settings", "RuntimeFiles"):
+        if catalog := store.catalog(kind=kind):
+            add(catalog)
     for run_id in runs:
         # Known difference from the console: each round's section texts are rendered again now, from the store as it is,
         # while the console keeps what sync sent after that round. An older round can read differently once later
@@ -72,6 +82,10 @@ def rows(rt, sender: str) -> list[dict]:
         lessons += [i for i in items if i.kind in ("learning", "fact")]
     for item in lessons:
         add(item)
+    for item in team:
+        if (item.data.runtime or item.data.expectation) and item.id not in seen:
+            out.append(dict(id=item.id, kind=item.kind, body=json.loads(item.to_json()), repo=repo,
+                            branch="", pr=None, head=None, pull=None, sender=item.by, round=None))
     return out
 
 
@@ -82,6 +96,8 @@ class Local:
         from .pages.web import environment
         rt = home.open(root)
         self.runtimes = [rt, *(home.open(Path(p)) for p in repos.linked(rt.store.project)[0])]
+        for runtime in self.runtimes:
+            runtime.store.update_settings(runtime, wait=True)
         self.sender, self.csrf = who(root), secrets.token_urlsafe(24)
         self.project = {"id": 1, "slug": re.sub(r"[^\w.-]", "-", Path(root).name) or "project"}
         # The pages' one flag: this computer's view, and whether a lesson removed here also leaves the team console.
@@ -95,7 +111,9 @@ class Local:
 
     async def load(self, project_id: int) -> list[dict]:
         from .pages.views import link_marks
-        found = [r for rt in self.runtimes for r in rows(rt, self.sender)]
+        checkouts = {}
+        found = [r for rt in self.runtimes for r in rows(rt, self.sender, checkouts)]
+        self.project["checkouts"] = checkouts
         link_marks(found)
         return found
 

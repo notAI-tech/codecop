@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 
-from . import contracts as c, home, index, inventory, learning, repos, scope
+from . import contracts as c, deployment, facts, frozen, home, index, inventory, learning, repos, scope
 from . import __version__
 from .evidence import check_text
 from .value import PROOF
@@ -77,6 +78,7 @@ def discover(rt, run):
             guards.append(" ".join(f"{', '.join(d.globs)}: {d.say} {d.ask}".split()))
     facts = store.latest_facts(store.visible(s, kind="fact"))
     files, ranges, listed, names = {}, {f.path: f.ranges for f in s.files}, {}, {}
+    touched = set()
     for site in found.sites:
         r = site.refs[0]
         # Only a hit whose own line the diff added or changed, quoted alone.
@@ -89,6 +91,12 @@ def discover(rt, run):
         if r.path not in files:
             files[r.path] = scope.read(rt.root, r.path, s.head if s.mode == "committed" else None).decode().splitlines()
         text = files[r.path][r.line-1]
+        hidden = []
+        reads = list(inventory.settings(text, hidden))
+        if kind == "setting" and Path(r.path).suffix in index.SOURCE:
+            touched.update(name for name, _, _ in reads)
+        if hidden:
+            text = "[private line omitted]"
         try:
             check_text(text)
         except ValueError:
@@ -96,7 +104,7 @@ def discover(rt, run):
         # The place as the round records it: aspect, path:line, the quoted line, a setting's name, whether the change
         # introduces that name, and the id it is asked about under ("" when it is only listed).
         place = listed[kind, where] = [kind, where, text.strip()[:160], "", False, ""]
-        if kind == "setting" and (name := setting(r.path, text)):
+        if kind == "setting" and (name := reads[0][0] if hidden else setting(r.path, text)):
             if name not in names:
                 names[name] = introduced(rt.root, s.merge_base, name)
             place[3], place[4] = name, names[name]
@@ -113,12 +121,12 @@ def discover(rt, run):
         shown = [p[1] if letter == "E" or n == 0 else ":" + p[1].rpartition(":")[2] for n, p in enumerate(rows[:5])]
         wheres = ", ".join(shown) + f" (+{len(rows) - 5})" * (len(rows) > 5)
         if letter == "E":
-            add("E", f"setting  {name} (new)  {wheres}   {text}", f"No default or place to set it given for {name}", where)
+            add("E", f"setting  {name} (new)  {wheres}   {text}", f"No explanation of where to set {name}", where)
         elif letter == "P":
             add("P", f"{kind}  {wheres}   {text}", f"No answer given for the {kind} at {where}", where)
         else:
             sizes = "".join(f" · {f.subject} {f.value} {f.dimension} ({f.basis}, {f.as_of})"
-                            for i in facts if (f := i.data) and kind == "query" and
+                            for i in facts if (f := i.data) and not f.runtime and not f.expectation and kind == "query" and
                             (f.subject == where or re.search(r"\b" + re.escape(f.subject) + r"\b", text, re.I)))
             add(letter, f"{kind}  {where}   {text}{sizes}", f"No numbers given for the {kind} at {where}", where)
         for p in rows:
@@ -137,7 +145,7 @@ def discover(rt, run):
             location = f" ({f.data.where})" if f.data.where else ""
             ids[key] = [f.data.title + location, f"Earlier finding not retested: {key}{location}", ""]
     unasked = {why: dict(kinds) for why, kinds in unasked.items()}
-    return ids, earlier, moved, prior, list(listed.values()), guards, unasked
+    return ids, earlier, moved, prior, list(listed.values()), guards, unasked, sorted(touched), setting_changes(rt, s, names)
 
 
 ASK_FILES = 10  # files with places of one kind asked about in a round; places in more files are listed, not asked
@@ -206,12 +214,75 @@ def setting(path, line):
 
 
 def introduced(root, base, name):
-    """Whether a name appears nowhere in the base's tracked files."""
+    """Whether a name appears nowhere in the base's tracked files; a mention in the documentation is not a use."""
     try:
-        scope._git(root, "grep", "-q", "-w", "-F", "-e", name, base, "--")
+        scope._git(root, "grep", "-q", "-w", "-F", "-e", name, base, "--", ".", ":(exclude,icase)*.md", ":(exclude,icase)*.rst",
+                   ":(exclude,icase)*.txt", literal=False)
         return False
     except subprocess.CalledProcessError as exc:
         return exc.returncode == 1
+
+
+def setting_changes(rt, s, names):
+    """Compare whole files so a moved read is neither an addition nor a removal."""
+    def scanned(path):
+        return Path(path).suffix in index.SOURCE and not inventory._IGNORE.search(path) and not frozen.excluded(path)
+
+    defaults = set()
+
+    def collect(snapshot, paths):
+        reads = {}
+        for path, data in frozen.contents(rt, frozen.paths(rt, snapshot, paths), []):
+            for n, line in enumerate(data.decode().split("\n"), 1):
+                hidden = []
+                for name, value, _ in inventory.settings(line, hidden, defaults):
+                    # Compare sensitive defaults in memory only. Only the guarded value goes in the round.
+                    key = hidden.pop() if hidden else value
+                    reads.setdefault(name, {}).setdefault(key, (value, f"{path}:{n}"))
+        return reads
+
+    files = [f for f in s.files if not f.skipped and scanned(f.path)]
+    if not files:
+        return []
+    before = collect(replace(s, mode="committed", head=s.merge_base), [f.path for f in files if not f.new])
+    after = collect(s, [f.path for f in files if not f.deleted])
+
+    # Only a possible last read needs a search outside the changed files. A mention alone isn't a read.
+    gone = before.keys() - after.keys()
+    if gone:
+        changed = {f.path for f in s.files}
+        other = {p: entry for p, entry in frozen.paths(rt, s).items() if p not in changed and scanned(p)}
+        for _, data in frozen.contents(rt, other, []):
+            if any(name.encode() in data for name in gone):
+                gone.difference_update(name for line in data.decode().split("\n") for name, _, _ in inventory.settings(line))
+                if not gone:
+                    break
+
+    def example(reads, other):
+        # Prefer the value that changed over another unchanged read of the same name.
+        return next((reads[v] for v in reads if v not in other), next(iter(reads.values()), ("", "")))
+
+    changes = []
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name, {}), after.get(name, {})
+        if not old:
+            if name not in names:
+                names[name] = introduced(rt.root, s.merge_base, name)
+            if not names[name]:
+                continue
+            kind = "added"
+        elif name in gone:
+            kind = "removed"
+        elif new and old.keys() != new.keys():
+            kind = "default changed"
+        else:
+            continue
+        prior, base_place = example(old, new)
+        current, where = example(new, old)
+        changes.append(dict(name=name, kind=kind, before=prior, after=current, where=where or base_place))
+        if kind == "added" and not current and name in defaults:
+            changes[-1]["defaulted"] = True  # Dynamic or private default: keep its presence only.
+    return changes
 
 
 def skip_brief(folder, skipped):
@@ -473,14 +544,18 @@ def review(rt, run):
         last, changed = since(rt.store, run)
         if last and not changed:
             info = same(rt, run, last)
+    latest = rt.store.latest_facts(rt.store.visible(s, kind="fact"))
+    runtime_items = [i for i in latest if i.data.runtime]
     if info and info.get("same"):
+        deployment.refresh(rt, run, None, runtime_items)
         rt.store.issue(run.id, info, scope.fingerprint(rt.root))
         return HEADINGS["same"].format(id=run.id[:10], head=s.label, prev=info["same"])
     if not info:
         from .notes import CLIENT
         checks, client = rt.store.checks(), re.sub(r"\s+\S*\d\S*$", "", CLIENT)  # the agent: its name without the version
-        ids, earlier, moved, prior, places, guards, unasked = discover(rt, run)
-        info = {"ids": ids, "places": places, "unasked": unasked, "lessons": guards, "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
+        ids, earlier, moved, prior, places, guards, unasked, touched, changes = discover(rt, run)
+        info = {"settings": touched, "setting_changes": changes, "ids": ids, "places": places, "unasked": unasked, "lessons": guards,
+                "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
                 "off": [k for k in c.CHECKS if k in checks.off], "client": client,
                 "os": " ".join((platform.system(), platform.release(), platform.machine())), "version": __version__,
                 # An earlier round of this work ran tests: this round is asked to run them again after its changes.
@@ -505,6 +580,15 @@ def review(rt, run):
                 diff += "; git diff --no-index -- /dev/null " + shlex.quote(path)
                 edits += ("; git diff --no-index -- /dev/null " + shlex.quote(path)) * (path in delta["files"])
     found, gone = repos.linked(s.project)
+    listed = len(info["places"])
+    deployment.refresh(rt, run, info, runtime_items)
+    from .context import runtime_lines
+    runtime_text = "".join("\n" + line for line in runtime_lines(rt, runtime_items, found))
+    changed_paths = {f.path for f in s.files}
+    expected = [i for i in latest if i.data.expectation and facts.paths(i.data) & changed_paths]
+    load = "\nDoes this change alter any of these expectations under load?" if expected else ""
+    for i in sorted(expected, key=lambda i: i.at, reverse=True)[:3]:
+        load += "\n" + clip(" ".join(facts.expectation(i).split()), 160)
     elsewhere = repos.line(found)
     extra = [elsewhere, gone and "Linked checkouts not found, left out: " + ", ".join(gone) + ".",
              found and "If this change uses, or is used by, another repository of the project, say how in note `connects`: each"
@@ -547,7 +631,8 @@ def review(rt, run):
                                    ("decisions", "decisions-brief")):
                 if template == "decisions" and "decisions" in off:
                     continue
-                text = (DATA / f"{template}.txt").read_text().format(folder=folder, diff=diff, edits=edits, others=others, lessons=lessons, parts=parts)
+                text = (DATA / f"{template}.txt").read_text().format(folder=folder, diff=diff, edits=edits, others=others, lessons=lessons, parts=parts,
+                                                                     runtime=runtime_text, load=load)
                 home.save_text(folder / f"{name}.md", text)
             if delta["files"]:  # what the second look checks the edits against
                 rows = rt.store.current_items(delta["run"])
@@ -581,15 +666,20 @@ def review(rt, run):
     if prior and (shot := next((i for i in rt.store.current_items(prior.id) if i.kind == "report" and i.data.field == "screens"), None)):
         carried["screens"] = [c.make_item(run, shot.operation, (), rt.by, rt.now(),  # kept until the agent sends screens anew
                                           c.Report("screens", taken(rt.store, prior, run, shot.data.text), shot.data.blobs))]
-    rt.store.issue(run.id, info, scope.fingerprint(rt.root))
+    runtime, missing = rt.store.issue(run.id, info, scope.fingerprint(rt.root), ask_runtime=not runtime_items)
+    if runtime:
+        extra.append("Asked once for this repository: how does it run for real users? Note it as `facts` (dimension `runtime`) with subjects `where it runs`, `machines`, `storage`, `migrations and jobs`. Cite file:line where a file says it; ask the developer the rest, such as which branch or values file is live.")
+    if missing:
+        extra.append('In note `descriptions`, give one plain line on what each controls: '
+                     + json.dumps(dict.fromkeys(missing, "…"), ensure_ascii=False))
     if carried:
         rt.store.save(run.id, carried)
-    blocks = ""
+    blocks = "".join(f"  {p[5]} (advisory, plain text)  {p[2]}\n" for p in info["places"][listed:])
     for group in ("DREP", "L", "F"):
-        lines = [f"  {k}  {v[0]}" for k, v in info["ids"].items() if k[0] in group]
+        lines = [f"  {k}  {v[0]}" for k, v in info["ids"].items() if k[0] in group and v[1]]
         if group == "DREP":  # what each other kind of place needs, once per kind, and what was listed but not asked
-            lines += ["In note: " + shape([k for k in info["ids"] if k[0] in group])] * bool(lines)
-            kind = {p[5]: p[0] for p in info.get("places", ()) if p[5][:1] == "P"}
+            lines += ["In note: " + shape([k for k, v in info["ids"].items() if k[0] in group and v[1]])] * bool(lines)
+            kind = {p[5]: p[0] for p in info.get("places", ()) if p[5][:1] == "P" and p[0] != "deployment"}
             lines += [HEADINGS["ask"].get(k) or f"{k.capitalize()}: what you checked and the run that shows it."
                       for k in dict.fromkeys(kind[key] for key in info["ids"] if key in kind)]
             if lines and info.get("unasked"):
@@ -608,6 +698,13 @@ def review(rt, run):
     # The starting looks: the agent starts those the change gives a reason for and names the others in `skipped`.
     sizes = [n for n in (info.get("size") or {}).values() if n]
     listed_kinds = Counter(p[0] for p in info.get("places", ()) if p[0])
+    # Said in a review's first round only; it never blocks and never changes the verdict.
+    first = not any(r.id != run.id and rt.store.handout(r.id) for r in rt.store.lineage(run.id))
+    if first and (listed_kinds.keys() & {"query", "background work"} or "breaks" not in off):
+        extra.append("Where this change alters how much work runs per request, per run or per deployed copy, note the before and after as `facts`"
+                     " with dimension `expectation`: subject the function, route or query, value in plain words with counts (e.g. 1 query per item,"
+                     " was 1 per page; runs in each of 3 copies), basis the path:line of each number, `proof` (proofs/NAME) if you measured it."
+                     " Skip it when nothing changed.")
     lessons_n = sum(k[0] == "L" for k in info.get("ids", {}))  # every lesson asked below, not only the security ones
     lines_n = sum(map(sum, sizes))
     saw = (f"CodeCop saw: {lines_n} changed line{'s' * (lines_n != 1)} in {len(s.files)} file{'s' * (len(s.files) != 1)}; its patterns listed "

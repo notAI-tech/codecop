@@ -341,6 +341,8 @@ def _render(rt, run, rows, share=None):
     # An agent whose own rules do not let it run the security look: said as that, not as the author's choice or the
     # project's switch; its why stays in the fold of skipped looks.
     security, client = "", _md(info.get("client")) or "the agent"
+    if "codecop" in client.lower() and not shows_name(rt.store):  # the command line calls itself by CodeCop's name
+        client = "the agent"
     if info.get("declined"):
         off.remove("security look")
         security = f"; not handed to {client}, which declines it: security look"
@@ -396,9 +398,15 @@ def _render(rt, run, rows, share=None):
     foot += f" No fresh reviewer ran in round {unread}, the last round with edits{f' ({commit.strip()})' * bool(commit)}." * bool(unread)
     foot += (f" Every question, answer, test and screenshot: [full record]({page}/r/{run.lineage[:16]})." if page
              else " The full record is on the team's console." if connected and choices.testing
-             else " The full record of the review is on the author's machine (`codecop view`)"
-             + "".join(f"; a team can share it on a console: {url}" for url in [console_address(rt.store)] if url) + ".")
-    blocks.append(f"<sub>{foot}</sub>")
+             else " The full record of the review is on the author's machine" + (" (`codecop view`)" + "".join(
+                 f"; a team can share it on a console: {url}" for url in [console_address(rt.store)] if url)) * shows_name(rt.store) + ".")
+    if settings := info.get("setting_changes"):  # a reviewer must know a setting to set: said in the same small line
+        foot += " Settings: " + ", ".join(f"`{x['name']}` {x['kind']}" for x in settings[:6]) + (
+            f" and {len(settings) - 6} more" if len(settings) > 6 else "") + "."
+    blocks.append(f"<sub>{foot if shows_name(rt.store) else foot.replace(CHECKS['checklist'], 'the checklist')}</sub>")
+    if deployment := [(k, v[0]) for k, v in info["ids"].items() if not v[1]]:
+        fold("<b>Deployment</b>", "\n".join(f"- {_md(question)} **{_md(answers.get(key, 'Unanswered.')[:500])}**"
+                                             for key, question in deployment))
     # Folds, each with its count.
     if rest := serious[len(named):] + others:
         more = len(serious) > len(named)
@@ -477,13 +485,26 @@ def console_address(store):
         return ""
 
 
+def shows_name(store):
+    """CodeCop's name may stand in the pull request text; the developer switches it off (codecop checks --off name_in_pr).
+    Off, a local text also leaves out the console's address; the two hidden marks around the section stay."""
+    return "name_in_pr" not in store.checks().off
+
+
 def disclosure(store, saved):
+    return _disclosure(store, saved) + (
+        " The developer wants no CodeCop name in this text: keep it out of your own entries too." * (not shows_name(store)))
+
+
+def _disclosure(store, saved):
     items = {i.id: i for i in (*store.items(saved.run_id), *saved.shared)}
     selected = [items.get(key) or store.item(key) for key in dict.fromkeys(saved.item_ids)]
     if store.destination == "local":
         n = sum(i.kind == "learning" and not i.data.outside_review for i in selected)
+        console = bool(console_address(store))
         return "Local only. Nothing sent to a team console" + (
-            "; the text's line on the review names one (`codecop checks --off console_link` leaves it out)" * bool(console_address(store))) + "." + (
+            "; the text's line on the review names CodeCop" + " and a console" * console + " (`codecop checks --off name_in_pr` leaves "
+            + ("both out, `--off console_link` the console alone)" if console else "the name out)")) * shows_name(store) + "." + (
             f" This change's {n} lesson{'s' * (n != 1)} {'are' if n != 1 else 'is'} in the pull request text and kept in the local record." * bool(n)) + _stored(saved)
     counts = Counter(i.kind for i in selected if i.kind != "report")
     counts["screenshot"] = len(reports(saved.shared).get("screens", []))

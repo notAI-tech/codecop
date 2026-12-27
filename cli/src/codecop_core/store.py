@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from .contracts import Checks, Fact, Inventory, Item, Lifecycle, Operation, Preview, Run, Scope, Sharing, digest
+from .contracts import Checks, Fact, Inventory, Item, Lifecycle, Operation, Preview, Run, Scope, Sharing, digest, make_item
 from .scope import _git
 
 
@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS rows(
 CREATE TABLE IF NOT EXISTS received(origin TEXT, id TEXT, body TEXT, PRIMARY KEY(origin,id));
 CREATE TABLE IF NOT EXISTS previews(id TEXT PRIMARY KEY, body TEXT, digest TEXT);
 CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, body TEXT);
+CREATE TABLE IF NOT EXISTS descriptions(name TEXT PRIMARY KEY, meaning TEXT);
+CREATE TABLE IF NOT EXISTS catalog(id TEXT PRIMARY KEY, body TEXT, sent INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reviews(run TEXT PRIMARY KEY, body TEXT, stamp TEXT, held INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS monitoring(run TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS receipts(preview TEXT PRIMARY KEY, pr INTEGER, digest TEXT);
@@ -57,11 +59,11 @@ class Store:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 for table in ("runs", "changes", "active", "rows", "previews", "reviews", "monitoring", "receipts",
-                              "pulls", "publication", "heads"):
+                              "pulls", "publication", "heads", "descriptions", "catalog"):
                     db.execute(f"INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table}")
                 # A carried round is the review going on here: its lineage already leaves the destination out.
                 db.execute("UPDATE main.runs SET body=json_set(body, '$.scope.destination', ?)", (self.destination,))
-                db.execute("INSERT OR IGNORE INTO main.settings SELECT * FROM old.settings WHERE id=2")  # the checks switched off
+                db.execute("INSERT OR IGNORE INTO main.settings SELECT * FROM old.settings WHERE id IN (2,3)")  # checks and runtime question
                 db.execute("INSERT OR IGNORE INTO main.operations SELECT ?, alias, body FROM old.operations",
                            (self.destination,))
                 db.execute("""INSERT OR IGNORE INTO main.publication(item, preview, pr) SELECT r.id, '', NULL
@@ -141,11 +143,16 @@ class Store:
             SELECT r.body FROM rows r JOIN runs u ON u.id=r.run
             WHERE u.lineage=? ORDER BY r.rowid""", (run.lineage,))]
 
-    def issue(self, run, info, stamp):
+    def issue(self, run, info, stamp, *, ask_runtime=False):
         with self._db(True) as db:
             db.execute("""INSERT INTO reviews(run,body,stamp) VALUES(?,?,?)
                 ON CONFLICT(run) DO UPDATE SET body=excluded.body,stamp=excluded.stamp""",
                        (run, json.dumps(info), stamp))
+            # Remember both questions even when the agent leaves them unanswered.
+            runtime = ask_runtime and db.execute("INSERT OR IGNORE INTO settings VALUES(3, ?)", (info["started"],)).rowcount
+            missing = [name for name in info.get("settings", ())
+                       if db.execute("INSERT OR IGNORE INTO descriptions VALUES(?, '')", (name,)).rowcount]
+            return runtime, missing
 
     def handout(self, run, stamp=None):
         with self._db() as db:
@@ -223,6 +230,45 @@ class Store:
                            [(origin, i.id, replace(i, origin=origin).to_json()) for i in items])
             db.executemany("INSERT OR REPLACE INTO heads VALUES(?,?)",
                            [(i.id, heads[i.id]) for i in items if isinstance((heads or {}).get(i.id), str)])
+
+    def descriptions(self):
+        with self._db() as db:
+            return dict(db.execute("SELECT name, meaning FROM descriptions"))
+
+    def catalog(self, pending=False, kind="Settings"):
+        with self._db() as db:
+            row = db.execute("SELECT body FROM catalog WHERE json_extract(body,'$.data.type')=? AND (sent=0 OR ?)",
+                             (kind, not pending)).fetchone()
+            item = Item.from_json(row[0]) if row else None
+            # Lists saved before the default guard need a fresh scan before display or sync.
+            return item if item and item.data.scanned_on is not None else None
+
+    def update_settings(self, rt, meanings=None, *, wait=False):
+        """One current list per repository, including an empty replacement when the last read disappears."""
+        from . import index
+        if meanings:
+            with self._db(True) as db:
+                db.executemany("INSERT OR REPLACE INTO descriptions VALUES(?,?)", meanings.items())
+        try:
+            if data := index.settings(rt.root, self.descriptions(), wait=wait):
+                self.save_catalog(rt, data)
+        except Exception:  # an unavailable index must not hold up a note, sync or the pages
+            return
+
+    def save_catalog(self, rt, data):
+        branch = _git(rt.root, "branch", "--show-current").decode().strip()
+        data = replace(data, scanned_on=branch or "HEAD (detached)")
+        with self._db(True) as db:
+            old = db.execute("SELECT id, body FROM catalog WHERE json_extract(body,'$.data.type')=?",
+                             (type(data).__name__,)).fetchone()
+            if old:
+                if Item.from_json(old[1]).data == data:
+                    return
+                db.execute("DELETE FROM catalog WHERE id=?", (old[0],))
+            elif not (data.entries or getattr(data, "set_in", ()) or getattr(data, "checks", ())):
+                return
+            item = make_item(None, digest(self.project), (), rt.by, rt.now(), data)
+            db.execute("INSERT INTO catalog(id,body) VALUES(?,?)", (item.id, item.to_json()))
 
     def sharing(self) -> Sharing:
         with self._db() as db:
@@ -334,9 +380,11 @@ class Store:
     def record_publication(self, preview, number):
         with self._db(True) as db:
             db.execute("INSERT OR REPLACE INTO receipts VALUES(?,?,?)", (preview.id, number, preview.digest))
-            # An item already published under another pull request keeps that number and is not sent again.
+            # A published fact keeps its acknowledgement even when the same pull request is updated.
+            # Items from another pull request keep their original number.
             db.executemany("""INSERT INTO publication(item,preview,pr) VALUES(?,?,?) ON CONFLICT(item) DO UPDATE
-                SET preview=excluded.preview, pr=excluded.pr, sent=0 WHERE pr IS NULL OR pr=excluded.pr""",
+                SET preview=excluded.preview, pr=excluded.pr, sent=0 WHERE pr IS NULL OR (pr=excluded.pr
+                AND NOT EXISTS (SELECT 1 FROM rows WHERE id=item AND json_extract(body,'$.data.type')='Fact'))""",
                            [(key, preview.id, number) for key in preview.item_ids])
         self.transition(preview.item_ids, "proposed")
 
@@ -396,6 +444,11 @@ class Store:
     def save_team_words(self, words):
         """The console's needs and components for the whole project, most used first, as the last sync returned them."""
         with self._db(True) as db:
+            meanings = words.get("descriptions")
+            if isinstance(meanings, dict):
+                db.executemany("""INSERT INTO descriptions VALUES(?,?)
+                    ON CONFLICT(name) DO UPDATE SET meaning=excluded.meaning WHERE meaning=''""",
+                               [(k, v) for k, v in meanings.items() if isinstance(v, str) and v.strip()])
             for kind in ("needs", "components"):
                 if isinstance(words.get(kind), list):
                     db.execute("INSERT OR REPLACE INTO team_words VALUES(?, ?)",
@@ -436,6 +489,7 @@ class Store:
 
     def acknowledge(self, position, links):
         with self._db(True) as db:
+            db.executemany("UPDATE catalog SET sent=1 WHERE id=?", [(k,) for k, pid in links if not pid])
             db.executemany("UPDATE publication SET sent=1 WHERE item=? AND preview=?", links)
             db.execute("INSERT INTO team_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE "
                        "SET position=max(position,excluded.position)", (position,))

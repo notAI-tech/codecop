@@ -362,6 +362,8 @@ def page(rev, rows, scopes, pull, d, here, files) -> dict:
         covered=covered(rev, latest, scope, d, aspects, groups, checks, answered),
         spots=spots(scope, web, at, parts, {b.get("name", "").split("/")[-1]: b for b in d["answer_blobs"]}, files),
         listed=by_kind(x.get("aspect") or "" for x in scope.get("places") or () if isinstance(x, dict) and not x.get("id") and not x.get("how")),
+        setting_changes=[dict(x, at=where(x["where"], web, before_at if x["kind"] == "removed" else at))
+                         for x in scope.get("setting_changes") or ()],
         places_more=scope.get("places_more") or 0,
         rounds_said=rounds_said(rev["rounds"]), headline=headline(findings, rev), older=older(findings), status=views.status(rev), lead=lead(rev), spot=views.spot_words([rev], True),
         decided=dict(told := views.decisions(rev), items=[dict(x, at=where(x.get("where") or "", web, at) if x.get("where") else None)

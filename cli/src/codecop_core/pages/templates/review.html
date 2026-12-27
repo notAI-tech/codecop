@@ -132,10 +132,22 @@
 
 <section class="panel covered" id="covered">
   {{ ui.head('What CodeCop had checked') }}
+  {% if d.setting_changes %}
+  <div class="chk">
+    <h3>Settings this change adds or changes</h3>
+    <ul>{% for x in d.setting_changes %}
+      <li><code>{{ x.name }}</code>
+        {% if x.kind == 'default changed' and not (x.before or x.after) %}default changed (values hidden)
+        {% elif x.kind == 'default changed' %}default was <code>{{ x.before or 'not shown' }}</code>, now <code>{{ x.after or 'not shown' }}</code>
+        {% elif x.kind == 'added' %}added{% if x.after %} with default <code>{{ x.after }}</code>{% endif %}
+        {% else %}removed{% endif %} · {{ pl(x.at) }}</li>
+    {% endfor %}</ul>
+  </div>
+  {% endif %}
   <div class="chk" id="spots">
     <h3>Risky spots{% if cv.has_places %} <span class="hint">{{ cv.proof }} of {{ cv.places }} with evidence</span>{% endif %} {{ ui.help(v.HELP.spots) }}</h3>
     {% if d.spots %}
-    {% macro spot(x) %}<li{% if x.id %} id="place-{{ x.id }}"{% endif %} class="spot sp-{{ x.state }}"><span class="sp-kind">{{ x.kind }}{% if x.name %} <code>{{ x.name }}</code>{% endif %}</span><span class="sp-at">{{ pl(x.at) }}</span><span class="sp-how">{% if x.state == 'checked' %}<span class="sp-word">evidence:</span> {% for b in x.evidence %}{% if b.get('sha') %}<a class="file" href="{{ base }}/files/{{ b.sha }}" data-proof="{{ b.kind }}" data-name="{{ b.full }}">{{ b.name }}</a>{% else %}<span class="file">{{ b.name }}</span>{% endif %}{{ ', ' if not loop.last }}{% else %}evidence named in the answer{% endfor %}{% elif x.state == 'explained' %}<span class="sp-word">explained, no evidence:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% elif x.state == 'not_checked' %}<span class="sp-word warn">not checked:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% else %}<span class="sp-word warn">not answered</span>{% endif %}</span></li>{% endmacro %}
+    {% macro spot(x) %}<li{% if x.id %} id="place-{{ x.id }}"{% endif %} class="spot sp-{{ x.state }}"><span class="sp-kind">{{ x.kind }}{% if x.name %} <code>{{ x.name }}</code>{% endif %}</span><span class="sp-at">{% if x.kind == "deployment" %}{{ x.line }}{% else %}{{ pl(x.at) }}{% endif %}</span><span class="sp-how">{% if x.state == 'checked' %}<span class="sp-word">evidence:</span> {% for b in x.evidence %}{% if b.get('sha') %}<a class="file" href="{{ base }}/files/{{ b.sha }}" data-proof="{{ b.kind }}" data-name="{{ b.full }}">{{ b.name }}</a>{% else %}<span class="file">{{ b.name }}</span>{% endif %}{{ ', ' if not loop.last }}{% else %}evidence named in the answer{% endfor %}{% elif x.state == 'explained' %}<span class="sp-word">explained, no evidence:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% elif x.state == 'not_checked' %}<span class="sp-word warn">not checked:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% else %}<span class="sp-word warn">not answered</span>{% endif %}</span></li>{% endmacro %}
     <ul class="spots">{% for x in d.spots[:8] %}{{ spot(x) }}{% endfor %}</ul>
     {% if d.spots|length > 8 %}<details class="more-spots"><summary>Show all {{ d.spots|length }} risky spots</summary><ul class="spots">{% for x in d.spots[8:] %}{{ spot(x) }}{% endfor %}</ul></details>{% endif %}
     {% if d.listed %}<p class="places-listed muted small">Also in the change, not asked about: {{ d.listed }}{% if d.places_more %} · {{ d.places_more }} more not sent{% endif %}</p>{% endif %}

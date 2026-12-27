@@ -171,7 +171,7 @@ def _places(info, rows):
         text, label = answers.get(s), named.get(s) or (beside.get(where, {}) if not key else {})
         # name: what a person calls it, as the agent said; else the name the patterns read in the code. part: the agent's.
         # The kind is CodeCop's, unless the agent's answer gave another of CodeCop's kinds for it.
-        kind = (named.get(s) or {}).get("kind")
+        kind = (named.get(s) or {}).get("kind") if aspect != "deployment" else None
         found.append(dict(aspect=kind if kind in ASPECTS else aspect, where=where, line=line, name=label.get("name") or name, part=label.get("part", ""), new=new,
                           id=key, how=how(text), answer=(text or "")[:500]))
     extra = [k for k in cited if k not in used]  # its kind is the agent's word, as the aspect of a listed place is CodeCop's

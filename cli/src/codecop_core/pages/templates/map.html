@@ -68,11 +68,54 @@
 </tr>
 {% endmacro %}
 
+{% macro settings_table(entries, show_repo) %}
+<div class="scroll"><table class="compact mp-settings">
+  <thead><tr><th>Name</th><th>Default</th><th>What it controls</th><th>Read in</th></tr></thead>
+  <tbody>{% for s in entries %}
+    <tr>
+      <td><code>{{ s.name }}</code> {% if s.flag %}<span class="chip">Flag</span>{% endif %}
+        {% if show_repo %}<div class="muted small">{{ s.repo }}</div>{% endif %}
+        {% for kind, rev in s.history %}<div class="small"><a href="{{ here.link(base ~ '/r/' ~ rev.key) }}">{{ kind|capitalize }} in {% if rev.pr %}#{{ rev.pr }}{% else %}{{ review_name(rev, false) }} (not in a pull request yet){% endif %}</a></div>{% endfor %}</td>
+      <td>{% for value in s.defaults %}<code>{{ value }}</code>{{ ', ' if not loop.last }}{% else %}<span class="muted">Not shown</span>{% endfor %}</td>
+      <td>{% if s.description %}{{ s.description }}{% else %}<span class="muted">No description yet</span>{% endif %}
+        {% if s.parts %}<div class="small">Used by {% for p in s.parts %}{% if p.behaves or p.findings %}<a href="{{ open_link(p) }}">{{ p.name }}</a>{% else %}{{ p.name }}{% endif %}{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}</td>
+      <td>{% if s.reads|length > 1 %}<details><summary>{{ v.plural(s.reads|length, 'place') }} · <code>{{ s.reads[0] }}</code></summary>
+        {% for path in s.reads[1:] %}<div><code>{{ path }}</code></div>{% endfor %}</details>
+        {% else %}<span class="muted">1 place ·</span> <code>{{ s.reads[0] }}</code>{% endif %}
+        {% for repo, path, line in pm.runtime.sets.get((s.repo, s.name), []) %}<div>Set in {{ repo }} · <code>{{ path }}:{{ line }}</code></div>{% endfor %}</td>
+    </tr>
+  {% endfor %}</tbody>
+</table></div>
+{% endmacro %}
+
+{% macro scanned(scan) %}
+<p class="mp-caption muted small">Declared in files on branch <code>{{ scan.branch }}</code>, {{ scan.body.at|when }}
+  {% if scan.body.data.more|default(false) %} · Showing the first {{ scan.body.data.entries|length }} declarations. More were found.{% endif %}</p>
+{% endmacro %}
+
+{% macro source(e, repo) %}
+{% set place = e.path ~ ':' ~ e.line %}
+{% if repo.count('/') == 1 %}<a class="small mono" href="https://github.com/{{ repo|urlencode }}/blob/{{ pm.runtime.scans[repo].branch|urlencode }}/{{ e.path|urlencode }}#L{{ e.line }}">{{ place }}</a>
+{% else %}<span class="small mono muted">{{ place }}</span>{% endif %}
+{% endmacro %}
+
+{% macro drawing(entries, repo) %}
+<div class="mp-drawing">
+{% for e in entries %}
+  <div class="mp-node mp-box-run">
+    <div class="muted small">{{ e.kind }}</div>
+    <strong>{{ e.name }}</strong>
+    {% if e.summary %}<div>{{ e.summary }}</div>{% endif %}
+    {{ source(e, repo) }}
+  </div>
+{% endfor %}
+</div>
+{% endmacro %}
+
 {% block content %}
-<div class="page-head"><div><h1>Product map</h1></div></div>
-{% if not revs %}
-<section class="panel">{{ ui.empty('Nothing learnt yet', 'Each review adds the parts of the product its change touched.') }}</section>
-{% else %}
+{% set runs = pm.runtime %}
+<div class="page-head"><div><h1>Product map</h1></div>{% if revs %}<a href="#runtime">Where it runs</a>{% endif %}{% if revs and pm.expectations %}<a href="#expectations">Under load</a>{% endif %}{% if revs and pm.settings %}<a href="#settings">Settings and flags</a>{% endif %}</div>
+{% if revs %}
 {% set pr = pm.problems %}
 <div class="mp3-intro{{ ' beside' if chosen }}">
 <p class="mp3-headline">The parts of <b>{{ ctx.project.slug }}</b> your coding agent changed, how people use them, what they rely on, and what the reviews found. Learnt from CodeCop’s reviews of {{ v.plural(revs|length, 'change') }}; each new one adds to it.</p>
@@ -192,5 +235,80 @@
 </div>
 {% endfor %}
 {% endif %}
+{% endif %}
+<section class="panel" id="runtime">
+  {{ ui.head('Where it runs') }}
+  {% if runs.empty %}
+    <p class="mp-caption">No deployment files or answers yet. Link another checkout with <code>codecop link /path/to/repository</code>.</p>
+  {% endif %}
+  <div class="mp-slots">
+    {% for title, answers in runs.slots.items() %}
+      <div><strong>{{ title }}</strong>
+      {% for answer in answers %}
+        <div>{{ answer.value }}</div>
+        <div class="small muted">{% if runs.many %}{{ answer.repo }} · {% endif %}<b>{{ answer.mark }}</b> · {{ answer.basis }} · {{ answer.as_of|when }}</div>
+      {% else %}
+        <div class="muted small">No answer yet</div>
+      {% endfor %}
+      </div>
+    {% endfor %}
+  </div>
+  {% if runs.asked %}<p class="small muted">Asked {% for repo, at in runs.asked.items() %}{{ repo }} · {{ at|when }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
+  {% if runs.different %}<p class="small muted">{{ runs.current }} is on {{ runs.branch }}. {% for repo, branch in runs.different %}{{ repo }} is on {{ branch }}. {% endfor %}</p>{% endif %}
+  {% for panel in runs.panels if panel.build or panel.workloads or panel.answers %}
+    <div class="mp-unit{{ ' paired' if panel.workloads }}">
+      <div>
+        <h3 class="mp-caption">Built in {{ panel.repo }}</h3>
+        {% if panel.scan %}{{ scanned(panel.scan) }}{% endif %}
+        {% if panel.build %}{{ drawing(panel.build, panel.repo) }}{% endif %}
+      </div>
+      {% if panel.workloads %}<div>
+          {% for repo, workloads in panel.workloads.items() %}
+            <h3 class="mp-caption">Runs as declared in {{ repo }}</h3>
+            {{ scanned(runs.scans[repo]) }}
+            {{ drawing(workloads, repo) }}
+          {% endfor %}
+      </div>{% endif %}
+    </div>
+    {% for answer in panel.answers %}
+      <div class="mp-caption">{{ answer.subject }} · {{ answer.value }} · <b>{{ answer.mark }}</b> · {{ answer.basis }}</div>
+    {% endfor %}
+  {% endfor %}
+  {% for panel in runs.panels if panel.more %}
+    <details class="mp-more"><summary>{{ panel.more|length }} more {{ 'chart' if panel.charts else 'declaration' }}{{ 's' if panel.more|length != 1 }} in {{ panel.repo }} · {{ panel.scan.branch }}
+      {% if panel.scan.body.data.more|default(false) %} · First {{ panel.scan.body.data.entries|length }} declarations only{% endif %}</summary>
+      {% for e in panel.more %}<div>{{ e.name }} · {{ e.summary }} {{ source(e, panel.repo) }}</div>{% endfor %}
+    </details>
+  {% endfor %}
+  <p class="mp-caption muted small">The team console shows a repository’s declarations only after that repository connects, and linked checkout paths never leave this machine.</p>
+</section>
+{% if pm.expectations %}
+<section class="panel" id="expectations">
+  {{ ui.head('What to expect under load') }}
+  {% for f in pm.expectations %}
+    {% if loop.index == 9 %}<details class="mp-more"><summary>Show {{ loop.length - 8 }} more</summary>{% endif %}
+    <div class="mp-caption">
+      <strong>{{ f.subject }}</strong> · {{ f.value }}
+      <div class="small muted"><b>{{ f.mark }}</b> · {{ f.basis }} · {% if runs.many %}{{ f.repo }} · {% endif %}
+        {% if f.review %}<a href="{{ here.link(base ~ '/r/' ~ f.review.key) }}">{% endif %}
+        {% set pr = f.pr or (f.review and f.review.pr) %}
+        {% if pr %}#{{ pr }}{% else %}{{ f.branch or (f.review and f.review.branch) or 'Team record' }}{% endif %}
+        {% if f.review %}</a>{% endif %} · {{ f.as_of|when }}</div>
+    </div>
+    {% if loop.last and loop.length > 8 %}</details>{% endif %}
+  {% endfor %}
+</section>
+{% endif %}
+{% if pm.settings %}
+{% set show_repo = runs.many or pm.scans|length > 1 %}
+<section class="panel" id="settings">
+  {{ ui.head('Settings and flags') }}
+  <p class="mp-caption muted small">Environment variables, settings and flags the code reads by name, as last scanned
+    {% for scan in pm.scans %}{% if show_repo %}in {{ scan.repo }} {% endif %}{% if scan.branch %}on branch <code>{{ scan.branch }}</code>, {% endif %}{{ scan.body.at|when }}{{ ' · ' if not loop.last }}{% endfor %}.
+    Defaults appear when the same line supplies one.</p>
+  {{ settings_table(pm.settings[:8], show_repo) }}
+  {% if pm.settings|length > 8 %}<details class="mp-more"><summary>Show {{ pm.settings|length - 8 }} more</summary>
+    {{ settings_table(pm.settings[8:], show_repo) }}</details>{% endif %}
+</section>
 {% endif %}
 {% endblock %}

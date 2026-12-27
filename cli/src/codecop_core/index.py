@@ -18,11 +18,14 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import closing
+from itertools import groupby
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
 
 from . import frozen, home, inventory, scope
+from .contracts import Setting, Settings
 from .scope import LIMIT
 from .search import GRAMMARS, NOT_ENCLOSING, parts, split, tags
 
@@ -37,10 +40,12 @@ create index if not exists defs_file on defs(file);
 create index if not exists refs_name on refs(name);
 create index if not exists refs_def on refs(def);
 create index if not exists refs_file on refs(file);
+create table if not exists settings (file integer, name text, line integer, fallback text, flag integer);
+create index if not exists settings_file on settings(file);
 create table if not exists meta (key text primary key, value text);
 """
 FTS = "create virtual table if not exists words using fts5(parts, sig, doc, path, tokenize='porter unicode61')"
-VERSION = "5"  # a change to what is stored empties older indexes
+VERSION = "7"  # a change to what is stored empties older indexes
 SMALL = 200  # files the prompt hook may parse itself; more, and it starts the build apart and gives nothing
 
 
@@ -63,22 +68,42 @@ def connect(root, timeout=5.0):
         db.fts = True
     except sqlite3.OperationalError:  # this Python's SQLite has no FTS5: plain name matching only
         db.fts = False
-    if db.execute("select value from meta where key = 'version'").fetchone() != (VERSION,):  # made by another build
+    db.rebuild = db.execute("select value from meta where key = 'version'").fetchone() != (VERSION,)
+    if db.rebuild:
         with db:
             if "lines" not in {r[1] for r in db.execute("pragma table_info(files)")}:
                 db.execute("alter table files add column lines integer")
-            for table in ("files", "defs", "refs") + ("words",) * db.fts:
+            for table in ("files", "defs", "refs", "settings") + ("words",) * db.fts:
                 db.execute(f"delete from {table}")
             db.execute("insert or replace into meta values ('version', ?)", (VERSION,))
     return db
 
 
+SOURCE = GRAMMARS.keys() | {"." + ext for ext in inventory._RULES if ext != "*"} | {".sh"}
+
+
+def settings(root, descriptions, *, wait=True):
+    """One entry per exact name, in stable order even after parallel or incremental builds."""
+    db = ready(root) if wait else quick(root)
+    if db is None:
+        return None
+    with closing(db):
+        rows = db.execute("""select name, path, line, fallback, flag from settings s join files f on f.id=s.file
+                             order by name, path, line, fallback""")
+        entries = []
+        for name, group in groupby(rows, lambda r: r[0]):
+            reads = list(group)
+            entries.append(Setting(name, any(r[4] for r in reads), tuple(dict.fromkeys(r[1:4] for r in reads)),
+                                   descriptions.get(name, "")))
+        return Settings(tuple(entries))
+
+
 def listing(root):
-    """{path: stat} of the regular files a grammar reads, as frozen.py lists them in the working tree."""
+    """{path: stat} of the regular files the index reads, as frozen.py lists them in the working tree."""
     names = frozen.paths(SimpleNamespace(root=root), SimpleNamespace(mode="working", head=None))
     out = {}
     for rel in names:
-        if Path(rel).suffix in GRAMMARS and not frozen.excluded(rel):
+        if Path(rel).suffix in SOURCE and not frozen.excluded(rel):
             try:
                 s = os.lstat(Path(root) / rel)  # a link is never followed out of the checkout
             except OSError:
@@ -114,7 +139,7 @@ def doc(lines, d):
 
 
 def extract(job):
-    """One file read and parsed: (path, stat, hash, lines, definitions, references) or None when it cannot be read.
+    """One file read and parsed: (path, stat, hash, lines, definitions, references, reads) or None when it cannot be read.
     definitions: (name, kind, start, end, line, signature, doc); references: (name, line, index of the innermost
     function or class they sit in, or None). With the stored hash unchanged: definitions None, nothing parsed."""
     root, rel, known, now = job
@@ -124,12 +149,15 @@ def extract(job):
         return None
     digest = hashlib.sha1(data).hexdigest()
     if digest == known or frozen.reason(data):  # unchanged, or large, binary or generated: listed, never parsed
-        return rel, now, digest, None, None if digest == known else [], []
+        return rel, now, digest, None, None if digest == known else [], [], []
     text = data.decode(errors="replace")
     lines = split(text)
+    reads = [] if inventory._IGNORE.search(rel) else [
+        (name, n, default, flag) for n, line in enumerate(lines, 1)
+        for name, default, flag in inventory.settings(line)]
     defs, refs = tags(text, Path(rel).suffix)
     if defs is None:
-        return rel, now, digest, len(lines), [], []
+        return rel, now, digest, len(lines), [], [], reads
     rows = [(d[0], d[1], d[2], d[3], d[4], lines[d[4] - 1].strip()[:160] if d[4] <= len(lines) else d[0], doc(lines, d))
             for d in defs]
     inner = {}  # line -> the innermost block's index: outer blocks first, inner ones paint over them
@@ -137,11 +165,11 @@ def extract(job):
     for i, d in blocks:
         for line in range(d[2], d[3] + 1):
             inner[line] = i
-    return rel, now, digest, len(lines), rows, [(name, line, inner.get(line)) for line, name in refs]
+    return rel, now, digest, len(lines), rows, [(name, line, inner.get(line)) for line, name in refs], reads
 
 
 def store(db, got):
-    rel, now, digest, lines, rows, refs = got
+    rel, now, digest, lines, rows, refs, reads = got
     row = db.execute("select id from files where path = ?", (rel,)).fetchone()
     if rows is None:  # same content, new time
         db.execute("update files set stat = ? where id = ?", (now, row[0]))
@@ -152,6 +180,7 @@ def store(db, got):
         fid = row[0]
     else:
         fid = db.execute("insert into files (path, stat, hash, lines) values (?,?,?,?)", (rel, now, digest, lines)).lastrowid
+    db.executemany("insert into settings values (?,?,?,?,?)", [(fid, *read) for read in reads])
     ids, path = [], re.sub(r"[/._-]", " ", rel)
     for name, kind, start, end, line, sig, text in rows:
         i = db.execute("insert into defs (file, name, kind, start, end, line, sig, doc) values (?,?,?,?,?,?,?,?)",
@@ -164,6 +193,7 @@ def store(db, got):
 
 
 def drop(db, fid):
+    db.execute("delete from settings where file = ?", (fid,))
     if db.fts:
         db.execute("delete from words where rowid in (select id from defs where file = ?)", (fid,))
     db.execute("delete from defs where file = ?", (fid,))
@@ -212,11 +242,12 @@ def quick(root):
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None  # a build runs
-        db = connect(root)
-        todo = stale(db, root)
-        if len(todo[0]) <= SMALL:
-            refresh(db, root, todo)
-            return db
+        db = connect(root, timeout=0)
+        if not db.rebuild:  # a version change leaves a full build for the background worker
+            todo = stale(db, root)
+            if len(todo[0]) <= SMALL:
+                refresh(db, root, todo)
+                return db
         db.close()
     start(root)
     return None
@@ -225,7 +256,7 @@ def quick(root):
 def growth_and_copies(db, files, sizes, root, base):
     """Unusually long files that grew and names added here already defined elsewhere."""
     lengths = [(p, n) for p, n in db.execute("select path, lines from files where lines > 0 order by lines desc, path")
-               if not inventory._IGNORE.search(p)]
+               if Path(p).suffix in GRAMMARS and not inventory._IGNORE.search(p)]
     usual = median(n for _, n in lengths) if lengths else 0
     existing = {f.path for f in files if not f.new}
     for rank, (path, now) in enumerate(lengths[:10], 1):

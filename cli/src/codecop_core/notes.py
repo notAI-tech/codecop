@@ -1,11 +1,12 @@
 """One partial update. Preserve omitted fields and report individual skips."""
 import json
 import re
+from dataclasses import replace
 from time import time_ns
 from pathlib import Path
 from subprocess import CalledProcessError
 
-from . import contracts as c, evidence, home, learning, repos, scope
+from . import contracts as c, evidence, facts, home, learning, repos, scope
 from .history import check as rests_on_history
 from .value import IMPACTS, PROOF, SCREEN, STATES, added as own, folded, kept as proven, ways
 from .review import DATA, LOOKS, PLACE, clip, reports, skip_brief, tags
@@ -17,7 +18,7 @@ AGENTS = {"missing": ("M", "missing anywhere else", "missing.md"), "breaks": ("B
           "decisions_look": ("U", "decisions look", "decisions-look.md")}
 CLIENT = ""  # The MCP client's name and version from initialize.
 QUESTIONS = len(json.loads((DATA / "scenarios.json").read_text()))
-FIELDS = "findings not_checked answers review second_look review_file second_look_file second_look_unavailable learnings facts changes screens text steps decisions assumptions connects skipped pitch look_here".split()
+FIELDS = "findings not_checked answers review second_look review_file second_look_file second_look_unavailable learnings facts changes screens text steps decisions assumptions connects skipped pitch look_here descriptions".split()
 CHOSEN = ("missing", "rules", "breaks", "security", "decisions")  # the looks the author starts only when the change gives a reason
 OUTCOMES = ("done", "blocked", "gave_up")
 DECIDED = ("followed", "partly", "not_followed", "not_about")  # not_about: a message not about this change
@@ -32,6 +33,8 @@ def places(info, data):
     lines = {k: v for k, v in answers.items() if ":" in k}
     missing = []
     for key, (_, gap, where) in info["ids"].items():
+        if not gap:  # Advisory deployment places never enter still_open.
+            continue
         if where:
             if key in answers:
                 lines[where if where not in lines else key] = answers[key]
@@ -209,7 +212,8 @@ def owed(info, items, sent=None):
     given = given if isinstance(given, dict) else [str(line).partition(":")[0].strip() for line in ([given] if isinstance(given, str) else given)]
     mine = set(own(info, items))
     need = {k: [f for f in ("part", "name", "kind")[:2 + (k in mine)] if f not in named.get(k, {})]
-            for k in data.get("answers", {}) if re.fullmatch(PLACE, k) and (sent is None or k in given)}
+            for k in data.get("answers", {}) if re.fullmatch(PLACE, k) and (sent is None or k in given)
+            and (k not in info["ids"] or info["ids"][k][1])}
     if places := {k: fields for k, fields in need.items() if fields}:
         missing += [f"{k} needs {', '.join(fields[:-1]) + ' and ' * (len(fields) > 1) + fields[-1]}" for k, fields in places.items()]
         send["answers"] = {k: {"answer": data["answers"][k]} | {f: named.get(k, {}).get(f, "…") for f in ("part", "name", "kind")[:2 + (k in mine)]}
@@ -288,11 +292,13 @@ def _list(value):
     return value if isinstance(value, list) else [value]
 
 
-def _read(rt, value):
+def _read(rt, value, *, measurement=False):
     path = str(rt.root / _text(value)).lstrip("/")
     if not scope._safe(path):
         raise ValueError(SECRET_NAME)
     raw = scope._read("/", path)[1]
+    if measurement:
+        return bool(raw.strip())  # The agent interprets the measurement. Only check that the file has content.
     if len(raw) > scope.LIMIT:
         raise ValueError("too large")
     return _text(raw.decode())
@@ -389,7 +395,8 @@ def _round(store, run, info, items):
             and (look != "rules" or stamps.get("carried_rules_read"))}  # the author's own rule list is no carried look
     handed = [i for i in found if not carried(store, i)]
     unanswered, answers = set(places(info, data)[0]), data.get("answers", {})
-    keys = [*info["ids"], *(k for k, (_, text) in points(data).items() if not text.endswith(" ends without a Points: list"))]
+    keys = [k for k, (_, gap, _) in info["ids"].items() if gap]
+    keys.extend(k for k, (_, text) in points(data).items() if not text.endswith(" ends without a Points: list"))
     off, chose = {c.CHECKS[k] for k in info.get("off", ())}, skipped_looks(data, stamps)
     number = 1 + _answered(store, run)
     return c.Review(number, info.get("started", ""), tuple(i.id for i in found),
@@ -440,7 +447,8 @@ def note(rt, run, args, moved=False):
     store = rt.store
     working = working_only(args, store, run.scope)
     info = None if working else store.handout(run.id)
-    standalone = info is None
+    facts_only = set(args) - {"checkout", "descriptions"} == {"facts"}
+    standalone = info is None or facts_only
     info = info or {}
     folder = rt.root if standalone else Path(info["folder"])
     missing_impact = []
@@ -457,6 +465,11 @@ def note(rt, run, args, moved=False):
         if line:
             masked[f"{place} line {line}" if numbered else place] = None
         return text
+    runtime_proofs, measurements = {}, {}
+    earlier_facts = [i for i in store.current_items(run.id) if i.kind == "fact"] if "facts" in args else []  # a later facts note adds
+    for n, obj in enumerate(_list(args.get("facts", [])), 1):
+        if not isinstance(obj, dict) or type(obj.get("value", obj.get("size"))) not in (str, int, float):
+            raise ValueError(f"facts[{n}] expects subject, value, basis and optional dimension and proof")
     # Check first: a wrong shape stores nothing.
     chosen = _skipped(args["skipped"], _answered(store, run) > 0, info.get("off", ()), notices) if "skipped" in args else None
     for key, check in (("pitch", _pitch), ("look_here", _look_here)):
@@ -465,6 +478,22 @@ def note(rt, run, args, moved=False):
     args = {k: v if k.endswith("_file") else repos.clean(v, lambda text, k=k: scrub(short(text), k, False),
                                                          k in ("findings", "screens"))
             for k, v in args.items() if k != "checkout"}
+    meanings = args.pop("descriptions", {})
+    if "descriptions" in as_sent and (not isinstance(meanings, dict) or not meanings):
+        raise ValueError('descriptions must be {"SETTING": "One line saying what it controls"} for settings in this change.')
+    for name, line in list(meanings.items()):
+        if name not in info.get("settings", ()):
+            notices.append(f"Skipped {name}: not a setting in this change.")
+            del meanings[name]
+        elif not isinstance(line, str) or not line.strip() or not line.isprintable():
+            notices.append(f"Skipped {name}: expected one plain line.")
+            del meanings[name]
+        elif len(line) > 200:
+            meanings[name] = line[:200].rstrip()
+            notices.append(f"Cut {name} to 200 characters.")
+    if not args and "descriptions" in as_sent:
+        store.update_settings(rt, meanings)
+        return ["Stored descriptions." if meanings else "No descriptions stored.", *notices]
     current = [] if standalone else store.current_items(run.id)
     recorded = []
     previous = reports(current)
@@ -738,9 +767,29 @@ def note(rt, run, args, moved=False):
                     if rule.seen:
                         learnt.append(rows[-1])
                 elif key == "facts":
-                    rows.append(item(c.Fact(_text(obj["subject"]), obj.get("dimension", "rows"),
-                        _text(str(obj.get("value", obj.get("size", "")))), _text(obj.get("basis") or obj.get("who")),
-                        obj.get("as_of", rt.now())), obj))
+                    fact = c.Fact(_text(obj["subject"]), obj.get("dimension", "rows"), _text(str(obj.get("value", obj.get("size")))),
+                                  _text(obj.get("basis") or obj.get("who")), obj.get("as_of", rt.now()))
+                    if fact.runtime or fact.expectation:
+                        sent = _list(as_sent["facts"])[n-1]  # a measurement is also taken from proofs/NAME in the basis
+                        path = sent.get("proof") or (fact.expectation and (named := re.search(r"\bproofs/[\w.-]+", str(sent.get("basis"))))
+                                                     and named[0])
+                        proof_text = measurements if fact.expectation else runtime_proofs
+                        if isinstance(path, str) and path not in proof_text:
+                            candidate = Path(info.get("folder", rt.root)) / path
+                            try:
+                                proof_text[path] = _read(rt, str((candidate if candidate.is_file() else rt.root / path).resolve()),
+                                                         measurement=fact.expectation)
+                            except (OSError, ValueError):
+                                proof_text[path] = ""
+                        proof = proof_text.get(path, "") if isinstance(path, str) else ""
+                        supplied = bool(proof) if fact.expectation else fact.value in proof
+                        fact = replace(fact, supplied=supplied or None, verified=supplied or (fact.runtime and facts.literal(rt, fact)))
+                        if not ("as_of" in obj or obj.get("corrects")):
+                            existing_fact = next((i for i in earlier_facts if replace(i.data, as_of=fact.as_of) == fact), None)
+                            if existing_fact:
+                                rows.append(existing_fact)
+                                continue
+                    rows.append(item(fact, obj))
                 elif key == "changes":
                     if from_file:
                         obj = {k: obj[k] for k in ("before", "after", "places", "component") if k in obj}
@@ -845,9 +894,13 @@ def note(rt, run, args, moved=False):
         return _reply(store, recorded, notices, learnt, refused, working=True)
     if not groups and refused:
         raise Owed("Nothing stored. " + _refused(refused, working))
+    if not groups and meanings:
+        store.update_settings(rt, meanings)
+        return ["Stored descriptions.", *notices, *skipped]
     if not groups:
         raise ValueError("Nothing usable. Check " + "; ".join(skipped or ["review.md", "second-look.md", "note fields"]) + ".")
-    lines = ["Stored " + ", ".join(groups) + "."] + ["Masked possible credentials: " + ", ".join(masked) + "."] * bool(masked)
+    saved = [*groups] + ["descriptions"] * bool(meanings)
+    lines = ["Stored " + ", ".join(saved) + "."] + ["Masked possible credentials: " + ", ".join(masked) + "."] * bool(masked)
     if any(v - {"", None} for v in added.values()):
         listed = dict(zip(added, tags(store)))
         if new := sorted(w for k, v in added.items() for w in v - {"", None} - set(listed[k])):
@@ -860,6 +913,13 @@ def note(rt, run, args, moved=False):
         notices.append(f"Replaced this round's earlier learnings ({len(gone)} left out); send the whole list to keep them.")
     if skipped:
         lines.append("Skipped " + "; ".join(skipped) + ".")
+    if "facts" in groups:
+        groups["facts"] = store.latest_facts(earlier_facts + groups["facts"])
+    if facts_only:
+        store.save(run.id, groups, stamps)
+        if meanings:
+            store.update_settings(rt, meanings)
+        return lines + notices
     if standalone:
         # begin reuses a snapshot. Each standalone submission adds to the list.
         lines.extend(f"{i.data.say} · learning_id {i.id}" for i in groups["learnings"] if i.data.working)
@@ -913,6 +973,7 @@ def note(rt, run, args, moved=False):
         # screenshots, proof files) bound to a round preview. Learnings wait for a pull request.
         from .publish import round_preview
         store.queue(round_preview(rt, run))
+    store.update_settings(rt, meanings)
     return _reply(store, lines, notices, learnt, refused, info, now, args, learnt and history_only(as_sent))
 
 

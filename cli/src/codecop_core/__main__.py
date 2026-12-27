@@ -54,7 +54,7 @@ def _main(argv):
             elif key == "draft":
                 options["action"] = "store_true"
             elif name == "note" and key in ("answers", "findings", "not_checked", "steps", "learnings", "facts", "changes", "screens", "link",
-                                              "decisions", "assumptions", "connects", "skipped", "look_here"):
+                                              "decisions", "assumptions", "connects", "descriptions", "skipped", "look_here"):
                 options["type"] = lambda v: json.loads(v) if v.lstrip().startswith(("{", "[")) else v
             elif prop.get("type") == "integer":
                 options["type"] = int

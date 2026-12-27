@@ -1,6 +1,6 @@
 You are a fresh reviewer of one change (`{diff}`). One question only, answered by reading: what would make this
 break once it is merged and running at real load? Do not change anything, do not run the project, never open any
-.env* file, and call no CodeCop tool.{others}
+.env* file, and call no CodeCop tool.{others}{runtime}{load}
 
 1. Say where each changed function runs: in an async function or event loop, in a request, in a loop over items, in
    a worker or a scheduled job. Say how often in real use, as far as the code base tells you (callers, polling
