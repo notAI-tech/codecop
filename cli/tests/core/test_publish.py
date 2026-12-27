@@ -230,7 +230,7 @@ def test_marked_screens_go_with_the_round(rt, tmp_path):
     notes.note(rt, run, dict(changes=dict(before="Two", after="Three", component="cart"),
                              screens=dict(path=str(image), shows="cart", component="cart", marks=[dict(box=[0,0,16,8], change=1)])))
     saved = publish.preview(rt, run.id, TARGET)
-    assert f"https://team.example/o/demo/p/cart/r/{run.lineage[:16]}#screens" in saved.body
+    assert f"https://team.example/o/demo/p/cart/r/{run.lineage[:16]}" in saved.body
     assert "1 screenshot, 1 mark." in publish.disclosure(rt.store, saved)
     # Before publication the round goes with its rule, its screenshot and the file, without a pull request.
     early = sync._batch(rt)[0]
@@ -292,8 +292,19 @@ def git_calls(tmp_path):
 
 def test_screenshots_are_stored_on_a_side_reference_and_linked(rt, tmp_path):
     import base64
+    import shutil
+    from codecop_core import notes
     run = begin(rt)
     images = shots(rt, tmp_path, run)
+    notes.note(rt, run, dict(pitch="Cart totals update immediately.",
+                             decisions=dict(decision="Show discounts", state="partly", missing="Coupon totals"),
+                             findings=[dict(title="Wrong tax", component="cart", impact="wrong_result", state="fixed"),
+                                       dict(title="Stale label", component="cart", impact="user_confusion", state="fixed"),
+                                       dict(title="Double charge", component="cart", impact="cost", where="cart.py:1", detail="Retry bills twice"),
+                                       dict(title="Missing receipt", component="cart", impact="wrong_result")],
+                             not_checked=dict(what="Real card", why="needs_secret", detail="No key"),
+                             steps=[dict(kind="tests", what="pytest", seconds=1, outcome="done", passed=3, failed=0),
+                                    dict(kind="tests", what="pytest -m slow", seconds=1, outcome="blocked", blocked_by="needs_service")]))
     saved = publish.preview(rt, run.id, TARGET)
     assert "shop/web under refs/codecop/shots/cart" in publish.disclosure(rt.store, saved)
     publish.publish(rt, saved.id, saved.digest)
@@ -315,6 +326,30 @@ def test_screenshots_are_stored_on_a_side_reference_and_linked(rt, tmp_path):
     assert not again.notice
     publish.publish(rt, again.id, again.digest)
     assert git_calls(tmp_path)[-1][:2] == ["PATCH", "refs/codecop/shots/cart"]
+
+    assert saved.body.count("[!CAUTION]") == 2 and "[!WARNING]" in saved.body and "<details>" in saved.body
+    assert all(x in saved.body for x in ("Wrong tax", "Stale label", "Real card", "Retry bills twice"))
+    assert "on the author's word, no proof file" in saved.body  # a fix without a proof file says so
+    home.save_destination(rt.store.project, "https://team.example/api/v1/orgs/demo/projects/cart/memory")
+    connected = home.open(rt.root)
+    shutil.copytree(rt.blobs, connected.blobs, dirs_exist_ok=True)
+    connected.store.carry(rt.store.path)
+    brief = publish.preview(connected, run.id, TARGET)
+    link = f"https://team.example/o/demo/p/cart/r/{run.lineage[:16]}"
+    assert brief.body.count(link) == 1
+    summary = next(line for line in brief.body.splitlines() if link in line)
+    assert [word for word in summary.split() if word.isdigit()] == ["1", "1", "2", "1"]
+    assert all(x in brief.body for x in ("Double charge", "Missing receipt", "cart.py:1", "Show discounts", "Coupon totals"))
+    assert "**Checked:**" in brief.body and "**Checked:**" not in saved.body  # what was checked, said in the open
+    assert "3 passed, a later run did not finish" in brief.body  # the run that passed, and that it was not the last
+    assert all(x not in brief.body for x in ("[!CAUTION]", "[!WARNING]", "<details>", "Wrong tax", "Stale label", "Real card",
+                                             "Retry bills twice", "<img", "Two", "Three"))
+    calls = git_calls(tmp_path)
+    publish.publish(connected, brief.id, brief.digest)
+    assert git_calls(tmp_path) == calls
+    connected.store.save_sharing(c.Sharing(testing=False))
+    private = publish.preview(connected, run.id, TARGET)
+    assert private.body.rsplit("<sub>", 1)[0] == saved.body.rsplit("<sub>", 1)[0]
 
 
 def test_a_failed_picture_upload_publishes_the_text_without_pictures(rt, tmp_path):

@@ -13,8 +13,19 @@ new one. Push the branch to GitHub yourself and sign in to the GitHub CLI (`gh a
 
 ## What the text holds
 
-The text is short on purpose: what a reviewer needs is in the open, everything else is counted in a fold or kept in
-the record (the team console when connected, `codecop view` on the author's machine). In the open, in this order:
+A connected project that shares its review record gets a short text, because the whole review is one click away
+on the console: the opening; one line on what was checked (the risky places on the changed lines by their kind and
+how they were checked, the tests the author ran with their counts, which fresh AI reviewers looked, the
+screenshots), taken from the review's records; one line that counts the serious and small fixes, the problems still
+open and what was not tested, with a link to the review's page; one line for each problem still open and each
+request of the developer not carried out; what the round left unanswered; the assumption to confirm; where to
+start reading; and the last line on the review. The detail
+of each problem, the before and now, the screenshots with their marks and everything folded are on the review's page.
+Publishing the short text stores no pictures in the repository.
+
+A local project, and a connected project that does not share its review record, gets the longer text. It is still
+short on purpose: what a reviewer needs is in the open, everything else is counted in a fold or kept in the record
+(`codecop view` on the author's machine). In the open, in this order:
 
 - **What changes for users**: the author's one sentence (`pitch` in note); without it, the review's `# ` title and
   the sentences under it.
@@ -41,7 +52,7 @@ the record (the team console when connected, `codecop view` on the author's mach
   pictures as one commit on a side reference of the pull request's repository (`refs/codecop/shots/<branch>`, not a
   branch and not fetched by a clone) and links them there, so only people who can see the repository can see them;
   the preview says how many it will store. When storing them fails, the text goes without the pictures. Under them,
-  one small line counts the screenshots and marks and links to them on a connected console.
+  one small line counts the screenshots and marks.
 - **One line on the review**: the reviewed commit (only when the round read a commit, not uncommitted edits), how
   many fresh AI reviewers answered across the change, including reports left before the first note, which looks
   the author skipped entirely or chose not to repeat on the last round, and which did not run or were switched off.
@@ -58,14 +69,15 @@ the record (the team console when connected, `codecop view` on the author's mach
 
   When the change adds or removes settings or changes their defaults, that small last line also names them.
 
-  Where the full record is: connected, a link to the review on the project's console; local only, the author's machine
-  (`codecop view`) and the address of the console a team can share the record on, the one `codecop login` signs in to.
+  Where the full record is: a project sharing its review record links the review's page in its line of counts;
+  otherwise the record stays on the author's machine (`codecop view`), and a local project also shows the address of
+  the console a team can share the record on, the one `codecop login` signs in to.
   `codecop checks --off console_link` leaves that address out for the project; the `preview_pr` reply says so whenever
   the text carries it.
 
   A developer who does not want CodeCop named in the pull request runs `codecop checks --off name_in_pr` once in the
   checkout: the text then names neither CodeCop nor `codecop view` nor the console's address, and the rest of the
-  text is unchanged. A connected text keeps its link to the full record. The two hidden marks around the section
+  text is unchanged. A short text keeps its link to the review's page. The two hidden marks around the section
   (`<!-- codecop:start -->` and `<!-- codecop:end -->`, not shown on the page) stay, because an update finds the
   section by them.
 

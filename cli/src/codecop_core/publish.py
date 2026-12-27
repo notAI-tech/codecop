@@ -174,12 +174,16 @@ def _render(rt, run, rows, share=None):
     """The pull request text, the ids it publishes, the files and the section texts shared beyond the text. `share`:
     whether the records and texts go beyond the text: to the console when connected and sharing testing (the default),
     and always to this machine's own pages (`codecop view`, share=True). The text: what changes for users, what was
-    fixed, what is open, what nobody tested, where to read, the screens, one line on the review, then counted folds."""
+    fixed, what is open, what nobody tested, where to read, the screens, one line on the review, then counted folds.
+    When the record is on the console (`page`), the text is short: the opening, one line of counts with the link to
+    the review's page, one line for each thing still open, the assumption to confirm, where to read, and the line on
+    the review."""
     data = reports(rows)
     info = rt.store.handout(run.id)
     blocks, shared = [], []
     s, choices = run.scope, rt.store.sharing()
     connected = s.destination != "local"
+    page = console_page(s.destination) if connected and choices.testing else ""
     share = connected and choices.testing if share is None else share
 
     def section(field, text, summary=""):  # a text kept for the console and `codecop view`, not printed
@@ -189,7 +193,8 @@ def _render(rt, run, rows, share=None):
                                     Report(field, json.dumps(plain))))
 
     def fold(title, text):
-        blocks.append(f"<details><summary>{title}</summary>\n\n{text}\n</details>")
+        if not page:
+            blocks.append(f"<details><summary>{title}</summary>\n\n{text}\n</details>")
 
     missing = gaps(info, rows)
     stamps = info.get("files", {})
@@ -281,7 +286,24 @@ def _render(rt, run, rows, share=None):
 
     def fix(f):
         return f"- **{_kind(f)}:** {_md(f.title)}" + " (on the author's word, no proof file)" * (not any(not b.tracked for b in f.blobs))
-    if serious:
+
+    untested = unchecked(data)
+    calm = "The review found nothing wrong in this change."
+    if page:
+        summary = []
+        if serious:
+            summary.append(many(len(serious), "serious problem") + " fixed before review")
+        if others:
+            summary.append(f"{len(others)} {'small ' if small else ''}fix{'es' if len(others) != 1 else ''}")
+        if opened:
+            summary.append(many(len(opened), "problem") + " still open")
+        if untested:
+            summary.append(f"{len(untested)} not tested yet")
+        if not (summary or short or left):
+            summary.append(calm)
+        summary.append(f"[Full review]({page}/r/{run.lineage[:16]})")
+        blocks.append(" · ".join(summary))
+    elif serious:
         blocks.append(f"**Fixed before review.** {many(len(serious), 'serious problem')} in this change {'were' if len(serious) != 1 else 'was'}"
                       " found and fixed before this pull request was opened"
                       + f" (and {many(len(others), 'small one' if small else 'other')}, listed at the end)" * bool(others) + ".\n\n"
@@ -291,42 +313,44 @@ def _render(rt, run, rows, share=None):
                       + f"{len(others)} " + "small " * small + f"fix{'es' * (len(others) != 1)}"
                       f" made before review {'are' if len(others) != 1 else 'is'} listed at the end.")
     elif not (opened or short or left):
-        blocks.append("The review found nothing wrong in this change.")
+        blocks.append(calm)
     changes = sorted((i.data for i in rows if i.kind == "change"), key=lambda c: c.component or "")
-    if 0 < len(changes) < 3:  # one or two behaviours read in the open; more are folded at the end
+    if not page and 0 < len(changes) < 3:  # one or two behaviours read in the open; more are folded at the end
         blocks.append("\n\n".join(f"Before: {_md(c.before)}  \nNow: {_md(c.after)}" for c in changes)
                       + " <sub>(as a fresh AI reviewer reported it)</sub>" * bool(stamps.get("rules_from_file")))
-    # Still open: each open problem in a box, a request not carried out, and what the round left unanswered.
+    # Keep open problems and unmet requests visible even when the review page holds the details.
+    lines = []  # the short text: one line each, in one list
     for f in opened:
-        blocks.append(f"> [!CAUTION]\n> **Still open ({_kind(f).lower()}):** {_md(f.title)}" + f" · {_link(repo, s.head, f.where)}" * bool(f.where)
-                      + f"\n>\n> {_md(f.detail)}" * bool(f.detail))
+        line = f"**Still open ({_kind(f).lower()}):** {_md(f.title)}" + f" · {_link(repo, s.head, f.where)}" * bool(f.where)
+        lines.append("- " + line) if page else blocks.append("> [!CAUTION]\n> " + line + f"\n>\n> {_md(f.detail)}" * bool(f.detail))
     for d in short:
-        blocks.append(f"> [!WARNING]\n> **{'Only partly done' if d['state'] == 'partly' else 'Not done'} as the developer asked:** {_md(d['decision'])}"
-                      + f" Missing: {_md(d['missing'])}" * bool(d.get("missing")) + f" · {_link(repo, s.head, d['where'])}" * bool(d.get("where")))
+        line = (f"**{'Only partly done' if d['state'] == 'partly' else 'Not done'} as the developer asked:** {_md(d['decision'])}"
+                + f" Missing: {_md(d['missing'])}" * bool(d.get("missing")) + f" · {_link(repo, s.head, d['where'])}" * bool(d.get("where")))
+        lines.append("- " + line) if page else blocks.append("> [!WARNING]\n> " + line)
+    blocks.append("\n".join(lines))
     if left:
         blocks.append("**Still open:** " + " ".join(x + "." * (not x.endswith(".")) for x in left))
     assumptions = [_md(x["assumption"]) + f" · {_link(repo, s.head, x.get('where'))}" * bool(x.get("where"))
                    for x in data.get("assumptions", [])]
-    if assumptions:
+    if assumptions:  # also in the short text: it asks the reviewer for something
         blocks.append(f"**Assumption to confirm:** {assumptions[0]}")
     # Not tested: for whoever reviews, each with the pages' words for its reason; the author's own words folded.
-    if untested := unchecked(data):
+    if not page and untested:
         from .pages.views import REASONS, words  # the pages' words for a reason, so the text and the pages agree
         blocks.append(f"### Not tested yet · {len(untested)}\n\n<sub>For whoever reviews: nobody checked these yet.</sub>\n\n" + "\n".join(
             f"- {_md(e['what'][:300] + '…' * (len(e['what']) > 300))}" + f" <sub>({_md(words(e['why'], REASONS).lower())})</sub>" * bool(e["why"]) for e in untested))
         if said := [f"- **{_md(e['what'])}:** {_md(e['detail'])}" for e in untested if e["detail"]]:
             fold("Why each was not tested, in the author's words", "\n".join(said))
-    if look := [x for x in data.get("look_here") or [] if isinstance(x, dict) and x.get("where")][:3]:
+    if look := [x for x in data.get("look_here") or [] if isinstance(x, dict) and x.get("where")][:3]:  # also in the short text
         blocks.append("### Where to start reading\n\n" + "\n".join(f"- {_link(repo, s.head, x['where'])} {_md(x.get('why'))}" for x in look))
-    page = console_page(s.destination) if connected and choices.testing else ""
-    if screens := data.get("screens"):
+    if not page and (screens := data.get("screens")):
         pictures, _ = _screens(rt, rows)
         line = f"{many(len(screens), 'screenshot')}, {many(sum(len(x['marks']) for x in screens), 'marked element')}"
         if earlier := [x for x in screens if x.get("round")]:
             rounds, k = sorted({x["round"] for x in earlier}), sum("changed" in x for x in earlier)
             line += (f"; {len(earlier)} taken in round{'s' * (len(rounds) > 1)} " + ", ".join(map(str, rounds))
                      + f", the code {'they show' if k == len(earlier) else f'shown in {k} of them' if k > 1 else 'one shows'} changed since" * bool(k))
-        blocks.append(pictures + "\n\n" * bool(pictures) + f"<sub>Screens: {line}" + f" · [view them with their marks]({page}/r/{run.lineage[:16]}#screens)" * bool(page) + "</sub>")
+        blocks.append(pictures + "\n\n" * bool(pictures) + f"<sub>Screens: {line}</sub>")
     # One line on the review: who looked, what was skipped or did not run, how much was checked, the requests.
     reviews = {i.run_id: i.data for i in history if i.kind == "review"}  # each round's latest
     answered = [name for review in reviews.values() for name, how in review.agents if how == "ran"]
@@ -375,6 +399,24 @@ def _render(rt, run, rows, share=None):
     proof, word = (sum(c[how] for c in counts.values()) for how in ("proof", "answered"))
     clauses = [f"{many(total, 'risky place')} on the changed lines: {proof} checked with a proof file" + f", {word} on the author's word" * bool(word)
                + f", {total - proof - word} not checked" * (total > proof + word) + f"; the author named {added} more" * bool(added)] * bool(total)
+    if page:  # the short text says what was checked in the open, each kind by its name; the small line keeps the rest
+        from .pages.views import ASPECTS  # the pages' words for a kind of place, so the text and the page agree
+        kinds = ", ".join(f"{c['asked']} {ASPECTS.get(a, (a, a))[c['asked'] != 1]}" for a, c in counts.items() if c["asked"])
+        # The latest test run as the review itself reads it (notes.tests): this round's, or the one a carried round keeps.
+        runs = [x for x in data.get("steps") or [] if x.get("kind") == "tests"] or info.get("carried_tests", [])
+        done = next((x for x in reversed(runs) if x.get("outcome") == "done"), None)
+        tests = done and "tests: " + (", ".join(filter(None, (
+            isinstance(done.get("passed"), int) and f"{done['passed']} passed", done.get("failed") and f"{done['failed']} failed"))) or "run"
+        ) + ", a later run did not finish" * (runs[-1] is not done)
+        looks = [name for name in CHECKS.values() if name in answered]
+        shots = data.get("screens") or []
+        marks, stale = sum(len(x["marks"]) for x in shots), sum("changed" in x for x in shots)
+        checked = [clauses and clauses.pop(0).replace(" on the changed lines:", f" on the changed lines ({kinds}):"),
+                   tests,
+                   looks and "fresh AI reviewers ran: " + ", ".join(looks),
+                   shots and many(len(shots), "screenshot") + f", {many(marks, 'marked element')}" * bool(marks)
+                   + f", {stale} taken before the code {'they show' if stale > 1 else 'it shows'} changed" * bool(stale)]
+        blocks.insert(1, "**Checked:** " * any(checked) + " · ".join(filter(None, checked)))
     # The developer's words the decisions look judged against: the messages CodeCop recorded, or those the author added.
     heard = (info.get("said") or {}).get("messages", 0) or bool(info.get("folder")) and HEARD in _read_text(Path(info["folder"]) / "messages.md")
     own = not heard or "decisions" in info.get("off", ()) or CHECKS["decisions"] in absent or CHECKS["decisions"] in chose  # no fresh agent judged them
@@ -396,7 +438,7 @@ def _render(rt, run, rows, share=None):
         clauses.append("nothing is left open")
     foot += f" {clauses[0][0].upper()}{clauses[0][1:]}" + "".join(f"; {c}" for c in clauses[1:]) + "." if clauses else ""
     foot += f" No fresh reviewer ran in round {unread}, the last round with edits{f' ({commit.strip()})' * bool(commit)}." * bool(unread)
-    foot += (f" Every question, answer, test and screenshot: [full record]({page}/r/{run.lineage[:16]})." if page
+    foot += ("" if page  # the short text links the review's page in its line of counts
              else " The full record is on the team's console." if connected and choices.testing
              else " The full record of the review is on the author's machine" + (" (`codecop view`)" + "".join(
                  f"; a team can share it on a console: {url}" for url in [console_address(rt.store)] if url)) * shows_name(rt.store) + ".")

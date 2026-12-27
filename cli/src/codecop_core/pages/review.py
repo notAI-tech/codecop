@@ -13,20 +13,11 @@ from collections import Counter
 from blacksheep import Request, Response
 
 from . import ui, views
-from .views import IMAGES_MIME, _text, not_checked_lines
+from .views import ASPECTS, IMAGES_MIME, _text, not_checked_lines
 from .web import not_found, render
 from . import environment
 from .changes import thumb
 
-# The core's spot kinds (contracts.ASPECTS, plus the security reviewer's entry points) in plain words, one and many.
-ASPECTS = {"query": ("database query", "database queries"), "regex": ("text pattern", "text patterns"),
-           "setting": ("new setting", "new settings"), "outbound call": ("call to another service", "calls to other services"),
-           "model call": ("AI model call", "AI model calls"), "route": ("web route", "web routes"),
-           "screen": ("screen", "screens"), "background work": ("background job", "background jobs"),
-           "validation or parsing": ("input check", "input checks"), "permission": ("permission check", "permission checks"),
-           "migration": ("database migration", "database migrations"), "way in": ("entry point", "entry points"),
-           "security": ("security-sensitive spot", "security-sensitive spots"),
-           "": ("spot named by the agent", "spots named by the agent")}
 # Kinds of check a project can switch off (contracts.CHECKS in the core), as the page names them.
 OFF = {"missing": views.SOURCES["M"], "rules": views.SOURCES["C"], "breaks": views.SOURCES["B"],
        "security": views.SOURCES["A"], "screens": views.SOURCES["V"], "second_look": views.SOURCES["S"],

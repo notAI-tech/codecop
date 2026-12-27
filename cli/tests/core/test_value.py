@@ -763,7 +763,8 @@ def test_places_say_how_each_was_checked_and_go_with_the_round(connected):
     assert counts["route"] == zero | {"listed": 1, "asked": 1} and counts["cache"] == zero | {"added": 1}
     asked, proof, word = (sum(c[k] for c in counts.values()) for k in ("asked", "proof", "answered"))
     body = preview(rt)  # the pull request says how each place was checked: with a proof file, on the author's word, not at all
-    assert (asked, proof, word) == (5, 1, 2) and "5 risky places on the changed lines: 1 checked with a proof file, 2 on the author's word, 2 not checked; the author named 1 more" in body
+    assert (asked, proof, word) == (5, 1, 2) and "1 checked with a proof file, 2 on the author's word, 2 not checked; the author named 1 more" in body
+    assert "5 risky places" in body and "1 database query" in body and "2 new settings" in body  # connected: the short text names each kind
     assert signin.server() not in body  # connected: its own record's link
     round_ = [r for r in sync._batch(rt)[0]["rows"] if r["item"]["data"]["type"] == "Review"][-1]["round"]
     assert round_["coverage"] == counts and round_["places_more"] == 0 and round_["answers"]["E1"].startswith("default off")
@@ -843,9 +844,9 @@ def test_note_after_publication_then_new_work(connected):
     commit(root)
     start(rt, "x = 1\n")
     assert "Not kept, base moved: F1." in call(rt, "note", findings={"component": "x", "title": "New problem", "where": "example.py:1", "state": "fixed", "impact": "upkeep"})
-    fixed = preview(rt).partition("Small fixes before review")[2]
-    assert "New problem" in fixed and "author's word" in fixed  # fixed without a proof file, and said so
     second = published(rt, 10)
+    fixed, = current(rt, "finding")
+    assert fixed.id in second.item_ids and fixed.data.title == "New problem" and fixed.data.state == "fixed" and not fixed.data.blobs
     assert not set(first.item_ids) & set(second.item_ids)
     rows = sync._batch(rt)[0]["rows"]
     assert rows and {r["pr"] for r in rows} == {10} and not set(first.item_ids) & {r["item"]["id"] for r in rows}

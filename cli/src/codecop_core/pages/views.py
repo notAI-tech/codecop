@@ -489,6 +489,15 @@ def coverage(revs: list[dict]) -> dict:
 
 
 NO_PLACES = "This review did not record which risky spots were checked."  # a round that recorded no spots
+# The core's spot kinds (contracts.ASPECTS, plus the security reviewer's entry points) in plain words, one and many.
+ASPECTS = {"query": ("database query", "database queries"), "regex": ("text pattern", "text patterns"),
+           "setting": ("new setting", "new settings"), "outbound call": ("call to another service", "calls to other services"),
+           "model call": ("AI model call", "AI model calls"), "route": ("web route", "web routes"),
+           "screen": ("screen", "screens"), "background work": ("background job", "background jobs"),
+           "validation or parsing": ("input check", "input checks"), "permission": ("permission check", "permission checks"),
+           "migration": ("database migration", "database migrations"), "way in": ("entry point", "entry points"),
+           "security": ("security-sensitive spot", "security-sensitive spots"),
+           "": ("spot named by the agent", "spots named by the agent")}
 SPOTS = "Risky spots with evidence"  # the figure's name on every page
 NOT_TESTED = "Not tested"  # checks the agent did not run: the page and every line that counts them
 
