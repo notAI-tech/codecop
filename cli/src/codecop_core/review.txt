@@ -71,9 +71,11 @@ CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/secur
    `not_checked` ({{what, why, detail}}: what, the thing left untested in plain words a non-programmer follows, no ids
    of other items (C4, F2) and no function or variable names where a plain word does; detail, one plain sentence on
    why it was not tested, not what you did instead) and `answers` per id, stored-data place and point
-   (M1… missing.md, B1… breaks.md, A1… security.md, S1… second-look.md, V1… screen-look.md, U1… decisions-look.md, in Points: order): what you checked and decided: finding, refuted and why, or new proof. Refute only with a quoted line or a saved
-   run; quote the other place when you say it matches one. A point you accept as real and leave unfixed is also a
-   finding with state open: an answer alone records no problem, and `not_checked` is only for checks you left undone.
+   (M1… missing.md, B1… breaks.md, A1… security.md, S1… second-look.md, V1… screen-look.md, U1… decisions-look.md, in Points: order).
+   Each point except U ends one of three ways. You changed code, tests or docs because of it, or it is still wrong:
+   a finding, fixed or not, yours or already there, with the point's id in `from`. Nothing to change: start its
+   answer with `no change needed` and quote a line or cite a saved run (quote the other place for a match). Could
+   not check: start with `not checked` and say why. Use `not_checked` for checks left undone.
    A part of the change you did not read goes there too (name the file and the part), and so does changed code
    you could not build or run here: say which and why.
    W1… are the ways in under security.md's Entry points:, in order: who can reach each and what guards it, as you

@@ -216,7 +216,15 @@ class Owed(ValueError):
     """A note kept as sent whose entries miss a field CodeCop needs: the call's result is an error that says what to send."""
 
 
-def owed(info, items, sent=None):
+def _kept(info):
+    stamps = info.get("files", {})
+    # A starting look kept from the last round, until its file is written anew.
+    return {look for look, stamp in stamps.get("carried", {}).items()
+            if (path := Path(info["folder"]) / LOOKS[look]).is_file() and path.stat().st_mtime_ns == stamp
+            and (look != "rules" or stamps.get("carried_rules_read"))}  # the author's own rule list is no carried look
+
+
+def owed(store, info, items, sent=None):
     """The entries that miss a field CodeCop needs, as text with the exact note that completes them; "" when none.
     A place's answer needs part and name, and a place the agent added itself (a path:line no listed place has) its
     kind too; every problem (finding) its component (the findings list goes again whole: a note's list replaces it);
@@ -251,12 +259,25 @@ def owed(info, items, sent=None):
                 and (sent is None or "findings" in sent)]
     missing += [f'problem "{t}" needs a component' for t in problems]
     shots = [s["path"] for s in (data.get("screens") or []) * (sent is None or "screens" in sent) if not s.get("component") or not s.get("shows")]
-    screens = ""
+    extra = []
+    if info.get("point_outcomes") and not info.get("same"):
+        answers = data.get("answers", {})
+        sources = {k for i in items if i.kind == "finding" and not carried(store, i) for k in i.data.sources}
+        kept = _kept(info)
+        current = points({look: data.get(look) for look in AGENTS if look not in kept})
+        ids = [k for k in current if k[0] != "U" and k in answers and (sent is None or k in given)
+               and k not in sources and not answers[k].lstrip().lower().startswith(("no change needed", "not checked"))]
+        if ids:
+            count = "1 answer to a reviewer's point names" if len(ids) == 1 else f"{len(ids)} answers to reviewers' points name"
+            extra.append(f"{count} no outcome: {', '.join(ids)}. For a point you changed code, tests or docs for, or that"
+                         " is still wrong, send your whole findings list again with a finding that names the id in `from`."
+                         " Otherwise start its answer"
+                         " with `no change needed` (and a quoted line or saved run) or `not checked` (and why).")
     if gap := missing_screens(info, data):
-        screens = (gap + ": send them in `screens`, or a `not_checked` entry whose `what` starts with `Screens` and says why"
-                   " (why `no_tool` when no browser can run here, `unchanged` when nothing visible changed).")
+        extra.append(gap + ": send them in `screens`, or a `not_checked` entry whose `what` starts with `Screens` and says why"
+                     " (why `no_tool` when no browser can run here, `unchanged` when nothing visible changed).")
     if not missing + shots:
-        return screens
+        return "\n".join(extra)
     n = len(missing + shots)
     text = f"{n} {'entries miss' if n != 1 else 'entry misses'} a field CodeCop needs: " + "; ".join(missing + [f"screenshot {s} needs component and shows" for s in shots]) + "."
     if send:
@@ -265,7 +286,7 @@ def owed(info, items, sent=None):
         text += "\nSend your findings list again as you sent it, with component on " + "; ".join(f'"{t}"' for t in problems) + "."
     if shots:  # screenshots go again with their marks, as you sent them: only you have their paths
         text += "\nSend your screens list again as you sent it, with component and shows on " + ", ".join(shots) + "."
-    return "\n".join(filter(None, (text, screens)))
+    return "\n".join([text, *extra])
 
 
 def unchecked(data):
@@ -409,10 +430,7 @@ def _round(store, run, info, items):
     """What only this moment knows about the round: kept as one Review, replaced by the next note's."""
     data, found = reports(items), [i for i in items if i.kind == "finding"]
     stamps = info.get("files", {})
-    # A starting look kept from the last round, until its file is written anew.
-    kept = {look for look, stamp in stamps.get("carried", {}).items()
-            if (path := Path(info["folder"]) / LOOKS[look]).is_file() and path.stat().st_mtime_ns == stamp
-            and (look != "rules" or stamps.get("carried_rules_read"))}  # the author's own rule list is no carried look
+    kept = _kept(info)
     handed = [i for i in found if not carried(store, i)]
     unanswered, answers = set(places(info, data)[0]), data.get("answers", {})
     keys = [k for k, (_, gap, _) in info["ids"].items() if gap]
@@ -663,6 +681,8 @@ def note(rt, run, args, moved=False):
                     ids = [f"Q{k}" if k.isdigit() else k for k in (str(k).strip() for k in (re.split(r"[,\s]+", given) if isinstance(given, str) else _list(given))) if k]
                     # Only ids this review knows; a stored-data place it handed out counts as its id. No paths.
                     sources = tuple(dict.fromkeys(k if k in known else place(k) for k in ids if k in known or place(k)))
+                    if not any(k in earlier for k in sources):  # sent again under its own title, it is that earlier finding
+                        sources = tuple(k for k, e in earlier.items() if e[2] == clip(_text(obj.get("title", value)), 60))[:1] + sources
                     kept = [f"unknown state {state}"] * (state is not None and state not in STATES)
                     kept += [f"unknown from {k}" for k in ids if k not in known and not place(k)]
                     kept += [f"impact {impact} not one of " + ", ".join(IMPACTS)] * (impact is not None and impact not in IMPACTS)
@@ -1011,7 +1031,7 @@ def _reply(store, lines, notices, learnt, refused, info=None, now=None, args=Non
     if not alone and (missing := gaps(info, now)):
         # The facts go to every reader; only this reply says what the agent can do about a test run.
         lines.extend(["Still open", *("- " + line for line in missing), *(advice for _, advice in tests(info, reports(now), now))])
-    if (incomplete := "" if alone else owed(info, now, args)) or refused:
+    if (incomplete := "" if alone else owed(store, info, now, args)) or refused:
         # Kept as sent; the call is an error so the reply cannot be read past, and the next call is small.
         raise Owed("\n".join([lines[0] + " Not complete yet: " + "\n".join(filter(None, (incomplete, refused and _refused(refused, working)))),
                               *lines[1:]]))

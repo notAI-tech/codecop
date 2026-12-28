@@ -256,7 +256,7 @@ def _render(rt, run, rows, share=None):
     # What changes for the people who use the product, in the author's one sentence; else the review's opening.
     pitch = data.get("pitch")
     blocks.append(f"**{_md(pitch)}**" if isinstance(pitch, str) and pitch.strip() else _opening(review))
-    # Fixed before review: a serious fix named, the others counted (listed at the end); a problem already in the code
+    # Fixed while building: a serious fix named, the others counted (listed at the end); a problem already in the code
     # is never counted here, and a fix without a proof file says so.
     found = [i.data for i in rows if i.kind == "finding"]
     mine = [f for f in found if f.state in ("open", "fixed") and not f.existing]
@@ -292,7 +292,7 @@ def _render(rt, run, rows, share=None):
     if page:
         summary = []
         if serious:
-            summary.append(many(len(serious), "serious problem") + " fixed before review")
+            summary.append(many(len(serious), "serious problem") + " fixed while building")
         if others:
             summary.append(f"{len(others)} {'small ' if small else ''}fix{'es' if len(others) != 1 else ''}")
         if opened:
@@ -304,14 +304,14 @@ def _render(rt, run, rows, share=None):
         summary.append(f"[Full review]({page}/r/{run.lineage[:16]})")
         blocks.append(" · ".join(summary))
     elif serious:
-        blocks.append(f"**Fixed before review.** {many(len(serious), 'serious problem')} in this change {'were' if len(serious) != 1 else 'was'}"
+        blocks.append(f"**Fixed while building.** {many(len(serious), 'serious problem')} in this change {'were' if len(serious) != 1 else 'was'}"
                       " found and fixed before this pull request was opened"
                       + f" (and {many(len(others), 'small one' if small else 'other')}, listed at the end)" * bool(others) + ".\n\n"
                       + "\n".join([fix(f) for f in named] + [f"- and {len(serious) - len(named)} more, listed at the end"] * (len(serious) > len(named))))
     elif others:
         blocks.append("Nothing serious was found in this change. " * (small and not opened)
                       + f"{len(others)} " + "small " * small + f"fix{'es' * (len(others) != 1)}"
-                      f" made before review {'are' if len(others) != 1 else 'is'} listed at the end.")
+                      f" made while building {'are' if len(others) != 1 else 'is'} listed at the end.")
     elif not (opened or short or left):
         blocks.append(calm)
     changes = sorted((i.data for i in rows if i.kind == "change"), key=lambda c: c.component or "")
@@ -452,7 +452,7 @@ def _render(rt, run, rows, share=None):
     # Folds, each with its count.
     if rest := serious[len(named):] + others:
         more = len(serious) > len(named)
-        fold(f"<b>{'More fixed' if more else 'Small fixes' if small else 'Fixed'} before review</b> · {len(rest)}"
+        fold(f"<b>{'More fixed' if more else 'Small fixes' if small else 'Fixed'} while building</b> · {len(rest)}"
              + f" ({len(others)} small)" * bool(more and others and small),
              "\n".join(map(fix, rest)))
     if len(changes) > 2:
@@ -598,7 +598,7 @@ def _build(rt, run_id, target, key):
             or home.destination(store.project) != store.destination):
         raise ValueError("Review the current branch and destination again.")
     rows = store.current_items(run_id)
-    if missing := owed(store.handout(run_id), rows):  # only the fields the agent can always supply in one note hold the text back
+    if missing := owed(store, store.handout(run_id), rows):  # only the fields the agent can always supply in one note hold the text back
         raise ValueError("Before the pull request text, send these entries in note. " + missing + "\nThen preview again.")
     body, ids, uploads, shared = _render(rt, run, rows)
     if rows != store.current_items(run_id):

@@ -55,7 +55,11 @@ Every call takes `checkout`, the absolute Git root.
    changed, send a `not_checked` entry whose `what` starts with `Screens`. Give the reason in a `why` tag,
    in `detail` or after `Screens` in `what`.
    Until either arrives, CodeCop keeps the note as incomplete and holds back `preview_pr`.
-3. `note` records the answers. Findings carry a short title in plain words (what goes wrong and for whom), a
+3. `note` records the answers. For each new reviewer point except a decisions point: when the agent changed
+   code, tests or docs because of it, or it is still wrong, it is a finding in this round's list, fixed or not,
+   with the point's id in `from`. Otherwise the answer starts with `no change needed` and quotes a line or cites a
+   saved run, or with `not checked` and says why. The whole findings list is sent again when it changes.
+   Findings carry a short title in plain words (what goes wrong and for whom), a
    `detail` with the cause, numbers and code names, a state (`open`, `fixed`, `pre_existing` or `mistake`), where
    they are, what raised them and their impact. Problems that were there before the change are shown as existing and never
    change the verdict; one the agent fixed all the same is recorded as fixed and as existing (`existing: true`).

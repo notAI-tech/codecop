@@ -296,8 +296,8 @@ def round_one(rt, root, second_look=True):
     for name, text in LOOKS.items():
         if second_look or name != "second-look.md":
             (folder / name).write_text(text)
-    call(rt, "note", review="Round one", answers={**dict.fromkeys(ids, "checked at 10k rows"), "M1": "counted there",
-         "B1": "batched", "A1": "public by design", "W1": "anyone", "S1": "finding", "S2": "added one"},
+    call(rt, "note", review="Round one", answers={**dict.fromkeys(ids, "checked at 10k rows"), "M1": "no change needed, counted there",
+         "B1": "no change needed, batched", "A1": "no change needed, public by design", "W1": "anyone", "S1": "finding", "S2": "no change needed, test already exists"},
          findings=[{"component": "x", "title": "Total off by one", "where": "example.py:2", "from": "S1"},
                    {"component": "x", "title": "Typo in a message", "where": "example.py:1", "from": "own"}])
     return folder, ids
@@ -314,10 +314,10 @@ def test_a_later_round_reads_what_changed_since_the_last_second_look(loop):
     # round with its answer, the carried agents' too.
     sent = sync._round(rt.store, rt.store.for_checkout(root, "topic").id)
     assert sent["delta"] == {"since": 1, "files": ["example.py"]}
-    assert ["M1", "missing anywhere else", "exports.py never counts widgets", "counted there"] in sent["said"]
+    assert ["M1", "missing anywhere else", "exports.py never counts widgets", "no change needed, counted there"] in sent["said"]
     assert not [k for k, *_ in sent["said"] if k.startswith("S")]  # this round's second look has not answered yet
     # Round one's proof files come along, so answers citing them still find them; a missing one is said back.
-    result = call(rt, "note", answers={"M1": "counted there, proofs/run.txt", "B1": "batched, proofs/gone.txt"})
+    result = call(rt, "note", answers={"M1": "no change needed, counted there, proofs/run.txt", "B1": "no change needed, batched, proofs/gone.txt"})
     assert "proofs/run.txt" not in result and "B1: proofs/gone.txt not found" in result
     brief = (latest / "brief.md").read_text()
     assert "these files changed: example.py." in handout and "brief.md" in handout
@@ -425,7 +425,7 @@ def test_the_summary_says_what_is_open_and_a_point_answered_after_the_commit_cou
     assert "an attacker sends" not in body  # an existing problem's steps stay out of the text
     commit(root)
     call(rt, "review", base="main")
-    call(rt, "note", answers={"A1": "Existing; reported to the maintainers privately."})
+    call(rt, "note", answers={"A1": "Not checked, reported to the maintainers privately."})
     body = preview(rt)
     answered = kept(rt)["points"]
     assert "Still open" not in body and "(1 over 1 round, 1 answered" in answered
@@ -513,9 +513,9 @@ def test_base_moved_the_agent_names_what_still_belongs(loop, how):
     assert figures(rt)["state"] == {"fixed": 1, "open": 1}  # the named fix keeps its proof
 
 
-def test_relisting_without_the_id_is_the_agents_call(loop):
-    """No matching by title: the Settled line gives each id a short title, step 4 asks for earlier findings only through
-    their F id, and a finding listed again without it is a new one."""
+def test_relisting_under_the_same_title_is_the_earlier_finding(loop):
+    """Step 4 asks for earlier findings through their F id; one sent again under its own title is still that finding,
+    not a second one, and keeps its proof."""
     rt, root = loop
     folder, _ = start(rt)
     (folder / "proofs/run.txt").write_text("before 2 s, after 0.1 s")
@@ -525,8 +525,8 @@ def test_relisting_without_the_id_is_the_agents_call(loop):
     assert "\n- F1 fixed (Slow list)" in handout and "with proof; one from the last review only through its F id in `from`)" in handout
     assert "Retest each" not in handout and "nothing from the last review is reused" not in handout
     result = call(rt, "note", findings={"component": "x", "title": "Slow list", "where": "example.py:1", "state": "fixed"})
-    assert "Kept from last round: F1 fixed." in result
-    assert figures(rt)["state"] == {"fixed": 1, "fixed, agent's word": 1}
+    assert "Kept from last round" not in result
+    assert figures(rt)["state"] == {"fixed": 1}
 
 
 def test_two_f_ids_merge_into_one(loop):
@@ -634,8 +634,8 @@ def test_later_round_carries_the_starting_looks(loop):
     (folder / "security.md").write_text("Entry points:\n- example.py:1 | route | anyone | none\nPoints:\n- introduced: open listing example.py:1\n")
     (folder / "second-look.md").write_text("Points:\n- total off by one\n")
     (folder / "proofs/w1.txt").write_text("GET / -> 200 signed out")
-    call(rt, "note", review="Round one", answers={"M1": "exports.py counts them", "B1": "batched", "S1": "fixed",
-                                                  "A1": "refuted: listing is public by design", "W1": "anyone, proofs/w1.txt"},
+    call(rt, "note", review="Round one", answers={"M1": "no change needed, exports.py counts them", "B1": "no change needed, batched", "S1": "fixed",
+                                                  "A1": "no change needed, listing is public by design", "W1": "anyone, proofs/w1.txt"},
          findings={"component": "x", "title": "Total off by one", "where": "example.py:2", "from": "S1"})
     latest, _ = start(rt, 'db.execute("SELECT id FROM widgets")\nre.compile(value)\nx = 1\n')
     handout = call(rt, "review", base="HEAD")
@@ -648,7 +648,7 @@ def test_later_round_carries_the_starting_looks(loop):
     (latest / "view.png").write_bytes(PNG)
     (latest / "screen-look.md").write_text("Points:\n- none\n")
     # The agent corrects the rule list: its own list numbers from C1, so a mark names the change it means.
-    result = call(rt, "note", review="Round two", answers={"S1": "checked", "D1": "ok", "R1": "ok", "F1": "repaired"},
+    result = call(rt, "note", review="Round two", answers={"S1": "no change needed, checked", "D1": "ok", "R1": "ok", "F1": "repaired"},
                   findings={"component": "x", "title": "Total right now", "state": "fixed", "from": "F1"},
                   changes=[{"before": "Ten per page", "after": "Six per page"}, {"before": "A", "after": "B"}],
                   screens={"shows": "x", "component": "x", "path": "view.png", "marks": [{"box": [0, 0, 4, 4], "change": "C2", "says": "B"}]})
@@ -960,7 +960,7 @@ def test_exploit_steps_a_finding_names_reach_the_pull_request_whole(loop):
     other = "unconfirmed: example.py:40 " + "the admin check may be skipped " * 12 + "END-OF-OTHER"
     (folder / "security.md").write_text(f"Entry points:\n- none\nPoints:\n- {steps}\n- {other}\n")
     call(rt, "note", review="Draft", answers={**dict.fromkeys(ids, "checked"), "A1": "fixed: require_user added",
-                                              "A2": "refuted: the route is behind require_admin"},
+                                              "A2": "no change needed, the route is behind require_admin"},
          findings={"component": "x", "title": "Listing open to anyone", "where": "example.py:3", "from": "A1", "impact": "security", "state": "fixed"})
     body, answered = preview(rt), kept(rt)["points"]
     assert steps in answered and "END-OF-OTHER" not in answered and "A2 (security look)" in answered and "END-OF-STEPS" not in body
@@ -988,8 +988,8 @@ def test_security_points_answered_in_words_show_in_the_summary(loop):
     (folder / "security.md").write_text("Points:\n- unconfirmed: introduced race, owner not checked again, example.py:1; fix: check again\n"
                                         "- introduced: anyone can delete a widget, example.py:1\n"
                                         "- existing: old leak, example.py:1\n")
-    call(rt, "note", review="Draft", answers={**dict.fromkeys(ids, NAMED), "A1": "Not fixed: needs a narrow timing window.",
-                                              "A2": "see finding", "A3": "existing"},
+    call(rt, "note", review="Draft", answers={**dict.fromkeys(ids, NAMED), "A1": "Not checked: needs a narrow timing window.",
+                                              "A2": "see finding", "A3": "not checked, existing"},
          findings={"component": "x", "title": "Anyone can delete a widget", "where": "example.py:1", "from": "A2",
                    "impact": "security", "state": "fixed"})
     body = preview(rt)
@@ -1359,7 +1359,7 @@ def test_review_waits_for_reports_before_starting_a_new_round(loop):
     error, failed = surface.call("review", {"checkout": str(root), "base": "HEAD"})
     assert failed and first.id[:10] in error and "missing anywhere else" in error and "second look" in error
 
-    answers = dict.fromkeys(ids, NAMED) | {"M1": "added export", "S1": "ran tests"}
+    answers = dict.fromkeys(ids, NAMED) | {"M1": "no change needed, export present", "S1": "no change needed, ran tests"}
     result, failed = surface.call("note", {"checkout": str(root), "review": "Draft", "answers": answers})
     assert not failed, result
     data = notes.reports(rt.store.current_items(first.id))

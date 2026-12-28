@@ -564,7 +564,7 @@ def review(rt, run):
     if info and info.get("same"):
         deployment.refresh(rt, run, None, runtime_items)
         rt.store.issue(run.id, info, scope.fingerprint(rt.root))
-        left = incomplete(info, rt.store.current_items(run.id))
+        left = incomplete(rt.store, info, rt.store.current_items(run.id))
         return HEADINGS["same"].format(id=run.id[:10], head=s.label, prev=info["same"],
                                        next="\n\nStill owed:\n- " + left if left else " Call preview_pr.")
     if not info:
@@ -572,7 +572,8 @@ def review(rt, run):
         checks, client = rt.store.checks(), re.sub(r"\s+\S*\d\S*$", "", CLIENT)  # the agent: its name without the version
         ids, earlier, moved, prior, places, guards, unasked, touched, changes = discover(rt, run)
         info = {"settings": touched, "setting_changes": changes, "ids": ids, "places": places, "unasked": unasked, "lessons": guards,
-                "screen_files": screen_paths(places, s.files), "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
+                "screen_files": screen_paths(places, s.files), "point_outcomes": True,
+                "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
                 "off": [k for k in c.CHECKS if k in checks.off], "client": client,
                 "os": " ".join((platform.system(), platform.release(), platform.machine())), "version": __version__,
                 # An earlier round of this work ran tests: this round is asked to run them again after its changes.
@@ -763,7 +764,7 @@ def review(rt, run):
     if last and not any(i.kind == "review" for i in rt.store.current_items(last.id)):
         owed.append(f"Review {last.id[:10]} was handed out and never noted: put what its looks found and you fixed into"
                     " this round's note (findings, state fixed, with proof), and call note before each next review.")
-    if left := incomplete(info, rt.store.current_items(run.id)):
+    if left := incomplete(rt.store, info, rt.store.current_items(run.id)):
         owed.append(left)
     if owed:
         head, _, rest = text.partition("\n")

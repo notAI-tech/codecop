@@ -29,7 +29,7 @@ short on purpose: what a reviewer needs is in the open, everything else is count
 
 - **What changes for users**: the author's one sentence (`pitch` in note); without it, the review's `# ` title and
   the sentences under it.
-- **Fixed before review**: how many serious problems of this change (security, lost data, wrong result, slow or down,
+- **Fixed while building**: how many serious problems of this change (security, lost data, wrong result, slow or down,
   cost) were fixed before the pull request, each by its kind and title, and how many small ones. The other fixes
   are called small only when each has a stated impact; without one they are counted as fixes. A fix without a proof
   file says it rests on the author's word. A problem that was already in the code is never counted here. When nothing

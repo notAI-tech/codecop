@@ -747,6 +747,71 @@ def test_handout_lists_only_changed_pattern_lines(loop):
     assert listed == [("D1", 'query store.py:8 db.execute("UPDATE t SET s = 2 WHERE id = ?", (key,))')], listed
 
 
+def test_point_outcomes(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    (folder / "missing.md").write_text("Points:\n- Missing total\n- Missing test\n")
+    (folder / "decisions-look.md").write_text("Points:\n- Keep the total\n")
+    args = {"checkout": str(root)}
+    answer = "The receipt includes the total"
+    result, failed = surface.call("note", dict(args, review="Draft", answers={"M1": answer}))
+    assert failed and "M1" in result
+    assert not surface.call("note", dict(args, answers={"M2": "Not checked, offline", "U1": "Kept"}))[1]
+    result, failed = surface.call("preview_pr", dict(args, base="main", title="Receipt"))
+    assert failed and "M1" in result
+    assert not surface.call("note", dict(args, answers={"M1": "  No change needed, " + answer}))[1]
+    preview(rt)
+
+    fix = {"title": "Receipt omits the total", "component": "Receipt", "impact": "wrong_result", "state": "fixed", "from": "M1"}
+    assert not surface.call("note", dict(args, answers={"M1": answer}, findings=fix))[1]
+    assert not surface.call("note", dict(args, answers={"M1": answer}))[1]
+    run = rt.store.for_checkout(root, "topic")
+    finding, = [i.data for i in rt.store.current_items(run.id) if i.kind == "finding"]
+    assert finding.state == "fixed" and finding.sources == ("M1",)
+    assert finding.title in preview(rt)
+
+
+def test_point_outcomes_across_rounds(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    (folder / "missing.md").write_text("Points:\n- Missing total\n")
+    (folder / "breaks.md").write_text("Points:\n- none\n")
+    (folder / "security.md").write_text("Entry points:\n- none\nPoints:\n- none\n")
+    (folder / "rules.json").write_text("[]")
+    args = {"checkout": str(root)}
+    fix = {"title": "Missing total", "component": "Receipt", "state": "fixed", "from": "M1"}
+    assert not surface.call("note", dict(args, review="Round one", answers={"M1": "Added total"}, findings=fix))[1]
+
+    folder, _ = start(rt, "x = 2")
+    (folder / "missing.md").write_text("Points:\n- Missing tax\n")
+    result, failed = surface.call("note", dict(args, review="Round two", answers={"M1": "Added tax"}))
+    run = rt.store.for_checkout(root, "topic")
+    finding, = [i.data for i in rt.store.current_items(run.id) if i.kind == "finding"]
+    assert finding.title == fix["title"] and finding.sources == ("M1",)
+    assert failed and "M1" in result
+    assert not surface.call("note", dict(args, answers={"M1": "No change needed, tax already included"}))[1]
+
+    folder, _ = start(rt, "x = 3")
+    assert (folder / "missing.md").read_text() == "Points:\n- Missing tax\n"
+    assert not surface.call("note", dict(args, review="Round three", answers={"M1": "Tax already included"}))[1]
+    assert saved(rt)["answers"]["M1"] == "Tax already included"
+    preview(rt)
+
+
+def test_point_answer_on_older_handout(loop):
+    from codecop_core import scope
+
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    run = rt.store.for_checkout(root, "topic")
+    info = rt.store.handout(run.id)
+    del info["point_outcomes"]
+    rt.store.issue(run.id, info, scope.fingerprint(root))
+    (folder / "missing.md").write_text("Points:\n- Missing total\n")
+    assert not surface.call("note", dict(checkout=str(root), review="Draft", answers={"M1": "Added total"}))[1]
+    preview(rt)
+
+
 def test_fresh_points(loop):
     rt, root = loop
     folder, _ = start(rt, "x = 1")
@@ -759,7 +824,7 @@ def test_fresh_points(loop):
     (folder / "breaks.md").write_text("Points:\n- api.py:4 parses the upload on the event loop, stalls at 20 MB\n")
     (folder / "screen-look.md").write_text("Points: below\n1. Count wrong\n**Points:**\n- Count beside empty list (a.png)\n"
                                            "not a point\n- Deep paging then search: not captured\n")
-    result = call(rt, "note", answers={"V1": "confirmed, finding 1", "V3": "no such point", "S1": "none"})
+    result = call(rt, "note", answers={"V1": "no change needed, count matches", "V3": "no such point", "S1": "none"})
     assert "answers[2] (unknown id)" in result and "answers[3] (unknown id)" in result
     open_part = result.split("Still open\n")[1]
     assert "- M1 (missing anywhere else): missing.md ends without a Points: list" in open_part
@@ -769,18 +834,18 @@ def test_fresh_points(loop):
     assert "V2 (screens look): Deep paging then search: not captured" in gaps and "M1 (missing anywhere else)" in gaps
     assert "B1 (break look): api.py:4 parses the upload on the event loop" in gaps
     assert looks(body)[0] == 3 and "reviewer point" in body
-    assert "Still open" not in call(rt, "note", answers=["M1: read it, nothing missing", "V2: new proof deep.png, list shows",
-                                                         "B1: timed a 20 MB upload: 900 ms blocked, finding 2"])
+    assert "Still open" not in call(rt, "note", answers=["M1: no change needed, nothing missing", "V2: no change needed, new proof deep.png, list shows",
+                                                         "B1: no change needed, timed a 20 MB upload: 9 ms blocked"])
     body, answered = preview(rt), kept(rt)["points"]
     # Points of the looks the round counts (no screenshots were sent, so not the screens look's), labelled by round.
     assert "reviewer point" not in body and "1 answered, in the author's words)" in answered
-    assert "- R1 B1 (break look): api.py:4 parses the upload on the event loop, stalls at 20 MB  \n  timed a 20 MB upload" in answered
+    assert "- R1 B1 (break look): api.py:4 parses the upload on the event loop, stalls at 20 MB  \n  no change needed, timed a 20 MB upload" in answered
     assert rt.store.monitoring()[-1]["open"] == 0
     # A new answer from the screens look renumbers its points, so its old answers no longer count.
     (folder / "screen-look.md").write_text("Points:\n- Save stays enabled (b.png)\n")
     result = call(rt, "note")
     assert "- V1 (screens look): Save stays enabled (b.png)" in result and "M1" not in result
-    assert saved(rt)["answers"] == {"M1": "read it, nothing missing", "B1": "timed a 20 MB upload: 900 ms blocked, finding 2"}
+    assert saved(rt)["answers"] == {"M1": "no change needed, nothing missing", "B1": "no change needed, timed a 20 MB upload: 9 ms blocked"}
 
 
 def test_decisions_without_recorded_messages(loop):
@@ -1305,3 +1370,4 @@ def test_load_expectations_follow_the_file(loop):
     rows = project_map([], view.rows(rt, "Test"), {})["expectations"]
     assert [(r["subject"], r["value"], r["mark"]) for r in rows] == [
         ("fetchOrders", "about 300 ms", "Verified"), ("archive", "5 GB", "Estimated"), ("exportOrders", "90 MB", "Estimated")]
+

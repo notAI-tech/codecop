@@ -192,7 +192,7 @@ def test_approved_console_projection(rt, tmp_path):
     screen = tmp_path / "view.png"
     screen.write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + b"\0\0\0\x10"*2 + bytes(9))
     notes.note(rt, run, dict(review="a"*50000+"private tail", text="private note", findings={"title": "issue", "component": "cart"},
-                             screens=dict(path=str(screen), shows="cart", component="cart"), answers={"cart.py:2":{"answer":"offline","part":"cart","name":"total","kind":"database query"}, "V1":"count is right"}, second_look="ok"))
+                             screens=dict(path=str(screen), shows="cart", component="cart"), answers={"cart.py:2":{"answer":"offline","part":"cart","name":"total","kind":"database query"}, "V1":"no change needed, count is right"}, second_look="ok"))
     output, failed = surface.call("preview_pr", dict(checkout=str(rt.root), title="Cart", base="main"))
     assert not failed and "1 finding, 1 review round, 1 screenshot." in output
     saved = publish.preview(rt, run.id, TARGET)
@@ -206,7 +206,7 @@ def test_approved_console_projection(rt, tmp_path):
     assert reports["review"].endswith("[cut]") and reports["review"] not in saved.body
     assert "offline" in reports["stored_data"]
     # Points and their answers are shared like the other answers; open ones stay under Not checked.
-    assert "V1 (screens look): screen-look.md ends without a Points: list  \n  count is right" in reports["points"]
+    assert "V1 (screens look): screen-look.md ends without a Points: list  \n  no change needed, count is right" in reports["points"]
     assert "M1 (missing anywhere else): missing.md ends without a Points: list" in reports["not_checked"]
     # Raw fresh-agent answers reach the console record only, each labelled as a fresh agent's.
     assert reports["second_look"] == "Second look (as reported by a fresh agent, 1 lines)\nok"
@@ -404,7 +404,7 @@ def test_open_and_untested_stay_in_the_open_and_old_problems_are_not_counted_as_
     body = publish.preview(rt, run.id, TARGET).body
     shown = body.split("<details>")[0]
     assert "Totals &#124; &lt;b&gt;wrong&lt;/b&gt; for two" in shown and "Checkout with a &#124; real card" in shown
-    assert "<b>wrong" not in body and "Fixed before review" not in body  # the only fix was already in the code
+    assert "<b>wrong" not in body and "Old leak" not in shown  # the only fix was already in the code
     assert "Old leak" in body.partition("Already in the code")[2] and "Older leak" in body.partition("Already in the code")[2]
 
 
