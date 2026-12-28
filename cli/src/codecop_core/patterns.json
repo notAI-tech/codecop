@@ -1,4 +1,5 @@
 {
+  "screen_files": "\\.(?:css|scss|sass|less|styl|html?|vue|svelte|erb|hbs|mustache|jinja|j2|twig|cshtml|razor|blade\\.php|jsx|tsx)$",
   "runtime": {
     "skip": "(?:^|/)(?:tests?|__tests__|fixtures?|examples?|samples?)/|\\.dockerignore$",
     "files": {

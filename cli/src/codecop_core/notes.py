@@ -9,7 +9,7 @@ from subprocess import CalledProcessError
 from . import contracts as c, evidence, facts, home, learning, repos, scope
 from .history import check as rests_on_history
 from .value import IMPACTS, PROOF, SCREEN, STATES, added as own, folded, kept as proven, ways
-from .review import DATA, LOOKS, PLACE, clip, reports, skip_brief, tags
+from .review import DATA, LOOKS, PLACE, clip, reports, screen_files, skip_brief, tags
 
 # One letter per fresh agent for its points; Q (questions), T (smaller), D, R, E, P, L, F, C and W (the security look's ways in) are taken.
 AGENTS = {"missing": ("M", "missing anywhere else", "missing.md"), "breaks": ("B", "break look", "breaks.md"),
@@ -171,6 +171,10 @@ def still_open(info, items):
         reason = data.get("second_look_unavailable")
         missing.append("Second look not run on this version" + (": " + reason if reason else ""))
     missing.extend(f"{name} (file not found)" for i in items if i.kind == "finding" for name in i.data.missing)
+    if data.get("screens") and "screens" not in info.get("off", ()) and not data.get("screen_look"):
+        missing.append("Screens look not run on these screenshots")
+    if screens := missing_screens(info, data):
+        missing.append(screens)
     return missing + [fact for fact, _ in tests(info, data, items)]
 
 
@@ -197,6 +201,17 @@ def tests(info, data, items):
     return []
 
 
+def missing_screens(info, data):
+    if data.get("screens"):
+        return ""
+    for entry in unchecked(data):
+        match = re.match(r"screens\b(.*)", entry["what"].strip(), re.I | re.S)
+        if match and (entry["why"] or entry["detail"].strip() or re.search(r"\w", match[1])):
+            return ""
+    files = screen_files(info)
+    return f"No screenshot of the changed screens ({files})" if files else ""
+
+
 class Owed(ValueError):
     """A note kept as sent whose entries miss a field CodeCop needs: the call's result is an error that says what to send."""
 
@@ -206,7 +221,8 @@ def owed(info, items, sent=None):
     A place's answer needs part and name, and a place the agent added itself (a path:line no listed place has) its
     kind too; every problem (finding) its component (the findings list goes again whole: a note's list replaces it);
     every behaviour change its component (the full list goes again, since
-    `changes` replaces it); a screenshot its component and what it shows. With `sent`, only the entries that note sent."""
+    `changes` replaces it); a screenshot its component and what it shows. With `sent`, check fields only on entries
+    that note sent, but always check the whole round for screenshots or a reason."""
     data, missing, send = reports(items), [], {}
     named, given = data.get("named", {}), (sent or {}).get("answers") or {}
     given = given if isinstance(given, dict) else [str(line).partition(":")[0].strip() for line in ([given] if isinstance(given, str) else given)]
@@ -235,8 +251,12 @@ def owed(info, items, sent=None):
                 and (sent is None or "findings" in sent)]
     missing += [f'problem "{t}" needs a component' for t in problems]
     shots = [s["path"] for s in (data.get("screens") or []) * (sent is None or "screens" in sent) if not s.get("component") or not s.get("shows")]
+    screens = ""
+    if gap := missing_screens(info, data):
+        screens = (gap + ": send them in `screens`, or a `not_checked` entry whose `what` starts with `Screens` and says why"
+                   " (why `no_tool` when no browser can run here, `unchanged` when nothing visible changed).")
     if not missing + shots:
-        return ""
+        return screens
     n = len(missing + shots)
     text = f"{n} {'entries miss' if n != 1 else 'entry misses'} a field CodeCop needs: " + "; ".join(missing + [f"screenshot {s} needs component and shows" for s in shots]) + "."
     if send:
@@ -245,7 +265,7 @@ def owed(info, items, sent=None):
         text += "\nSend your findings list again as you sent it, with component on " + "; ".join(f'"{t}"' for t in problems) + "."
     if shots:  # screenshots go again with their marks, as you sent them: only you have their paths
         text += "\nSend your screens list again as you sent it, with component and shows on " + ", ".join(shots) + "."
-    return text
+    return "\n".join(filter(None, (text, screens)))
 
 
 def unchecked(data):

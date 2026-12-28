@@ -265,6 +265,18 @@
   {% else %}{{ ui.empty('No untested checks reported', 'The coding agent named no check it did not run.') }}{% endif %}
 </section>
 
+{% if d.smaller %}
+<section class="panel" id="smaller">
+  <details class="fold">
+    <summary><span class="fold-title">Could be smaller · {{ d.smaller|length }}</span><span class="hint">Where the change made a long file longer or defined something twice, with the coding agent's answer to each.</span></summary>
+    <div class="scroll"><table class="compact ans-tbl">
+      <thead><tr><th>Hint</th><th>Coding agent's answer</th></tr></thead>
+      <tbody>{% for hint, answer in d.smaller %}<tr><td>{{ txt(hint) }}</td><td><q class="agent">{{ txt(answer) }}</q></td></tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+</section>
+{% endif %}
+
 {% if d.answered %}
 <section class="panel" id="answered">
   <details class="fold">

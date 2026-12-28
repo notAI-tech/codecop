@@ -892,7 +892,8 @@ def test_every_kind_of_place_is_asked_once_and_counted(loop):
     handout = call(rt, "review", base="HEAD")
     assert sorted(re.findall(r"^  (P\d+)  ", handout, re.M)) == ["P1", "P2", "P3"]
     assert [len(re.findall(rf"^{k}: ", handout, re.M)) for k in ("Model call", "Route", "Screen", "Migration")] == [1, 1, 1, 0]
-    result = call(rt, "note", answers={"D1": "checked", "R1": "checked"})
+    result = call(rt, "note", answers={"D1": "checked", "R1": "checked"},
+                  not_checked={"what": "Screens need a browser", "why": "no_tool"})
     assert "example.py:3" in result and "example.py:5" in result  # the unanswered places come back as gaps
     before = value.coverage(value.places(info, current(rt)))
     assert before["model call"]["asked"] == 2 and sum(c["proof"] for c in before.values()) == 0

@@ -179,7 +179,7 @@ def test_settings_across_reviews_and_on_the_map(rt):  # noqa: F811
     assert "30" in html and "&lt;other&gt;" in html and "part=cart" in html
 
 
-def test_setting_history_links_to_latest_review(rt):  # noqa: F811
+def test_setting_history_links_to_latest_review(rt, monkeypatch):  # noqa: F811
     from blacksheep.testing import TestClient
     from test_publish import commit, git
 
@@ -201,6 +201,17 @@ def test_setting_history_links_to_latest_review(rt):  # noqa: F811
             assert all(word in review for word in ("LIMIT", "125", "250", "OLD_MODE", "REGION", "west", "cart.py:2"))
             assert project.count(link) == 2 and project.count("#12") == 2
             assert "OLD_MODE" not in project and "cart" in project
+
+            rows = view.rows(rt, "Test")
+            latest = views.reviews(rows)[0]["latest"]["record"]["round"]
+            latest["smaller"] = {"T1": "The cart file grew", "T2": "Duplicate limit"}
+            monkeypatch.setattr(view, "rows", lambda *args: rows)
+            review = await (await client.get(link)).text()
+            assert 'id="smaller"' not in review
+            latest["answers"]["T1"] = "Keep <limit> here"
+            review = await (await client.get(link)).text()
+            fold = review.split('id="smaller"')[1].split("</details>")[0]
+            assert "The cart file grew" in fold and "Keep &lt;limit&gt; here" in fold and "Duplicate limit" not in fold
         finally:
             await app.stop()
 

@@ -15,6 +15,7 @@ def _load():
     groups = defaultdict(list)
     data = json.loads(Path(__file__).with_name("patterns.json").read_text(encoding="utf8"))
     runtime = data.pop("runtime")
+    screen_files = re.compile(data.pop("screen_files"), re.I)
     for aspect, rules in data.items():
         for extensions, patterns in rules.items():
             for pattern in patterns:
@@ -23,10 +24,10 @@ def _load():
                 compiled = re.compile(pattern, re.M)
                 for ext in extensions.split():
                     groups[ext].append((aspect, compiled))
-    return groups, runtime
+    return groups, runtime, screen_files
 
 
-_RULES, RUNTIME = _load()
+_RULES, RUNTIME, SCREEN_FILES = _load()
 _IGNORE = re.compile(
     r"(?i)(?:^|/)(?:tests?|__tests__|specs?|fixtures|testdata|generated|__generated__|vendor|third_party|node_modules)/"
     r"|(?:^|/)(?:test_|spec_)|[._-](?:tests?|spec|generated|g|designer|gen|pb)\."

@@ -121,10 +121,11 @@ def page(rev, rows, scopes, pull, d, here, files) -> dict:
     items = {r["id"]: r for r in rows}
     run_of = {rnd["run"]: rnd for rnd in rev["rounds"]}
     answers_of = {rnd["run"]: scopes.get(rnd["record"]["id"], {}).get("answers") or {} for rnd in rev["rounds"]}
+    answers = answers_of.get(latest["run"], {})
     order = {fid: n for n, fid in enumerate(latest["data"]["findings"], 1)}
     rules = {c["n"] for c in d["changes"]}
     points = {p["key"] for look in d["looks"] for p in look["points"]} | \
-        {k for k in answers_of.get(latest["run"], {}) if re.fullmatch(r"Q\d+", k)} | \
+        {k for k in answers if re.fullmatch(r"Q\d+", k)} | \
         {k for k, *_ in latest["data"].get("points", ()) if re.fullmatch(r"Q\d+", k)}
 
     # The agent's words name findings by the ids CodeCop gave it: F1, F2… are the round before's findings. Each is
@@ -364,7 +365,9 @@ def page(rev, rows, scopes, pull, d, here, files) -> dict:
         found_words=views.found_words(findings), lane_found=views.found_words(findings, ("fixed", "open")), no_evidence=views.without_evidence(findings),
         # A problem of this change to follow through the rounds; else one plain line under the chart's title.
         lanes=lanes(rev, findings) if any(f["state"] in ("fixed", "open") for f in findings) else None,
-        questions=questions(answers_of.get(latest["run"], {}), latest["data"].get("points", ()), lineage, parts))
+        smaller=[(parts(hint), parts(answer)) for key, hint in (scope.get("smaller") or {}).items()
+                 if isinstance(answer := answers.get(key), str) and answer.strip()],
+        questions=questions(answers, latest["data"].get("points", ()), lineage, parts))
 
 
 def spots(scope, web, at, parts, answer_blobs, files) -> list[dict]:

@@ -50,6 +50,11 @@ Every call takes `checkout`, the absolute Git root.
    screenshots, query plans) in `proofs/`. A fresh second look reads the change after that. A fresh decisions look
    lists the developer's decisions from their messages, whether the change follows each, and the assumptions the
    change makes; the agent answers its points and sends the corrected lists in `note`.
+   When the review identifies changed screen files and the screens check is on, capture each changed state in a browser,
+   send the screenshots in `screens` and start the screens look. Only if no browser can run or nothing visible
+   changed, send a `not_checked` entry whose `what` starts with `Screens`. Give the reason in a `why` tag,
+   in `detail` or after `Screens` in `what`.
+   Until either arrives, CodeCop keeps the note as incomplete and holds back `preview_pr`.
 3. `note` records the answers. Findings carry a short title in plain words (what goes wrong and for whom), a
    `detail` with the cause, numbers and code names, a state (`open`, `fixed`, `pre_existing` or `mistake`), where
    they are, what raised them and their impact. Problems that were there before the change are shown as existing and never

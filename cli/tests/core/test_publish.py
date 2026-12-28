@@ -220,6 +220,22 @@ def test_approved_console_projection(rt, tmp_path):
     assert "Pat" not in saved.body and "Pat" not in raw
 
 
+def test_screen_reason_reaches_pull_request_and_pages(rt):
+    from codecop_core import notes, sync
+
+    commit(rt.root, 'render("cart")\n')
+    run = begin(rt)
+    with pytest.raises(ValueError):
+        publish.preview(rt, run.id, TARGET)
+    reason = dict(what="Screens need a browser", why="no_tool")
+    notes.note(rt, run, dict(review="Cart", not_checked=reason))
+    body = publish.preview(rt, run.id, TARGET).body
+    assert reason["what"] in body.split("### Not tested yet")[1]
+    review, = (i for i in rt.store.current_items(run.id) if i.kind == "review")
+    entry, = sync.record(rt.store, review, {}, {})["round"]["unchecked"]
+    assert entry["what"] == reason["what"] and entry["why"] == reason["why"]
+
+
 def test_marked_screens_go_with_the_round(rt, tmp_path):
     from codecop_core import notes, sync
     home.save_destination(rt.store.project, "https://team.example/api/v1/orgs/demo/projects/cart/memory")

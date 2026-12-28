@@ -501,6 +501,65 @@ def test_fresh_reports(loop):
     assert "Corrected" in preview(rt) and "Now: Five" not in preview(rt)
 
 
+@pytest.mark.parametrize("screenshot", [True, False])
+def test_screen_evidence_is_owed_across_notes(loop, screenshot):
+    from codecop_core import sync
+    from test_publish import git
+
+    rt, root = loop
+    git(root, "branch", "main")
+    folder, ids = start(rt, 'render("cart")\n')
+    run = rt.store.for_checkout(root, "topic")
+    args = dict(checkout=str(root))
+
+    def record():
+        review, = (i for i in rt.store.current_items(run.id) if i.kind == "review")
+        return sync.record(rt.store, review, {}, {})["round"]
+
+    _, failed = surface.call("note", dict(args, review="Cart", second_look="Points:\n- none\n", answers=dict.fromkeys(ids, NAMED)))
+    assert failed and any("example.py" in line for line in record()["still_open"])
+    assert surface.call("note", dict(args, not_checked={"what": "Screenshot storage", "why": "offline"}))[1]
+    assert surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
+    assert surface.call("note", dict(args, not_checked=[{"what": "Screens"}]))[1]
+    if screenshot:
+        (folder / "proofs/cart.png").write_bytes(PNG)
+        proof = dict(screens=dict(path="proofs/cart.png", component="Cart", shows="Empty cart"))
+    else:
+        proof = dict(not_checked=dict(what="sCrEeNs", why="no_tool"))
+    reply, failed = surface.call("note", args | proof)
+    assert not failed, reply
+    assert len(record()["still_open"]) == int(screenshot)
+    assert not surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
+    if screenshot:
+        (folder / "screen-look.md").write_text("Points:\n- none\n")
+        call(rt, "note")
+        assert not record()["still_open"]
+    git(root, "add", "example.py")
+    git(root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "cart")
+    call(rt, "review", base="main")
+    assert not surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
+
+
+def test_stylesheet_owes_screenshots(loop):
+    rt, root = loop
+    (root / "cart.css").write_text(".cart { color: red; }\n")
+    handout = call(rt, "review", base="HEAD")
+    info = rt.store.handout(rt.store.for_checkout(root, "topic").id)
+    assert "cart.css" in handout and not info["places"]
+    assert surface.call("note", dict(checkout=str(root), review="Cart"))[1]
+
+
+@pytest.mark.parametrize("off,text", [((), "count = 1"), (("screens",), 'render("cart")')])
+def test_no_screenshots_owed(loop, off, text):
+    from codecop_core import contracts as c
+
+    rt, root = loop
+    rt.store.save_checks(c.Checks(off))
+    start(rt, text)
+    assert not surface.call("note", dict(checkout=str(root), review="Cart"))[1]
+    preview(rt)
+
+
 def test_screens_look(loop):
     from codecop_core.review import reports
     rt, root = loop

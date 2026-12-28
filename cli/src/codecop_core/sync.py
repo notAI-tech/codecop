@@ -39,7 +39,7 @@ def published(rt, preview_id, receipt, approval):
 
 def _round(store, run_id):
     """What a page needs about one round beside its Review record, built from the local store, old rounds included."""
-    from .notes import points, still_open, unchecked
+    from .notes import missing_screens, points, still_open, unchecked
     from .review import reports
     from .value import coverage, places
     s, info, rows = store.run(run_id).scope, store.handout(run_id) or {}, store.current_items(run_id)
@@ -48,6 +48,9 @@ def _round(store, run_id):
               "new": f.new, "deleted": f.deleted} for f in s.files]
     known = files and all(f["added"] is not None for f in files)
     inventory = store.inventory(run_id)
+    open_lines = still_open(info, rows) if "ids" in info and "tested" in info else None
+    if open_lines is None and (screens := missing_screens(info, data)):
+        open_lines = [screens]
     heading = next((line.lstrip("#").strip() for line in str(data.get("review", "")).splitlines() if line.startswith("#")), "")
     return {"head": s.head, "base": s.base_sha, "merge_base": s.merge_base, "dirty": s.dirty, "files": files,
             "added": sum(f["added"] for f in files) if known else None,
@@ -57,7 +60,7 @@ def _round(store, run_id):
             "setting_changes": info.get("setting_changes", []),
             # The round's still-open lines before the not-checked ones, as the pull request text lists them. Left out
             # for a round reviewed before the core could list them: an empty list would say nothing is open.
-            **({"still_open": still_open(info, rows)} if "ids" in info and "tested" in info else {}),
+            **({"still_open": open_lines} if open_lines is not None else {}),
             "smaller": {k: v[0] for k, v in info.get("ids", {}).items() if k.startswith("T")},
             "answers": {k: v for k, v in data.get("answers", {}).items() if re.fullmatch(r"[FLQTCDREP]\d+", k)},
             # Each reviewer agent's point of this round, carried agents' included, with the coding agent's answer: whole,

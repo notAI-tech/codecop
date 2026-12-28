@@ -42,6 +42,20 @@ def reports(items):
     return {i.data.field: json.loads(i.data.text) for i in items if i.kind == "report"}
 
 
+def screen_paths(places, files=()):
+    paths = [p[1].rsplit(":", 1)[0] for p in places if p[0] == "screen"]
+    paths.extend(f.path for f in files if not f.deleted and not f.skipped and inventory.SCREEN_FILES.search(f.path)
+                 and not inventory._IGNORE.search(f.path) and not frozen.excluded(f.path))
+    return list(dict.fromkeys(paths))
+
+
+def screen_files(info):
+    if "screens" in info.get("off", ()):
+        return ""
+    paths = info["screen_files"] if "screen_files" in info else screen_paths(info.get("places", ()))
+    return ", ".join(paths[:3]) + f" +{len(paths) - 3} more" * (len(paths) > 3)
+
+
 def tags(store):
     """Step kinds and reasons: the starter lists, then the 10 latest others in each lineage's latest round. Needs and
     components: the project's 20 latest, so names stay the same from review to review."""
@@ -538,6 +552,7 @@ def hint(h):
 
 
 def review(rt, run):
+    from .notes import owed as incomplete
     s = run.scope
     info, prior = rt.store.handout(run.id), None
     if not info:
@@ -549,13 +564,15 @@ def review(rt, run):
     if info and info.get("same"):
         deployment.refresh(rt, run, None, runtime_items)
         rt.store.issue(run.id, info, scope.fingerprint(rt.root))
-        return HEADINGS["same"].format(id=run.id[:10], head=s.label, prev=info["same"])
+        left = incomplete(info, rt.store.current_items(run.id))
+        return HEADINGS["same"].format(id=run.id[:10], head=s.label, prev=info["same"],
+                                       next="\n\nStill owed:\n- " + left if left else " Call preview_pr.")
     if not info:
         from .notes import CLIENT
         checks, client = rt.store.checks(), re.sub(r"\s+\S*\d\S*$", "", CLIENT)  # the agent: its name without the version
         ids, earlier, moved, prior, places, guards, unasked, touched, changes = discover(rt, run)
         info = {"settings": touched, "setting_changes": changes, "ids": ids, "places": places, "unasked": unasked, "lessons": guards,
-                "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
+                "screen_files": screen_paths(places, s.files), "earlier": earlier, "moved": moved, "started": rt.now(), "size": size(rt.root, s),
                 "off": [k for k in c.CHECKS if k in checks.off], "client": client,
                 "os": " ".join((platform.system(), platform.release(), platform.machine())), "version": __version__,
                 # An earlier round of this work ran tests: this round is asked to run them again after its changes.
@@ -710,6 +727,12 @@ def review(rt, run):
     saw = (f"CodeCop saw: {lines_n} changed line{'s' * (lines_n != 1)} in {len(s.files)} file{'s' * (len(s.files) != 1)}; its patterns listed "
            + (", ".join(f"{kind} {n}" for kind, n in listed_kinds.most_common()) or "no place of a kind it asks about")
            + f"; {lessons_n or 'no'} lesson{'s' * (lessons_n != 1)} in force for these files.")
+    if files := screen_files(info):
+        extra.append(f"Screenshots of the changed screens ({files}) are part of this review. Open each changed state in a browser"
+                     " using the project's dev server, a browser test with mocked data or a story showing the real component."
+                     " Save the pictures in proofs/, send them in `screens` and start the screens look. Only if no browser can run"
+                     " here (why `no_tool`) or nothing visible changed (why `unchanged`), add a `not_checked` entry whose `what`"
+                     " starts with `Screens` and says why in plain words.\n")
     looks = "\n".join(f"- {k} ({brief}): {HEADINGS['looks'][k]}" for k, brief in
                       (("missing", "missing-brief.md"), ("rules", "rules-brief.md"), ("breaks", "break-brief.md"), ("security", "security-brief.md"))
                       if k not in off)
@@ -740,7 +763,6 @@ def review(rt, run):
     if last and not any(i.kind == "review" for i in rt.store.current_items(last.id)):
         owed.append(f"Review {last.id[:10]} was handed out and never noted: put what its looks found and you fixed into"
                     " this round's note (findings, state fixed, with proof), and call note before each next review.")
-    from .notes import owed as incomplete
     if left := incomplete(info, rt.store.current_items(run.id)):
         owed.append(left)
     if owed:

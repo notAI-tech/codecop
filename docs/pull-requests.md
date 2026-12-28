@@ -39,7 +39,9 @@ short on purpose: what a reviewer needs is in the open, everything else is count
 - **Still open**: each open problem of this change in a caution box with its place and the author's full detail; a
   developer's request not carried out, or only partly, in a warning box; and one line for what the round left
   unanswered (fresh agents' points, places on the changed lines, earlier problems not checked again, a failed or
-  missing test run, round 1's second look not run). Absent when nothing is open.
+  missing test run, changed screens without screenshots or a reason, round 1's second look not run,
+  screenshots without a screens look).
+  Absent when nothing is open.
 - **Assumption to confirm** shows the most consequential assumption, with a link to the code when available.
 - **Not tested yet**: each thing nobody checked, with its reason in the words the project pages use; the author's own
   words for each are in a fold under it.
