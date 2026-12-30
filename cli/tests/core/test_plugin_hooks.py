@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ PLUGIN = ROOT / "plugins/codecop"
 
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)  # the test runner may itself be running inside Codex
     monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "state"))
     root = tmp_path / "project"
     root.mkdir()
@@ -26,9 +28,12 @@ def checkout(tmp_path, monkeypatch):
 
 def invoke(root, event, **env):
     hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
-    cmd = hooks[event["hook_event_name"]][0]["hooks"][0]["command"]
+    entry = hooks[event["hook_event_name"]][0]
+    if event["hook_event_name"] == "PreToolUse" and not re.fullmatch(entry["matcher"], event["tool_name"]):
+        return {}
+    cmd = entry["hooks"][0]["command"]
     result = subprocess.run(["sh", "-c", cmd], cwd=root, text=True, capture_output=True, check=True,
-                            input=json.dumps(dict(event, cwd=str(root), session_id="session")),
+                            input=json.dumps({"session_id": "session", **event, "cwd": str(root)}),
                             env=dict(HOME=str(root.parent), PATH=os.environ["PATH"], CLAUDE_PLUGIN_ROOT=str(PLUGIN),
                                      CODECOP_CORE_HOME=str(root.parent / "state"), CODECOP_PLUGIN_SOURCE=str(ROOT),
                                      CODECOP_PLUGIN_PYTHON=sys.executable, **env))
@@ -50,11 +55,28 @@ def test_stop(checkout, extra):
     if "turn_id" in extra:
         assert held["decision"] == "block" and "Call note" in held["reason"]
     else:
-        assert "decision" not in held and held["hookSpecificOutput"] == {
-            "hookEventName": "Stop", "additionalContext": "Missing review text and second look. Call note with the reports or what blocked you."}
+        assert "decision" not in held and held["hookSpecificOutput"]["hookEventName"] == "Stop"
+        assert held["hookSpecificOutput"]["additionalContext"]
     event["stop_hook_active"] = True
     assert not invoke(checkout, event)
     assert not invoke(checkout, event)
+
+
+def test_stop_after_the_reviewed_change_is_committed(checkout):
+    # How a turn normally ends: review, commit, done. The commit must not lose the unfinished review.
+    event = {"hook_event_name": "Stop", "stop_hook_active": False}
+    result, failed = surface.call("review", {"checkout": str(checkout)})
+    assert not failed, result
+    subprocess.run(["git", "add", "-A"], cwd=checkout, check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-qm", "change"], cwd=checkout, check=True)
+    assert "Call note" in invoke(checkout, event)["hookSpecificOutput"]["additionalContext"]
+    answer, failed = surface.call("note", {"checkout": str(checkout), "review": "Checked it.", "changes": [], "second_look": "Points:\n- none"})
+    assert not failed, answer
+    from codecop_core import home
+    store = home.open(checkout).store
+    run = store.for_checkout(checkout, subprocess.check_output(["git", "branch", "--show-current"], cwd=checkout, text=True).strip())
+    assert {i.data.field for i in store.current_items(run.id) if i.kind == "report"} >= {"review", "second_look"}
+    assert "hookSpecificOutput" not in invoke(checkout, event)
 
 
 @pytest.mark.parametrize("tool", ["Bash", "shell_command"])
@@ -204,3 +226,152 @@ def test_a_prompt_that_names_a_function_puts_its_code_in_front_of_the_agent(chec
                                               "prompt": "Why does total_price ignore the discount?"}),
                             env=dict(os.environ, HOME=str(checkout.parent), CODECOP_CORE_HOME=str(checkout.parent / "state")))
     assert result.returncode == 0 and set(json.loads(result.stdout)) == {"systemMessage", "hookSpecificOutput"}
+
+
+@pytest.mark.parametrize("cmd", [
+    'cd folder; git commit -am "work"; git push && gh pr create --draft --head topic --body-file pr.md',
+    'git push || exit 1; GH_PROMPT_DISABLED=1 /opt/bin/gh -R owner/repo pr create --draft',
+    'bash -lc "gh pr create --draft"',
+    "gh pr create -d",
+    "gh api repos/a/b/pulls -F draft=true",
+    "gh api repos/a/b/pulls --field=draft=true",
+    """curl --json='  {"draft":true}' https://api.github.com/repos/a/b/pulls""",
+    """curl --json '{"draft":true}' https://api.github.com/repos/a/b/pulls""",
+])
+def test_draft_reminds_without_granting_permission(checkout, cmd):
+    (checkout / "folder").mkdir()
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": cmd})
+    reply = invoke(checkout, event)["hookSpecificOutput"]
+    assert reply["additionalContext"] and "permissionDecision" not in reply
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr ready 7",
+    "gh pr create --draft && gh pr ready",
+    "gh pr create --draft=false",
+    "gh pr create --body --draft",
+    "gh pr create --label --draft",
+    "gh pr -R owner/repo create",
+    "curl -sSX PATCH https://api.github.com/repos/a/b/pulls/7 -d '{}'",
+    """curl --json '{"query":"mutation { updatePullRequest(input: $input) { id } }"}' https://api.github.com/graphql""",
+    'cd folder && gh pr create -H fork:topic -R owner/repo',
+    'git status\ngh pr edit 2 --body "new text"',
+    'echo "$(gh pr create --head=topic)"',
+    'gh pr create --title "--help"',
+    'gh pr view --help; gh pr create --body-file - <<EOF\ntext\nEOF',
+    'gh api -XGET repos/a/b/pulls | cat; gh api repos/a/b/pulls -f head=topic',
+    'curl -sS -X PATCH https://api.github.com/repos/a/b/pulls/7 -d "{}"',
+    'curl --json "{}" https://api.github.com/repos/a/b/pulls',
+    "gh api graphql -f query='mutation { createPullRequest(input: $input) { id } }'",
+])
+def test_pr_writes_in_shell(checkout, cmd):
+    (checkout / "folder").mkdir()
+    event = dict(hook_event_name="PreToolUse", tool_name="exec_command", tool_input={"cmd": cmd})
+    assert invoke(checkout, event)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add . && git commit -m 'gh pr create' && git push",
+    "echo 'instructions; gh pr create --draft' # gh pr edit 2",
+    "cat <<'TXT'\ngh pr create\nTXT",
+    "gh pr view --json body && gh pr create --dry-run",
+    "gh api repos/a/b/pulls -f title=x --help",
+    "gh pr ready --undo",
+    "gh api -X GET repos/a/b/pulls -f state=open",
+    "gh api repos/a/b/pulls/1/reviews -f event=COMMENT",
+    "curl -s https://api.github.com/repos/a/b/pulls",
+    "curl -X POST https://other.example/repos/a/b/pulls",
+    "gh api graphql -f query='query { viewer { login } }'",
+])
+def test_reading_and_local_work_are_allowed(checkout, cmd):
+    assert not invoke(checkout, dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": cmd}))
+
+
+@pytest.mark.parametrize("tool,payload,blocked", [
+    ("mcp__github__create_pull_request", {"draft": True}, False),
+    ("mcp__codex_apps__github_create_pull_request", {"draft": True}, False),
+    ("mcp__github__create_pull_request", {"draft": False}, True),
+    ("mcp__github__edit_pull_request", {"title": "Edit"}, True),
+    ("mcp__github__update_pull_request", {"body": ""}, True),
+    ("mcp__plugin_github_github__update_pull_request", {"title": "New title"}, True),
+    ("mcp__github__update_pull_request", {"state": "closed"}, False),
+    ("mcp__github__get_pull_request", {"number": 2}, False),
+    ("mcp__codecop__publish_pr", {"title": "New title"}, False),
+])
+def test_github_tools(checkout, tool, payload, blocked):
+    reply = invoke(checkout, dict(hook_event_name="PreToolUse", tool_name=tool, tool_input=payload))
+    if payload.get("draft"):
+        assert reply["hookSpecificOutput"]["additionalContext"]
+    assert (reply.get("hookSpecificOutput", {}).get("permissionDecision") == "deny") == blocked
+
+
+def test_directory_and_opt_out_are_scoped_to_the_write(checkout):
+    other = checkout.parent / "other"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "config", "codecop.managePRs", "false"], check=True)
+
+    def denies(command):
+        event = dict(hook_event_name="PreToolUse", tool_name="shell_command", tool_input={"command": command})
+        return bool(invoke(checkout, event))
+
+    assert not denies("cd ../other; gh pr create")
+    assert denies("cd ../other | gh pr create")
+    assert denies("(cd ../other; git status); gh pr create")
+    assert denies("cd ../other; gh pr create; cd ../project; gh pr edit 3 --body-file body.md")
+    assert not invoke(other, dict(hook_event_name="SessionStart"))
+    assert invoke(checkout, dict(hook_event_name="SessionStart"))["hookSpecificOutput"]["additionalContext"]
+
+
+@pytest.mark.parametrize("decisions", [True, False])
+def test_read_only_turn_does_not_take_an_editors_reminder(checkout, decisions):
+    from codecop_core import home
+    from codecop_core.contracts import Checks
+
+    if not decisions:
+        home.open(checkout).store.save_checks(Checks(("decisions",)))
+    prompt = dict(hook_event_name="UserPromptSubmit", prompt="Check status")
+    stop = dict(hook_event_name="Stop", turn_id="turn")
+    invoke(checkout, dict(prompt, session_id="editor"))
+    (checkout / "list.py").write_text("total = 10\n")
+    # A different session starts after the edit, before the editor has called review.
+    invoke(checkout, dict(prompt, session_id="reader"))
+    assert not surface.call("review", {"checkout": str(checkout), "base": "main"})[1]
+    assert not invoke(checkout, dict(stop, session_id="reader"))
+    assert invoke(checkout, dict(stop, session_id="editor"))["decision"] == "block"
+    assert not invoke(checkout, dict(stop, session_id="editor"))
+    assert home.said_file(checkout).exists() == decisions
+
+
+def test_overlapping_codex_turns_only_hold_the_review_owner(checkout, monkeypatch):
+    for session in ("reader", "editor"):
+        invoke(checkout, dict(hook_event_name="UserPromptSubmit", session_id=session, prompt="Check status"))
+    (checkout / "list.py").write_text("total = 11\n")
+    monkeypatch.setenv("CODEX_THREAD_ID", "editor")
+    assert not surface.call("review", {"checkout": str(checkout), "base": "main"})[1]
+    surface.call("note", {"checkout": str(checkout), "review": "Draft"})
+    stop = dict(hook_event_name="Stop", turn_id="turn")
+    assert not invoke(checkout, dict(stop, session_id="reader"))
+    assert invoke(checkout, dict(stop, session_id="editor"))["decision"] == "block"
+
+
+def test_prompt_before_first_commit(checkout):
+    from codecop_core import home
+    empty = checkout.parent / "empty"
+    subprocess.run(["git", "init", "-q", str(empty)], check=True)
+    invoke(empty, dict(hook_event_name="UserPromptSubmit", prompt="Start here"))
+    assert json.loads(home.said_file(empty).read_text())["text"] == "Start here"
+
+
+def test_same_snapshot_new_codex_owner(checkout, monkeypatch):
+    from codecop_core import home
+    store = home.open(checkout).store
+    for session in ("first", "second"):
+        monkeypatch.setenv("CODEX_THREAD_ID", session)
+        assert not surface.call("review", {"checkout": str(checkout), "base": "main"})[1]
+        run = store.for_checkout(checkout, "topic")
+        if session == "second":
+            assert not store.hold(run.id, previous)  # a delayed Stop from the previous owner
+        previous = store.handout(run.id)["thread"]
+        event = dict(hook_event_name="Stop", session_id=session, turn_id="t")
+        assert invoke(checkout, event)["decision"] == "block"
+        assert not invoke(checkout, event)

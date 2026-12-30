@@ -1,5 +1,8 @@
 {# Small pieces shared by the pages. Class names come from fixed tables here, never from records. #}
-{% macro state(key, v, existing=False) %}<span class="chip s-{{ key if key in v.STATES else 'none' }}" title="{{ v.STATE_HELP.get(key, '') }}">{{ v.STATES.get(key, key) }}</span>{% if existing %}<span class="chip outline" title="This problem was in the code before these changes; the coding agent fixed it during the review.">{{ v.EXISTING }}</span>{% endif %}{% endmacro %}
+{% macro state(f, v) %}
+{% set key = f.state %}
+<span class="chip s-{{ key if key in v.STATES else 'none' }}" title="{{ v.STATE_HELP.get(key, '') }}">{{ 'Blocker' if f.blocker else 'Deferred' if key == 'open' and f.reason else v.STATES.get(key, key) }}</span>
+{% if f.existing %}<span class="chip outline" title="This problem was in the code before these changes; the coding agent fixed it during the review.">{{ v.EXISTING }}</span>{% endif %}{% endmacro %}
 
 {% macro legend(v) %}<div class="legend">{% for k in ('fixed','open','pre_existing','mistake') %}<span><i class="s-{{ k }}"></i>{{ v.STATES[k] }}</span>{% endfor %}</div>{% endmacro %}
 

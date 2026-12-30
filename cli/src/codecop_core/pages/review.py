@@ -193,9 +193,7 @@ def page(rev, rows, scopes, pull, d, here, files) -> dict:
             proof=[proof(b, files, web, at) for b in f["blobs"]],
             found=views.found_by(f), detail_parts=parts(f["detail"]) if f.get("detail") else [],
             missing_count=len(f["missing"])))
-    rank = {"open": 0, "fixed": 2, "pre_existing": 3, "mistake": 4}
-    findings.sort(key=lambda f: (rank.get(f["state"], 9) - (1 if f["serious"] and f["state"] == "open" else 0),
-                                 list(views.IMPACTS).index(f["impact"]) if f["impact"] in views.IMPACTS else 99, f["n"]))
+    findings.sort(key=lambda f: (views.finding_order(f), f["n"]))
     # A record id of any round → the finding of this page that is, or continues, it.
     lineage = {}
     for f in findings:

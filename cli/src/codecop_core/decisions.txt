@@ -15,7 +15,9 @@ the change to see what it does.
    when you cannot tell. A question, a thought said aloud or a thank-you is not a decision; when a message could be
    read two ways, say both. A message about something other than this change (housekeeping, another task, a
    question, a request for a screenshot) is listed once as "not about this change", and so is an instruction on how
-   to work or what to report back (do not push, where to keep files, what to show at the end).
+   to work or what to report back (do not push, where to keep files, what to show at the end). A general instruction
+   to recheck, fix issues or publish is also process only. Separate out any explicit product requirements. An
+   unrelated existing issue or a justified deferral alone does not make the original request partly complete.
 2. For each decision, say whether the change follows it: followed, partly, not followed, or cannot tell from this
    change, with path:line for what you rely on. "Partly" and "not followed" say exactly what is missing or different.
 3. Assumptions. List what the change does that no message decided, where another choice would have been reasonable

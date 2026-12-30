@@ -31,19 +31,20 @@ TOOLS = {
                     check=_string("Instead of the change: a path with lines (src/db.py:10-40) or pasted text to check on request. No record is kept.")),
     "note": _tool("Save the reports and any of these fields once. Lists also accept one entry.",
                   **{k: {"description": v} for k, v in zip(notes.FIELDS, (
-                      "Lines or {title,detail,where,proof,state,from,screen,impact,existing}. title: what goes wrong and for whom, in plain words, under 100 characters, no code names where a plain word does. detail: the cause, the numbers, the code names. where: path:line. state: open (default), fixed, pre_existing or mistake. existing: true with state fixed, for a problem that was in the code before this change. proof: file paths, comma-separated. from: the ids (D1, M1…) or questions (Q1…) that raised it, or own. screen, from a V point: the label it starts with, contradiction, cannot_go_on or missing_state. impact: wrong_result, slow_or_down, data_loss, security, cost, user_confusion or upkeep.", "Lines or {what,why,detail}. what: the thing left untested, in plain words, no ids of other items and no code names where a plain word does. why: a tag from the hand-out or a new lowercase_word. detail: one plain sentence on why it was not tested.", "Map each id or path:line to its answer. A place (D, R, E, P and W ids, path:line) takes {answer, part, name}: part, the part of the product it belongs to; name, the one thing itself as written in the code or configuration (the table actions, the setting actions_keep, the route as typed, the service's name), no kind word or description, comma-separated only when it really uses several; a path:line no listed place has also takes kind (setting, query: reads or writes a table, migration: alters the schema, route…). A point (M1, S1, U1…) takes text. Advisory deployment questions take plain text. Other places require part and name. Name a proof file as proofs/NAME; begin with not checked when you could not check it.",
-                      "Review text.", "Second look text.", "Review path.", "Second look path.", "Reason.",
+                      "Lines or {title,detail,where,proof,state,from,screen,impact,component,existing,blocker,reason}. Fix safe in-scope blockers before handoff and supply proof. blocker: boolean, defaults to true except for upkeep or user_confusion. reason: why an open issue can wait or cannot safely be fixed, or why a finding was dismissed. title: what goes wrong and for whom, in plain words, under 100 characters, no code names where a plain word does. detail: the cause, the numbers, the code names. where: path:line. state: open (default), fixed, pre_existing or mistake. existing: true with state fixed, for a problem that was in the code before this change. proof: file paths, comma-separated. For a mistake on a | UI: request, include the matching verifyUI JSON. from: the ids (D1, M1…) or questions (Q1…) that raised it, or own. screen, from a V point: the label it starts with, contradiction, cannot_go_on or missing_state. impact: wrong_result, slow_or_down, data_loss, security, cost, user_confusion or upkeep.", "Lines or {what,why,detail}. what: the thing left untested, in plain words, no ids of other items and no code names where a plain word does. why: a concrete cause tag. Explain generic tags such as unchanged in detail. detail: one plain sentence on why it was not tested.", "Map each id or path:line to its answer. A place (D, R, E, P and W ids, path:line) takes {answer, part, name}: part, the part of the product it belongs to; name, the one thing itself as written in the code or configuration (the table actions, the setting actions_keep, the route as typed, the service's name), no kind word or description, comma-separated only when it really uses several; a path:line no listed place has also takes kind (setting, query: reads or writes a table, migration: alters the schema, route…). A point (M1, S1, U1…) takes text. Advisory deployment questions take plain text. Other places require part and name. Name a proof file as proofs/NAME; begin with not checked when you could not check it.",
+                      "Review text.", "Second look text.", "Review path.", "Path to second-look.md in the current review folder.", "Only on failure: {attempt, error}. The review stays incomplete.",
                       LEARNING_HINT + " globs, say, example, source and optional regex, also, scope, ask, proof, aspect, corrects (the learning_id of the lesson this one replaces), seen (a lesson from history.md: the pull request numbers it rests on). say: one or two sentences a teammate who has not seen this change follows, when it applies and what to do, no rule: or fact: label.",
                       "subject, value, basis (path:line or source, cite the line of each number), optional dimension (default rows), proof (measurement file for dimension expectation, otherwise a file containing the value). Runtime citations verify only values with at least one digit-starting token, all present as whole tokens on cited lines.", "before, after, before_refs, after_refs, component. after: the rule as it holds now, naming its subject, never starting with It, They or Now.",
-                      "path, shows, component, optional marks with box [x,y,width,height], says and change (1-based or C1) or where (path:line).", "Free note.",
+                      "path, shows, component, marks on changed elements with box [x,y,width,height], says and change (1-based or C1) or where (path:line).", "Free note.",
                       "The round's full list of {kind,seconds,outcome,blocked_by,what,passed,failed,error}: one per command or group of parallel agents over about 10 s in all, and each blocked or given up. seconds: the timed total of all its runs; a group of parallel agents by the clock. A look never started goes in not_checked. outcome: done, blocked or gave_up. error: the failing line of a stopped step, or the first failing test.",
-                      "The final list of {decision,said,state,where,missing}: each decision the developer made in this work, in your plain words; said: their words (kept on this machine only); state: followed, partly, not_followed or not_about (not about this change); where: path:line; missing: what is missing.",
+                      "The final list of {decision,said,state,where,missing}: each decision the developer made in this work, in your plain words; said: their words (kept on this machine only); state: followed, partly, not_followed or not_about (not about this change); where: path:line; missing: what is missing and why, or why this decision is unrelated.",
                       "The final list of {assumption,where}: each choice you made on your own that the developer might want to confirm.",
                       "The full list of {repo,how,where}: each other repository of the project this change uses or is used by. repo: a linked checkout's folder name or the repository's name, never a path; how: one plain sentence (lists models through its /models endpoint); where: path:line here.",
-                      "The looks you chose not to start, each with why: {\"security\": \"no route or input touched\"} or [{look, why}]; look is missing, rules, breaks, security or decisions, or second_look in a later round.",
+                      "The looks you chose not to start, each with why: {\"security\": \"no route or input touched\"} or [{look, why}]; look is missing, rules, breaks, security or decisions.",
                       "One sentence, at most 140 characters, on what changes for the people who use the product, in their words. Optional.",
                       "Up to three [{where, why}]: where a reviewer's attention matters most; where: path:line; why: at most 80 characters. Optional.",
-                      'Map touched setting names to one plain line each (up to 200 characters), e.g. {"REGION": "Chooses where files are stored."}.'), strict=True)},
+                      'Map touched setting names to one plain line each (up to 200 characters), e.g. {"REGION": "Chooses where files are stored."}.',
+                      "Optional PR demo: {path: proofs/name.gif or proofs/name.webm, shows: short caption, reviewed: true}. Inspect the whole clip first for privacy. One real workflow, up to 15 seconds. [] clears it."), strict=True)},
                   link={"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
                         "description": "Paths of this product's other checkouts to link. Send it alone; needs no review."},
                   withdraw=_string("A learning_id or fact_id that is wrong: it is no longer asked about. Send it alone; needs no review.")),
@@ -55,9 +56,10 @@ TOOLS = {
     "preview_pr": _tool("Preview locally, even offline. Include number to update.",
                         ["title", "base"], title=_string("Pull request title."), base=_string("Base branch name."),
                         draft={"type": "boolean"}, number=NUMBER),
-    "publish_pr": _tool("Create or update only after developer approval of this exact preview.",
-                        ["preview_id", "approval"], preview_id=_string("Saved preview ID."),
-                        approval=_string("Developer-approved digest."), number=NUMBER),
+    "publish_pr": _tool("Create or update a PR when the developer requested publication. A push or preview request alone is insufficient.",
+                        ["preview_id"], preview_id=_string("Saved preview ID."),
+                        number=NUMBER,
+                        allow_incomplete={"type": "boolean", "description": "Only when the developer explicitly accepts the missing checks on this preview."}),
 }
 
 
@@ -134,7 +136,11 @@ def _dispatch(rt, run, name, args, lines, moved=False):
         if owed:
             lines.extend([moved_text] * moved)
             raise owed
-        return moved_text if moved else "Call preview_pr and show the developer its text."
+        if moved:
+            return moved_text
+        if notes.required(rt.store.handout(run.id), rt.store.current_items(run.id)):
+            return "Review incomplete. Explain each omission or supply missing evidence in note, including changes=[] if behaviour is unchanged."
+        return "For a PR request, call preview_pr. Publish only if requested."
     if name == "preview_pr":
         s = run.scope
         t = Target(s.repo, args["base"], s.branch, args["title"], args.get("draft", False), args.get("number"))
@@ -150,13 +156,26 @@ def _dispatch(rt, run, name, args, lines, moved=False):
         else:
             lines.append("No proof files to upload.")
         offer = (offer := history.offer(rt)) and "\n" + offer  # once per repository, at the end of a piece of work
+        advice = notes.followup(rt.store.current_items(run.id))
+        if advice:
+            lines.append(advice)
         if s.dirty:
-            return "Commit the working changes and review again before requesting approval.\nLocal preview only." + offer
-        lines.append(f"preview_id {saved.id}\napproval {saved.digest}")
-        return "Show the developer this preview and ask for approval before publishing.\n" + publish.disclosure(rt.store, saved) + offer
+            return "Commit the working changes and review again before publishing.\nLocal preview only." + offer
+        lines.append(f"preview_id {saved.id}")
+        if advice:
+            action = "Resolve findings before publishing."
+        elif notes.required(rt.store.handout(run.id), rt.store.current_items(run.id)):
+            action = "Finish missing checks. Use allow_incomplete only if the developer explicitly accepts the listed gaps."
+        elif saved.notice:
+            action = ("Local preview only." if saved.original is None else
+                      "Stop unless the developer asked to replace the edited section. Preserve their changes.")
+        else:
+            action = ("If asked to create or update the PR, call publish_pr with this preview_id without asking again. "
+                      "If asked to show it first, show the preview and wait. Otherwise stop here.")
+        return action + "\n" + publish.disclosure(rt.store, saved) + offer
     if "number" in args and args["number"] != rt.store.preview(args["preview_id"]).target.number:
         raise ValueError("Number differs from preview. Preview the intended pull request.")
-    receipt = publish.publish(rt, args["preview_id"], args["approval"])
+    receipt = publish.publish(rt, args["preview_id"], allow_incomplete=args.get("allow_incomplete", False))
     lines.append(receipt.url)
     return DONE
 
@@ -166,7 +185,7 @@ def _monitor(rt, run, name, start, action):
     if name == "review":
         entry["words"] = len(action.split())
     if name == "preview_pr":
-        data = notes.reports(rt.store.current_items(run.id))
+        data = notes.assessed(rt.store.current_items(run.id), rt.store.handout(run.id))
         missing, _ = notes.places(rt.store.handout(run.id), data)
         entry["open"] = len(missing) + sum(k not in data.get("answers", {}) for k in notes.points(data))
     rt.store.monitor(run.id, entry)

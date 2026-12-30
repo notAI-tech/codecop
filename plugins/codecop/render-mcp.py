@@ -10,8 +10,7 @@ server = {
     "args": ["-c", (plugin / "bin/codecop").read_text(), "codecop-codex", "mcp"],
     "startup_timeout_sec": 120,
     "tools": {
-        **{name: {"approval_mode": "approve"} for name in ("context", "search", "review", "preview_pr", "note")},
-        "publish_pr": {"approval_mode": "prompt"},
+        name: {"approval_mode": "approve"} for name in ("context", "search", "review", "preview_pr", "note", "publish_pr")
     },
 }
 (plugin / "codex.mcp.json").write_text(json.dumps({"mcpServers": {"codecop": server}}, indent=2) + "\n")

@@ -108,9 +108,9 @@ def earlier_words(n: int, reviews: int, also: bool) -> str:
 
 
 def open_items(revs: list[dict], now) -> list[dict]:
-    """Every problem open now (any age), each with its review and where that work stands; serious first."""
+    """Every problem open now (any age), each with its review and where that work stands; blockers first."""
     items = [dict(f, review=r, stands=views.stands(r, now)) for r in revs for f in r["findings"] if f["state"] == "open"]
-    return sorted(items, key=lambda f: (f["impact"] not in SERIOUS, list(IMPACTS).index(f["impact"]) if f["impact"] in IMPACTS else 99))
+    return sorted(items, key=views.finding_order)
 
 
 def register(app, state) -> None:
@@ -197,7 +197,7 @@ def finding_rows(inside: list[dict], here: ui.Here, older=()) -> tuple[list, Cou
         "source": lambda f: f["found"]["group"] == ("" if src == "none" else src),
         "review": lambda f: f["review"]["key"] == key,
         "pr": lambda f: f["review"]["pr_state"] == "merged",
-        "q": lambda f: ui.matches(f"{f['title']} {f['detail']} {f['where']} {f['review']['title']} {f['review']['branch']}", q),
+        "q": lambda f: ui.matches(f"{f['title']} {f['detail']} {f.get('reason', '')} {f['where']} {f['review']['title']} {f['review']['branch']}", q),
         "state": lambda f: f["state"] == state,
         "part": lambda f: f["component"] == here.get("part"),
     }
@@ -219,8 +219,7 @@ def finding_rows(inside: list[dict], here: ui.Here, older=()) -> tuple[list, Cou
     impacts = Counter(f["impact"] for f in passing("impact") if f["state"] != "mistake" or state == "mistake")
     sources = Counter(f["found"]["group"] for f in passing("source"))
     parts = Counter(f["component"] for f in passing("part") if f["component"])
-    rows = sorted(passing(None), key=lambda f: (views.ORDER.get(f["state"], 9), f["impact"] not in SERIOUS,
-                                                list(IMPACTS).index(f["impact"]) if f["impact"] in IMPACTS else 99))
+    rows = sorted(passing(None), key=views.finding_order)
     return rows, counts, impacts, sources, parts
 
 

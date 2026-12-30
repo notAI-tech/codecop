@@ -9,7 +9,7 @@ import pytest
 
 from codecop_core import contracts as c, home, notes, publish, signin, surface, sync, value, view
 from codecop_core.scope import fingerprint
-from test_review_loop import NAMED, PNG, call, kept, looks, loop, preview, saved, start  # noqa: F401
+from test_review_loop import NAMED, PNG, call, kept, loop, preview, saved, start  # noqa: F401
 
 CODE = 'db.execute("SELECT id FROM widgets")\nre.compile(value)\n'
 DEST = "https://console.test/api/v1/orgs/o/projects/p/memory"
@@ -52,9 +52,8 @@ def published(rt, number):
     return saved
 
 
-def test_a_local_text_names_the_console_to_share_on_unless_switched_off(loop):
-    """Local only, the line on the review names the console sign-in would use and the preview says how to leave it
-    out; switched off, neither. A connected text links its own record instead (test_places_say_how_each_was_checked…)."""
+def test_local_pr_keeps_review_on_the_authors_machine(loop, monkeypatch):
+    monkeypatch.setenv("CODECOP_SERVER", "https://team.example.test")
     rt, root = loop
     folder, ids = start(rt)
     call(rt, "note", review="Draft", answers=dict.fromkeys(ids, NAMED))
@@ -62,7 +61,8 @@ def test_a_local_text_names_the_console_to_share_on_unless_switched_off(loop):
     git(root, "commit", "-qm", "work")
     call(rt, "review", base="HEAD~1")
     reply = call(rt, "preview_pr", base="main", title="Example")
-    assert signin.server() in preview(rt).split("<sub>Reviewed")[1].split("</sub>")[0] and "console_link" in reply
+    assert signin.server() not in reply and "`codecop view`" in preview(rt)
+    # A legacy opt-out in the ledger is harmless.
     rt.store.save_checks(c.Checks(("console_link",)))
     reply = call(rt, "preview_pr", base="main", title="Example")
     assert signin.server() not in reply and "console_link" not in reply and "name_in_pr" in reply
@@ -74,7 +74,7 @@ def test_a_local_text_names_the_console_to_share_on_unless_switched_off(loop):
     assert "keep it out of your own entries" in reply  # the author's own sentences are its to keep clean
 
 
-def test_fixed_problem_needs_impact_to_count_as_small(loop):
+def test_fixed_blocker_stays_visible_when_reclassified_as_minor(loop):
     rt, _ = loop
     start(rt)
     problem = {"component": "x", "title": "Missing label", "state": "fixed"}
@@ -82,8 +82,12 @@ def test_fixed_problem_needs_impact_to_count_as_small(loop):
     assert "findings[1]" in result and all(word in result for word in value.IMPACTS)
     body = preview(rt)
     assert problem["title"] in body and "Nothing serious" not in body and "small" not in body.lower()
-    call(rt, "note", findings=problem | {"impact": "user_confusion"})
-    assert "Nothing serious" in preview(rt)
+    minor = problem | {"impact": "user_confusion"}
+    other = minor | {"title": "Unclear tooltip"}
+    call(rt, "note", findings=[minor, other])
+    visible, _, folded = preview(rt).partition("<details>")
+    assert problem["title"] in visible and problem["title"] not in folded
+    assert other["title"] in folded and other["title"] not in visible
 
 
 def test_unknown_words_and_ids_keep_the_finding(loop, tmp_path):
@@ -177,8 +181,10 @@ def test_steps_and_not_checked_reasons_are_tags(loop):
         assert line in result
     assert "steps[8]" not in result and "not_checked[4]" not in result and "not_checked[5]" not in result
     body = preview(rt)
-    from codecop_core.pages import views  # each reason in the pages' words; the author's own words in the fold
-    assert all(x in body for x in ("Full suite", "Live API", "no key in conf", "Cluster", "No cluster here", "Payments", "(needs sandbox)"))
+    from codecop_core.pages import views  # each reason in the pages' words; the author's own words stay in the record
+    assert all(x in body for x in ("Full suite", "Live API", "Cluster", "Payments", "(needs sandbox)"))
+    for detail in ("no key in conf", "No cluster here"):
+        assert detail not in body and detail in kept(rt)["not_checked"]
     assert f"({views.words('needs_secret', views.REASONS).lower()})" in body
     assert "42.5" not in body and "compose up" not in body
     # A later note in the round replaces the list and says so; the corrected tag is the only one listed later.
@@ -204,6 +210,44 @@ def test_same_title_and_place_twice_stay_two(loop):
     call(rt, "note", findings=twice)
     call(rt, "note", findings=twice)
     assert len(current(rt, "finding")) == 2 and figures(rt)["state"] == {"open": 2}
+
+
+def test_relisting_an_earlier_finding_after_screen_points_are_renumbered(loop):
+    rt, root = loop
+    start(rt, "x = 1")
+    issue = dict(title="Hint hidden", component="Dialog", where="example.py:1", impact="user_confusion",
+                 reason="The label is still visible")
+    call(rt, "note", review="First", changes=[], second_look="Points:\n- none", findings=issue)
+    first, = current(rt, "finding")
+    folder, _ = start(rt, "x = 2")
+    report = folder / "screen-look.md"
+    report.write_text("Points:\n- narrow view\n- hint hidden")
+    call(rt, "note", review="Second", changes=[], second_look="Points:\n- none",
+         findings=issue | {"from": "F1,V2", "screen": "missing_state"})
+    report.write_text("Points:\n- hint hidden")
+    for sources in ("F1,V1", "F1", "V1,F1"):
+        call(rt, "note", findings=issue | {"from": sources, "screen": "missing_state"})
+        latest, = current(rt, "finding")
+        assert latest.corrects == first.id and latest.data.sources == tuple(sources.split(","))
+        assert figures(rt)["state"] == {"open": 1}
+
+
+def test_same_line_finding_ids_keep_their_separate_blocker_status(loop):
+    rt, root = loop
+    start(rt, "x = 1")
+    issue = dict(title="Missing control", component="Dialog", where="example.py:1", impact="user_confusion")
+    call(rt, "note", review="First", changes=[], second_look="Points:\n- save\n- hint",
+         findings=[issue | {"from": "S1"}, issue | {"from": "S2"}])
+    start(rt, "x = 2")
+    call(rt, "note", review="Second", changes=[], second_look="Points:\n- save\n- hint",
+         findings=[issue | {"from": "F1,S1", "blocker": True},
+                   issue | {"from": "F2,S2", "reason": "Hint only"}])
+    call(rt, "note", second_look="Points:\n- dismiss\n- save", answers={"S1": "no change needed, dismiss remains available"},
+         findings=issue | {"from": "F1,S2"})
+    found = {i.data.sources: i.data for i in current(rt, "finding")}
+    assert set(found) == {("F1", "S2"), ("F2", "S2")}
+    assert found["F1", "S2"].blocker and not found["F2", "S2"].blocker
+    assert len(notes.required(rt.store.handout(rt.store.for_checkout(root, "topic").id), current(rt))) == 1
 
 
 def test_the_last_round_is_carried_and_named_by_f_ids(loop):
@@ -299,7 +343,7 @@ def round_one(rt, root, second_look=True):
     call(rt, "note", review="Round one", answers={**dict.fromkeys(ids, "checked at 10k rows"), "M1": "no change needed, counted there",
          "B1": "no change needed, batched", "A1": "no change needed, public by design", "W1": "anyone", "S1": "finding", "S2": "no change needed, test already exists"},
          findings=[{"component": "x", "title": "Total off by one", "where": "example.py:2", "from": "S1"},
-                   {"component": "x", "title": "Typo in a message", "where": "example.py:1", "from": "own"}])
+                   {"component": "x", "title": "Typo in a message", "where": "example.py:1", "from": "own", "impact":"upkeep", "reason":"Only affects a debug message"}])
     return folder, ids
 
 
@@ -325,13 +369,11 @@ def test_a_later_round_reads_what_changed_since_the_last_second_look(loop):
     assert (latest / "review-before.md").read_text() == "Round one"
     assert "S1 (second look): total off by one\n  Answer: finding" in (latest / "answered.md").read_text()
     # The other looks carry; so does the answer for the place in the file that did not change.
+    (latest / "proofs/total.txt").write_text("Total equals 5")
     result = call(rt, "note", review="Round two", answers={"D1": "ok", "R1": "ok", "F1": "repaired", "F2": "still there"},
-                  findings={"component": "x", "title": "Total right", "state": "fixed", "from": "F1"})
+                  findings={"component": "x", "title": "Total right", "state": "fixed", "from": "F1", "proof":"proofs/total.txt"})
     assert "Second look not run on this version" in result and "other.py" not in result
-    # Said once, in the line on the review: after round 1 a second look not run is no Still open item, and the round's
-    # edits went unread by a fresh reviewer.
-    body = preview(rt)
-    assert "second look" not in looks(body)[1] and "Second look not run" not in body and "round 2," in body
+    assert "Second look not run" in preview(rt)
     (latest / "second-look.md").write_text("Points:\n- none\n")
     (latest / "decisions-look.md").write_text("Points:\n- none\n")
     assert "Still open" not in call(rt, "note")
@@ -361,7 +403,7 @@ def test_the_same_content_at_a_new_commit_carries_the_record(loop):
     text, failed = surface.call("preview_pr", {"checkout": str(root), "base": "main", "title": "Example"})
     assert failed and "review again" in text  # not "never reviewed": the committed round carries over
     handout = call(rt, "review", base="main")
-    assert "Call preview_pr" in handout and "Q1." not in handout and "brief.md" not in handout
+    assert "Total off by one" in handout and "Q1." not in handout and "brief.md" not in handout
     assert call(rt, "review", base="main") == handout
     body = call(rt, "preview_pr", base="main", title="Example")
     assert "preview_id" in body and "Round one" in body and "\nStill open\n" not in body
@@ -373,15 +415,13 @@ def test_the_same_content_at_a_new_commit_carries_the_record(loop):
     assert [i.data.title for i in current(rt, "finding")] == ["Total off by one", "Typo in a message"]
     assert {how for _, how in current(rt, "review")[0].data.agents} == {"carried"}
     # Carried looks are not counted again; the author's own finding is not one CodeCop raised.
-    assert body.count("[!CAUTION]") == 2
+    assert body.count("[!CAUTION]") == 1 and "Only affects a debug message" in body
     # The next edit is compared with the carried round.
     (root / "other.py").write_text('db.execute("SELECT id FROM gadgets LIMIT 5")\n')
     assert "these files changed: other.py." in call(rt, "review", base="main")
 
 
-def test_the_line_on_the_review_counts_each_rounds_second_look_and_says_when_the_last_edits_went_unread(loop):
-    """A second look that ran in round 2 is counted beside round 1's; edits no fresh reviewer read are said in the line
-    on the review, not again as Still open; a commit is named only when the round read that commit."""
+def test_review_identifies_the_commit_and_flags_unread_edits(loop):
     rt, root = loop
     git(root, "branch", "main")
 
@@ -399,12 +439,12 @@ def test_the_line_on_the_review_counts_each_rounds_second_look_and_says_when_the
         return preview(rt), f"`{head[:7]}`"
 
     body, base = round_on("x = 1\n", True, committed=False)
-    assert looks(body)[0] == 1 and base not in body  # the change is not in that commit
+    assert base not in body  # the change is not in that commit
     body, head = round_on("x = 2\n", True)
-    assert looks(body)[0] == 2 and f"over 2 rounds, last at {head}" in body and "(round " not in body
+    assert head in body and "Second look not run" not in body
     body, head = round_on("x = 3\n", False)
-    assert looks(body)[0] == 2 and "second look" not in looks(body)[1] and head in body
-    assert "round 3," in body and "Second look not run" not in body
+    assert head in body
+    assert "round 3," in body and "Second look not run" in body
 
 
 def test_the_summary_says_what_is_open_and_a_point_answered_after_the_commit_counts(loop):
@@ -417,7 +457,7 @@ def test_the_summary_says_what_is_open_and_a_point_answered_after_the_commit_cou
              "account; an attacker sends GET / and reads them all")
     (folder / "security.md").write_text(f"Points:\n- {point}\n")
     (folder / "second-look.md").write_text("Points:\n- none\n")
-    call(rt, "note", review="# Widgets in one query\n\nThe list reads its widgets in one query.\n\n## Evidence\n\nTimed.",
+    call(rt, "note", changes=[], review="# Widgets in one query\n\nThe list reads its widgets in one query.\n\n## Evidence\n\nTimed.",
          answers=dict.fromkeys(ids, NAMED))
     body = preview(rt)
     assert body.index("in one query.") < body.index("**Still open:**") and "## Evidence" not in body  # local: no full review fold
@@ -475,7 +515,21 @@ def test_a_new_screenshot_asks_for_the_screens_look_again(loop):
     (latest / "proofs/list.png").write_bytes(PNG[:-1] + b"\1")
     call(rt, "note", screens={"component": "x", "path": "proofs/list.png", "shows": "Widget list"})
     assert dict(current(rt, "review")[0].data.agents)["screens look"] == "not run"
-    assert "screens look" in looks(preview(rt))[1]
+    assert "screens look" in preview(rt).lower()
+    # Resubmitting a carried file explicitly cannot pass it off as a review of a replacement.
+    (latest / "screen-look.md").write_text("Points:\n- none\n")
+    call(rt, "note")
+    (root / "example.py").write_text(CODE + "x = 2\n")
+    call(rt, "review", base="main")
+    folder = Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"])
+    assert (folder / "screen-look.md").is_file()
+    call(rt, "note", screen_look_file=str(folder / "screen-look.md"),
+         screens={"component": "x", "path": str(latest / "proofs/list.png"), "shows": "Same list"})
+    assert saved(rt)["screen_look"]
+    (folder / "proofs/list.png").write_bytes(PNG)
+    call(rt, "note", screen_look_file=str(folder / "screen-look.md"),
+         screens={"component": "x", "path": "proofs/list.png", "shows": "Replaced"})
+    assert not saved(rt).get("screen_look")
 
 
 def git(root, *args):
@@ -560,20 +614,19 @@ def test_carried_findings_credit_no_points(loop):
     assert figures(rt)["points"]["findings"] == 0 and len(current(rt, "finding")) == 1
 
 
-def test_a_shorter_list_in_the_same_round_says_what_it_replaced(loop):
+def test_a_shorter_list_in_the_same_round_retains_open_findings(loop):
     rt, root = loop
     start(rt)
     call(rt, "note", findings=[{"component": "x", "title": "A", "where": "example.py:1"}, {"component": "x", "title": "B", "where": "example.py:2"}])
     result = call(rt, "note", findings={"component": "x", "title": "C, found later", "where": "example.py:1"})
-    assert "No longer in this round's findings: A; B." in result
-    assert [i.data.title for i in current(rt, "finding")] == ["C, found later"]
+    assert [i.data.title for i in current(rt, "finding")] == ["C, found later", "A", "B"]
     assert "No longer" not in call(rt, "note", answers={"D1": "ok"})
     assert "No longer" not in call(rt, "note", findings={"component": "y", "title": "C, found later", "where": "example.py:1"})
 
 
 def test_revisiting_a_reviewed_state_reuses_its_round(loop):
     """Documented, not fixed: runs are keyed by the snapshot, so reviewing round one's code again reuses round one's
-    hand-out, and its next note replaces that round's list."""
+    hand-out and preserves unresolved findings from that snapshot."""
     rt, root = loop
     start(rt)
     call(rt, "note", findings=[{"component": "x", "title": "X open", "where": "example.py:1"}, {"component": "x", "title": "Kept", "where": "example.py:2"}])
@@ -582,7 +635,7 @@ def test_revisiting_a_reviewed_state_reuses_its_round(loop):
     _, ids = start(rt)
     assert not any(k.startswith("F") for k in ids)
     call(rt, "note", findings={"component": "x", "title": "New problem", "where": "example.py:1"})
-    assert figures(rt)["state"] == {"open": 1}  # "Kept" is not in the latest round
+    assert figures(rt)["state"] == {"open": 3}  # both original problems are back with the old code
 
 
 def test_note_after_the_code_changed_keeps_the_round(loop):
@@ -647,9 +700,10 @@ def test_later_round_carries_the_starting_looks(loop):
     (latest / "decisions-look.md").write_text("Points:\n- none\n")
     (latest / "view.png").write_bytes(PNG)
     (latest / "screen-look.md").write_text("Points:\n- none\n")
+    (latest / "proofs/total.txt").write_text("Total equals 6")
     # The agent corrects the rule list: its own list numbers from C1, so a mark names the change it means.
     result = call(rt, "note", review="Round two", answers={"S1": "no change needed, checked", "D1": "ok", "R1": "ok", "F1": "repaired"},
-                  findings={"component": "x", "title": "Total right now", "state": "fixed", "from": "F1"},
+                  findings={"component": "x", "title": "Total right now", "state": "fixed", "from": "F1", "proof":"proofs/total.txt"},
                   changes=[{"before": "Ten per page", "after": "Six per page"}, {"before": "A", "after": "B"}],
                   screens={"shows": "x", "component": "x", "path": "view.png", "marks": [{"box": [0, 0, 4, 4], "change": "C2", "says": "B"}]})
     assert "changes[1] = C1" in result and "changes[2] = C2" in result
@@ -693,7 +747,7 @@ def test_test_counts_screen_sides_and_marks_on_findings(loop):
     # A later round names the same finding by its F id.
     start(rt, CODE + "x = 1\n")
     (Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"]) / "after.png").write_bytes(PNG)
-    call(rt, "note", findings={"component": "x", "title": "Total right now", "state": "fixed", "from": "F1"},
+    call(rt, "note", findings={"component": "x", "title": "Total right now", "state": "fixed", "from": "F1", "proof":"proofs/total.txt"},
          screens={"shows": "x", "component": "x", "path": "after.png", "marks": [{"box": [0, 0, 4, 4], "says": "Total", "finding": "F1"}]})
     assert saved(rt)["screens"][0]["marks"][0]["finding"] == current(rt, "finding")[0].id
 
@@ -762,9 +816,9 @@ def test_places_say_how_each_was_checked_and_go_with_the_round(connected):
     assert counts["setting"] == zero | {"listed": 4, "asked": 2, "answered": 2}
     assert counts["route"] == zero | {"listed": 1, "asked": 1} and counts["cache"] == zero | {"added": 1}
     asked, proof, word = (sum(c[k] for c in counts.values()) for k in ("asked", "proof", "answered"))
-    body = preview(rt)  # the pull request says how each place was checked: with a proof file, on the author's word, not at all
-    assert (asked, proof, word) == (5, 1, 2) and "1 checked with a proof file, 2 on the author's word, 2 not checked; the author named 1 more" in body
-    assert "5 risky places" in body and "1 database query" in body and "2 new settings" in body  # connected: the short text names each kind
+    body = preview(rt)
+    assert (asked, proof, word) == (5, 1, 2)
+    assert "example.py:7" in body and "still no fuzzer" not in body
     assert signin.server() not in body  # connected: its own record's link
     round_ = [r for r in sync._batch(rt)[0]["rows"] if r["item"]["data"]["type"] == "Review"][-1]["round"]
     assert round_["coverage"] == counts and round_["places_more"] == 0 and round_["answers"]["E1"].startswith("default off")
@@ -791,8 +845,8 @@ def test_connected_note_sends_the_round_without_a_pull_request(connected):
     assert {"review", "screens"} <= fields
     assert all(r["pr"] is None and r["head"] is None for r in payload["rows"]) and len(payload["files"]) == 2 and not missing
     raw = json.dumps(payload)
-    # As in a publication: the rule, and why the second look did not run under Not checked; never a local path.
-    assert "Five per page" in raw and "Second look not run on this version: private why" in raw
+    # Share the rule and the missing review. The raw failure explanation stays local.
+    assert "Five per page" in raw and "private why" not in raw
     assert all(x not in raw for x in (str(root), str(folder)))
     assert '"bench.txt"' in raw and '"example.py:1"' in raw
     assert not any(r["item"]["data"]["type"] in ("Learning", "Fact") for r in payload["rows"])
@@ -906,8 +960,7 @@ def test_every_kind_of_place_is_asked_once_and_counted(loop):
     assert counts["route"] == zero | {"listed": 1, "asked": 1, "not_checked": 1}
     assert counts["screen"] == zero | {"listed": 1, "asked": 1, "answered": 1}
     asked, proof, word = (sum(c[k] for c in counts.values()) for k in ("asked", "proof", "answered"))
-    assert (f"{asked} risky places on the changed lines: {proof} checked with a proof file, {word} on the author's word, "
-            f"{asked - proof - word} not checked") in preview(rt)
+    assert (asked, proof, word) == (6, 2, 3)
 
 
 SECURITY = """Read the route.
@@ -993,24 +1046,22 @@ def test_security_points_answered_in_words_show_in_the_summary(loop):
          findings={"component": "x", "title": "Anyone can delete a widget", "where": "example.py:1", "from": "A2",
                    "impact": "security", "state": "fixed"})
     body = preview(rt)
-    line = body[body.index("<sub>Reviewed"):]
     assert "reviewer point" not in body and "race" not in body  # answered: not open, and not counted twice
-    assert "2 other points (1 unconfirmed, 1 existing)" in line  # the one a finding names is not counted
+    assert "2 other points (1 unconfirmed, 1 existing)" in body  # the one a finding names is not counted
 
 
-def test_local_only_lessons_go_into_the_pull_request_text(loop):
-    """Local only: this change's lessons are printed in the pull request text and the preview says so; they stay
-    Learning records in the local store. A connected checkout prints none."""
+def test_lessons_stay_in_the_record(loop):
+    """A lesson remains available locally without copying it into either PR format."""
     rt, root = loop
     folder, ids = start(rt)
     call(rt, "note", review="Draft", answers=dict.fromkeys(ids, "checked"),
          learnings={"globs": ["*.py"], "say": "Read widgets in one query", "ask": "Is the read batched?",
                     "regex": r"SELECT id FROM widgets", "example": "example.py:1", "source": "review"})
     text = preview(rt)
-    assert "Read widgets in one query" in text and "Is the read batched?" in text
+    assert "Read widgets in one query" not in text and "Is the read batched?" not in text
     run = rt.store.for_checkout(root, "topic")
     saved = publish.preview(rt, run.id, c.Target(rt.store.project, "main", "topic", "Example", False))
-    told = publish.disclosure(rt.store, saved)  # the preview says the lesson is printed, with the count
+    told = publish.disclosure(rt.store, saved)
     assert re.search(r"\b1 lesson\b", told)
     assert [i.data.say for i in rt.store.items(run.id, kind="learning")] == ["Read widgets in one query"]
     home.save_destination(rt.store.project, "https://console.example/api/v1/orgs/o/projects/p/memory")
@@ -1066,7 +1117,7 @@ def test_a_kind_switched_off_is_not_handed_out_and_says_so(loop):
     assert review.data.off == ("security", "second_look", "checklist")
     assert dict(review.data.agents)["security look"] == "off" and dict(review.data.agents)["break look"] == "ran"
     line = preview(rt)
-    assert "security look" in line.partition("switched off")[2] and "security look" not in line.partition("switched off")[0]
+    assert "security look" not in line
     assert "Second look not run" not in preview(rt)
     home.save_destination(rt.store.project, "https://console.example/api/v1/orgs/o/projects/p/memory")
     connected = home.open(root)
@@ -1315,7 +1366,7 @@ def test_rules_the_author_sends_are_not_a_fresh_agents_answer(loop):
     start(rt)
     call(rt, "note", review="Round one", changes={"before": "Ten per page", "after": "Five per page", "component": "widget list"})
     assert dict(current(rt, "review")[0].data.agents)["business rules"] == "not run"
-    assert "business rules" in looks(preview(rt))[1]
+    assert "Five per page" in preview(rt)
 
 
 def test_the_rules_look_answered_when_the_author_also_sends_its_own_list(loop):
@@ -1327,7 +1378,7 @@ def test_the_rules_look_answered_when_the_author_also_sends_its_own_list(loop):
     call(rt, "note", review="Round one", changes={"before": "Ten per page", "after": "Five per page", "component": "widget list"})
     assert dict(current(rt, "review")[0].data.agents)["business rules"] == "ran"
     body = preview(rt)
-    assert "business rules" not in looks(body)[1] and "fresh AI reviewer reported" not in body
+    assert "Five per page" in body and "fresh AI reviewer reported" not in body
 
 
 def test_a_lesson_left_out_of_a_later_note_is_named(loop):
@@ -1367,7 +1418,7 @@ def test_review_waits_for_reports_before_starting_a_new_round(loop):
     call(rt, "review", base="HEAD")
     assert rt.store.for_checkout(root, "topic").id != first.id
     call(rt, "note", review="Final")
-    assert looks(preview(rt))[0] == 2
+    assert "no export" in kept(rt)["points"] and "no tests" in kept(rt)["points"]
     assert all(not r["round"].get("unnoted") for r in view.rows(rt, "Test") if r["kind"] == "review")
 
 
@@ -1390,12 +1441,10 @@ def test_reviewers_before_the_first_note_and_later_skips(loop):
     (next_folder / "second-look.md").write_text("Points:\n- none\n")
     call(rt, "note", review="Draft", skipped={"missing": "already read", "security": "no inputs"})
     start(rt, CODE + "export = True  # enabled\n")
-    call(rt, "note", review="Final", skipped={"missing": "already read", "security": "no inputs",
-                                            "second_look": "comment only"})
+    call(rt, "note", review="Final", skipped={"missing": "already read", "security": "no inputs"})
     body = preview(rt)
-    assert looks(body)[0] == 4
-    assert re.search(r"; skipped by the author: ([^;.]+)", body)[1] == "security look"
-    assert "comment only" in body and "already read" in body
+    assert saved(rt)["skipped"]["security"] == "no inputs"
+    assert "already read" not in body
     assert "nothing is left open" not in body  # two reviewers' points never reached the record
     rounds = [r["round"] for r in view.rows(rt, "Test") if r["kind"] == "review"]
     assert len(rounds) == 2 and set(rounds[0]["unnoted"]) == {"missing anywhere else", "second look"}
@@ -1407,7 +1456,7 @@ def test_review_line_names_the_agent_that_declines_the_security_look(loop, monke
     start(rt)
     call(rt, "note", review="Draft", skipped={"security": "declined by my rules"})
     text = preview(rt)
-    assert "declined by reader" in text and "declined by my rules" in text  # named in the line, its why kept
+    assert "declined by reader" in text and "declined by my rules" not in text
     rt.store.save_checks(c.Checks(agents=("reader=off",)))
     start(rt, CODE + "value = 1\n")
     call(rt, "note", review="Final")
@@ -1418,3 +1467,79 @@ def test_review_line_names_the_agent_that_declines_the_security_look(loop, monke
     call(rt, "note", review="Final", skipped={"security": "declined by my rules"})
     text = re.sub(r"<!--.*?-->", "", preview(rt))
     assert "declined by the agent" in text and "codecop" not in text.lower()
+
+
+def test_finding_answers_survive_a_commit_but_do_not_answer_new_points(loop):
+    rt, root = loop
+    git(root, "branch", "main")
+    for n in range(3):
+        (root / "example.py").write_text(f"x = {n}\n")
+        call(rt, "review", base="main")
+        folder = Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"])
+        if n:
+            assert "Wrong total" in (folder / "answered.md").read_text().split("Findings and their states")[0]
+        finding = dict(title="Wrong total", component="cart", **{"from": "S1" if not n else "F1,S1"})
+        call(rt, "note", review="Cart", changes=[], second_look=f"Points:\n- check {n}",
+             **({"findings": finding} if n < 2 else {}))
+        def response():
+            return sync._round(rt.store, rt.store.for_checkout(root, "topic").id)["said"][0][3]
+        assert bool(response()) == (n < 2)
+        commit(root)
+        call(rt, "review", base="main")
+        assert bool(response()) == (n < 2)
+
+
+def test_screen_finding_follows_the_same_inspected_image(loop):
+    rt, root = loop
+    git(root, "branch", "main")
+    folder, _ = start(rt, "x = 1")
+    (folder / "screen-look.md").write_text("Points:\n- Count disagrees")
+    (folder / "one.png").write_bytes(PNG)
+    call(rt, "note", review="Draft", second_look="Points:\n- none", changes=[],
+         skipped=dict.fromkeys(("missing","security","breaks"), "No matching change"),
+         screens=dict(path="one.png", component="cart", shows="Count"),
+         findings={"title": "Wrong count", "component": "cart", "from": "V1"})
+    (root / "other.py").write_text("y = 2")
+    call(rt, "review", base="main")
+    call(rt, "note", review="Next", second_look="Points:\n- none")
+    assert "Wrong count" in saved(rt)["answers"]["V1"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_followup_review_diff_isolates_the_fix_and_preserves_full_inventories(loop, committed):
+    import shlex
+
+    rt, root = loop
+    git(root, "branch", "main")
+    (root / "unchanged.py").write_text("earlier_work = True\n")
+    dialog = root / "edit dialog.py"
+    dialog.write_text("keeps_panel = False\n")
+    commit(root)
+    call(rt, "review", base="main")
+    first = Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"])
+    entry = "- unchanged.py:1 | command | owner | local"
+    (first / "security.md").write_text(f"Entry points:\n{entry}\nPoints:\n- none")
+    call(rt, "note", changes=[], review="Dialog", second_look="Points:\n- none",
+         findings=[dict(title="Older window closes", component="Schedule", state="pre_existing",
+                        detail="Same failure on main")])
+    dialog.write_text("keeps_panel = True\n")
+    if committed:
+        commit(root)
+    call(rt, "review", base="main")
+    run = rt.store.for_checkout(root, "topic")
+    info = rt.store.handout(run.id)
+    assert "F1" not in info["ids"]
+    for brief in ("brief", "missing-brief", "break-brief", "screens-brief", "rules-brief", "decisions-brief", "security-brief"):
+        text = (Path(info["folder"]) / (brief + ".md")).read_text()
+        command, = re.findall(r"`(git diff [^`]+)`", text)
+        diff = subprocess.check_output(shlex.split(command), cwd=root, text=True)
+        assert "+keeps_panel = True" in diff
+        if brief in ("rules-brief", "decisions-brief", "security-brief"):
+            assert "+earlier_work = True" in diff
+        else:
+            assert "-keeps_panel = False" in diff and "unchanged.py" not in diff
+    (Path(info["folder"]) / "security.md").write_text(f"Entry points:\n{entry}\n- edit dialog.py:1 | command | owner | local\nPoints:\n- none")
+    call(rt, "note", review="Updated", changes=[], second_look="Points:\n- none",
+         answers={"W1": "owner only", "W2": "owner only"})
+    assert [line for _, line in value.ways(saved(rt)["security"]).values()] == [entry[2:], "edit dialog.py:1 | command | owner | local"]
+    assert not notes.required(rt.store.handout(run.id), rt.store.current_items(run.id))

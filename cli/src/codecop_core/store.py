@@ -1,8 +1,9 @@
 """One SQLite ledger per project and destination. Local row order is append order."""
 import json
+import os
 import sqlite3
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -144,9 +145,14 @@ class Store:
             WHERE u.lineage=? ORDER BY r.rowid""", (run.lineage,))]
 
     def issue(self, run, info, stamp, *, ask_runtime=False):
+        # Concurrent Codex threads can share a branch. Only the one that asked for this review gets held.
+        thread = os.getenv("CODEX_THREAD_ID")
+        info = dict(info, thread=digest(thread) if thread else None)
         with self._db(True) as db:
             db.execute("""INSERT INTO reviews(run,body,stamp) VALUES(?,?,?)
-                ON CONFLICT(run) DO UPDATE SET body=excluded.body,stamp=excluded.stamp""",
+                ON CONFLICT(run) DO UPDATE SET body=excluded.body,stamp=excluded.stamp,
+                held=CASE WHEN json_extract(body,'$.thread') IS json_extract(excluded.body,'$.thread')
+                          THEN held ELSE 0 END""",
                        (run, json.dumps(info), stamp))
             # Remember both questions even when the agent leaves them unanswered.
             runtime = ask_runtime and db.execute("INSERT OR IGNORE INTO settings VALUES(3, ?)", (info["started"],)).rowcount
@@ -159,9 +165,10 @@ class Store:
             row = db.execute("SELECT body,stamp FROM reviews WHERE run=?", (run,)).fetchone()
             return json.loads(row[0]) if row and stamp in (None, row[1]) else None
 
-    def hold(self, run):
+    def hold(self, run, thread):
         with self._db(True) as db:
-            return bool(db.execute("UPDATE reviews SET held=1 WHERE run=? AND held=0", (run,)).rowcount)
+            return bool(db.execute("""UPDATE reviews SET held=1 WHERE run=? AND held=0
+                AND json_extract(body,'$.thread') IS ?""", (run, thread)).rowcount)
 
     def current_items(self, run):
         with self._db() as db:
@@ -271,7 +278,12 @@ class Store:
             db.execute("INSERT INTO catalog(id,body) VALUES(?,?)", (item.id, item.to_json()))
 
     def sharing(self) -> Sharing:
-        with self._db() as db:
+        return self.sharing_at(self.path)
+
+    @staticmethod
+    def sharing_at(path: Path) -> Sharing:
+        """Read sync preferences without opening a writable store or running migrations."""
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
             row = db.execute("SELECT body FROM settings WHERE id=1").fetchone()
             # A choice saved by an earlier version ("work") is dropped.
             return Sharing.from_json(json.dumps({k: v for k, v in json.loads(row[0]).items() if k != "work"})) if row else Sharing()

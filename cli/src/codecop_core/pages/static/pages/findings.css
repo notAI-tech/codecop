@@ -25,7 +25,7 @@
 .prow > summary { list-style: none; cursor: pointer; padding-top: var(--sp-4); padding-bottom: var(--sp-4); }
 .prow > summary::-webkit-details-marker { display: none; }
 .prow > summary:hover, .prow[open] > summary { background: var(--surface-2); }
-.prow.serious::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 4px; background: var(--fail); }
+.prow.blocker::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 4px; background: var(--fail); }
 .pr-what { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .pr-title { font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .prow[open] .pr-title { -webkit-line-clamp: unset; }

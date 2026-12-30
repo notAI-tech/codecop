@@ -17,6 +17,11 @@ LOOKS = {"M": "missing anywhere else", "B": "break look", "A": "security look", 
          "U": "decisions look"}
 
 
+def blocking(impact, blocker=None):
+    """Unclassified findings need triage before handoff."""
+    return blocker if type(blocker) is bool else impact not in ("user_confusion", "upkeep")
+
+
 def raised(item, earlier):
     """Whether CodeCop's questions, patterns or fresh agents raised a finding, not its author alone: a finding named
     only by F ids is the earlier one it continues."""

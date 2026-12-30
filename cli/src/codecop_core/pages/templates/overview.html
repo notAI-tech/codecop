@@ -34,7 +34,7 @@
 <div class="chart-row">
   {% set fw = caught.found ~ ((' · ' ~ no_evidence ~ ' fixed without evidence') if no_evidence else '') %}
   {% call vz.caught(caught, here, 'by the coding agent', fw, base ~ '/findings', (here.link(base ~ '/findings', state='fixed'), here.link(base ~ '/findings', state='open')), (existing, here.link(base ~ '/findings', state='pre_existing'), none, existing_serious)) %}{% if opened %}<span class="cc-open-label">Still open:</span>
-    {% for f in opened[:3] %}<a class="cc-open-item{{ ' grave' if f.impact in v.SERIOUS }}" href="{{ here.link(base ~ '/r/' ~ f.review.key) }}#f-{{ f.n }}" title="{{ m.review_name(f.review, repos|length > 1)|striptags }}"><b>{{ v.IMPACT_SHORT.get(f.impact, v.words(f.impact, v.IMPACTS)) }}</b>: {{ f.title|truncate(90) }}{% if f.review.pr %} (#{{ f.review.pr }}){% endif %}{% if f.stands == 'stale' %}, no activity for {{ v.STALE_DAYS }}+ days{% elif f.stands == 'merged' %}, merged{% endif %}</a>{% endfor %}
+    {% for f in opened[:3] %}<a class="cc-open-item{{ ' grave' if f.impact in v.SERIOUS }}" href="{{ here.link(base ~ '/r/' ~ f.review.key) }}#f-{{ f.n }}" title="{{ m.review_name(f.review, repos|length > 1)|striptags }}"><b>{{ "Blocker · " if f.blocker }}{{ v.IMPACT_SHORT.get(f.impact, v.words(f.impact, v.IMPACTS)) }}</b>: {{ f.title|truncate(90) }}{% if f.review.pr %} (#{{ f.review.pr }}){% endif %}{% if f.stands == 'stale' %}, no activity for {{ v.STALE_DAYS }}+ days{% elif f.stands == 'merged' %}, merged{% endif %}</a>{% endfor %}
     {% if opened|length > 3 %}<a href="{{ here.link(base ~ '/findings', state='open') }}">all {{ opened|length }}</a>{% endif %}{% endif %}{% endcall %}
   <div class="chart-side">
   <a class="tile side-tile" href="#reviews">

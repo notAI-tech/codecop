@@ -235,7 +235,8 @@ def test_no_checkout_path_leaves(pair, tmp_path):
     finding = next(i.data for i in items if i.kind == "finding")
     assert finding.where == "client/src/api.ts:3" and finding.sources == ("M1",) and finding.blobs
     assert "see api.py:1 and proofs/out.txt" in stored
-    assert "cd client && npm test > proofs/out.txt" in stored and "login.cfg absent" in body
+    assert "cd client && npm test > proofs/out.txt" in stored and "login.cfg absent" in stored
+    assert "Login" in body and "login.cfg absent" not in body
 
 
 def test_withdraw_a_lesson_locally_and_not_when_connected(pair):

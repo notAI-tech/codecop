@@ -303,6 +303,9 @@ a.chip:hover { text-decoration: none; filter: brightness(.97); }
 .panel details[open] > summary { border-bottom: 1px solid var(--line); }
 .panel details + details { border-top: 1px solid var(--line); }
 .panel details .body { padding: var(--sp-5) var(--sp-6); }
+.fr-what, .pr-what, .frow-head > :first-child, .prow-head > :first-child { position: relative; padding-left: var(--sp-6); }
+.fr-what::before, .pr-what::before { position: absolute; left: 0; content: "▸"; color: var(--ink-3); }
+.frow[open] .fr-what::before, .prow[open] .pr-what::before { content: "▾"; }
 .panel details summary .muted { font-weight: 400; }
 .panel details.inner { border-top: 1px solid var(--line); }
 .panel details.inner > summary { padding-left: var(--sp-8); font-weight: 400; color: var(--accent); }

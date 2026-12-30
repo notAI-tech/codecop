@@ -1,6 +1,10 @@
 CodeCop review {id}: {n} changed files against {base} at {head}.
 
-Answer these about the change by reading and running what you need. Leave out any that the change gives no reason
+Keep the original task as the boundary, even for "fix everything you find" in a PR review. Fix regressions
+the PR introduces or worsens and gaps in the requested behaviour, wherever the fix belongs. Leave unrelated
+base bugs alone unless explicitly requested or necessary for the task. Record them as pre_existing with evidence.
+A similar feature or an optional extension is not another path through the requested operation.
+{second}Answer these about the change by reading and running what you need. Leave out any that the change gives no reason
 for. A small, clean change needs no list of problems.
 
 {questions}
@@ -43,21 +47,24 @@ CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/secur
    on purpose (state it as a rule, or in `assumptions`), a fault of this machine (a step with blocked_by
    and error). A problem shown on the base revision (a base line you quote, or a run) and outside the task is existing
    (never what works): put it under "Existing, not from this change" and say there if you fixed it (in note: state
-   pre_existing, or state fixed with existing: true and proof when you fixed it; fix one only when the task needs it);
+   pre_existing, or state fixed with existing: true and proof when you fixed it; explain why the task required that fix);
    it never changes your verdict. Leave the exploit steps of a security problem that was already there out of review.md.
    What you came across while working counts too, even outside the task: a credential in code, a config file or a log
    (name the place, never the value), a test that already fails or flickers, a dependency the tools report as
    deprecated or vulnerable. Each is an existing problem.
    When trying a changed interaction for a screenshot, also read the browser console and the server's log for errors
    it caused (each is a finding), and reopen the screen when the result should persist.
-2. {heard}Start a fresh second look{decisions} If you saved screenshots in proofs/,
+2. {heard}Follow the reviewer requirements above{decisions} If the screens look is enabled and screenshots are new or changed,
    first write screens.md beside review.md (one line each: the file and what it shows) and start the screens look. Claude Code: the same way. Codex:
    CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/screen-look.md "$(cat {folder}/screens-brief.md)" </dev/null &
    CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/decisions-look.md "$(cat {folder}/decisions-brief.md)" </dev/null &
    CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/second-look.md "$(cat {folder}/brief.md)" </dev/null
 3. Keep reviewing until every answer is in (you are told; never sleep or poll). Run a command that may take over ten
    minutes (context lists slow ones) in the background and note its result later. Check each point yourself, then
-   revise review.md once. Put uncertainties only in `not_checked`, not in review.md.
+   fix safe in-scope blockers before asking for review, including those raised by fresh reviewers. Do this without
+   asking permission for routine fixes unless asked for review only. Retest, note the fix and proof, then review
+   the new content with a fresh reviewer. Leave risky or out-of-scope work alone and explain what prevents a fix.
+   Revise review.md once. Put uncertainties only in `not_checked`, not in review.md.
 4. Call note, also after fixing and before any new review, with `findings`: each problem, including any you already
    fixed (state fixed, with proof{again}): `title`, what goes wrong and for whom in plain words a non-programmer follows,
    under 100 characters, no file, function or variable names where a plain word does; `detail`, the cause, the numbers
@@ -66,13 +73,28 @@ CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/secur
    (the label it starts with).
    Proof of a fix is a run that shows the behaviour (the test or command failing before and passing after, or its
    output now); with only a search of the code or the diff itself leave `proof` out, and the pull request says the
-   fix is on your word.
-   For an open finding, end `detail` with the smallest correction and what you would see if it worked.
+   fix is unverified and a blocker stays incomplete.
+   `blocker` (boolean) defaults to true except for upkeep and user_confusion. Treat a broken core interaction as
+   blocking even there. Give every open finding a short `reason` explaining why it can wait or what prevents a safe
+   fix. For mistake or pre_existing, explain the evidence in reason or detail. Explain every skipped check or dismissal with a specific
+   cause, including `unchanged` in not_checked.detail and unmet decisions in missing. "Not needed" alone is incomplete.
    `not_checked` ({{what, why, detail}}: what, the thing left untested in plain words a non-programmer follows, no ids
    of other items (C4, F2) and no function or variable names where a plain word does; detail, one plain sentence on
    why it was not tested, not what you did instead) and `answers` per id, stored-data place and point
    (M1… missing.md, B1… breaks.md, A1… security.md, S1… second-look.md, V1… screen-look.md, U1… decisions-look.md, in Points: order).
-   Each point except U ends one of three ways. You changed code, tests or docs because of it, or it is still wrong:
+   For a point with `| Verify:`, run that check on this version. A suggested fix is optional. Send a finding
+   with the id in `from`, the observed result against the expectation in `detail` and fresh output in `proof`
+   (proofs/NAME). Prefer assertions after transitions settle and a failing then passing regression test for fixes.
+   To dismiss a point with `| UI:`, attach its JSON from Node Playwright 1.63+ during that check. Example for S1:
+   await (await import("{demo}")).verifyUI(page, {{point: "S1", path: proofsDir + "/escape.json", targets: {{dialog, panel}},
+     act: () => page.keyboard.press("Escape"), settle: () => dialog.waitFor({{state: "hidden"}})}})
+   Match the reviewer's aliases to stable locators. Wait for the real transition in settle. Check both observations
+   against the request and test any further interaction separately. If unavailable or contradicted, fix or leave open.
+   Use fixed for a fix, mistake if disproved, pre_existing with a base run if already broken. For mistake, give
+   a short PR-safe title and one sentence in reason saying what you observed. Keep private details, paths and
+   proof names out of both. The PR folds these dismissals under Reviewer concerns dismissed. If unverified, use
+   open with blocker and reason and record the gap in not_checked. A bare answer cannot resolve these points.
+   Each other point except U ends one of three ways. You changed code, tests or docs because of it, or it is still wrong:
    a finding, fixed or not, yours or already there, with the point's id in `from`. Nothing to change: start its
    answer with `no change needed` and quote a line or cite a saved run (quote the other place for a match). Could
    not check: start with `not checked` and say why. Use `not_checked` for checks left undone.
@@ -100,7 +122,20 @@ CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/secur
    shape when there is one, an example path:line inside the globs, and source. Send lessons only in a note on the reviewed code: after fixes, after the next review.
    CodeCop reads the folder. rules.json goes into the pull request as written; in `changes` (C1, C2…) send the full
    list, each rule your runs refuted or did not show dropped or corrected; each `after` names its subject in the
-   present tense, never starting with It, They or Now. Explain unavailable agents once in `second_look_unavailable`.
+   present tense, never starting with It, They or Now. Send changes=[] if no behaviour changed.
+   Only if the required reviewer cannot start, send second_look_unavailable as {{attempt, error}}. A choice to skip never qualifies.
+   For a PR, order screenshots within each rule by usefulness, main journey first. Keep all required evidence.
+   With Node Playwright, use const demo = await import("{demo}") and proofsDir for this review's proofs folder.
+   After asserting the settled state, capture one visible rule and add the returned object directly to screens:
+   await demo.screenshot(page, {{path: proofsDir + "/saved.png", component: "Feedback", element: page.getByRole("status"), rule: 1, caption: "The saved feedback is visible"}})
+   Optional mask: [locator] hides data in that PNG only. Inspect all images. Never record private data in a GIF.
+   Optional GIF with Node Playwright 1.59+: start before the interaction, on synthetic data only:
+   const stop = await demo.start(page)
+   GIFs highlight clicks when supported. Skip recording for timing-sensitive checks because highlighting pauses input.
+   After the interaction, before closing: const gif = await stop(proofsDir + "/flow.gif")
+   Inspect the whole GIF for private data before sending demo={{"path":"proofs/flow.gif","shows":"What changes","reviewed":true}}.
+   If setting up a browser check, prefer current Playwright in a temporary directory. Never change project dependencies
+   just for a demo. If unavailable, over 15 seconds or no GIF returned, keep screenshots. No extra run or reviewer.
    `screens`: each screenshot's path, what the user sees in a few words (shows, e.g. "Deployments page, one paused
    deployment": what a user of the product sees there in plain words, not a test note, and before or after the change
    when the pair exists; how you reached it goes in review.md), side (before or after: the base or the change) with of, a short
@@ -118,10 +153,11 @@ CODECOP_SECOND_LOOK=1 codex exec --ephemeral -s read-only -C . -o {folder}/secur
    failing test; a failure you leave is named by that test in a finding or not_checked entry. After fixes run the tests again, every failed test among them,
    or add a not_checked entry whose what starts with Tests and names the failed test; a run that collected no tests is outcome blocked, not a pass. kind tests is the change's own tests run on the change; a run meant
    to fail (the fix taken out, or on the base revision) is kind mutation or base_tests. It is outcome done only when the failing assertion
-   shows the missing behaviour (expected against actual); one that failed on a typo, an import or the set-up is outcome blocked. A look you chose not to start goes in `skipped`; one that could not start, in not_checked. Pick
+   shows the missing behaviour (expected against actual); one that failed on a typo, an import or the set-up is outcome blocked. Only optional specialists can go in `skipped`. Record blocked specialists in not_checked. Pick
    tags that fit, or add a lowercase_word.
    kind: {kinds}. why and blocked_by: {reasons}.
+   Put the two most important business rules first.
    Each finding, rule in `changes` and screenshot names its `component`: the part of the product as a user of it would
    name it, a screen or a feature, two or three plain words, no file or layer names; reuse a listed one when it fits{parts}. A not_checked line
    or a stopped step may name its `needs`: the bare service or tool name, any version in detail{needs}; a stopped step its `error`.
-5. Call preview_pr and show the developer its text.
+5. For any PR request, including text saved to a file, call preview_pr and use its exact title and body.

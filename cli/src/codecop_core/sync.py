@@ -23,7 +23,7 @@ def _exchange(destination, payload):
     token = signin.token(server)
     if not token:
         raise signin.ConsoleError("Not signed in. Run codecop login.")
-    return signin.post(destination, payload, token)
+    return signin.request(destination, payload, token)
 
 
 def published(rt, preview_id, receipt, approval):
@@ -39,11 +39,10 @@ def published(rt, preview_id, receipt, approval):
 
 def _round(store, run_id):
     """What a page needs about one round beside its Review record, built from the local store, old rounds included."""
-    from .notes import missing_screens, points, still_open, unchecked
-    from .review import reports
+    from .notes import assessed, missing_screens, points, still_open, unchecked
     from .value import coverage, places
     s, info, rows = store.run(run_id).scope, store.handout(run_id) or {}, store.current_items(run_id)
-    data, size, found = reports(rows), info.get("size") or {}, places(info, rows)
+    data, size, found = assessed(rows, info), info.get("size") or {}, places(info, rows)
     files = [{"path": f.path, "added": (size.get(f.path) or [None, None])[0], "removed": (size.get(f.path) or [None, None])[1],
               "new": f.new, "deleted": f.deleted} for f in s.files]
     known = files and all(f["added"] is not None for f in files)

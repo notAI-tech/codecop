@@ -1,8 +1,8 @@
-"""Stop reminders and direct GitHub CLI pull request routing."""
+"""Stop reminders and direct GitHub pull request routing."""
 import json
 import os
 import re
-import shlex
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,94 +10,56 @@ from pathlib import Path
 from . import home, scope
 from .contracts import Decision, digest
 from .review import reports
-from .notes import unchecked
+from .notes import followup, required, unchecked
 
-_SHELLS = {"Bash", "shell", "shell_command", "exec_command"}
 SAID = 8000  # characters kept of one message (a long paste is cut)
 
 
-def _api(args):
-    method = ""
-    fields = False
-    endpoint = ""
-    it = iter(args)
-    for arg in it:
-        if arg in ("|", "||", "&&", ";"):
-            break
-        if arg in ("-X", "--method"):
-            method = next(it, "")
-        elif arg.startswith(("-X", "--method=")):
-            method = arg.removeprefix("-X").removeprefix("--method=")
-        elif arg in ("-f", "-F", "--field", "--raw-field", "--input"):
-            fields = True
-            next(it, None)
-        elif arg.startswith(("-f", "-F", "--field=", "--raw-field=", "--input=")):
-            fields = True
-        elif arg in ("-H", "--header", "--jq", "-q"):
-            next(it, None)
-        elif not arg.startswith("-"):
-            endpoint = arg.removeprefix("https://api.github.com/").strip("/")
-    method = method.upper() or ("POST" if fields else "GET")
-    path = r"repos/[^/]+/[^/]+/pulls"
-    return ((method == "POST" and re.fullmatch(path, endpoint)) or
-            (method == "PATCH" and re.fullmatch(path + r"/[0-9]+", endpoint)))
-
-
-def _target(command, cwd):
-    shell = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
-    shell.whitespace_split = True
-    words = list(shell)
-    if words[:1] == ["cd"] and words[2:3] == ["&&"]:
-        if not words[1] or any(c in words[1] for c in "$*?`~"):
-            return None
-        cwd = cwd / words[1]
-        words = words[3:]
-    if words[:2] == ["git", "push"] and "&&" in words:
-        words = words[words.index("&&") + 1:]
-    if words[:1] in (["env"], ["command"]):
-        words = words[1:]
-    while words and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0]):
-        words = words[1:]
-    if len(words) < 3 or Path(words[0]).name != "gh":
-        return None
-    if words[1] == "api" and "--help" not in words and "--hostname" not in words:
-        return cwd.resolve() if _api(words[2:]) else None
-    if words[1] != "pr" or words[2] not in ("create", "edit"):
-        return None
-    if any(a in ("--repo", "--head", "--hostname", "--help", "-h", "--dry-run")
-           or a.startswith(("-R", "-H", "--repo=", "--head=", "--hostname=", "https://github.com/"))
-           for a in words[3:]):
-        return None
-    return cwd.resolve()
-
-
 def _guard(hook, root):
-    if hook.get("tool_name") not in _SHELLS:
-        return Decision(False)
-    payload = hook.get("tool_input")
-    if not isinstance(payload, dict):
-        return Decision(False)
-    command = payload.get("command", payload.get("cmd"))
-    if not isinstance(command, str):
-        return Decision(False)
-    cwd = Path(hook.get("cwd", root)) / (payload.get("workdir") or "")
-    try:
-        target = _target(command, cwd)
-    except ValueError:
-        return Decision(False)
-    if not target:
-        return Decision(False)
-    top = home.checkout(target)
-    routing = scope._git(top, "config", "--local", "--bool", "--default", "true", "--get", "codecop.managePRs")
-    if routing.strip() == b"false":
-        return Decision(False)
-    rt = home.open(top)
-    branch = scope._git(top, "branch", "--show-current").decode().strip()
-    run = rt.store.for_checkout(top, branch)
-    if not run or not rt.store.handout(run.id, scope.fingerprint(top)):
-        return Decision(True, "Before preview_pr and publish_pr, run CodeCop review on this change.")
-    return Decision(True, f"Use preview_pr in {top} and reserve publish_pr for the approved preview. "
-                    "Preserve the requested PR number, title, summary, base and draft choice.")
+    from .pr_guard import targets
+
+    reminder = ""
+    for target, action in targets(hook, Path(root)):
+        try:
+            top = home.checkout(target)
+        except ValueError:
+            # A directory made earlier in the same command may not exist yet.
+            try:
+                top = home.checkout(root)
+            except ValueError:
+                continue
+        routing = scope._git(top, "config", "--local", "--bool", "--default", "true", "--get", "codecop.managePRs")
+        if routing.strip() == b"false":
+            continue
+        if action == "draft":
+            reminder = ("Keep this draft open for tracking. Before marking it ready, run CodeCop review, "
+                        "collect independent review and evidence, fix blockers, explain skipped checks, "
+                        "and repeat review after fixes. Record with note. Update this same draft using "
+                        "preview_pr with number and draft=true, then publish_pr if the update was requested.")
+            continue
+        rt = home.open(top)
+        branch = scope._git(top, "branch", "--show-current").decode().strip()
+        run = rt.store.for_checkout(top, branch)
+        current = run and rt.store.handout(run.id, scope.fingerprint(top))
+        if action == "ready" and current and not required(current, rt.store.current_items(run.id)):
+            continue
+        first = "Finish CodeCop review" if current else "Run CodeCop review on this change"
+        return Decision(True, f"{first} in {top}, resolve blockers and record evidence with note. "
+                        "Use preview_pr, then publish_pr if asked to publish. If asked to show it first, wait. "
+                        "Keep the intended repository, head, base and title. Use draft=true for drafts "
+                        "and number for an existing PR. Run any preceding local work separately.")
+    return Decision(False, reminder)
+
+
+def _baseline(root, hook):
+    session = hook.get("session_id")
+    if session:
+        return home.state_dir() / "turns" / digest((str(root.resolve()), session))
+
+
+def _other_thread(info, hook):
+    return (info.get("thread") and hook.get("session_id") and "turn_id" in hook
+            and info["thread"] != digest(hook["session_id"]))
 
 
 def record(hook, now=None):
@@ -113,6 +75,12 @@ def record(hook, now=None):
     path = home.said_file(root)
     if path.resolve().is_relative_to(root.resolve()):
         return
+    # Independent of prompt retention. Keep only the latest checkout stamp for this session.
+    if baseline := _baseline(root, hook):
+        try:
+            home.save_text(baseline, scope.fingerprint(root))
+        except (OSError, subprocess.CalledProcessError):
+            pass  # Prompt recording works even before the first commit.
     # The decisions look switched off for the project: nothing kept; a switch that cannot be read raises: nothing kept.
     # A repository without a CodeCop store has every check on, and the hook makes no store there.
     project = home.repository(root)
@@ -149,18 +117,21 @@ def shown(hook):
     counts = (f"{len(found)} problem{'s' * (len(found) != 1)} found, {fixed} fixed, {len(found) - fixed} open" if found
               else "no problems found") + f"; {old} already in the code" * bool(old) + f"; {untested} not tested" * bool(untested)
     preview, number = store.last_preview(run.id)
-    from .publish import console_address, console_page
+    from .publish import console_page
     page = console_page(dest)
     # The console holds this review only when connected and sharing testing: else the record is on this machine.
     where = page + f"/r/{run.lineage[:16]}" if page and store.sharing().testing else "codecop view"
     if number:
         line = f"pull request published: https://github.com/{preview.target.repo.removeprefix('github.com/')}/pull/{number} · full record: {where}"
-        line += "".join(f" · share with your team: {url}" for url in [console_address(store)] if url)  # local only
-    elif preview and review.id in preview.item_ids and not run.scope.dirty:  # previewed since the latest note, can be approved
+    elif preview and review.id in preview.item_ids and not run.scope.dirty:  # previewed since the latest note
         line = f"pull request text ready (round {review.data.round}): {counts} · full record: {where}"
     else:
         line = f"round {review.data.round} recorded: {counts}"
     info = store.handout(run.id) or {}
+    if _other_thread(info, hook):
+        return None
+    if info and required(info, rows):
+        line += " · review incomplete"
     if info.get("files", {}).get("declined") == "off" and not info.get("same"):
         line += f" · security look switched off for {info['client']}, which declined it twice (codecop checks --on security restores it)"
     line, last = "CodeCop · " + line, state / "shown" / (digest(str(root)) + ".txt")
@@ -221,25 +192,28 @@ def gate(rt, hook: dict) -> Decision:
     if not branch:
         return Decision(False)
     run = store.for_checkout(rt.root, branch)
-    if not run or not store.handout(run.id, scope.fingerprint(rt.root)):
+    if not run or not (info := store.handout(run.id)):
         return Decision(False)
-    data = reports(store.current_items(run.id))
-    off = store.handout(run.id).get("off", ())
-    missing = [label for key, label in (("review", "review text"), ("second_look", "second look"))
-               if not data.get(key) and key not in off and not data.get(key + "_unavailable")  # the note said why not
-               and key not in (data.get("skipped") or {})]  # a later round's second look the author chose to skip
-    if missing and store.hold(run.id):
-        folder = Path(store.handout(run.id)["folder"])
-        answers = [f for k, f in (("missing", "missing.md"), ("rules", "rules.json"), ("breaks", "breaks.md"), ("security", "security.md"),
-                                  ("second_look", "second-look.md"), ("decisions", "decisions-look.md"))
-                   if k not in off and k not in (data.get("skipped") or {})]  # a look the author chose not to start
-        answers += ["screen-look.md"] * ((folder / "screens.md").is_file() and "screens" not in off)
-        waiting = [name for name in answers if not (folder / name).is_file()] if (folder / "review.md").is_file() else []
-        if waiting:
-            return Decision(True, f"Fresh agents' answers not yet in {folder}: {', '.join(waiting)}. "
-                            "If the fresh agents are running, wait for them to finish, then go on with step 3 of the hand-out; "
-                            "if you have not started them, start them now, or name in note `skipped` each you chose not to start, with why.")
-        return Decision(True, "Missing " + " and ".join(missing) + ". Call note with the reports or what blocked you.")
+    if _other_thread(info, hook):
+        return Decision(False)
+    # An edit or a commit after the review does not finish it: note still takes the answers for the reviewed version.
+    moved = "" if store.handout(run.id, scope.fingerprint(rt.root)) else (
+        " The code changed since that review: note still takes its answers. Call review again after it if the content changed.")
+    rows = store.current_items(run.id)
+    missing = required(info, rows)
+    if (missing or moved) and store.hold(run.id, info.get("thread")):
+        data = reports(rows)
+        advice = ""
+        if "second_look" not in info["off"] and not data.get("second_look"):
+            advice = (" Report the failed attempt to the developer." if isinstance(data.get("second_look_unavailable"), dict)
+                      else f" Start a fresh reviewer with {info['folder']}/brief.md and collect second-look.md.")
+        folder = Path(info["folder"])
+        if (folder / "screens.md").is_file() and "screens" not in info["off"] and not data.get("screen_look"):
+            advice += " Collect screen-look.md from the screenshot reviewer."
+        if missing:
+            advice += " " + followup(rows)
+            advice += " Call note with the reports. Wait for any reviewers still running."
+        return Decision(True, ("Review incomplete. " + ". ".join(missing) + "." if missing else "") + advice + moved)
     return Decision(False)
 
 
@@ -285,7 +259,11 @@ def main(argv) -> int:
         if event == "PreToolUse":
             decision = _guard(hook, cwd)
         else:
-            decision = gate(home.open(home.checkout(cwd)), hook)
+            root = home.checkout(cwd)
+            baseline = _baseline(root, hook)
+            if baseline and baseline.is_file() and baseline.read_text() == scope.fingerprint(root):
+                return 0  # No worktree change this turn. Leave any other turn's reminder intact.
+            decision = gate(home.open(root), hook)
         if decision.block:
             if event == "Stop" and "turn_id" in hook:
                 # Codex continues with the reason as its next prompt.
@@ -297,6 +275,9 @@ def main(argv) -> int:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": event, "permissionDecision": "deny",
                     "permissionDecisionReason": decision.reason}}))
+        elif event == "PreToolUse" and decision.reason:
+            # Leave the host's normal permission checks in place.
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": decision.reason}}))
         elif event == "Stop" and not any(hook.get(k) for k in ("agent_id", "agent_type", "parent_thread_id")):
             try:  # the main session's turn ends: one line for the developer's screen, never for the agent
                 if line := shown(hook):

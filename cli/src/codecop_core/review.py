@@ -315,8 +315,9 @@ def carry(rt, run, prior, folder, info):
     the round's own list numbers from C1. A look started again writes its file anew and replaces what it carried. The
     screens look carries too, while the note sends the same screenshots; answers to places in files that did not change
     since that round stay with the same place under this round's id."""
+    from .notes import assessed
     old, items = rt.store.handout(prior.id), rt.store.current_items(prior.id)
-    data, off = reports(items), set(info.get("off", ()))
+    data, off = assessed(items, old), set(info.get("off", ()))
     looks = [look for look in ("missing", "breaks", "security") if look not in off]  # a look switched off has nothing to carry
     chose = data.get("skipped") or {}  # a look the author chose not to start carries as skipped, with its reason
 
@@ -349,8 +350,10 @@ def carry(rt, run, prior, folder, info):
     rules = [{"before": i.data.before, "after": i.data.after,
               "places": [f"{r.path}:{r.line}" if r.line else r.path for r in i.data.after_refs]}
              | ({"component": i.data.component} if i.data.component else {}) for i in items if i.kind == "change"]
-    home.save_text(folder / "rules.json", json.dumps(rules, indent=1, ensure_ascii=False))
-    stamps = {look: (folder / LOOKS[look]).stat().st_mtime_ns for look in (*looks, "rules")}
+    stamps = {look: (folder / LOOKS[look]).stat().st_mtime_ns for look in looks}
+    if rules or "rules_from_file" in old.get("files", {}):
+        home.save_text(folder / "rules.json", json.dumps(rules, indent=1, ensure_ascii=False))
+        stamps["rules"] = (folder / "rules.json").stat().st_mtime_ns
     info["files"] = {look: stamps[look] for look in looks} | {"carried": stamps, "shots": sorted(b.sha256 for b in shots)}
     # The rule list stays whose it was: the author's, or a fresh agent's, until rules.json is written anew.
     info["files"]["carried_rules_from_file"] = bool(old.get("files", {}).get("rules_from_file"))
@@ -365,24 +368,26 @@ def carry(rt, run, prior, folder, info):
     for i in items:
         if i.kind == "report" and (i.data.field in looks or i.data.field == "skipped"
                                    or i.data.field in ("decisions", "assumptions") and "decisions_look" in looks):
-            # A second look skipped in one round is that round's choice: each later round decides again.
+            # Older records allowed skipping the second look. Never carry that choice.
             groups[i.data.field] = [again(i, c.Report("skipped", json.dumps({k: v for k, v in json.loads(i.data.text).items()
                                                                            if k != "second_look"}, ensure_ascii=False)))
                                     if i.data.field == "skipped" else again(i)]
-        elif i.kind == "report" and i.data.field == "answers":
-            kept, moved = kept_hints, {}
-            for k, v in json.loads(i.data.text).items():
-                line, _, where = old["ids"].get(k, ("", "", k))
-                if k[:1] in "MBAW" + "V" * ("screen_look" in looks) + "U" * ("decisions_look" in looks) and k[1:].isdigit():
-                    kept[k], moved[k] = v, k
-                elif where.rpartition(":")[0] in unchanged and (key := here.get((where, line), k if k == where else None)):
-                    kept[key], moved[key] = v, k
-            # A kept answer keeps the part and name it gave.
-            if named := {key: data["named"][k] for key, k in moved.items() if k in data.get("named", {})}:
-                groups["named"] = [again(i, c.Report("named", json.dumps(named, ensure_ascii=False)))]
-            # The proof files the kept answers name stay with them, so a way in checked with proof stays so.
-            proofs = tuple(b for b in i.data.blobs if b.name in {n for v in kept.values() for n in re.findall(PROOF, v)})
-            groups["answers"] = [again(i, c.Report("answers", json.dumps(kept, ensure_ascii=False), proofs))]
+    if answers:
+        # A finding can be the only response, even without a separate answers report.
+        i = next((row for row in items if row.kind == "report" and row.data.field == "answers"), None)
+        kept, moved = kept_hints, {}
+        for k, v in answers.items():
+            line, _, where = old["ids"].get(k, ("", "", k))
+            if k[:1] in "MBAW" + "V" * ("screen_look" in looks) + "U" * ("decisions_look" in looks) and k[1:].isdigit():
+                kept[k], moved[k] = v, k
+            elif where.rpartition(":")[0] in unchanged and (key := here.get((where, line), k if k == where else None)):
+                kept[key], moved[key] = v, k
+        # A kept answer keeps the part and name it gave.
+        if named := {key: data["named"][k] for key, k in moved.items() if k in data.get("named", {})}:
+            groups["named"] = [again(i, c.Report("named", json.dumps(named, ensure_ascii=False)))]
+        # The proof files the kept answers name stay with them, so a way in checked with proof stays so.
+        proofs = tuple(b for b in (i.data.blobs if i else ()) if b.name in {n for v in kept.values() for n in re.findall(PROOF, v)})
+        groups["answers"] = [again(i or next(row for row in items if row.kind == "report"), c.Report("answers", json.dumps(kept, ensure_ascii=False), proofs))]
     return groups
 
 
@@ -406,7 +411,7 @@ def since(store, run):
     runs = store.lineage(run.id)
     for r in reversed(runs[:[r.id for r in runs].index(run.id)]):
         looks = next((dict(i.data.agents) for i in store.current_items(r.id) if i.kind == "review"), {})
-        if looks.get("second look", "not run") != "not run":
+        if looks.get("second look") in ("ran", "carried", "off"):
             break
     else:
         return None, None
@@ -433,6 +438,8 @@ def same(rt, run, last):
             and not (i.kind == "report" and i.data.field == "steps")]
     copies = {i.id: c.make_item(run, i.operation, i.refs, rt.by, rt.now(), i.data,
                                 corrects=i.id if i.kind == "finding" else i.corrects) for i in rows}
+    if copied := info.get("files", {}).get("copied_findings"):
+        info["files"]["copied_findings"] = [copies[key].id for key in copied if key in copies]
     groups = {}
     for i in rows:
         new = copies[i.id]
@@ -454,10 +461,10 @@ def same(rt, run, last):
     return info
 
 
-def answered(items):
+def answered(items, info):
     """The last round's fresh agents' points with the author's answers, and its findings, for the next second look."""
-    from .notes import points
-    data = reports(items)
+    from .notes import assessed, points
+    data = assessed(items, info)
     answers = data.get("answers", {})
     lines = [f"- {k} ({name}): {text}\n  Answer: {answers.get(k, 'none')}" for k, (name, text) in points(data).items()]
     found = [f"- {i.data.state.replace('pre_existing', 'existing')}: {i.data.title}" + f" ({i.data.where})" * bool(i.data.where)
@@ -552,7 +559,7 @@ def hint(h):
 
 
 def review(rt, run):
-    from .notes import owed as incomplete
+    from .notes import followup, owed as incomplete, required
     s = run.scope
     info, prior = rt.store.handout(run.id), None
     if not info:
@@ -564,7 +571,10 @@ def review(rt, run):
     if info and info.get("same"):
         deployment.refresh(rt, run, None, runtime_items)
         rt.store.issue(run.id, info, scope.fingerprint(rt.root))
-        left = incomplete(rt.store, info, rt.store.current_items(run.id))
+        rows = rt.store.current_items(run.id)
+        left = incomplete(rt.store, info, rows) or "\n- ".join(required(info, rows))
+        if advice := followup(rows):
+            left += "\n" + advice
         return HEADINGS["same"].format(id=run.id[:10], head=s.label, prev=info["same"],
                                        next="\n\nStill owed:\n- " + left if left else " Call preview_pr.")
     if not info:
@@ -591,7 +601,11 @@ def review(rt, run):
     # Fresh agents read the change through this command; env files stay out of it at any depth.
     rev, private = s.base_sha + "...HEAD" if s.mode == "committed" else s.merge_base, " ':(exclude,glob,icase)**/.env*'"
     delta = info.get("delta") or {"files": []}
-    diff, edits = f"git diff {rev} -- .{private}", f"git diff {rev} -- " + " ".join(map(shlex.quote, delta["files"])) + private
+    diff = f"git diff {rev} -- .{private}"
+    # A clean prior snapshot has a Git tree. Otherwise compare just the affected files against the PR base.
+    previous = rt.store.run(delta["from"]).scope if delta["files"] else None
+    start = previous.head + (" HEAD" if s.mode == "committed" else "") if previous and not previous.dirty else rev
+    edits = f"git diff {start} -- " + " ".join(map(shlex.quote, delta["files"])) + private
     if s.mode == "working":
         for row in scope._status(rt.root).split(b"\0"):
             if row.startswith(b"?? ") and scope._safe(path := row[3:].decode(errors="replace")):
@@ -649,13 +663,27 @@ def review(rt, run):
                                    ("decisions", "decisions-brief")):
                 if template == "decisions" and "decisions" in off:
                     continue
-                text = (DATA / f"{template}.txt").read_text().format(folder=folder, diff=diff, edits=edits, others=others, lessons=lessons, parts=parts,
+                # Rules, developer decisions and security entry points are complete inventories when replaced.
+                focus = delta["files"] and template in ("missing", "breaks", "screens")
+                text = (DATA / f"{template}.txt").read_text().format(folder=folder, diff=edits if focus else diff, edits=edits, others=others, lessons=lessons, parts=parts,
                                                                      runtime=runtime_text, load=load)
+                if template not in ("rules", "decisions"):
+                    if focus or template == "delta":
+                        text = HEADINGS["focus"] + "\n" + text
+                    text += ("\nSeparate unrelated existing issues you notice. Do not expand the task to fix them."
+                             " For each material behaviour risk in scope, append to that same point line"
+                             " `| Verify: <action and observable expected result, including when to check>`."
+                             " For a disputed visibility transition in a Playwright UI, you can also append"
+                             " `| UI: dialog=hidden panel=visible` using short lowercase aliases for the actual controls."
+                             " Use hidden for disappearance, appears for appearance, visible for final visibility."
+                             " Do not use UI for timing, content or usability claims."
+                             " Specify what would disprove the concern. Optionally add `| Suggest: <possible fix>`."
+                             " Leave minor suggestions and questions settled by reading code unmarked.\n")
                 home.save_text(folder / f"{name}.md", text)
             if delta["files"]:  # what the second look checks the edits against
                 rows = rt.store.current_items(delta["run"])
                 home.save_text(folder / "review-before.md", reports(rows).get("review") or "No review text was handed in.\n")
-                home.save_text(folder / "answered.md", answered(rows))
+                home.save_text(folder / "answered.md", answered(rows, rt.store.handout(delta["run"])))
             # The developer's words, for the decisions look: in this folder only, never proof, never sent.
             messages, count = said(rt.root, s.branch) if "decisions" not in off else ([], 0)
             info["said"] = {"messages": len(messages), "session": messages[-1].get("session", "") if messages else ""}
@@ -731,7 +759,7 @@ def review(rt, run):
     if files := screen_files(info):
         extra.append(f"Screenshots of the changed screens ({files}) are part of this review. Open each changed state in a browser"
                      " using the project's dev server, a browser test with mocked data or a story showing the real component."
-                     " Save the pictures in proofs/, send them in `screens` and start the screens look. Only if no browser can run"
+                     " Save PNGs in proofs/, pair before/after when possible, link visible rules with marks[].change and start the screens look. Only if no browser can run"
                      " here (why `no_tool`) or nothing visible changed (why `unchanged`), add a `not_checked` entry whose `what`"
                      " starts with `Screens` and says why in plain words.\n")
     looks = "\n".join(f"- {k} ({brief}): {HEADINGS['looks'][k]}" for k, brief in
@@ -741,10 +769,11 @@ def review(rt, run):
     decisions = "." if "decisions" in off else ". " + HEADINGS["decisions_carried"] if decisions_carried else HEADINGS["decisions_choice"]
     runs = rt.store.lineage(run.id)
     n = 1 + sum(any(i.kind == "review" for i in rt.store.current_items(r.id)) for r in runs[:[r.id for r in runs].index(run.id)])
-    if n > 1 and "second_look" not in off:  # a later round: the second look is the author's choice, with a reason
-        decisions += " " + HEADINGS["second_skip"]
-    text = (DATA / "review.txt").read_text().format(id=run.id[:10], n=len(s.files), base=s.base_sha[:10],
-        head=s.label, folder=shlex.quote(str(folder)), questions=questions, blocks=blocks.removesuffix("\n"),
+    second = "" if "second_look" in off else (
+        "A fresh second look is required. As soon as review.md and its proof are ready, start a separate agent "
+        "with only brief.md. Continue your checks while it works. Collect second-look.md before finishing.\n")
+    text = (DATA / "review.txt").read_text().format(second=second, id=run.id[:10], n=len(s.files), base=s.base_sha[:10],
+        head=s.label, folder=shlex.quote(str(folder)), demo=(DATA / "demo.mjs").as_uri(), questions=questions, blocks=blocks.removesuffix("\n"),
         kinds=", ".join(kinds), reasons=", ".join(reasons),
         parts=parts, needs=f" ({', '.join(needs)})" * bool(needs), start=HEADINGS["carried"] if info.get("files", {}).get("carried") else HEADINGS["start"].format(looks=looks, saw=saw) + ("\n" + HEADINGS["declines"]) * ("security" not in off), decisions=decisions,
         delta=HEADINGS["delta"].format(prev=delta.get("since"), files=", ".join(delta["files"][:10]) + f" (+{len(delta['files']) - 10})" * (len(delta["files"]) > 10)) * bool(delta["files"]),
@@ -770,7 +799,7 @@ def review(rt, run):
         head, _, rest = text.partition("\n")
         text = head + "\n\nStill owed:\n" + "\n".join("- " + line for line in owed) + "\n" + rest
     # From the third round of the same work on, one sentence to wrap up (nothing enforced).
-    if n >= 3:
+    if n >= 3 and delta["files"]:
         head, _, rest = text.partition("\n")
         text = head + "\n\n" + HEADINGS["wrap"].format(n=n) + "\n" + rest
     if ask:

@@ -1,7 +1,9 @@
 You are a fresh reviewer of one change (`{diff}`). One question only, answered by reading: is this change
 missing anywhere else? Do not change anything, do not run the project, never open any .env* file, and call no CodeCop tool.{others}
 
-For each new option, setting, field, route or behaviour the change adds:
+Follow the requested operation across callers. A similar operation or a possible extension is not a missing
+requirement. Separate unrelated base bugs you notice from omissions. For each new option, setting, field,
+route or behaviour the change adds:
 
 1. Say in a user's words what it is meant to cover, as a whole operation and not as the files the change touched.
 2. Find every place in the code base that performs that operation. Search for how the operation is done (the

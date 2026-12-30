@@ -290,7 +290,7 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
 .rv-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 /* What the review found: one row per problem, its details folded under it. */
 .frows { display: flex; flex-direction: column; }
-.frow-head, .frow > summary { display: grid; grid-template-columns: minmax(0, 1fr) 215px 145px 150px 105px 120px; gap: var(--sp-5); align-items: center; padding: var(--sp-3) var(--sp-6); }
+.frow-head, .frow > summary { display: grid; grid-template-columns: minmax(0, 1fr) 155px 170px 125px; gap: var(--sp-5); align-items: center; padding: var(--sp-3) var(--sp-6); }
 .frow-head { color: var(--ink-3); font-size: var(--fs-1); font-weight: 500; border-bottom: 1px solid var(--line); background: var(--surface-2); }
 .frow { border-bottom: 1px solid var(--line); position: relative; }
 .frow:last-child { border-bottom: 0; }
@@ -299,7 +299,7 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
 .frow > summary:hover { background: var(--surface-2); }
 .frow[open] > summary { background: var(--surface-2); }
 .frow:target, .frow.flash { background: var(--accent-bg); }
-.frow.serious::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 4px; background: var(--fail); }
+.frow.blocker::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 4px; background: var(--fail); }
 .fr-what { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .fr-title { font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .frow.st-pre_existing .fr-title, .frow.st-mistake .fr-title { font-weight: 500; color: var(--ink-2); }
@@ -308,7 +308,6 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
 .fr-names { display: block; color: var(--ink-3); font-size: var(--fs-1); }
 .fr-state { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .fr-state .chip { white-space: normal; }
-.fr-ev { font: var(--fs-1)/1.4 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
 .frow .fnd-facts { margin: 0; padding: var(--sp-3) var(--sp-6) var(--sp-5); }
 .fgroup .frow:first-child { border-top: 0; }
 /* What CodeCop had checked: the risky spots themselves, then one line per kind of check. */
@@ -329,10 +328,10 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
 .more-spots > summary { cursor: pointer; color: var(--accent); font-size: var(--fs-2); padding: var(--sp-2) 0; }
 .chk .places-listed { padding: var(--sp-3) 0 0; margin: 0; }
 .chip.note { border-style: dashed; color: var(--ink-3); }
-.cov-v .fail { color: var(--fail); }
+.covered .fail { color: var(--fail); }
 @media (max-width: 1100px) {
-  .frow-head, .frow > summary { grid-template-columns: minmax(0, 1fr) 215px 130px 105px; }
-  .frow-head > :nth-child(3), .fr-by, .frow-head > :nth-child(6), .fr-ev { display: none; }
+  .frow-head, .frow > summary { grid-template-columns: minmax(0, 1fr) 150px 115px; }
+  .frow-head > :nth-child(2), .fr-by { display: none; }
 }
 @media (max-width: 640px) {
   .rv-lede { font-size: var(--fs-4); }
@@ -344,7 +343,6 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
   .fr-by { grid-column: 1 / -1; grid-row: 2; font-size: var(--fs-1); }
   .fr-names { display: inline; } .fr-names::before { content: ": "; }
   .fr-imp { grid-column: 1 / -1; grid-row: 3; }
-  .fr-rounds { grid-column: 1 / -1; grid-row: 4; font-size: var(--fs-1); white-space: normal; }
   .frow .fnd-facts { grid-template-columns: minmax(0, 1fr); padding: var(--sp-3) var(--sp-5) var(--sp-5); }
   .chk { padding: var(--sp-4) var(--sp-5); }
   .spot { grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
@@ -361,9 +359,6 @@ q.agent::before, q.agent::after { color: var(--ink-3); }
 .dec-what { font-weight: 500; }
 .dec-missing, .dec-where { margin-top: var(--sp-1) !important; color: var(--ink-2); }
 @media (max-width: 640px) { .dec, .dec-line { padding-left: var(--sp-5); padding-right: var(--sp-5); } .dec { flex-direction: column; gap: var(--sp-2); } }
-/* Where each problem was found and fixed, in words (review.py in_rounds); still open in amber. */
-.fr-rounds { font-size: var(--fs-2); color: var(--ink-2); white-space: nowrap; }
-.fr-rounds .o { color: var(--warn); font-weight: 600; }
 
 /* Where to act: the pull request on GitHub, under the headline. */
 .act-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-5); margin: var(--sp-4) 0 var(--sp-6); font-size: var(--fs-2); }

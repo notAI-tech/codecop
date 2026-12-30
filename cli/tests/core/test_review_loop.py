@@ -46,7 +46,7 @@ def test_call_reports_internal_error(loop, monkeypatch, error):
 @pytest.mark.parametrize("command,deny", [
     ("gh pr create", True), ("git push && gh pr edit 2", True),
     ("gh pr view", False), ("echo 'gh pr create'", False), ("gh pr create --dry-run", False),
-    ("gh pr edit -R elsewhere", False), ("gh pr edit '", False)])
+    ("gh pr edit -R owner/fork 1 --body update", True), ("gh pr edit '", False)])
 def test_guard(loop, command, deny, monkeypatch, capsys):
     import io
     rt, _ = loop
@@ -161,11 +161,10 @@ def preview(rt):
     return b
 
 
-def looks(body):
-    """How many fresh AI reviewers the pull request counts, and the looks it names as not run, as a set."""
-    count = re.search(r"by (\d+) fresh AI reviewers?\b", body)
-    named = re.search(r"; not run: ([^;.(]+?)(?: \(|;|\.)", body)
-    return int(count[1]) if count else 0, set(named[1].split(", ")) if named else set()
+def looks(rt):
+    """Reviewer activity remains available in the review record."""
+    review, = (i.data for i in rt.store.current_items(rt.store.for_checkout(rt.root, "topic").id) if i.kind == "review")
+    return sum(status == "ran" for _, status in review.agents), {k for k, status in review.agents if status == "not run"}
 
 
 def kept(rt):
@@ -189,14 +188,14 @@ def test_three_calls(loop):
     (folder / "review.md").write_text(draft)
     (folder / "second-look.md").write_text(second)
     (folder / "proofs/out").write_text("result")
-    result = call(rt, "note", answers=dict.fromkeys(ids, NAMED), text="private",
-                  findings={"component": "x", "title": "retracted", "proof":"proofs/out", "state":"mistake"})
+    result = call(rt, "note", answers=dict.fromkeys(ids, NAMED), text="private", changes=[],
+                  findings={"component": "x", "title": "retracted", "proof":"proofs/out", "state":"mistake", "reason":"Reproduction used stale data"})
     assert "Still open" not in result
     rmtree(folder)
     body = preview(rt)
     assert draft not in body and draft in kept(rt)["review"] and second not in body and "Not checked" not in body
     assert "retracted" not in body and "private" not in body and "proof files" not in body
-    assert looks(body) == (1, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"})
+    assert looks(rt) == (1, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"})
     calls = rt.store.monitoring()
     assert [c["tool"] for c in calls] == ["review", "note", "preview_pr"]
     assert calls[-1]["open"] == 0 and calls[0]["words"] > 400
@@ -208,7 +207,7 @@ def test_replace_and_retest(loop):
     folder, ids = start(rt)
     assert start(rt) == (folder, ids)
     result = call(rt, "note", review="First draft", second_look="First opinion", answers={"D1":"SQL"},
-                  findings=[None, "obsolete"], not_checked={"what":"cache", "why":"offline"})
+                  findings=[None, {"title":"obsolete","state":"mistake","reason":"Removed at base"}], not_checked={"what":"cache", "why":"offline"})
     assert "findings[1]" in result and "offline" in result
     call(rt, "note", review="Revised draft", findings={"component": "x", "title": "Lost data", "where":"example.py:1", "proof":"missing.txt"})
     body = preview(rt)
@@ -231,7 +230,7 @@ def test_secret_and_skips(loop):
     # A possible credential is masked, never stored or sent, and the note goes through with its place named.
     assert "Masked possible credentials: text." in call(rt, "note", text="password=demovalue", review="discard")
     (folder / "review.md").write_text("Fine\npassword=demovalue")
-    result = call(rt, "note", findings={"title": "discard", "component": "x"}, answers={"D1": "Bearer demovalue2"})
+    result = call(rt, "note", findings={"title": "discard", "component": "x", "state":"mistake", "reason":"Only in test data"}, answers={"D1": "Bearer demovalue2"})
     assert "Masked possible credentials: answers, review.md line 2." in result and "demovalue" not in result
     rows = rt.store.items(rt.store.for_checkout(root, "topic").id)
     assert rows and not any("demovalue" in i.to_json() for i in rows) and "removed" in saved(rt)["review"]
@@ -253,7 +252,8 @@ def test_matching_fact_and_changed_hook(loop):
     call(rt, "note", facts={"subject":"widgets", "size":500, "who":"owner"}, review="draft")
     event = {"hook_event_name":"Stop"}
     (root / "example.py").write_text("changed")
-    assert not hooks.gate(rt, event).block
+    held = hooks.gate(rt, event)  # still unfinished after an edit: said once, with what to do about the edit
+    assert held.block and "changed since that review" in held.reason and not hooks.gate(rt, event).block
     _, ids = start(rt, 'db.execute("SELECT price FROM widgets")')
     assert "500" in ids["D1"][0] and "owner" in ids["D1"][0]
     assert hooks.gate(rt, event).block and not hooks.gate(rt, event).block
@@ -275,7 +275,7 @@ def test_mixed_fields_and_revised_folder(loop):
     call(rt, "note", answers={"R1":"checked"}, findings=[])
     rows = rt.store.current_items(rt.store.for_checkout(root, "topic").id)
     data = reports(rows)
-    assert data["answers"] == {"D1":"tested", "R1":"checked"} and not any(i.kind == "finding" for i in rows)
+    assert data["answers"] == {"D1":"tested", "R1":"checked"} and [i.data.title for i in rows if i.kind == "finding"] == ["test"]
     assert data["review"] == "Revised" and data["second_look"] == "Original opinion"
     assert data["screens"][0]["marks"][0]["box"] == [0,1,2,3]
     assert any(i.kind == "change" and i.data.after == "new" for i in rows)
@@ -319,17 +319,17 @@ def test_partial_note_and_explicit_files(loop):
     call(rt, "note", review="new.md", second_look_unavailable="offline")
     call(rt, "note", answers="D1: plan: scan")
     body = preview(rt)
-    assert "stale" not in body and all(s in body for s in ("new.md", "offline")) and "plan: scan" in kept(rt)["stored_data"]
+    assert "stale" not in body and "new.md" in body and saved(rt)["second_look_unavailable"] == "offline" and "plan: scan" in kept(rt)["stored_data"]
     other = folder / "draft.log"
     other.write_text("custom")
     (folder / "second-look.md").write_text("  ")
     assert "Skipped" in call(rt, "note", review_file=str(other), second_look_file=str(folder / "second-look.md"))
-    assert "offline" in preview(rt) and "custom" in preview(rt)
+    assert saved(rt)["second_look_unavailable"] == "offline" and "custom" in preview(rt)
     (folder / "second-look.md").write_text("rechecked")
     call(rt, "note")
     body = preview(rt)
     assert "offline" not in body and "rechecked" not in body
-    assert saved(rt)["second_look"] == "rechecked" and looks(body)[0] == 1
+    assert saved(rt)["second_look"] == "rechecked" and looks(rt)[0] == 1
 
 
 def test_recover_folder(loop, monkeypatch):
@@ -413,7 +413,7 @@ def test_screen_links(loop):
     assert len(first["marks"]) == 2 and not blank["marks"]
     body = preview(rt)
     assert "Before: Pending" in body and "Saved" in body
-    assert "Screens: 2 screenshots, 2 marked elements" in body and "/memory" not in body
+    assert "marked elements" not in body and "/memory" not in body
     call(rt, "note", screens=dict(path="view.png", shows="x", component="x", marks=[dict(mark, change="C1")]))
     assert screens()[0]["marks"] == first["marks"][:1]
     result = call(rt, "note", changes=dict(change, after="Blocked"))
@@ -490,7 +490,7 @@ def test_fresh_reports(loop):
     assert reports(rows)["screens"][0]["marks"][0]["change"] == next(
         i.id for i in rows if i.kind == "change" and i.data.after == "Some")
     body = preview(rt)
-    assert looks(body) == (7, set())
+    assert looks(rt) == (7, set())
     assert body.index("Now: Five") < body.index("Now: Some")
     assert all(x not in body for x in ("Check receipts", "Verified", "nothing would break", "only a helper", "or no usable answer"))
     assert saved(rt)["missing"] == "Check receipts\nAnd exports" and saved(rt)["second_look"] == "Verified"
@@ -516,19 +516,19 @@ def test_screen_evidence_is_owed_across_notes(loop, screenshot):
         review, = (i for i in rt.store.current_items(run.id) if i.kind == "review")
         return sync.record(rt.store, review, {}, {})["round"]
 
-    _, failed = surface.call("note", dict(args, review="Cart", second_look="Points:\n- none\n", answers=dict.fromkeys(ids, NAMED)))
+    _, failed = surface.call("note", dict(args, review="Cart", changes=[], second_look="Points:\n- none\n", answers=dict.fromkeys(ids, NAMED)))
     assert failed and any("example.py" in line for line in record()["still_open"])
     assert surface.call("note", dict(args, not_checked={"what": "Screenshot storage", "why": "offline"}))[1]
-    assert surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
+    assert not surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
     assert surface.call("note", dict(args, not_checked=[{"what": "Screens"}]))[1]
     if screenshot:
         (folder / "proofs/cart.png").write_bytes(PNG)
-        proof = dict(screens=dict(path="proofs/cart.png", component="Cart", shows="Empty cart"))
+        proof = dict(not_checked=[], screens=dict(path="proofs/cart.png", component="Cart", shows="Empty cart", marks=[dict(box=[0,0,1,1], where="example.py:1", says="Cart")]))
     else:
         proof = dict(not_checked=dict(what="sCrEeNs", why="no_tool"))
     reply, failed = surface.call("note", args | proof)
     assert not failed, reply
-    assert len(record()["still_open"]) == int(screenshot)
+    assert len(record()["still_open"]) == 1
     assert not surface.call("preview_pr", dict(args, base="main", title="Cart"))[1]
     if screenshot:
         (folder / "screen-look.md").write_text("Points:\n- none\n")
@@ -567,18 +567,18 @@ def test_screens_look(loop):
     call(rt, "note", review="Draft", second_look="Checked")
     body = preview(rt)
     assert "Screens, as a user sees them" not in body and "Screens:" not in body
-    assert looks(body)[1] == {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look"} - {"second look"}
+    assert looks(rt)[1] == {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look"} - {"second look"}
     (folder / "proofs" / "pending.png").write_bytes(PNG)
     call(rt, "note", screens=dict(path="proofs/pending.png", component="x", shows="Saving"))
     body = preview(rt)
-    assert looks(body)[1] == {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look", "screens look"} - {"second look"}
+    assert looks(rt)[1] == {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look", "screens look"} - {"second look"}
     (folder / "screen-look.md").write_text("pending.png: Save stays enabled\nnothing else")
     assert "Stored screen_look." in call(rt, "note")
     run = rt.store.for_checkout(root, "topic")
     assert reports(rt.store.current_items(run.id))["screen_look"].startswith("pending.png")
     body = preview(rt)
-    assert looks(body) == (2, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"}) and "Save stays enabled" not in body
-    assert "Screens: 1 screenshot" in body and "Screens, as a user sees them" not in body
+    assert looks(rt) == (2, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"}) and "Save stays enabled" not in body
+    assert "Screens, as a user sees them" not in body and "Screens:" not in body
 
 
 
@@ -593,7 +593,7 @@ def test_a_problem_from_the_screens_look_keeps_which_question(loop):
     start(rt, "x = 2")
     call(rt, "note", review="Round two", findings={"component": "x", "title": "Count matches the list", "state": "fixed", "from": "F1"})
     run = rt.store.for_checkout(root, "topic")
-    finding, = [i.data for i in rt.store.current_items(run.id) if i.kind == "finding"]
+    finding, = [i.data for i in rt.store.current_items(run.id) if i.kind == "finding" and i.data.state == "fixed"]
     assert (finding.title, finding.screen) == ("Count matches the list", "contradiction")
 
 def test_partial_fresh_reports(loop):
@@ -603,8 +603,8 @@ def test_partial_fresh_reports(loop):
     result = call(rt, "note", review="Saved", second_look_unavailable="offline")
     assert "Skipped rules.json" in result
     body = preview(rt)
-    assert "Saved" in body and "offline" in body and "second look not run" in body.lower()
-    assert looks(body) == (0, {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look"})
+    assert "Saved" in body and "offline" not in body and "second look not run" in body.lower()
+    assert looks(rt) == (0, {"second look", "missing anywhere else", "business rules", "break look", "security look", "decisions look"})
     (folder / "rules.json").write_text("[]")
     call(rt, "note", review="Again")
     assert "What changes for users" not in preview(rt)
@@ -612,7 +612,7 @@ def test_partial_fresh_reports(loop):
     call(rt, "note")
     body = preview(rt)
     assert "nothing missing" not in body and "second look not run" in body.lower()
-    assert looks(body)[0] == 2
+    assert looks(rt)[0] == 2
 
 
 def test_unavailable_first_agents_keep_second_look(loop):
@@ -623,7 +623,7 @@ def test_unavailable_first_agents_keep_second_look(loop):
     call(rt, "note", second_look_unavailable="capacity")
     body = preview(rt)
     assert "Checked independently" not in body and saved(rt)["second_look_unavailable"] == "capacity"  # kept in the record
-    assert looks(body) == (1, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"})
+    assert looks(rt) == (1, {"missing anywhere else", "business rules", "break look", "security look", "decisions look"})
     assert "Second look not run" not in body
 
 
@@ -675,10 +675,11 @@ def test_fresh_agents_save_their_own_answers(loop):
     assert saved(rt)["breaks"] == answers["breaks.md"]
 
 
-def test_stop_does_not_wait_for_a_second_look_the_note_said_was_unavailable(loop):
+def test_stop_reminds_once_after_a_free_text_excuse(loop):
     rt, root = loop
     start(rt)
-    call(rt, "note", review="Draft", second_look_unavailable="No second agent can be started here.")
+    call(rt, "note", review="Draft", second_look_unavailable="I checked it myself.", changes=[])
+    assert hooks.gate(rt, {"hook_event_name": "Stop"}).block
     assert not hooks.gate(rt, {"hook_event_name": "Stop"}).block
 
 
@@ -689,8 +690,7 @@ def test_stop_waits_for_fresh_agents(loop, monkeypatch, capsys):
     (folder / "review.md").write_text("Draft")
     (folder / "missing.md").write_text("nothing missing")
     decision = hooks.gate(rt, {"hook_event_name": "Stop"})
-    assert decision.block and "rules.json, breaks.md, security.md, second-look.md" in decision.reason and "missing.md" not in decision.reason
-    assert "wait for them to finish, then go on with step 3" in decision.reason
+    assert decision.block and "second-look.md" in decision.reason and "missing.md" not in decision.reason
     assert not hooks.gate(rt, {"hook_event_name": "Stop"}).block
     for extra, check in (({"turn_id": "t"}, lambda out: out["decision"] == "block" and "screen-look.md" in out["reason"]),
                          ({}, lambda out: "screen-look.md" in out["hookSpecificOutput"]["additionalContext"])):
@@ -824,7 +824,7 @@ def test_fresh_points(loop):
     (folder / "breaks.md").write_text("Points:\n- api.py:4 parses the upload on the event loop, stalls at 20 MB\n")
     (folder / "screen-look.md").write_text("Points: below\n1. Count wrong\n**Points:**\n- Count beside empty list (a.png)\n"
                                            "not a point\n- Deep paging then search: not captured\n")
-    result = call(rt, "note", answers={"V1": "no change needed, count matches", "V3": "no such point", "S1": "none"})
+    result = call(rt, "note", changes=[], answers={"V1": "no change needed, count matches", "V3": "no such point", "S1": "none"})
     assert "answers[2] (unknown id)" in result and "answers[3] (unknown id)" in result
     open_part = result.split("Still open\n")[1]
     assert "- M1 (missing anywhere else): missing.md ends without a Points: list" in open_part
@@ -833,7 +833,7 @@ def test_fresh_points(loop):
     body, gaps = preview(rt), kept(rt)["not_checked"]
     assert "V2 (screens look): Deep paging then search: not captured" in gaps and "M1 (missing anywhere else)" in gaps
     assert "B1 (break look): api.py:4 parses the upload on the event loop" in gaps
-    assert looks(body)[0] == 3 and "reviewer point" in body
+    assert looks(rt)[0] == 3 and "reviewer point" in body
     assert "Still open" not in call(rt, "note", answers=["M1: no change needed, nothing missing", "V2: no change needed, new proof deep.png, list shows",
                                                          "B1: no change needed, timed a 20 MB upload: 9 ms blocked"])
     body, answered = preview(rt), kept(rt)["points"]
@@ -854,11 +854,7 @@ def test_decisions_without_recorded_messages(loop):
     assert not (folder / "messages.md").exists() and (folder / "decisions-brief.md").is_file()
     call(rt, "note", review="Draft", decisions={"decision": "Use the existing table", "state": "followed", "where": "example.py:1"})
     body = preview(rt)
-    # Nothing recorded and nothing added: the decisions look had none of the developer's words, so no count and no judge.
-    assert "Use the existing table" not in body and "developer's requests (on the author's word)" in body
-    # The author adds the request from its own conversation: now there is something to count.
-    (folder / "messages.md").write_text("## From my conversation, not recorded by CodeCop\n\nUse the existing table.\n")
-    assert "developer's 1 request " in preview(rt)
+    assert "Use the existing table" not in body and saved(rt)["decisions"][0]["state"] == "followed"
     # The first assumption to confirm stands in the open; the others are folded, with their count.
     call(rt, "note", assumptions=[{"assumption": f"Choice {n}", "where": "example.py:1"} for n in range(1, 8)])
     shown, _, folded = preview(rt).partition("<details>")
@@ -886,7 +882,7 @@ def test_the_task_typed_before_the_branch_reaches_the_decisions_look(loop):
 
 def test_decisions_look_switched_off(loop):
     """Switched off: no decisions look in the hand-out, no messages handed out, the stop hook does not wait
-    for it, the round says off and the pull request says it is switched off."""
+    for it, and the review record keeps its status."""
     from codecop_core import contracts as c
     rt, root = loop
     hooks.record({"session_id": "s1", "cwd": str(root), "prompt": "Keep the old table"})
@@ -907,7 +903,7 @@ def test_decisions_look_switched_off(loop):
     review, = [i for i in rt.store.current_items(rt.store.for_checkout(root, "topic").id) if i.kind == "review"]
     assert dict(review.data.agents)["decisions look"] == "off"
     body = preview(rt)
-    assert "decisions look" in body.partition("switched off")[2] and "not recorded" not in body
+    assert "Old table kept" not in body and "not recorded" not in body
 
 
 def test_check_on_request_without_a_change(loop):
@@ -966,7 +962,7 @@ def test_finding_detail_and_test_runs_left_open(loop):
     assert len(open_now()) == baseline
     call(rt, "note", steps=failing)
     # Unrelated older problems and an unrelated not-tested entry do not account for the failure.
-    call(rt, "note", findings=[{"component": "x", "title": "Old export is slow", "state": "pre_existing"}, {"component": "x", "title": "Old typo", "state": "pre_existing"}],
+    call(rt, "note", findings=[{"component": "x", "title": "Old export is slow", "state": "pre_existing", "reason": "Same timing on main"}, {"component": "x", "title": "Old typo", "state": "pre_existing", "reason": "Also present on main"}],
          not_checked={"what": "Not tested in a browser", "why": "no_ui"})
     assert len(open_now()) == baseline + 1
     call(rt, "note", steps=failing | {"error": ""})  # a run that names no failing test cannot be accounted for
@@ -1016,40 +1012,22 @@ def test_a_look_the_author_skipped_is_recorded_with_its_reason(loop):
     agents = dict(review.data.agents)
     assert (agents["security look"], agents["decisions look"], agents["break look"]) == ("skipped", "skipped", "ran")
     body = preview(rt)
-    assert not {"security look", "decisions look"} & looks(body)[1] and "no route or input touched" in body
+    assert not {"security look", "decisions look"} & looks(rt)[1] and saved(rt)["skipped"]["security"] == "no route or input touched"
 
 
-def test_a_later_round_may_skip_the_second_look_and_round_one_may_not(loop):
-    """Round 1 keeps the second look: skipping it stores nothing. A later round may skip it with why: the Stop hook
-    does not wait for it, the round records it as skipped, the pull request text does not call it not run, and the
-    round after decides again."""
+def test_changed_code_needs_another_independent_review(loop):
     rt, root = loop
-    folder, ids = start(rt)
-    reply, failed = surface.call("note", {"checkout": str(root), "skipped": {"second_look": "small"}})
-    assert failed and "first round" in reply and "skipped" not in saved(rt)
-    (folder / "review.md").write_text("Draft")
-    call(rt, "note", review="Draft", second_look="Points:\n- none\n", answers=dict.fromkeys(ids, NAMED))
-    (root / "example.py").write_text('db.execute("SELECT id FROM widgets")\nre.compile(value)  # a comment\n')
-    handout = call(rt, "review", base="HEAD")
-    assert "second_look" in handout
-    later = Path(rt.store.handout(rt.store.for_checkout(root, "topic").id)["folder"])
-    (later / "review.md").write_text("Draft")
-    for name in ("missing.md", "breaks.md", "security.md", "decisions-look.md"):
-        (later / name).write_text("Points:\n- none\n")
-    (later / "rules.json").write_text("[]")
-    decision = hooks.gate(rt, {"hook_event_name": "Stop"})
-    assert decision.block and "second-look.md" in decision.reason, decision.reason
-    call(rt, "note", skipped={"second_look": "a comment edited, no behaviour changed"})
-    decision = hooks.gate(rt, {"hook_event_name": "Stop"})
-    assert not decision.block or "second" not in decision.reason, decision.reason
-    call(rt, "note", review="Draft", answers=dict.fromkeys(ids, NAMED))
-    review, = [i for i in rt.store.current_items(rt.store.for_checkout(root, "topic").id) if i.kind == "review"]
-    assert dict(review.data.agents)["second look"] == "skipped"
-    body = preview(rt)
-    assert "second look" not in looks(body)[1] and "no behaviour changed" in body and "Second look not run" not in body
-    (root / "example.py").write_text('db.execute("SELECT id FROM widgets")\nre.compile(value)  # comment two\n')
-    call(rt, "review", base="HEAD")
-    assert "second_look" not in (saved(rt).get("skipped") or {})
+    _, ids = start(rt)
+    for version in range(2):
+        _, failed = surface.call("note", {"checkout": str(root), "skipped": {"second_look": "small"}})
+        assert failed and "second_look" not in saved(rt).get("skipped", {})
+        call(rt, "note", review="Draft", changes=[], answers=dict.fromkeys(ids, NAMED))
+        assert hooks.gate(rt, {"hook_event_name": "Stop"}).block
+        call(rt, "note", second_look="Points:\n- none")
+        if not version:
+            (root / "example.py").write_text('db.execute("SELECT id FROM widgets")\nre.compile(value)\n# fixed\n')
+            call(rt, "review", base="HEAD")
+            assert "second_look" not in saved(rt)
 
 
 def test_the_second_look_brief_carries_the_looks_the_author_skipped(loop):
@@ -1125,7 +1103,7 @@ def test_security_answer_clears_a_single_decline(loop, monkeypatch):
     rt, _ = loop
     monkeypatch.setattr(notes, "CLIENT", "reader 1")
     start(rt)
-    call(rt, "note", skipped={"security": "declined"})
+    call(rt, "note", skipped={"security": "declined: outside reviewer permissions"})
     assert rt.store.checks().agents == ("reader=1",)
     folder, _ = start(rt, "value = 2\n")
     (folder / "security.md").write_text("Points:\n- none\n")
@@ -1198,7 +1176,7 @@ def test_comments_among_added_lines(loop):
     call(rt, "note", answers={"T1": answer})
     assert saved(rt)["answers"]["T1"] == answer
     body = preview(rt)
-    assert "1 risky place " in body and "Could be smaller</b> · 1" in body and answer in body and "T1" not in body
+    assert answer not in body and "T1" not in body
     rt.store.save_checks(c.Checks(("checklist",)))
     (root / "said.py").write_text("# why\n" * 12)
     assert "Could be smaller" not in call(rt, "review", base="HEAD")
@@ -1371,3 +1349,151 @@ def test_load_expectations_follow_the_file(loop):
     assert [(r["subject"], r["value"], r["mark"]) for r in rows] == [
         ("fetchOrders", "about 300 ms", "Verified"), ("archive", "5 GB", "Estimated"), ("exportOrders", "90 MB", "Estimated")]
 
+
+
+def test_guard_ready_requires_current_review(loop):
+    rt, root = loop
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    _, ids = start(rt)
+    assert hooks.gate(rt, event).block
+    call(rt, "note", review="Checked widgets", second_look="Points:\n- none", changes=[],
+         answers=dict.fromkeys(ids, NAMED))
+    assert not hooks.gate(rt, event).block
+    (root / "example.py").write_text("changed")
+    assert hooks.gate(rt, event).block
+
+
+def test_reviewer_verification_needs_observation_and_current_proof(loop):
+    import os
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    second = ("Points:\n- Escape closes both layers | Verify: dismiss, wait for exit and interact with panel"
+              " | Suggest: stop propagation\n- Consider renaming the panel")
+    _, failed = surface.call("note", dict(checkout=str(root), review="Dialog", second_look=second, changes=[],
+                                          answers={"S1": "no change needed, tried in browser",
+                                                   "S2": "no change needed, follows existing terminology"}))
+    assert failed and hooks.gate(rt, event).block
+    assert "S1" in kept(rt)["not_checked"] and "S2" not in kept(rt)["not_checked"]
+    finding = {"from": "S1", "title": "Escape closes the panel", "component": "Application panel",
+               "state": "mistake", "reason": "The dialog handles Escape first", "proof": "proofs/escape.log"}
+    observed = finding | {"detail": "After exit the dialog was gone and clicking Edit opened the panel form"}
+    path = folder / finding["proof"]
+    for content in (None, "", "last build"):
+        if content is not None:
+            path.write_text(content)
+        if content:
+            os.utime(path, (1, 1))
+        call(rt, "note", findings=[observed])
+        assert hooks.gate(rt, event).block
+    path.write_text("PASS dialog hidden after exit, Edit opened form")
+    call(rt, "note", findings=[finding])
+    assert hooks.gate(rt, event).block
+    call(rt, "note", findings=[observed])
+    assert not hooks.gate(rt, event).block
+    assert "S1" not in kept(rt).get("not_checked", "")
+    assert "escape.log" not in preview(rt)
+    unused = folder / "proofs/unused.log"
+    unused.write_text("PASS old test")
+    (folder / "second-look.md").write_text("Points:\n- Different issue | Verify: save a second application")
+    call(rt, "note", review="Dialog and application form")
+    assert hooks.gate(rt, event).block
+    replacement = observed | {"title": "Cannot save", "detail": "The second application was saved"}
+    call(rt, "note", findings=[replacement])
+    assert hooks.gate(rt, event).block
+    call(rt, "note", findings=[replacement | {"proof": "proofs/unused.log"}])
+    assert hooks.gate(rt, event).block
+    path.write_text("PASS two applications saved")
+    call(rt, "note", findings=[replacement])
+    path.unlink()
+    assert not hooks.gate(rt, event).block
+
+
+def test_specialist_verification_can_remain_open_but_not_silently_pass(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    (folder / "breaks.md").write_text("Points:\n- Duplicate order | Verify: retry should create only one order")
+    call(rt, "note", review="Checkout", changes=[], second_look="Points:\n- none",
+         answers={"B1": "not checked, staging offline"})
+    assert hooks.gate(rt, event).block
+    issue = {"title": "Duplicate order", "component": "Checkout", "impact": "wrong_result", "from": "B1"}
+    call(rt, "note", findings=[issue | dict(state="open", blocker=True, reason="Staging is offline")])
+    assert hooks.gate(rt, event).block
+    fixed = issue | dict(state="fixed", detail="Two submits created one order", proof="proofs/retry.txt")
+    call(rt, "note", findings=[fixed])
+    assert hooks.gate(rt, event).block
+    (folder / "proofs/retry.txt").write_text("PASS count = 1 after two submits")
+    call(rt, "note", findings=[fixed])
+    assert not hooks.gate(rt, event).block
+
+
+def test_verification_does_not_inherit_base_evidence(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    issue = {"title": "Old filter resets", "component": "Search", "state": "pre_existing",
+             "detail": "The filter reset on the base branch too"}
+    (folder / "proofs/base.log").write_text("Filter reset")
+    call(rt, "note", review="Search", changes=[], second_look="Points:\n- none",
+         findings=[issue | {"proof": "proofs/base.log"}])
+    folder, _ = start(rt, "x = 2")
+    issue["from"] = "F1 S1"
+    call(rt, "note", review="Search", changes=[], findings=[issue],
+         second_look="Points:\n- Filter resets | Verify: repeat search on base with two results")
+    assert hooks.gate(rt, event).block
+    (folder / "proofs/base.log").write_text("Base with two results: filter reset")
+    call(rt, "note", findings=[issue | {"proof": "proofs/base.log"}])
+    assert not hooks.gate(rt, event).block
+
+
+def test_ui_dismissal_needs_matching_settled_observations(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    second = "Points:\n- Both close | Verify: press Escape and wait for exit | UI: dialog=hidden panel=visible"
+    call(rt, "note", review="Dialog", changes=[], second_look=second)
+    finding = {"from": "S1", "component": "Application panel", "title": "Both layers close", "state": "mistake",
+               "detail": "Dialog closed but panel remained visible", "reason": "Panel stayed open after exit",
+               "proof": ["proofs/escape.json", "proofs/pass.log"]}
+    (folder / "proofs/pass.log").write_text("PASS")
+    panel = dict(role="complementary", box=[1, 2, 300, 400])
+    dialog = dict(role="dialog", box=[10, 30, 200, 90])
+    closed = dict(dialog=None, panel=panel)
+    good = dict(point="S1", before=dict(dialog=dialog, panel=panel), after=closed, confirmed=closed, elapsedMs=505)
+    proof = folder / "proofs/escape.json"
+    for bad in ["PASS", good | {"point": "V1"}, good | {"elapsedMs": 5}, good | {"before": closed},
+                good | {"confirmed": dict(panel=None, dialog=None)}, good | {"after": dict(panel=panel)},
+                good | {"confirmed": closed | {"panel": panel | {"role": "button"}}},
+                good | {"confirmed": closed | {"panel": panel | {"box": [0, 0, 0, 0]}}}]:
+        proof.write_text(json.dumps(bad))
+        call(rt, "note", findings=[finding])
+        assert hooks.gate(rt, event).block
+        assert "Both layers close" not in preview(rt).partition("<details>")[2]
+    proof.write_text(json.dumps(good))
+    call(rt, "note", findings=[finding])
+    assert not hooks.gate(rt, event).block
+    assert "Both layers close" in preview(rt).partition("<details>")[2]
+    assert "escape.json" not in preview(rt)
+
+
+def test_ui_only_request_distinguishes_appearance_from_already_visible(loop):
+    rt, root = loop
+    folder, _ = start(rt, "x = 1")
+    event = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "gh pr ready"})
+    call(rt, "note", review="Dialog", changes=[], second_look="Points:\n- Edit does nothing | UI: dialog=appears",
+         answers={"S1": "no change needed, the editor opened"})
+    assert hooks.gate(rt, event).block
+    finding = {"from": "S1", "title": "Edit does nothing", "state": "mistake", "component": "Editor",
+               "detail": "The dialog appeared after clicking Edit", "proof": "proofs/visible.json"}
+    shown = {"dialog": dict(role="dialog", box=[20, 40, 200, 100])}
+    data = dict(point="S1", before=shown, after=shown, confirmed=shown, elapsedMs=510)
+    (folder / finding["proof"]).write_text(json.dumps(data))
+    call(rt, "note", findings=[finding])
+    assert hooks.gate(rt, event).block
+    new = "proofs/appears.json"
+    (folder / new).write_text(json.dumps(data | {"before": {"dialog": None}}))
+    call(rt, "note", findings=[finding | {"proof": [new, finding["proof"]]}])
+    assert hooks.gate(rt, event).block
+    call(rt, "note", findings=[finding | {"proof": new}])
+    assert not hooks.gate(rt, event).block

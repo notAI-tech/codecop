@@ -47,8 +47,7 @@ def test_codex_marketplace_ships_the_shared_skill_and_server():
     servers = json.loads((PLUGIN / manifest["mcpServers"]).read_text())["mcpServers"]
     assert list(servers) == ["codecop"]
     assert servers["codecop"]["tools"] == {
-        **{name: {"approval_mode": "approve"} for name in ("context", "search", "review", "preview_pr", "note")},
-        "publish_pr": {"approval_mode": "prompt"},
+        name: {"approval_mode": "approve"} for name in ("context", "search", "review", "preview_pr", "note", "publish_pr")
     }
 
 
@@ -197,19 +196,41 @@ def test_default_tool_guidance_matches_mcp():
     assert set(TOOLS) == {"review", "note", "context", "search", "preview_pr", "publish_pr"}
     for tool in TOOLS:
         assert f"`{tool}`" in skill.decode()
-    assert b"Never fork" in skill and b"explicit developer approval" in skill
+    assert b"Never fork" in skill
 
 
 def test_plugin_registers_its_hooks():
     import tomllib
 
     hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
-    assert set(hooks) == {"PreToolUse", "Stop", "UserPromptSubmit"}
-    for event, arg in (("PreToolUse", "pr-guard"), ("Stop", "stop"), ("UserPromptSubmit", "record")):
+    assert set(hooks) == {"PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"}
+    for event, arg in (("SessionStart", "setup"), ("PreToolUse", "pr-guard"), ("Stop", "stop"), ("UserPromptSubmit", "record")):
         assert hooks[event][0]["hooks"][0]["command"].endswith(f'guard.sh" {arg}')
     assert "hooks" not in _manifest()
     assert "codecop-activity" not in tomllib.loads((ROOT / "cli/pyproject.toml").read_text())["project"]["scripts"]
     assert "codecop-activity" not in (PLUGIN / "README.md").read_text()
+
+
+def test_a_new_session_offers_the_setup_and_downloads_nothing(tmp_path):
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/bin:/usr/bin", "CODECOP_PLUGIN_UPDATE": "1"}
+    for tool in ("uvx", "pipx", "curl"):
+        _tool(tmp_path / tool, 'touch "$HOME/unexpected"')
+    def start():
+        return subprocess.run(["sh", _plugin_copy(tmp_path), "setup"], input="{}", text=True, capture_output=True,
+                              check=True, env=env).stdout
+    answer = json.loads(start())
+    assert answer["systemMessage"] and answer["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "ask the developer" in answer["hookSpecificOutput"]["additionalContext"]
+    assert not (tmp_path / "unexpected").exists() and not (tmp_path / ".codecop").exists()
+    # An installed program supplies routing context without a setup prompt.
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    for body in ("echo 1.0", "exit 1"):
+        _tool(tmp_path / ".local/bin/codecop", body)
+        if body == "exit 1":
+            assert start() == ""
+        else:
+            installed = json.loads(start())
+            assert "systemMessage" not in installed and installed["hookSpecificOutput"]["additionalContext"]
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -256,11 +277,10 @@ def test_skill_examples_through_note(tmp_path, monkeypatch):
     store = home.open(repo).store
     from codecop_core.review import reports
     saved = reports(store.current_items(store.for_checkout(repo, "topic").id))
-    # A plain not-checked line is stored as an entry without a reason tag.
     # A place's answer keeps its text with the answers and its part and name beside them.
     assert saved == {"answers": {k: v["answer"] for k, v in args["answers"].items()},
                      "named": {k: {"part": v["part"], "name": v["name"]} for k, v in args["answers"].items()},
-                     "not_checked": [{"what": line, "why": "", "detail": ""} for line in args["not_checked"]]}
+                     "not_checked": args["not_checked"]}
 
 
 def test_bootstrap_probe_works_from_checkout(tmp_path):

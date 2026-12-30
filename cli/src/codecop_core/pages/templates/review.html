@@ -39,10 +39,10 @@
 
 {% set st = d.status %}
 {% set lead = d.lead %}
-<p class="headline rv-lede"><span class="status st-{{ st.key }}">{{ st.label }}{{ ':' if lead }}</span> {% if lead %}<a class="plain-link" href="#{{ lead.anchor }}"{% if lead.anchor == 'tests' %} data-flash="tests"{% endif %}>{{ lead.text }}</a>. {% endif %}{{ d.headline }}{% if st.key == 'clear' and d.failed %} <a class="plain-link" href="#tests" data-flash="tests">{{ d.failed }}</a>{% endif %}{% if d.older %} <a class="plain-link" href="#fold-pre_existing" data-flash="fold-pre_existing">{{ d.older[0] }}</a> {{ d.older[1] }}{% endif %}</p>
+<p class="headline rv-lede"><span class="status st-{{ st.key }}">{{ st.label }}{{ ':' if lead }}</span> {% if lead %}<a class="plain-link" href="{{ clear if lead.anchor.startswith('f-') }}#{{ lead.anchor }}"{% if lead.anchor == 'tests' %} data-flash="tests"{% endif %}>{{ lead.text }}</a>. {% endif %}{{ d.headline }}{% if st.key == 'clear' and d.failed %} <a class="plain-link" href="#tests" data-flash="tests">{{ d.failed }}</a>{% endif %}{% if d.older %} <a class="plain-link" href="#fold-pre_existing" data-flash="fold-pre_existing">{{ d.older[0] }}</a> {{ d.older[1] }}{% endif %}</p>
 {% if rev.pr and d.pr_url %}<p class="act-line"><a class="btn" href="{{ d.pr_url }}" target="_blank" rel="noopener">{{ v.ACT_REVIEW[0] }}</a> <span class="muted">{{ v.ACT_REVIEW[1].get(rev.pr_state, v.ACT_REVIEW[1]['']) }}</span></p>{% endif %}
 {% set rest = st.reasons[1:] if lead else st.reasons %}
-{% if rest %}<ul class="alert rv-alert" role="status">{% for short, long, anchor in rest %}<li><a href="#{{ anchor }}">{{ long }}</a></li>{% endfor %}</ul>{% endif %}
+{% if rest %}<ul class="alert rv-alert" role="status">{% for short, long, anchor in rest %}<li><a href="{{ clear if anchor.startswith('f-') }}#{{ anchor }}">{{ long }}</a></li>{% endfor %}</ul>{% endif %}
 
 <div class="chart-row">
   {{ vz.lanes(d.lanes, (d.lane_found ~ (' · ' ~ d.no_evidence ~ ' fixed without evidence' if d.no_evidence else '')), (s.pre_existing, '#fold-pre_existing', 'fold-pre_existing', d.all_findings|selectattr('state', 'equalto', 'pre_existing')|selectattr('serious')|list|length), rev.rounds|length) }}
@@ -72,18 +72,17 @@
   </div>
   {% endif %}
   <div class="frows" role="list">
-  <div class="frow-head" aria-hidden="true"><span>Problem</span><span>Review rounds</span><span>Found by</span><span>Impact</span><span>State</span><span>Evidence</span></div>
+  <div class="frow-head" aria-hidden="true"><span>Problem</span><span>Found by</span><span>Impact</span><span>State</span></div>
   {% macro finding(f, files_base) %}
-  <details class="frow{{ ' serious' if f.serious and f.state == 'open' }} st-{{ f.state if f.state in v.STATES else 'none' }}" id="f-{{ f.n }}" role="listitem">
+  <details class="frow{{ ' blocker' if f.blocker }} st-{{ f.state if f.state in v.STATES else 'none' }}" id="f-{{ f.n }}" role="listitem">
     <summary>
-      <span class="fr-what"><span class="fr-title">{{ f.title }}</span>{% if f.place %}<span class="fr-where">{{ (f.place.text|e)|replace('/', '/<wbr>'|safe) }}</span>{% endif %}</span>
-      <span class="fr-rounds">{% if f.in_rounds %}{% set fr = f.in_rounds.split(' · ') %}{{ fr[0] }}{% if fr|length > 1 %} · {% if fr[1] == 'still open' %}<b class="o">{{ fr[1] }}</b>{% else %}{{ fr[1] }}{% endif %}{% endif %}{% endif %}</span>
+      <span class="fr-what"><span class="fr-title">{{ f.title }}</span>{% if f.reason %}<span class="small">{{ f.reason }}</span>{% endif %}{% if f.place %}<span class="fr-where">{{ (f.place.text|e)|replace('/', '/<wbr>'|safe) }}</span>{% endif %}</span>
       <span class="fr-by">{% if f.found.group %}{{ f.found.label[:1]|upper }}{{ f.found.label[1:] }}{% else %}<span class="muted">Not recorded</span>{% endif %}</span>
       <span class="fr-imp">{{ m.impact(f.impact) }}</span>
-      <span class="fr-state">{{ m.state(f.state, v, f.existing) }}</span>
-      <span class="fr-ev">{% if f.proof %}<span class="ev-name">{{ f.proof[0].name }}</span>{% if f.proof|length > 1 %} <span class="muted">+{{ f.proof|length - 1 }}</span>{% endif %}{% elif f.state == 'fixed' %}<span class="muted">none</span>{% endif %}</span>
+      <span class="fr-state">{{ m.state(f, v) }}{% if f.state == 'fixed' and not f.proof %}<span class="muted small">No evidence</span>{% endif %}</span>
     </summary>
     <dl class="fnd-facts">
+      {% if f.in_rounds %}<div><dt>Review rounds</dt><dd><span class="fr-rounds">{{ f.in_rounds }}</span></dd></div>{% endif %}
       {% if f.detail_parts %}<div><dt>Detail</dt><dd class="fnd-detail">{{ txt(f.detail_parts) }}</dd></div>{% endif %}
       <div><dt>Problem</dt><dd><span class="mono">F{{ f.n }}</span>{% if f.trail|length > 1 or rev.rounds|length > 1 %} · {% for st, said in f.trail %}<span class="step st-{{ st if st in v.STATES else 'none' }}">{{ said }}</span>{{ ' · ' if not loop.last }}{% endfor %}{% endif %}{% if f.component %} · <span class="chip outline comp" title="The part of the product">{{ f.component }}</span>{% endif %}</dd></div>
       <div><dt>Found by</dt><dd>{% if f.found.group %}{{ f.found.label[:1]|upper }}{{ f.found.label[1:] }}{% if f.found.plain %}: {{ f.found.plain|join('; ') }}{% endif %}{% else %}Not recorded: the record does not say who found it{% endif %}</dd></div>
@@ -130,9 +129,8 @@
 </section>
 {% endif %}
 
-<section class="panel covered" id="covered">
-  {{ ui.head('What CodeCop had checked') }}
-  {% if d.setting_changes %}
+{% if d.setting_changes %}
+<section class="panel">
   <div class="chk">
     <h3>Settings this change adds or changes</h3>
     <ul>{% for x in d.setting_changes %}
@@ -143,31 +141,11 @@
         {% else %}removed{% endif %} · {{ pl(x.at) }}</li>
     {% endfor %}</ul>
   </div>
-  {% endif %}
-  <div class="chk" id="spots">
-    <h3>Risky spots{% if cv.has_places %} <span class="hint">{{ cv.proof }} of {{ cv.places }} with evidence</span>{% endif %} {{ ui.help(v.HELP.spots) }}</h3>
-    {% if d.spots %}
-    {% macro spot(x) %}<li{% if x.id %} id="place-{{ x.id }}"{% endif %} class="spot sp-{{ x.state }}"><span class="sp-kind">{{ x.kind }}{% if x.name %} <code>{{ x.name }}</code>{% endif %}</span><span class="sp-at">{% if x.kind == "deployment" %}{{ x.line }}{% else %}{{ pl(x.at) }}{% endif %}</span><span class="sp-how">{% if x.state == 'checked' %}<span class="sp-word">evidence:</span> {% for b in x.evidence %}{% if b.get('sha') %}<a class="file" href="{{ base }}/files/{{ b.sha }}" data-proof="{{ b.kind }}" data-name="{{ b.full }}">{{ b.name }}</a>{% else %}<span class="file">{{ b.name }}</span>{% endif %}{{ ', ' if not loop.last }}{% else %}evidence named in the answer{% endfor %}{% elif x.state == 'explained' %}<span class="sp-word">explained, no evidence:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% elif x.state == 'not_checked' %}<span class="sp-word warn">not checked:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% else %}<span class="sp-word warn">not answered</span>{% endif %}</span></li>{% endmacro %}
-    <ul class="spots">{% for x in d.spots[:8] %}{{ spot(x) }}{% endfor %}</ul>
-    {% if d.spots|length > 8 %}<details class="more-spots"><summary>Show all {{ d.spots|length }} risky spots</summary><ul class="spots">{% for x in d.spots[8:] %}{{ spot(x) }}{% endfor %}</ul></details>{% endif %}
-    {% if d.listed %}<p class="places-listed muted small">Also in the change, not asked about: {{ d.listed }}{% if d.places_more %} · {{ d.places_more }} more not sent{% endif %}</p>{% endif %}
-    {% elif cv.recorded %}<p class="muted small">No risky spots in the changed code.{% if d.listed %} Also in the change, not asked about: {{ d.listed }}.{% endif %}</p>
-    {% else %}<p class="muted small">{% if cv.aspects %}The change touches {% for n, word in cv.aspects %}{{ n }} {{ word }}{{ ', ' if not loop.last }}{% endfor %}. {% endif %}{{ v.NO_PLACES }}</p>{% endif %}
-  </div>
-  <ul class="cov">
-    {% if cv.reviewers %}<li><span class="cov-k"><a href="#looks">AI reviewers</a></span><span class="cov-v">{{ cv.reviewers }}</span></li>{% endif %}
-    {% if cv.off %}<li><span class="cov-k">Switched off</span><span class="cov-v">{{ cv.off|join(', ') }} <span class="muted">· for this project, not asked this round</span></span></li>{% endif %}
-    {% if cv.points %}<li><span class="cov-k"><a href="#{{ 'answered' if d.answered else 'looks' }}">Comments</a></span><span class="cov-v"><b class="pts-all">{{ cv.points }}</b> comment{{ 's' if cv.points != 1 }} from the AI reviewers{% if rev.rounds|length > 1 %} in the last round{% endif %}: <b class="pts-led">{{ cv.led }}</b> led to problems above (one problem can come from several comments), <b class="pts-none">{{ cv.answered }}</b> answered without a fix{% if cv.points - cv.led - cv.answered > 0 %} · {{ cv.points - cv.led - cv.answered }} not answered{% endif %}</span></li>{% endif %}
-    {% if cv.questions or d.questions %}<li><span class="cov-k"><a href="#look-questions">CodeCop's questions</a></span><span class="cov-v">{{ cv.questions or d.questions|length }} asked, {{ cv.questions_answered if cv.questions else d.questions|length }} answered</span></li>{% endif %}
-    <li id="tests"><span class="cov-k">Tests</span><span class="cov-v">{% if t.state == 'counts' %}{% for r in t.runs %}<span class="test-run"><span{% if r.failed %} class="fail"{% endif %}>{{ r.passed }} passed{% if r.failed %}, {{ r.failed }} failed{% endif %}</span>{% if r.what %} · <code class="cmd-said" title="The command as the coding agent wrote it">{{ r.what }}</code>{% endif %}{% if r.failed and r.error %} · failing: <code>{{ r.error }}</code>{% endif %}</span>{% endfor %}{% if t.more %}<span class="test-run">{{ t.more }} more in the work log</span>{% endif %}{% if t.round %}<span class="muted"> in round {{ t.round }}, not run again after it</span>{% endif %}{% elif t.state == 'ran' %}ran · results not recorded{% else %}<span class="muted">no test run recorded</span>{% endif %}</span></li>
-    {% if cv.screens %}<li><span class="cov-k"><a href="#screens">Screenshots</a></span><span class="cov-v">{{ cv.screens }}</span></li>{% endif %}
-    <li><span class="cov-k"><a href="#not-checked">{{ v.NOT_TESTED }}</a></span><span class="cov-v">{% if d.split %}{% if d.split|length > 1 %}{{ d.split|sum(attribute=0) }}: {% endif %}{% for n, words in d.split %}{{ n }} {{ words }}{{ ' · ' if not loop.last }}{% endfor %}{% elif cv.checks %}{{ cv.checks }}{% else %}none{% endif %}</span></li>
-  </ul>
 </section>
-
+{% endif %}
 
 <nav class="secbar" aria-label="Sections of this review">
-  {% for id, label, n in [('findings', 'Problems', d.all_findings|length), ('covered', 'What CodeCop checked', ''), ('behaviour', 'Behaviour changes', d.changes|length)] + ([('screens', 'Screenshots', d.screens|length)] if d.screens else []) + [('not-checked', v.NOT_TESTED, d.checks), ('looks', "AI reviewers", cv.ran or d.looks|length)] + ([('steps', 'Work log', '')] if d.recorded or d.stopped or d.timeline|length > 1 or d.timeline|selectattr('kind.0')|list else []) + ([('agent-review', 'Pull request text', '')] if d.review else []) %}
+  {% for id, label, n in [('findings', 'Problems', d.all_findings|length), ('behaviour', 'Behaviour changes', d.changes|length)] + ([('screens', 'Screenshots', d.screens|length)] if d.screens else []) + [('not-checked', v.NOT_TESTED, d.checks), ('covered', 'Checks and evidence', ''), ('looks', "AI reviewers", cv.ran or d.looks|length)] + ([('steps', 'Work log', '')] if d.recorded or d.stopped or d.timeline|length > 1 or d.timeline|selectattr('kind.0')|list else []) + ([('agent-review', 'Pull request text', '')] if d.review else []) %}
   <a href="#{{ id }}"{% if n != '' %} title="{{ label }}: {{ n }}"{% endif %}>{{ label }}{% if n != '' %}<span class="fcount">{{ n }}</span>{% endif %}</a>
   {% endfor %}
 </nav>
@@ -249,20 +227,52 @@
   {{ ui.head(v.NOT_TESTED, '', 'Checks the coding agent did not run: it could not on its machine, or chose not to. Each says why.') }}
   {% if d.groups %}
   {% for g in d.groups %}
+  {% if g.key == 'outside' %}
+  <details class="fold nc-group nc-outside" id="nc-outside">
+    <summary><span class="fold-title">{{ g.title }}</span><span class="fcount">{{ g.lines|length }}</span></summary>
+  {% else %}
   <div class="nc-group nc-{{ g.key }}" id="nc-{{ g.key }}">
     <h3>{{ g.title }} <span class="fcount">{{ g.lines|length }}</span> <span class="hint">{{ g.hint }}</span></h3>
+  {% endif %}
     <ul>
     {% for x in g.lines %}
     <li><div class="nc-what">{{ x.what }}{% if x.get('detail') %}<p class="muted">{{ x.get('detail') }}</p>{% endif %}</div>
       <div class="nc-why"><span class="chip g-{{ g.key }}">{% if g.key == 'outside' %}Agent's reason: “{{ x.reason|lower }}”{% else %}{{ x.reason }}{% endif %}</span>{% if x.get('needs') %}<span class="chip needs" title="What the check needed">{{ x.get('needs') }}</span>{% endif %}</div></li>
     {% endfor %}
     </ul>
-  </div>
+  {% if g.key == 'outside' %}</details>{% else %}</div>{% endif %}
   {% endfor %}
   {% elif rev.latest.data.not_checked %}
   <div class="body chips">
     {% for tag in rev.latest.data.not_checked|unique %}{% set n = rev.latest.data.not_checked|select('equalto', tag)|list|length %}<span class="chip outline">{{ v.words(tag, v.REASONS) }}{% if n > 1 %} ×{{ n }}{% endif %}</span>{% endfor %}</div>
   {% else %}{{ ui.empty('No untested checks reported', 'The coding agent named no check it did not run.') }}{% endif %}
+</section>
+
+<section class="panel covered" id="covered">
+  <details class="fold">
+    <summary><span class="fold-title">Checks and evidence</span>
+      <span class="hint">{% if d.failed %}<span class="fail">{{ d.failed }}</span>{% elif t.state == 'counts' %}{{ t.runs|length + t.more }} test run{{ 's' if t.runs|length + t.more != 1 }}{% elif t.state == 'ran' %}Tests ran without recorded results{% else %}No test run recorded{% endif %}{% if t.round and not d.failed %} · round {{ t.round }}{% endif %}</span>
+    </summary>
+  <div class="chk" id="spots">
+    <h3>Risky spots{% if cv.has_places %} <span class="hint">{{ cv.proof }} of {{ cv.places }} with evidence</span>{% endif %} {{ ui.help(v.HELP.spots) }}</h3>
+    {% if d.spots %}
+    {% macro spot(x) %}<li{% if x.id %} id="place-{{ x.id }}"{% endif %} class="spot sp-{{ x.state }}"><span class="sp-kind">{{ x.kind }}{% if x.name %} <code>{{ x.name }}</code>{% endif %}</span><span class="sp-at">{% if x.kind == "deployment" %}{{ x.line }}{% else %}{{ pl(x.at) }}{% endif %}</span><span class="sp-how">{% if x.state == 'checked' %}<span class="sp-word">evidence:</span> {% for b in x.evidence %}{% if b.get('sha') %}<a class="file" href="{{ base }}/files/{{ b.sha }}" data-proof="{{ b.kind }}" data-name="{{ b.full }}">{{ b.name }}</a>{% else %}<span class="file">{{ b.name }}</span>{% endif %}{{ ', ' if not loop.last }}{% else %}evidence named in the answer{% endfor %}{% elif x.state == 'explained' %}<span class="sp-word">explained, no evidence:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% elif x.state == 'not_checked' %}<span class="sp-word warn">not checked:</span> <q class="agent clamp" title="{{ x.answer }}">{{ txt(x.answer_parts) }}</q>{% else %}<span class="sp-word warn">not answered</span>{% endif %}</span></li>{% endmacro %}
+    <ul class="spots">{% for x in d.spots[:8] %}{{ spot(x) }}{% endfor %}</ul>
+    {% if d.spots|length > 8 %}<details class="more-spots"><summary>Show all {{ d.spots|length }} risky spots</summary><ul class="spots">{% for x in d.spots[8:] %}{{ spot(x) }}{% endfor %}</ul></details>{% endif %}
+    {% if d.listed %}<p class="places-listed muted small">Also in the change, not asked about: {{ d.listed }}{% if d.places_more %} · {{ d.places_more }} more not sent{% endif %}</p>{% endif %}
+    {% elif cv.recorded %}<p class="muted small">No risky spots in the changed code.{% if d.listed %} Also in the change, not asked about: {{ d.listed }}.{% endif %}</p>
+    {% else %}<p class="muted small">{% if cv.aspects %}The change touches {% for n, word in cv.aspects %}{{ n }} {{ word }}{{ ', ' if not loop.last }}{% endfor %}. {% endif %}{{ v.NO_PLACES }}</p>{% endif %}
+  </div>
+  <ul class="cov">
+    {% if cv.reviewers %}<li><span class="cov-k"><a href="#looks">AI reviewers</a></span><span class="cov-v">{{ cv.reviewers }}</span></li>{% endif %}
+    {% if cv.off %}<li><span class="cov-k">Switched off</span><span class="cov-v">{{ cv.off|join(', ') }} <span class="muted">· for this project, not asked this round</span></span></li>{% endif %}
+    {% if cv.points %}<li><span class="cov-k"><a href="#{{ 'answered' if d.answered else 'looks' }}">Comments</a></span><span class="cov-v"><b class="pts-all">{{ cv.points }}</b> comment{{ 's' if cv.points != 1 }} from the AI reviewers{% if rev.rounds|length > 1 %} in the last round{% endif %}: <b class="pts-led">{{ cv.led }}</b> led to problems above (one problem can come from several comments), <b class="pts-none">{{ cv.answered }}</b> answered without a fix{% if cv.points - cv.led - cv.answered > 0 %} · {{ cv.points - cv.led - cv.answered }} not answered{% endif %}</span></li>{% endif %}
+    {% if cv.questions or d.questions %}<li><span class="cov-k"><a href="#look-questions">CodeCop's questions</a></span><span class="cov-v">{{ cv.questions or d.questions|length }} asked, {{ cv.questions_answered if cv.questions else d.questions|length }} answered</span></li>{% endif %}
+    <li id="tests"><span class="cov-k">Tests</span><span class="cov-v">{% if t.state == 'counts' %}{% for r in t.runs %}<span class="test-run"><span{% if r.failed %} class="fail"{% endif %}>{{ r.passed }} passed{% if r.failed %}, {{ r.failed }} failed{% endif %}</span>{% if r.what %} · <code class="cmd-said" title="The command as the coding agent wrote it">{{ r.what }}</code>{% endif %}{% if r.failed and r.error %} · failing: <code>{{ r.error }}</code>{% endif %}</span>{% endfor %}{% if t.more %}<span class="test-run">{{ t.more }} more in the work log</span>{% endif %}{% if t.round %}<span class="muted"> in round {{ t.round }}, not run again after it</span>{% endif %}{% elif t.state == 'ran' %}ran · results not recorded{% else %}<span class="muted">no test run recorded</span>{% endif %}</span></li>
+    {% if cv.screens %}<li><span class="cov-k"><a href="#screens">Screenshots</a></span><span class="cov-v">{{ cv.screens }}</span></li>{% endif %}
+    <li><span class="cov-k"><a href="#not-checked">{{ v.NOT_TESTED }}</a></span><span class="cov-v">{% if d.split %}{% if d.split|length > 1 %}{{ d.split|sum(attribute=0) }}: {% endif %}{% for n, words in d.split %}{{ n }} {{ words }}{{ ' · ' if not loop.last }}{% endfor %}{% elif cv.checks %}{{ cv.checks }}{% else %}none{% endif %}</span></li>
+  </ul>
+  </details>
 </section>
 
 {% if d.smaller %}

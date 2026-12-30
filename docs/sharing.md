@@ -8,11 +8,19 @@ and evidence reach teammates and their next `context` calls.
 ```sh
 codecop login                  # prints a link and a code to approve in the browser
 codecop login --finish         # completes the approved sign-in
+codecop whoami                 # verifies the account and lists its organizations
 ```
 
 `--server` picks another console. The sign-in is kept in the system keychain, or, when there is no keychain, in
 `~/.config/codecop/credentials.json` (readable by you only); `CODECOP_TOKEN` and `CODECOP_SERVER` override it.
 `codecop logout` removes it.
+
+`codecop whoami` uses the current CLI credential to request `GET /api/v1/me` from the configured console.
+It sends no repository details or review data. The console records the token’s last use. The command works
+outside Git. In a checkout it also shows the configured project and the learning and testing sync settings.
+These settings do not prove a sync succeeded. A local project stays local even when you are signed in.
+The command exits with status 1 when it cannot verify the account. A rejected credential, an older console
+without the endpoint and a network failure are reported separately. It leaves the saved credential in place.
 
 ## The developer's messages
 
@@ -27,8 +35,7 @@ the console get the decisions only as the coding agent wrote them in its own wor
 At the end of a turn in which the plugin's Stop hook does not hold the agent back, it shows one line in Claude Code
 and Codex with the newest state of the record: the published pull request, else that the pull request text is ready,
 else the round with the problems found, fixed and open and what is not tested. The first two end with where the full
-record is: the project's page when connected, otherwise `codecop view` (a published line then also names the console
-a team can share on). It appears only when it differs from the last line shown for the checkout; it is a hook message for your screen, the hook adds
+record is. Projects sharing testing records link to the review. Other projects show `codecop view`. It appears only when it differs from the last line shown for the checkout; it is a hook message for your screen, the hook adds
 nothing to the agent's context, and `codecop checks --off status_line` switches it off for the project.
 
 ## Code in front of the agent

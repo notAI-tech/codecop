@@ -420,3 +420,37 @@ def test_runtime_fact_sent_with_publication(tmp_path, monkeypatch):
         assert not sync.sync(rt).errors
         assert sync.sync(rt).sent == 0
     assert [(d["value"], d["verified"]) for d in sent] == [("3", True), ("4", False)]
+
+
+def test_whoami_without_sign_in_or_with_unverified_console(tmp_path, monkeypatch, capsys):
+    from codecop_core.__main__ import main
+    from codecop_core import signin
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODECOP_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODECOP_CORE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("CODECOP_TOKEN", raising=False)
+    monkeypatch.delenv("CODECOP_SERVER", raising=False)
+    monkeypatch.setattr(signin, "token", lambda address: None)
+    (tmp_path / "config.toml").write_text('org="obsolete"')
+    assert main(["whoami"]) == 1
+    assert "obsolete" not in capsys.readouterr().out
+    monkeypatch.setattr(signin, "token", lambda address: "fake-private-value")
+
+    class OldConsole(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_error(404)
+
+    with HTTPServer(("127.0.0.1", 0), OldConsole) as server:
+        monkeypatch.setenv("CODECOP_SERVER", f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert main(["whoami"]) == 1
+            out, err = capsys.readouterr()
+            assert "fake-private-value" not in out + err and "whoami" in err
+        finally:
+            server.shutdown()
+            thread.join()
+    assert main(["whoami"]) == 1
+    out, err = capsys.readouterr()
+    assert "fake-private-value" not in out + err and "login" not in err

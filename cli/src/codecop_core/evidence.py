@@ -1,4 +1,5 @@
-"""Local proof intake. No execution or interpretation of reported outcomes."""
+"""Local proof intake and validation. No execution of submitted files."""
+import json
 import os
 import re
 import struct
@@ -125,3 +126,62 @@ def _capture(rt, scope, path, *, screenshot=False):
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
     return blob, line
+
+
+def ui_gap(rt, key, point, blobs):
+    """Compare the reviewer's requested visibility with the stored, fresh observation."""
+    requests = re.findall(r"\|\s*UI\s*:([^|]*)", point, re.I)
+    if not requests:
+        return ""
+    expected = {}
+    for token in requests[0].replace(",", " ").split():
+        name, _, state = token.partition("=")
+        if not re.fullmatch("[a-z][a-z0-9_]*", name) or name in expected or state not in ("visible", "hidden", "appears"):
+            return "invalid UI expectation, use e.g. dialog=hidden panel=visible"
+        expected[name] = state
+    if len(requests) != 1 or not expected:
+        return "expected one UI request with named states"
+
+    results = []
+    for blob in blobs:
+        if blob.tracked or not blob.name.endswith(".json") or blob.mime != "text/plain":
+            continue
+        try:
+            result = json.loads((rt.blobs / blob.sha256).read_bytes())
+        except (ValueError, OSError, RecursionError):
+            continue
+        if isinstance(result, dict) and result.get("point") == key:
+            results.append(result)
+    if len(results) != 1:
+        return "attach one fresh verifyUI JSON for this point"
+    result, = results
+    elapsed = result.get("elapsedMs")
+    if type(elapsed) is not int or elapsed < 500:
+        return "missing delayed confirmation"
+    for phase in ("before", "after", "confirmed"):
+        targets = result.get(phase)
+        if not isinstance(targets, dict) or targets.keys() != expected.keys():
+            return f"{phase} must cover exactly the named UI targets"
+        for name, state in expected.items():
+            node = targets[name]
+            if node is not None and not _visible(node):
+                return f"invalid role or box for {name} at {phase}"
+            if phase == "before":
+                if state == "hidden" and node is None:
+                    return f"{name} was already hidden before the action"
+                if state == "appears" and node is not None:
+                    return f"{name} was already visible before the action"
+            elif (node is None) != (state == "hidden"):
+                when = "after the action" if phase == "after" else "at the delayed check"
+                return f"{name} was not {'hidden' if state == 'hidden' else 'visible'} {when}"
+            elif phase == "confirmed" and node and node["role"] != result["after"][name]["role"]:
+                return f"{name} changed roles at the delayed check"
+    return ""
+
+
+def _visible(node):
+    if not isinstance(node, dict) or not isinstance(node.get("role"), str) or not node["role"].strip():
+        return False
+    box = node.get("box")
+    return (isinstance(box, list) and len(box) == 4 and all(type(v) in (int, float) and abs(v) < 1e9 for v in box)
+            and box[2] > 0 and box[3] > 0)

@@ -134,7 +134,7 @@
     </header>
     {% set opened = rev.findings|selectattr('state', 'equalto', 'open')|list %}
     {% if opened %}<details class="ch-open"><summary>{{ opened|length }} problem{{ 's' if opened|length != 1 }} still open in this review</summary>
-      <ul>{% for f in opened %}<li>{% if f.impact %}<span class="chip outline">{{ v.words(f.impact, v.IMPACTS) }}</span> {% endif %}{{ f.title }}</li>{% endfor %}</ul>
+      <ul>{% for f in opened %}<li>{{ m.state(f, v) }} {% if f.impact %}<span class="chip outline">{{ v.words(f.impact, v.IMPACTS) }}</span> {% endif %}{{ f.title }}{% if f.reason %} <span class="small">{{ f.reason }}</span>{% endif %}</li>{% endfor %}</ul>
       <a href="{{ here.link(base ~ '/findings', review=rev.key, state='open') }}">See them in Problems</a></details>{% endif %}
     <ol class="ch-rules">{% for r in e.rules[:first] %}{{ rule(r) }}{% endfor %}</ol>
     {% if e.rules|length > first %}

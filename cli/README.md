@@ -11,9 +11,11 @@ codecop review                                   # the procedure and folder for 
 codecop note --answers '{"Q1": "..."}'          # answers, findings and proof
 codecop                                          # calls so far on this branch and the next step
 codecop preview-pr --title "Include the final day in order exports" --base main
-codecop publish-pr --preview-id ... --approval ...
+codecop publish-pr --preview-id ...
 ```
 
 `codecop mcp` serves the same tools over stdio. `codecop skill install` writes the skill for Claude Code;
 `--agents-md` also writes it into AGENTS.md. `codecop login` and `codecop sync` connect a team console
 ([sharing](../docs/sharing.md)). Records stay on your machine otherwise.
+
+Run `codecop whoami` to verify the signed-in account and see which organizations it belongs to. In a Git checkout it also shows the project and sync settings.

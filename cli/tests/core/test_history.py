@@ -190,7 +190,7 @@ def test_history_lessons_stored_after_the_pull_request_go_with_the_next_one(tmp_
     from codecop_core import contracts as c, notes, publish, sync
     from codecop_core.review import review
     rt, run, saved = published_branch(tmp_path, monkeypatch)
-    publish.publish(rt, saved.id, saved.digest)
+    publish.publish(rt, saved.id)
     notes.note(rt, run, {"learnings": HISTORY})
     lessons = {i.id for i in rt.store.current_items(run.id) if i.kind == "learning"}
     assert len(lessons) == 2
@@ -201,9 +201,10 @@ def test_history_lessons_stored_after_the_pull_request_go_with_the_next_one(tmp_
     (tmp_path / "remote").write_text(json.dumps(remote | {"basket": git(rt.root, "rev-parse", "HEAD"), "head": "basket"}))
     second = rt.store.begin(scope_of(rt))
     assert "(from this repository's history: #1 #2)" in review(rt, second)  # (a) asked on the next branch
+    notes.note(rt, second, dict(review="Basket", changes=[], second_look="Points:\n- none"))
     shown = publish.preview(rt, second.id, c.Target("shop/web", "main", "basket", "Basket", False))
     assert lessons <= set(shown.item_ids)
-    publish.publish(rt, shown.id, shown.digest)
+    publish.publish(rt, shown.id)
     assert {k: p for k, p, _ in rt.store.publications() if k in lessons} == dict.fromkeys(lessons, shown.id)
     assert {i.lifecycle for i in rt.store.current_items(run.id) if i.id in lessons} == {"proposed"}
     sent = {r["item"]["id"]: r for r in sync._batch(rt)[0]["rows"]}
@@ -224,7 +225,7 @@ def test_history_lessons_before_the_publish_need_a_new_preview(tmp_path, monkeyp
     rt, run, saved = published_branch(tmp_path, monkeypatch)
     notes.note(rt, run, {"learnings": HISTORY})
     with pytest.raises(ValueError, match="Preview again"):
-        publish.publish(rt, saved.id, saved.digest)
+        publish.publish(rt, saved.id)
     again = publish.preview(rt, run.id, saved.target)
-    publish.publish(rt, again.id, again.digest)
+    publish.publish(rt, again.id)
     assert {i.lifecycle for i in rt.store.current_items(run.id) if i.kind == "learning"} == {"proposed"}

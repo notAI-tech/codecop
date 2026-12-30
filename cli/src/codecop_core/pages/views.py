@@ -14,6 +14,7 @@ import re
 from collections import Counter, defaultdict
 
 from . import ui
+from .. import value
 
 IMAGES_MIME = ("image/png", "image/jpeg", "image/webp")
 ORDER = {"open": 0, "fixed": 1, "pre_existing": 2, "mistake": 3}
@@ -636,7 +637,11 @@ def status(rev: dict) -> dict:
     still = (rev["latest"]["record"].get("round") or {}).get("still_open")
     lines = [line.strip() for line in still if isinstance(line, str) and line.strip()] if isinstance(still, list) else []
     if isinstance(still, list):
-        reasons += [(line, line, "covered") for line in lines]
+        # Gap numbers refer to the stored order, independent of titles and display sorting.
+        start = len(reasons)
+        for line in lines:
+            match = re.match(r"F([1-9]\d*) ", line)
+            reasons.append((line, line, f"f-{match[1]}" if match else "covered"))
     elif t := test_failure(rev):
         reasons.append(("a test failed and was not run again" if t["later"] else "a test failed in the last run",
                         test_words(t), "tests"))
@@ -652,9 +657,9 @@ def status(rev: dict) -> dict:
         reasons.append((short, ", and ".join(parts) + ".", "decisions"))
     key = "open" if opened else "look" if reasons else "clear"
     # A row's sub-line: several still-open lines become one count; the review page lists them once.
-    notes = [short for short, _, anchor in reasons if anchor != "covered" or len(lines) == 1]
+    notes = [short for short, _, _ in reasons]
     if len(lines) > 1:
-        notes.insert(1 if reasons[0][2] == "findings" else 0, f"{len(lines)} things from the latest review round still unanswered")
+        notes[start:start + len(lines)] = [f"{len(lines)} things from the latest review round still unanswered"]
     if key == "clear" and test_failure(rev):
         notes.append("last test run had a failure")
     return dict(key=key, label=STATUS[key], reasons=reasons, notes=notes)
@@ -798,6 +803,12 @@ def shown_counts(records, rule_records=None) -> dict:
     return dict(rules=len(rules), screens=len(screens) if isinstance(screens, list) else 0, first_rule=first)
 
 
+def finding_order(f):
+    """Surface blockers first, without changing the original finding numbers."""
+    return (ORDER.get(f["state"], 9), not f.get("blocker"), f["impact"] not in SERIOUS,
+            list(IMPACTS).index(f["impact"]) if f["impact"] in IMPACTS else 99)
+
+
 def finding(record, items) -> dict:
     data = record["body"]["data"]
     history, seen, cursor, ids, since = [], set(), record, [], record["body"]["at"]
@@ -812,6 +823,8 @@ def finding(record, items) -> dict:
     groups = [g for g in dict.fromkeys(source_group(s) for s in ids) if g]
     sources = [g for g in groups if g != "F"] or groups
     return dict(id=record["id"], title=data["title"], state=data["state"], impact=data.get("impact", ""), since=since,
+                blocker=data["state"] == "open" and value.blocking(data.get("impact"), data.get("blocker")),
+                reason=data.get("reason") or "",
                 component=(data.get("component") or "").strip(),
                 existing=data.get("existing") is True,  # fixed here, and in the code before the change
                 where=data.get("where", ""), sources=sources,

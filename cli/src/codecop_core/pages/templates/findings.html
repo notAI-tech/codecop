@@ -11,15 +11,16 @@
 {% macro by(fb) %}{% if fb.group %}{{ row_by[fb.group] }}{% else %}<span class="muted">Not recorded</span>{% endif %}{% endmacro %}
 
 {% macro problem(f) %}
-<details class="prow st-{{ f.state if f.state in v.STATES else 'none' }}{{ ' serious' if f.impact in v.SERIOUS and f.state == 'open' }}" role="listitem">
+<details class="prow st-{{ f.state if f.state in v.STATES else 'none' }}{{ ' blocker' if f.blocker }}" role="listitem">
   <summary>
     <span class="pr-what"><span class="pr-title">{{ f.head }}</span>
+      {% if f.reason %}<span class="small">{{ f.reason }}</span>{% endif %}
       <span class="pr-sub">{% if f.where %}<span class="mono">{{ f.where }}</span>{% endif %}
         {% if f.older %}<span class="chip outline" title="Its change was last reviewed before this period. The problem is still open.">from an earlier review</span>{% endif %}
         {% if f.state == 'open' and f.review.pr_state == 'merged' %}<span class="chip merged-open" title="The pull request merged while this was open">Merged while open</span>{% endif %}</span></span>
     <span class="pr-by">{{ by(f.found) }}</span>
     <span class="pr-imp">{{ m.impact(f.impact) }}</span>
-    <span class="pr-state">{{ m.state(f.state, v, f.existing) }}</span>
+    <span class="pr-state">{{ m.state(f, v) }}</span>
   </summary>
   <dl class="pr-facts">
     {% if f.rest %}<div><dt>Detail</dt><dd>{{ f.rest }}</dd></div>{% endif %}

@@ -31,6 +31,7 @@ def _main(argv):
     login.add_argument("--finish", action="store_true", help="Complete an approved sign-in")
     login.add_argument("--server")
     commands.add_parser("logout", help="Remove saved sign-in").add_argument("--server")
+    commands.add_parser("whoami", help="Verify your console account and show this checkout's sync settings")
     commands.add_parser("link", help="Link another checkout of this project").add_argument("path")
     commands.add_parser("unlink", help="Unlink a checkout").add_argument("path")
     checks = commands.add_parser("checks", help="Show or switch off the kinds of check, and CodeCop's two lines, for this project")
@@ -43,7 +44,7 @@ def _main(argv):
         cmd.add_argument("--agents-md", action="store_true", help="Include the marked AGENTS.md section")
     summaries = {"review": "List places and questions to check", "note": "Record answers and evidence",
                  "context": "Recall project lessons, facts, earlier work and known problems", "search": "Find code by name or plain words", "preview_pr": "Preview a pull request locally",
-                 "publish_pr": "Publish an approved preview"}
+                 "publish_pr": "Publish a saved preview by ID"}
     for name, spec in surface.TOOLS.items():
         cmd = commands.add_parser(name.replace("_", "-"), help=summaries[name])
         schema = spec["inputSchema"]
@@ -51,10 +52,10 @@ def _main(argv):
             options = {"required": key in schema["required"], "default": argparse.SUPPRESS}
             if key == "checkout":
                 options.update(required=False, default=".")
-            elif key == "draft":
+            elif prop.get("type") == "boolean":
                 options["action"] = "store_true"
             elif name == "note" and key in ("answers", "findings", "not_checked", "steps", "learnings", "facts", "changes", "screens", "link",
-                                              "decisions", "assumptions", "connects", "descriptions", "skipped", "look_here"):
+                                              "decisions", "assumptions", "connects", "descriptions", "skipped", "second_look_unavailable", "look_here", "demo"):
                 options["type"] = lambda v: json.loads(v) if v.lstrip().startswith(("{", "[")) else v
             elif prop.get("type") == "integer":
                 options["type"] = int
@@ -81,6 +82,8 @@ def _main(argv):
     elif args.command == "skill":
         from .install import skill
         skill(args)
+    elif args.command == "whoami":
+        return signin.whoami()
     elif args.command in ("login", "logout"):
         signin.account(args)
     elif args.command in ("link", "unlink"):

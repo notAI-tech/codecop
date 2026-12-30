@@ -2,7 +2,7 @@
   "name": "codecop",
   "description": "Your agent answers review questions with proof and gets a fresh second look. Pull requests show findings, changes, evidence and gaps. Team lessons return on the next change.",
   "license": "MIT",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "author": { "name": "CodeCop" },
   "homepage": "https://app.codecop.dev",
   "privacyPolicyUrl": "https://app.codecop.dev/privacy",

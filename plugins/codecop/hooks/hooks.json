@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\" setup",
+            "timeout": 5
+          }
+        ],
+        "matcher": "startup"
+      }
+    ],
     "PreToolUse": [
       {
         "hooks": [
@@ -9,7 +21,7 @@
             "timeout": 5
           }
         ],
-        "matcher": "^(Bash|shell|shell_command|exec_command)$"
+        "matcher": "^(Bash|shell|shell_command|exec_command|mcp__(?:[A-Za-z0-9_-]*github[A-Za-z0-9_-]*__|codex_apps__github_)(create_pull_request|update_pull_request|edit_pull_request))$"
       }
     ],
     "UserPromptSubmit": [

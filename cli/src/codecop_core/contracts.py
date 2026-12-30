@@ -11,9 +11,8 @@ ASPECTS = ("query", "regex", "setting", "outbound call", "model call", "route", 
 CHECKS = {"missing": "missing anywhere else", "rules": "business rules", "breaks": "break look", "security": "security look",
           "screens": "screens look", "second_look": "second look", "decisions": "decisions look",
           "checklist": "CodeCop's checklist"}
-# CodeCop's own lines, switched off like a check: the one on the developer's screen, the console's address in a
-# local-only pull request text, and CodeCop's name in a pull request text. Never part of a review round.
-SHOWN = {"status_line": "CodeCop's line on your screen", "console_link": "console address in a local pull request text and published line",
+# Display preferences are never part of a review round.
+SHOWN = {"status_line": "CodeCop's line on your screen",
          "name_in_pr": "CodeCop's name in a pull request text",
          "prompt_code": "code CodeCop puts in front of the agent when your prompt names it"}
 Mode = Literal["working", "committed"]
@@ -27,7 +26,7 @@ def digest(value) -> str:
 
 
 def _encode(obj):
-    optional = {"original", "notice", "text_hash", "what", "component", "needs", "error", "passed", "failed", "existing", "off", "detail", "seen", "working", "screen", "scanned_on", "verified", "supplied"}  # left out when None, so older records keep their digest
+    optional = {"original", "notice", "text_hash", "what", "component", "needs", "error", "passed", "failed", "existing", "off", "detail", "seen", "working", "screen", "scanned_on", "verified", "supplied", "blocker", "reason"}  # left out when None, so older records keep their digest
     return {"type": type(obj).__name__, "v": 1, **{k: v for k, v in vars(obj).items() if v is not None or k not in optional}}
 
 
@@ -241,6 +240,8 @@ class Finding(Record):
     existing: bool | None = None  # True: fixed here, and in the code before the change (left as it was: state pre_existing)
     detail: str | None = None  # the cause, numbers and code names behind the plain title; None when not given
     screen: str | None = None  # from a screens look point: which of its questions (value.SCREEN); None otherwise
+    blocker: bool | None = None  # explicit judgement when impact alone is insufficient
+    reason: str | None = None  # why this can wait, cannot be fixed, or is dismissed
 
 
 @dataclass(frozen=True)
